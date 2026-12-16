@@ -49,6 +49,7 @@ fn build_status(supports: bool, usable_count: usize, floor: &str) -> AfReviewSta
     AfReviewStatusResponse {
         project_id: "proj-layout".to_string(),
         supports_review_config: supports,
+        supports_policy_config: false,
         degraded_reason: (!supports).then(|| "af_upgrade_required".to_string()),
         kit_capabilities: if supports {
             vec!["afdesk/6".to_string()]
@@ -60,13 +61,25 @@ fn build_status(supports: bool, usable_count: usize, floor: &str) -> AfReviewSta
         floor: floor.to_string(),
         required: if floor == "single" { 1 } else { 2 },
         usable_count,
+        legacy_max_slot_cap: Some(2),
+        runner_max_parallel_cap: Some(usable_count.clamp(1, 2)),
         max_parallel_cap: usable_count.clamp(1, 2),
         recommended_max_parallel: if usable_count >= 2 { 2 } else { 1 },
+        effective_max_parallel: Some(if usable_count >= 2 { 2 } else { 1 }),
+        independent_provider_count: Some(usable_count.min(2)),
+        min_rounds_cap: Some(1),
+        max_rounds_cap: Some(3),
         drift: if usable_count < 2 && floor != "single" {
             "fewer".to_string()
         } else {
             "none".to_string()
         },
+        revision: None,
+        policy: None,
+        has_extended_policy: false,
+        policy_parse_error: None,
+        stack_policies: Vec::new(),
+        stack_conflict: false,
         declared: AfReviewDeclaredConfig {
             slots: vec![
                 AfReviewDeclaredSlot {
@@ -101,6 +114,7 @@ fn build_status(supports: bool, usable_count: usize, floor: &str) -> AfReviewSta
                 } else {
                     vec![]
                 },
+                account_ids: None,
             },
             AfReviewUnit {
                 provider: "codex".to_string(),
@@ -116,6 +130,7 @@ fn build_status(supports: bool, usable_count: usize, floor: &str) -> AfReviewSta
                 supports_effort: true,
                 account_count: usize::from(usable_count >= 2),
                 account_labels: vec![],
+                account_ids: None,
             },
         ],
         available_models,

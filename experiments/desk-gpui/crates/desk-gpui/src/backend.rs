@@ -268,6 +268,7 @@ pub enum BackendMsg {
     NavigateConfirm,
     NavigateSettings,
     NavigateSettingsGeneral,
+    NavigateSettingsModels,
     NavigateSettingsUpdates,
     SyncSidebarUpdateNotice(Option<String>),
     NavigateConnections,
@@ -738,6 +739,7 @@ pub enum BackendMsg {
     AfReviewStatusLoaded {
         connection: u64,
         project_id: String,
+        request_seq: Option<u64>,
         result: Result<Box<desk_protocol::AfReviewStatusResponse>, String>,
     },
     AfReviewConfigSaved {
@@ -745,9 +747,17 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
     },
+    AfReviewPolicySaved {
+        connection: u64,
+        project_id: String,
+        request_seq: Option<u64>,
+        result:
+            Result<Box<desk_protocol::AfReviewMutationResponse>, desk_protocol::AfReviewApiError>,
+    },
     AfReviewFloorSaved {
         connection: u64,
         project_id: String,
+        request_seq: Option<u64>,
         result: Result<Box<desk_protocol::AfReviewMutationResponse>, String>,
     },
     OpenAfStartModal {
@@ -990,6 +1000,10 @@ impl BackendMsg {
                 ..
             }
             | Self::AfReviewConfigSaved {
+                connection: generation,
+                ..
+            }
+            | Self::AfReviewPolicySaved {
                 connection: generation,
                 ..
             }
@@ -7599,19 +7613,44 @@ impl BackendController {
         ) {
             return false;
         }
-        self.load_af_review_status(connection, project_id, false);
+        self.load_af_review_status(connection, project_id, false, None);
         true
     }
 
     pub fn refresh_af_review_status(&self, connection: u64, project_id: String) {
-        self.load_af_review_status(connection, project_id, true);
+        self.load_af_review_status(connection, project_id, true, None);
     }
 
-    fn load_af_review_status(&self, connection: u64, project_id: String, refresh: bool) {
+    pub fn load_af_review_status_gated(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        connection: u64,
+        project_id: String,
+        refresh: bool,
+        request_seq: Option<u64>,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        ) {
+            return false;
+        }
+        self.load_af_review_status(connection, project_id, refresh, request_seq);
+        true
+    }
+
+    fn load_af_review_status(
+        &self,
+        connection: u64,
+        project_id: String,
+        refresh: bool,
+        request_seq: Option<u64>,
+    ) {
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::AfReviewStatusLoaded {
                 connection,
                 project_id,
+                request_seq,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -7627,6 +7666,7 @@ impl BackendController {
                 .send(BackendMsg::AfReviewStatusLoaded {
                     connection,
                     project_id,
+                    request_seq,
                     result: res,
                 })
                 .await;
@@ -7664,16 +7704,89 @@ impl BackendController {
         });
     }
 
+    pub fn update_af_review_policy(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewPolicyRequest,
+        request_seq: Option<u64>,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        ) {
+            return false;
+        }
+        let project_id = req.project_id.clone();
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::AfReviewPolicySaved {
+                connection,
+                project_id,
+                request_seq,
+                result: Err(desk_protocol::AfReviewApiError {
+                    code: None,
+                    status: None,
+                    message: "Desk 서버에 연결되지 않았습니다.".to_string(),
+                }),
+            });
+            return true;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .update_af_review_policy(&req)
+                .await
+                .map(Box::new)
+                .map_err(|e| desk_protocol::AfReviewApiError::from_desk_error(&e));
+            let _ = tx
+                .send(BackendMsg::AfReviewPolicySaved {
+                    connection,
+                    project_id,
+                    request_seq,
+                    result: res,
+                })
+                .await;
+        });
+        true
+    }
+
+    pub fn set_af_review_floor_gated(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewFloorRequest,
+        request_seq: Option<u64>,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::AfParallelReview,
+        ) {
+            return false;
+        }
+        self.set_af_review_floor_with_seq(connection, req, request_seq);
+        true
+    }
+
     pub fn set_af_review_floor(
         &self,
         connection: u64,
         req: desk_protocol::UpdateAfReviewFloorRequest,
+    ) {
+        self.set_af_review_floor_with_seq(connection, req, None);
+    }
+
+    fn set_af_review_floor_with_seq(
+        &self,
+        connection: u64,
+        req: desk_protocol::UpdateAfReviewFloorRequest,
+        request_seq: Option<u64>,
     ) {
         let project_id = req.project_id.clone();
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::AfReviewFloorSaved {
                 connection,
                 project_id,
+                request_seq,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -7689,6 +7802,7 @@ impl BackendController {
                 .send(BackendMsg::AfReviewFloorSaved {
                     connection,
                     project_id,
+                    request_seq,
                     result: res,
                 })
                 .await;
@@ -11817,14 +11931,76 @@ mod tests {
             Ok(BackendMsg::AfReviewStatusLoaded {
                 connection: got_connection,
                 project_id,
+                request_seq,
                 result: Err(_),
             }) => {
                 assert_eq!(got_connection, connection);
                 assert_eq!(project_id, "p-on");
+                assert_eq!(request_seq, None);
             }
             _ => panic!("enabled parallel review must dispatch a review status load"),
         }
         assert!(rx.try_recv().is_err());
+
+        let policy_req = desk_protocol::UpdateAfReviewPolicyRequest {
+            project_id: "p-on".into(),
+            revision: Some("rev-1".into()),
+            policy: desk_protocol::ReviewPolicy {
+                revision: Some("rev-1".into()),
+                parallel: true,
+                max_rounds: 2,
+                slots: vec![desk_protocol::ReviewSlot {
+                    id: "slot-1".into(),
+                    primary: desk_protocol::ReviewCandidate {
+                        provider: "claude".into(),
+                        account_id: "acc-1".into(),
+                        model: None,
+                        effort: None,
+                    },
+                    backups: vec![],
+                }],
+            },
+        };
+        assert!(!backend.update_af_review_policy(None, connection, policy_req.clone(), Some(7)));
+        assert!(!backend.update_af_review_policy(
+            Some(&disabled),
+            connection,
+            policy_req.clone(),
+            Some(7)
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(backend.update_af_review_policy(Some(&enabled), connection, policy_req, Some(7)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendMsg::AfReviewPolicySaved {
+                project_id,
+                request_seq: Some(7),
+                ..
+            }) if project_id == "p-on"
+        ));
+
+        let floor_req = desk_protocol::UpdateAfReviewFloorRequest {
+            project_id: "p-on".into(),
+            floor: "single".into(),
+            confirm: true,
+        };
+        assert!(!backend.set_af_review_floor_gated(None, connection, floor_req.clone(), Some(9)));
+        assert!(!backend.set_af_review_floor_gated(
+            Some(&disabled),
+            connection,
+            floor_req.clone(),
+            Some(9)
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(backend.set_af_review_floor_gated(Some(&enabled), connection, floor_req, Some(9)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendMsg::AfReviewFloorSaved {
+                project_id,
+                request_seq: Some(9),
+                ..
+            }) if project_id == "p-on"
+        ));
     }
 
     #[test]

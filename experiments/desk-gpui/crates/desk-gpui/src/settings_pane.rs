@@ -11,13 +11,16 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
-    AfState, Capabilities, CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry,
-    DeskClient, GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
+    AfReviewApiError, AfReviewMutationResponse, AfReviewStatusResponse, AfState, Capabilities,
+    CapabilityId, CapabilityState, ComputerStatusDto, CustomModelEntry, DeskClient,
+    GitHubConnectionResponse, ImageEnginesResponse, ImageTestResponse,
     MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse, Project,
-    ProjectPatchResult, ProjectSettingsPatch, ProviderInfo, RESPONSE_STYLE_PRESETS, RemoteDevice,
-    ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateMode,
-    UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse, is_valid_http_endpoint_host,
-    validate_network_password, validate_secret_key,
+    ProjectPatchResult, ProjectSettingsPatch, ProviderAccountWithStatus, ProviderInfo,
+    RESPONSE_STYLE_PRESETS, RateLimitWindow, RemoteDevice, ResponseStyleSettings,
+    SecretsListResponse, SettingsDocument, TokenSaverLevel, UpdateAfReviewFloorRequest,
+    UpdateAfReviewPolicyRequest, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
+    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
+    validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -33,6 +36,10 @@ use crate::banners::capability_reason_ko;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
+use crate::settings_code_review::{
+    CodeReviewCallbacks, CodeReviewRenderInputs, CodeReviewSettingsState,
+    render_code_review_settings,
+};
 use crate::theme::{
     ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
     ThemePalette, border, danger_pill_colors, format_shortcut_for_os, kbd_chip,
@@ -53,6 +60,7 @@ pub enum SettingsTab {
     #[default]
     General,
     Models,
+    CodeReview,
     Environment,
     Media,
     UpdatesNetwork,
@@ -61,9 +69,10 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     /// Ordered tabs rendered in the Settings navigation bar.
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::General,
         SettingsTab::Models,
+        SettingsTab::CodeReview,
         SettingsTab::Environment,
         SettingsTab::Media,
         SettingsTab::UpdatesNetwork,
@@ -75,6 +84,7 @@ impl SettingsTab {
         match self {
             Self::General => "일반",
             Self::Models => "모델 · 프로바이더",
+            Self::CodeReview => "코드 리뷰",
             Self::Environment => "시크릿 · 환경",
             Self::Media => "미디어 · 음성",
             Self::UpdatesNetwork => "업데이트 · 네트워크",
@@ -133,6 +143,13 @@ pub struct SettingsPaneCallbacks {
     pub on_revoke_network_device: Arc<dyn Fn(String) + Send + Sync>,
     pub on_revoke_all_network_devices: Arc<dyn Fn() + Send + Sync>,
     pub on_open_af_workflow: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_load_code_review_status:
+        Arc<dyn Fn(Option<Capabilities>, String, bool, u64) + Send + Sync>,
+    pub on_save_code_review_policy:
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest, u64) + Send + Sync>,
+    pub on_set_code_review_floor:
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
+    pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -164,6 +181,10 @@ impl Default for SettingsPaneCallbacks {
             on_revoke_network_device: Arc::new(|_| {}),
             on_revoke_all_network_devices: Arc::new(|| {}),
             on_open_af_workflow: Arc::new(|_| {}),
+            on_load_code_review_status: Arc::new(|_, _, _, _| {}),
+            on_save_code_review_policy: Arc::new(|_, _, _| {}),
+            on_set_code_review_floor: Arc::new(|_, _, _| {}),
+            on_open_provider_accounts: Arc::new(|| {}),
         }
     }
 }
@@ -890,6 +911,7 @@ pub struct SettingsPane {
     pub selected_project_id: Option<String>,
     pub selected_custom_provider_id: Option<String>,
     pub af_state: Option<AfState>,
+    pub code_review: CodeReviewSettingsState,
     pub capabilities: Option<Capabilities>,
     pub computer_status: Option<ComputerStatusDto>,
     pub computer_feedback: Option<(String, bool)>,
@@ -960,6 +982,7 @@ impl SettingsPane {
             selected_project_id: None,
             selected_custom_provider_id: None,
             af_state: None,
+            code_review: CodeReviewSettingsState::default(),
             capabilities: None,
             computer_status: None,
             computer_feedback: None,
@@ -1200,10 +1223,96 @@ impl SettingsPane {
         if let Some(af_state) = af {
             self.af_state = Some(af_state.clone());
         }
+        let review_options = CodeReviewSettingsState::resolve_project_options(
+            &self.projects,
+            self.af_state.as_ref(),
+        );
+        self.code_review
+            .reconcile_selected_project(&review_options, self.selected_project_id.as_deref());
+        if self.active_tab == SettingsTab::CodeReview {
+            self.load_code_review_status_if_needed();
+        }
         if !server_version.trim().is_empty() {
             self.server_version = server_version.trim().to_string();
         }
         cx.notify();
+    }
+
+    pub fn sync_code_review_accounts(
+        &mut self,
+        accounts: Vec<ProviderAccountWithStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_review.accounts = accounts;
+        cx.notify();
+    }
+
+    pub fn sync_code_review_rate_limits(
+        &mut self,
+        windows: Vec<RateLimitWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_review.rate_windows = windows;
+        cx.notify();
+    }
+
+    pub fn apply_code_review_status_result(
+        &mut self,
+        project_id: &str,
+        request_seq: Option<u64>,
+        result: Result<AfReviewStatusResponse, AfReviewApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_review
+            .apply_status_result(project_id, request_seq, result);
+        cx.notify();
+    }
+
+    pub fn apply_code_review_policy_saved(
+        &mut self,
+        project_id: &str,
+        request_seq: Option<u64>,
+        result: Result<AfReviewMutationResponse, AfReviewApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_review
+            .apply_policy_saved(project_id, request_seq, result);
+        cx.notify();
+    }
+
+    pub fn apply_code_review_floor_saved(
+        &mut self,
+        project_id: &str,
+        request_seq: Option<u64>,
+        result: Result<AfReviewMutationResponse, AfReviewApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_review
+            .apply_floor_saved(project_id, request_seq, result);
+        cx.notify();
+    }
+
+    pub fn load_code_review_status_if_needed(&mut self) -> bool {
+        if !self.is_capability_available(CapabilityId::AfParallelReview) {
+            return false;
+        }
+        let options = CodeReviewSettingsState::resolve_project_options(
+            &self.projects,
+            self.af_state.as_ref(),
+        );
+        self.code_review
+            .reconcile_selected_project(&options, self.selected_project_id.as_deref());
+        let Some((project_id, refresh, seq)) = self.code_review.begin_initial_load_if_needed()
+        else {
+            return false;
+        };
+        (self.callbacks.on_load_code_review_status)(
+            self.capabilities.clone(),
+            project_id,
+            refresh,
+            seq,
+        );
+        true
     }
 
     /// Updates cached `SettingsDocument` after a `GET`/`PATCH /api/settings` response.
@@ -1415,6 +1524,9 @@ impl SettingsPane {
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
+            if self.active_tab == SettingsTab::CodeReview {
+                self.load_code_review_status_if_needed();
+            }
             cx.notify();
         }
     }
@@ -1466,6 +1578,9 @@ impl SettingsPane {
                 (self.callbacks.on_refresh_computer_status)();
             }
             SettingsTab::Models => {}
+            SettingsTab::CodeReview => {
+                self.load_code_review_status_if_needed();
+            }
             SettingsTab::Environment => {
                 (self.callbacks.on_refresh_secrets)();
                 (self.callbacks.on_refresh_github)();
@@ -5752,6 +5867,34 @@ impl SettingsPane {
         col
     }
 
+    fn render_code_review_tab(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let callbacks = CodeReviewCallbacks {
+            on_load_status: self.callbacks.on_load_code_review_status.clone(),
+            on_save_policy: self.callbacks.on_save_code_review_policy.clone(),
+            on_set_floor: self.callbacks.on_set_code_review_floor.clone(),
+            on_open_accounts: self.callbacks.on_open_provider_accounts.clone(),
+        };
+        let element = render_code_review_settings(
+            CodeReviewRenderInputs {
+                state: &self.code_review,
+                projects: &self.projects,
+                af_state: self.af_state.as_ref(),
+                capabilities: self.capabilities.as_ref(),
+                palette,
+            },
+            callbacks,
+            cx,
+            |this| &mut this.code_review,
+            |this| this.capabilities.clone(),
+        );
+        render_section_stack()
+            .child(self.probe_children("code-review-tab", div().w_full().min_w_0().child(element)))
+    }
+
     pub fn render_pane_content(
         &mut self,
         palette: &'static ThemePalette,
@@ -5773,6 +5916,12 @@ impl SettingsPane {
             .items_center()
             .gap(px(space::S1_5U));
         for tab in SettingsTab::ALL {
+            if tab == SettingsTab::CodeReview
+                && !self.is_capability_available(CapabilityId::AfParallelReview)
+                && self.active_tab != SettingsTab::CodeReview
+            {
+                continue;
+            }
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(Self::render_pill_button(
                 format!("settings-tab-{tab:?}"),
@@ -5817,6 +5966,7 @@ impl SettingsPane {
         let body = match self.active_tab {
             SettingsTab::General => self.render_general_tab(palette, is_focused, caret_visible, cx),
             SettingsTab::Models => self.render_models_tab(palette, is_focused, caret_visible, cx),
+            SettingsTab::CodeReview => self.render_code_review_tab(palette, cx),
             SettingsTab::Environment => {
                 self.render_environment_tab(palette, is_focused, caret_visible, cx)
             }
@@ -6386,6 +6536,114 @@ pub fn measure_settings_pane_layout_in_window(
             estop_active: false,
         });
         p.computer_feedback = Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false));
+        p.capabilities = Some(Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: BTreeMap::from([(
+                CapabilityId::AfParallelReview.id().to_string(),
+                CapabilityState::Available,
+            )]),
+        });
+        let mut review_models = HashMap::new();
+        review_models.insert(
+            "claude".to_string(),
+            vec![desk_protocol::AfReviewModelOption {
+                id: "claude-opus-5-5".to_string(),
+                label: Some("Opus 5.5".to_string()),
+                efforts: vec!["medium".to_string(), "high".to_string()],
+                default_effort: Some("high".to_string()),
+            }],
+        );
+        let mut review_effort = HashMap::new();
+        review_effort.insert("claude".to_string(), true);
+        p.code_review.selected_project_id = "proj-1".to_string();
+        p.code_review.apply_status_result(
+            "proj-1",
+            None,
+            Ok(AfReviewStatusResponse {
+                project_id: "proj-1".to_string(),
+                supports_review_config: true,
+                supports_policy_config: true,
+                degraded_reason: None,
+                kit_capabilities: vec!["afdesk/6".to_string(), "afdesk/9".to_string()],
+                profile: Some("default".to_string()),
+                backend: Some("sandbox".to_string()),
+                floor: "cross_provider".to_string(),
+                required: 2,
+                usable_count: 2,
+                legacy_max_slot_cap: Some(2),
+                runner_max_parallel_cap: Some(3),
+                max_parallel_cap: 3,
+                recommended_max_parallel: 2,
+                effective_max_parallel: Some(2),
+                independent_provider_count: Some(2),
+                min_rounds_cap: Some(1),
+                max_rounds_cap: Some(3),
+                drift: "none".to_string(),
+                revision: Some("rev-1".to_string()),
+                policy: Some(desk_protocol::ReviewPolicy {
+                    revision: Some("rev-1".to_string()),
+                    parallel: true,
+                    max_rounds: 2,
+                    slots: vec![desk_protocol::ReviewSlot {
+                        id: "slot-1".to_string(),
+                        primary: desk_protocol::ReviewCandidate {
+                            provider: "claude".to_string(),
+                            account_id: "acc-1".to_string(),
+                            model: Some("claude-opus-5-5".to_string()),
+                            effort: Some("high".to_string()),
+                        },
+                        backups: vec![desk_protocol::ReviewCandidate {
+                            provider: "codex".to_string(),
+                            account_id: "acc-2".to_string(),
+                            model: None,
+                            effort: None,
+                        }],
+                    }],
+                }),
+                has_extended_policy: true,
+                policy_parse_error: None,
+                stack_policies: Vec::new(),
+                stack_conflict: false,
+                declared: desk_protocol::AfReviewDeclaredConfig::default(),
+                units: vec![
+                    desk_protocol::AfReviewUnit {
+                        provider: "claude".to_string(),
+                        pinned: true,
+                        version: Some("2.1".to_string()),
+                        launcher: Some("claude".to_string()),
+                        credential: "oauth".to_string(),
+                        logged_in: Some(true),
+                        login_expires_at: None,
+                        disabled: false,
+                        usable: true,
+                        reason: None,
+                        supports_effort: true,
+                        account_count: 1,
+                        account_labels: vec!["Work".to_string()],
+                        account_ids: Some(vec!["acc-1".to_string()]),
+                    },
+                    desk_protocol::AfReviewUnit {
+                        provider: "codex".to_string(),
+                        pinned: true,
+                        version: Some("0.160".to_string()),
+                        launcher: Some("codex".to_string()),
+                        credential: "oauth".to_string(),
+                        logged_in: Some(true),
+                        login_expires_at: None,
+                        disabled: false,
+                        usable: true,
+                        reason: None,
+                        supports_effort: true,
+                        account_count: 1,
+                        account_labels: vec!["Codex".to_string()],
+                        account_ids: Some(vec!["acc-2".to_string()]),
+                    },
+                ],
+                available_models: review_models,
+                supports_effort: review_effort,
+                checked_at: "2026-12-16T00:00:00Z".to_string(),
+            }),
+        );
         p
     });
 
@@ -6906,7 +7164,7 @@ mod tests {
 
     #[test]
     fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {
-        assert_eq!(SettingsTab::ALL.len(), 6);
+        assert_eq!(SettingsTab::ALL.len(), 7);
         for group in ShortcutGroup::ALL {
             assert!(
                 SHORTCUT_ENTRIES.iter().any(|entry| entry.group == group),

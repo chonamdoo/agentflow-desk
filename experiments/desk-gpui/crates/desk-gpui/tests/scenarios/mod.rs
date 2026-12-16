@@ -23,6 +23,9 @@ pub mod channels_agents_layout;
 pub mod channels_ops_real_server_journey;
 #[path = "../chat_scroll_reachability.rs"]
 pub mod chat_scroll_reachability;
+#[cfg(unix)]
+#[path = "../code_review_settings_real_server_journey.rs"]
+pub mod code_review_settings_real_server_journey;
 #[path = "../composer_real_server_journey.rs"]
 pub mod composer_real_server_journey;
 #[cfg(unix)]

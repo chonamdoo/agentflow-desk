@@ -1,4 +1,4 @@
-use desk_protocol::{Capabilities, Project};
+use desk_protocol::{Capabilities, Project, ReviewCandidate, ReviewPolicy, ReviewSlot};
 use gpui::{AppContext, IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 use serde_json::json;
 
@@ -70,6 +70,39 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(|| super::sv(&["id:settings-utility-model-section", "보조(Utility) 모델"])),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "code-review-enabled",
+        class: StateClass::Typical,
+        build: enabled_code_review,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_code_review.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:code-review-settings",
+                "id:code-review-slots-section",
+                "리뷰어 슬롯 및 명시적 대체 순서",
+            ])
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "code-review-capability-hidden",
+        class: StateClass::Blocked,
+        build: capability_hidden_code_review,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["settings_pane.rs", "settings_code_review.rs"],
+        expect: Some(|| {
+            super::sv(&[
+                "id:code-review-capability-disabled",
+                "!id:code-review-slots-section",
+            ])
+        }),
+        min_nodes: None,
+    },
 ];
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -94,6 +127,18 @@ fn capability_hidden_models(fx: &mut FixtureCx) -> GalleryView {
 
 fn enabled_models(fx: &mut FixtureCx) -> GalleryView {
     build_settings_view(fx, SettingsTab::Models, super::all_available_caps())
+}
+
+fn enabled_code_review(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(fx, SettingsTab::CodeReview, super::all_available_caps())
+}
+
+fn capability_hidden_code_review(fx: &mut FixtureCx) -> GalleryView {
+    build_settings_view(
+        fx,
+        SettingsTab::CodeReview,
+        super::adr35_section5_disabled_caps(),
+    )
 }
 
 fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities) -> GalleryView {
@@ -133,6 +178,33 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
         );
         pane.theme_mode = theme;
         pane.active_tab = tab;
+        if tab == SettingsTab::CodeReview {
+            let mut status = super::sample_review_status();
+            status.supports_policy_config = true;
+            status.kit_capabilities = vec!["afdesk/6".to_string(), "afdesk/9".to_string()];
+            status.revision = Some("rev-1".to_string());
+            status.runner_max_parallel_cap = Some(2);
+            status.effective_max_parallel = Some(1);
+            status.independent_provider_count = Some(1);
+            status.policy = Some(ReviewPolicy {
+                revision: Some("rev-1".to_string()),
+                parallel: true,
+                max_rounds: 2,
+                slots: vec![ReviewSlot {
+                    id: "slot-1".to_string(),
+                    primary: ReviewCandidate {
+                        provider: "claude".to_string(),
+                        account_id: "acc-personal".to_string(),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                    },
+                    backups: Vec::new(),
+                }],
+            });
+            pane.code_review.selected_project_id = "proj-demo".to_string();
+            pane.code_review
+                .apply_status_result("proj-demo", None, Ok(status));
+        }
         pane
     });
     let scroll = ScrollHandle::new();
