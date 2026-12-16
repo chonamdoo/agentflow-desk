@@ -25,8 +25,9 @@ use af_qa_node::probe::{
     parse_adb_devices_output, parse_simctl_booted_json,
 };
 use af_qa_node::runner::{
-    ArtifactUploadFailure, DEFAULT_LEASE_TTL_MS, QaNodeRunner, RunOnceOutcome, RunOptions,
-    RunnerError, gate_lease_check_budget, run_once_exit_code, run_status,
+    ArtifactUploadFailure, DEFAULT_LEASE_TTL_MS, QaNodeRunner, RECOVERY_REPORT_4XX_MAX_ATTEMPTS,
+    RunOnceOutcome, RunOptions, RunnerError, gate_lease_check_budget, run_once_exit_code,
+    run_status,
 };
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
@@ -94,6 +95,16 @@ enum HeartbeatMode {
     Hang(Duration),
 }
 
+#[derive(Debug, Clone)]
+enum ReportResponse {
+    Ok,
+    Error {
+        status: StatusCode,
+        code: String,
+        message: String,
+    },
+}
+
 struct MockDeskState {
     requests: Vec<RecordedRequest>,
     expected_pair_code: String,
@@ -111,6 +122,7 @@ struct MockDeskState {
     observed_pgid_alive_on_report: Option<(u32, bool)>,
     watch_pgid_on_report: Option<u32>,
     report_unavailable: u32,
+    report_responses: VecDeque<ReportResponse>,
     gate_journal_dir: Option<PathBuf>,
     gate_process: Option<ProcessIdentity>,
     lock_journal_dir_on_heartbeat: bool,
@@ -135,6 +147,7 @@ impl MockDeskState {
             observed_pgid_alive_on_report: None,
             watch_pgid_on_report: None,
             report_unavailable: 0,
+            report_responses: VecDeque::new(),
             gate_journal_dir: None,
             gate_process: None,
             lock_journal_dir_on_heartbeat: false,
@@ -479,7 +492,31 @@ async fn handle_mock_request(
                 st.observed_pgid_alive_on_report = Some((pgid, is_process_group_alive(pgid)));
             }
             let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            if st.report_unavailable > 0 {
+            if let Some(resp) = st.report_responses.pop_front() {
+                match resp {
+                    ReportResponse::Ok => (
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "verdict": parsed["verdict"],
+                            "state": "reported"
+                        }),
+                    ),
+                    ReportResponse::Error {
+                        status,
+                        code,
+                        message,
+                    } => (
+                        status,
+                        json!({
+                            "error": {
+                                "code": code,
+                                "message": message
+                            }
+                        }),
+                    ),
+                }
+            } else if st.report_unavailable > 0 {
                 st.report_unavailable -= 1;
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2001,6 +2038,7 @@ async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_l
             lease_id: "lease-replay-1".to_string(),
             body: Box::new(pass_report),
             result_sha256: "c".repeat(64),
+            client_error_retries: 0,
         },
     };
     journal
@@ -3283,4 +3321,592 @@ fn device_probe_parsers_parse_adb_and_simctl_outputs() {
     assert_eq!(ios[0].id, "UDID-BOOTED");
     assert_eq!(ios[0].name, "iPhone 16 Pro");
     assert_eq!(ios[0].os_version.as_deref(), Some("18.1"));
+}
+
+fn report_err(status: StatusCode, code: &str, message: &str) -> ReportResponse {
+    ReportResponse::Error {
+        status,
+        code: code.to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn sample_blocked_report(lease_id: &str) -> ReportAttemptRequest {
+    ReportAttemptRequest {
+        lease_id: lease_id.to_string(),
+        node_id: "mac-qa-01".to_string(),
+        af_run: None,
+        verdict: "BLOCKED".to_string(),
+        code: Some("interrupted".to_string()),
+        reason_code: Some("interrupted".to_string()),
+        built_commit_sha: None,
+        checkout_sha: None,
+        artifact_sha256: None,
+        installed_sha256: None,
+        app_qa_run_id: None,
+        device_id: None,
+        device_name: None,
+        os_version: None,
+        devices: Vec::new(),
+        required_test_ids: Vec::new(),
+        tests: Vec::new(),
+        failed_step: Some("recovered_interrupted_attempt".to_string()),
+        result_sha256: Some("d".repeat(64)),
+    }
+}
+
+#[tokio::test]
+async fn recovery_report_closes_immediately_on_409_qa_request_not_active_without_retrying() {
+    let root = temp_dir("rec-not-active");
+    let secret_token = "cds_rec_not_active_token_1508";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        for _ in 0..3 {
+            st.report_responses.push_back(report_err(
+                StatusCode::CONFLICT,
+                "qa_request_not_active",
+                "QA request is closed",
+            ));
+        }
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+
+    let entries = [
+        JournalEntry {
+            request_id: "req-na-starting".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            app_qa_run_id: "dq-req-na-starting-android-1".to_string(),
+            reserved_at: "2026-12-16T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+            state: JournalState::Starting {
+                lease_id: "lease-na-starting".to_string(),
+            },
+        },
+        JournalEntry {
+            request_id: "req-na-started".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            app_qa_run_id: "dq-req-na-started-android-1".to_string(),
+            reserved_at: "2026-12-16T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+            state: JournalState::Started {
+                lease_id: "lease-na-started".to_string(),
+                process: None,
+            },
+        },
+        JournalEntry {
+            request_id: "req-na-reporting".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            app_qa_run_id: "dq-req-na-reporting-android-1".to_string(),
+            reserved_at: "2026-12-16T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+            state: JournalState::Reporting {
+                lease_id: "lease-na-reporting".to_string(),
+                body: Box::new(sample_blocked_report("lease-na-reporting")),
+                result_sha256: "d".repeat(64),
+                client_error_retries: 0,
+            },
+        },
+    ];
+    for entry in &entries {
+        journal.reserve_exclusive(entry).expect("seed journal");
+    }
+
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::new(AtomicUsize::new(0)),
+        output: blocked_output(),
+    });
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        fake_exec,
+        opts,
+    )
+    .expect("create runner");
+
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("first pass"),
+        3,
+        "all three entries must close on first 409 qa_request_not_active"
+    );
+    for (request_id, lease_id) in [
+        ("req-na-starting", "lease-na-starting"),
+        ("req-na-started", "lease-na-started"),
+        ("req-na-reporting", "lease-na-reporting"),
+    ] {
+        assert_eq!(
+            journal_state_of(&journal, request_id),
+            JournalState::Completed {
+                lease_id: lease_id.to_string(),
+                outcome: "report_terminal".to_string(),
+            }
+        );
+    }
+
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("second pass"),
+        0,
+        "closed entries must not be retried"
+    );
+    let st = state.lock().expect("lock");
+    for request_id in ["req-na-starting", "req-na-started", "req-na-reporting"] {
+        let count = st
+            .requests
+            .iter()
+            .filter(|r| r.path == format!("/api/qa-node/jobs/{request_id}/android/1/report"))
+            .count();
+        assert_eq!(count, 1, "{request_id} must be reported exactly once");
+    }
+    drop(st);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn live_report_and_artifact_blocked_report_close_on_409_qa_request_not_active() {
+    let root = temp_dir("live-not-active");
+    let secret_token = "cds_live_not_active_token_1508";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-live-na", "lease-live-na"));
+        st.report_responses.push_back(report_err(
+            StatusCode::CONFLICT,
+            "qa_request_not_active",
+            "QA request is closed",
+        ));
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let mut opts = RunOptions::from_config_path(&cfg_path);
+    opts.once = true;
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::new(AtomicUsize::new(0)),
+        output: blocked_output(),
+    });
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        fake_exec,
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = runner
+        .run_once()
+        .await
+        .expect("409 qa_request_not_active must settle cleanly");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-live-na".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-live-na".to_string(),
+        }
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-live-na"),
+        JournalState::Completed {
+            lease_id: "lease-live-na".to_string(),
+            outcome: "report_terminal".to_string(),
+        }
+    );
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 0);
+
+    {
+        let mut st = state.lock().expect("lock");
+        st.artifact_mode = ArtifactMode::StorageFull507;
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-art-na", "lease-art-na"));
+        st.report_responses.push_back(report_err(
+            StatusCode::CONFLICT,
+            "qa_request_not_active",
+            "QA request is closed",
+        ));
+    }
+    let mut art_opts = RunOptions::from_config_path(&cfg_path);
+    art_opts.once = true;
+    let mut art_output = blocked_output();
+    art_output.artifacts.push(ProducedArtifact {
+        rel_path: "shot.png".to_string(),
+        content_type: "image/png".to_string(),
+        bytes: VALID_PNG.to_vec(),
+    });
+    let art_runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: art_output,
+        }),
+        art_opts,
+    )
+    .expect("create art runner");
+    let art_outcome = art_runner.run_once().await.expect("art run_once");
+    assert!(matches!(
+        art_outcome,
+        RunOnceOutcome::ArtifactUploadFailed {
+            reported_blocked: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        journal_state_of(&journal, "req-art-na"),
+        JournalState::Completed {
+            lease_id: "lease-art-na".to_string(),
+            outcome: "report_terminal".to_string(),
+        }
+    );
+    assert_eq!(
+        art_runner.recover_stale_journals().await.expect("recover"),
+        0
+    );
+
+    let st = state.lock().expect("lock");
+    for req_id in ["req-live-na", "req-art-na"] {
+        let count = st
+            .requests
+            .iter()
+            .filter(|r| r.path == format!("/api/qa-node/jobs/{req_id}/android/1/report"))
+            .count();
+        assert_eq!(count, 1, "{req_id} must not be retried after closure");
+    }
+    drop(st);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn recovery_report_caps_non_terminal_4xx_and_preserves_transient_retries() {
+    assert_eq!(RECOVERY_REPORT_4XX_MAX_ATTEMPTS, 3);
+    let root = temp_dir("rec-4xx-cap");
+    let secret_token = "cds_rec_4xx_cap_token_1508";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.report_responses = VecDeque::from([
+            report_err(
+                StatusCode::CONFLICT,
+                "report_target_mismatch",
+                "target mismatch",
+            ),
+            report_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "transient 503",
+            ),
+            report_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "transient 429",
+            ),
+            report_err(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "transient 408",
+            ),
+            report_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "malformed payload",
+            ),
+            report_err(
+                StatusCode::NOT_FOUND,
+                "qa_attempt_not_found",
+                "attempt removed",
+            ),
+        ]);
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    fs::create_dir_all(&opts.journal_dir).expect("mkdir journal");
+    let legacy_reporting_json = json!({
+        "requestId": "req-4xx-cap",
+        "platform": "android",
+        "attempt": 1,
+        "appQaRunId": "dq-req-4xx-cap-android-1",
+        "reservedAt": "2026-12-16T00:00:00.000Z",
+        "updatedAt": "2026-12-16T00:00:01.000Z",
+        "state": "reporting",
+        "lease_id": "lease-4xx-cap",
+        "body": sample_blocked_report("lease-4xx-cap"),
+        "result_sha256": "d".repeat(64)
+    });
+    fs::write(
+        journal
+            .entry_path("req-4xx-cap", "android", 1)
+            .expect("entry path"),
+        serde_json::to_vec_pretty(&legacy_reporting_json).expect("serialize legacy json"),
+    )
+    .expect("write legacy reporting journal");
+
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::new(AtomicUsize::new(0)),
+        output: blocked_output(),
+    });
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::clone(&fake_exec) as Arc<dyn QaExecutor>,
+        opts,
+    )
+    .expect("create runner");
+
+    assert_eq!(runner.recover_stale_journals().await.expect("409 #1"), 0);
+    assert!(matches!(
+        journal_state_of(&journal, "req-4xx-cap"),
+        JournalState::Reporting {
+            client_error_retries: 1,
+            ..
+        }
+    ));
+
+    for label in ["503", "429", "408"] {
+        assert_eq!(
+            runner.recover_stale_journals().await.expect(label),
+            0,
+            "{label} must stay pending"
+        );
+        assert!(
+            matches!(
+                journal_state_of(&journal, "req-4xx-cap"),
+                JournalState::Reporting {
+                    client_error_retries: 1,
+                    ..
+                }
+            ),
+            "{label} must not increment 4xx retry count"
+        );
+    }
+
+    assert_eq!(runner.recover_stale_journals().await.expect("400 #2"), 0);
+    assert!(matches!(
+        journal_state_of(&journal, "req-4xx-cap"),
+        JournalState::Reporting {
+            client_error_retries: 2,
+            ..
+        }
+    ));
+
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("404 #3 cap"),
+        1,
+        "third non-terminal 4xx must close the journal"
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-4xx-cap"),
+        JournalState::Completed {
+            lease_id: "lease-4xx-cap".to_string(),
+            outcome: "report_rejected_4xx".to_string(),
+        }
+    );
+
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("after cap"),
+        0,
+        "exhausted 4xx entry must never retry again"
+    );
+    let sent_before_extra = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.path == "/api/qa-node/jobs/req-4xx-cap/android/1/report")
+        .count();
+    assert_eq!(sent_before_extra, 6);
+
+    let ok_on_third = JournalEntry {
+        request_id: "req-4xx-recovers".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-4xx-recovers-android-1".to_string(),
+        reserved_at: "2026-12-16T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+        state: JournalState::Reporting {
+            lease_id: "lease-4xx-recovers".to_string(),
+            body: Box::new(sample_blocked_report("lease-4xx-recovers")),
+            result_sha256: "d".repeat(64),
+            client_error_retries: 0,
+        },
+    };
+    journal
+        .reserve_exclusive(&ok_on_third)
+        .expect("seed recovering entry");
+    {
+        let mut st = state.lock().expect("lock");
+        st.report_responses = VecDeque::from([
+            report_err(StatusCode::CONFLICT, "evidence_missing", "missing file"),
+            report_err(
+                StatusCode::FORBIDDEN,
+                "qa_node_scope_mismatch",
+                "scope pending",
+            ),
+            ReportResponse::Ok,
+        ]);
+    }
+    assert_eq!(runner.recover_stale_journals().await.expect("try 1"), 0);
+    assert_eq!(runner.recover_stale_journals().await.expect("try 2"), 0);
+    assert_eq!(runner.recover_stale_journals().await.expect("try 3 ok"), 1);
+    assert_eq!(
+        journal_state_of(&journal, "req-4xx-recovers"),
+        JournalState::Completed {
+            lease_id: "lease-4xx-recovers".to_string(),
+            outcome: "reported".to_string(),
+        }
+    );
+
+    let auth_exhausted = JournalEntry {
+        request_id: "req-4xx-auth".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-4xx-auth-android-1".to_string(),
+        reserved_at: "2026-12-16T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-16T00:00:01.000Z".to_string(),
+        state: JournalState::Reporting {
+            lease_id: "lease-4xx-auth".to_string(),
+            body: Box::new(sample_blocked_report("lease-4xx-auth")),
+            result_sha256: "d".repeat(64),
+            client_error_retries: 0,
+        },
+    };
+    journal
+        .reserve_exclusive(&auth_exhausted)
+        .expect("seed auth entry");
+    {
+        let mut st = state.lock().expect("lock");
+        st.report_responses = VecDeque::from([
+            report_err(StatusCode::UNAUTHORIZED, "unauthorized", "revoked"),
+            report_err(StatusCode::FORBIDDEN, "lease_owner_mismatch", "wrong node"),
+            report_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_summary_json",
+                "bad summary",
+            ),
+        ]);
+    }
+    assert_eq!(runner.recover_stale_journals().await.expect("auth 1"), 0);
+    assert_eq!(runner.recover_stale_journals().await.expect("auth 2"), 0);
+    assert_eq!(runner.recover_stale_journals().await.expect("auth 3"), 1);
+    assert_eq!(
+        journal_state_of(&journal, "req-4xx-auth"),
+        JournalState::Completed {
+            lease_id: "lease-4xx-auth".to_string(),
+            outcome: "report_rejected_4xx".to_string(),
+        }
+    );
+    assert_eq!(runner.recover_stale_journals().await.expect("auth 4"), 0);
+    assert_eq!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .filter(|r| r.path == "/api/qa-node/jobs/req-4xx-auth/android/1/report")
+            .count(),
+        3
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn live_report_non_terminal_4xx_counts_toward_recovery_retry_cap() {
+    let root = temp_dir("live-4xx-cap");
+    let secret_token = "cds_live_4xx_cap_token_1508";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-live-4xx", "lease-live-4xx"));
+        for _ in 0..3 {
+            st.report_responses.push_back(report_err(
+                StatusCode::CONFLICT,
+                "report_target_mismatch",
+                "device mismatch",
+            ));
+        }
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let mut opts = RunOptions::from_config_path(&cfg_path);
+    opts.once = true;
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    let err = runner
+        .run_once()
+        .await
+        .expect_err("non-terminal 4xx on live report must return error");
+    assert!(matches!(
+        err,
+        RunnerError::Client(ClientError::HttpStatus { status: 409, .. })
+    ));
+    assert!(matches!(
+        journal_state_of(&journal, "req-live-4xx"),
+        JournalState::Reporting {
+            client_error_retries: 1,
+            ..
+        }
+    ));
+
+    assert_eq!(runner.recover_stale_journals().await.expect("rec 1"), 0);
+    assert!(matches!(
+        journal_state_of(&journal, "req-live-4xx"),
+        JournalState::Reporting {
+            client_error_retries: 2,
+            ..
+        }
+    ));
+
+    assert_eq!(runner.recover_stale_journals().await.expect("rec 2"), 1);
+    assert_eq!(
+        journal_state_of(&journal, "req-live-4xx"),
+        JournalState::Completed {
+            lease_id: "lease-live-4xx".to_string(),
+            outcome: "report_rejected_4xx".to_string(),
+        }
+    );
+
+    assert_eq!(runner.recover_stale_journals().await.expect("rec 3"), 0);
+    assert_eq!(
+        state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .filter(|r| r.path == "/api/qa-node/jobs/req-live-4xx/android/1/report")
+            .count(),
+        3,
+        "live + recovery must total exactly 3 attempts"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
 }
