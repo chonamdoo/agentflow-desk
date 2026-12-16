@@ -3347,8 +3347,7 @@ function installPlanUsage(state,desktop=false,previewMark=null){
    return {...g,primary:first,accounts:[first,...g.accounts.filter(x=>x.id!==first.id)]}
   }).sort((x,y)=>Number(y.primary.id===id)-Number(x.primary.id===id))
  }
- function subscriptionList(a,period,selected,groups=orderedGroups(a.id),single=false){
-  if(a.billing==='api')groups=[{provider:a.provider,accounts:[a],primary:a},...groups]
+ function subscriptionList(a,period,selected,groups,single){
   const renderAccount=x=>{
    const times=periods(x.id)
    const status=reason(x)||(x.billing==='api'?'API':'')
@@ -3385,12 +3384,19 @@ function installPlanUsage(state,desktop=false,previewMark=null){
    const inReport=!!anchor.closest('.aq-overview')
    pop.className='aq-desktop'
    const cap=pop.querySelector('.aq-cap')
-   const groups=orderedGroups(a.id).filter(g=>!fromRail||(single?g.primary.id===a.id:g.accounts.some(x=>hiddenIds.has(x.id))))
-   const total=groups.reduce((n,g)=>n+g.accounts.length,0)
+   const candidates=orderedGroups(a.id)
+   if(a.billing==='api')candidates.unshift({provider:a.provider,accounts:[a],primary:a})
+   const groups=candidates.filter(g=>!fromRail||(single?g.primary.id===a.id:g.accounts.some(x=>hiddenIds.has(x.id))))
+   const shown=groups.flatMap(g=>g.accounts)
+   const apiCount=shown.filter(x=>x.billing==='api').length
+   const subscriptionCount=shown.filter(x=>x.billing==='subscription').length
    if(!single)cap.querySelector('.aq-glyph').remove()
    cap.querySelector('strong').textContent=single?a.provider:fromRail?'다른 구독':a.billing==='api'?'계정 사용량':'구독 사용량'
-   const counts=a.billing==='api'?'API 계정 1개 · ':single?'':'서비스 '+groups.length+'개 · '
-   cap.querySelector('small').textContent=counts+'구독 계정 '+total+'개 · 예시'
+   const counts=[]
+   if(!single&&subscriptionCount)counts.push('서비스 '+new Set(groups.map(g=>norm(g.provider))).size+'개')
+   if(apiCount)counts.push('API 계정 '+apiCount+'개')
+   if(subscriptionCount)counts.push('구독 계정 '+subscriptionCount+'개')
+   cap.querySelector('small').textContent=[...counts,'예시'].join(' · ')
    const selected=inReport?(state.origin===a.id?'대화 중':'기본'):id===account()?'사용 중':state.defaults[a.provider]===id?'기본':'선택'
    pop.querySelector('.aq-values').outerHTML=subscriptionList(a,period,selected,groups,single)
    if(fromRail){
