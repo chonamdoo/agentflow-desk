@@ -28,7 +28,8 @@ public final class AgentFlowAPIClient: Sendable {
         baseURL: URL,
         path: String,
         queryItems: [URLQueryItem] = [],
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        classifyApprovalRead: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -38,7 +39,8 @@ public final class AgentFlowAPIClient: Sendable {
             bearerToken: bearerToken,
             bodyData: nil
         )
-        return try await execute(request)
+        let result = try await sendRaw(request, classifyApprovalRead: classifyApprovalRead)
+        return try decode(Response.self, from: result.data)
     }
 
     /// Fetches raw bytes (for example an image) with the same transport rules as JSON calls.
@@ -48,7 +50,8 @@ public final class AgentFlowAPIClient: Sendable {
         path: String,
         queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil,
-        accept: String
+        accept: String,
+        classifyApprovalRead: Bool = false
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         var request = try buildRequest(
             baseURL: baseURL,
@@ -59,7 +62,7 @@ public final class AgentFlowAPIClient: Sendable {
             bodyData: nil
         )
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        return try await sendRaw(request)
+        return try await sendRaw(request, classifyApprovalRead: classifyApprovalRead)
     }
 
     public func post<Body: Encodable & Sendable, Response: Decodable & Sendable>(
@@ -198,7 +201,11 @@ public final class AgentFlowAPIClient: Sendable {
         try await sendRaw(request).data
     }
 
-    private func sendRaw(_ request: URLRequest, classifyRoomRefusal: Bool = false) async throws -> (data: Data, response: HTTPURLResponse) {
+    private func sendRaw(
+        _ request: URLRequest,
+        classifyRoomRefusal: Bool = false,
+        classifyApprovalRead: Bool = false
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
@@ -223,8 +230,18 @@ public final class AgentFlowAPIClient: Sendable {
             }
         }
 
+        let rawRefusedCode = envelope?.error?.code
+        let refusedCode = classifyApprovalRead && rawRefusedCode?.isEmpty == true ? nil : rawRefusedCode
+        let sessionAuthFailure = http.statusCode == 401 && (refusedCode.map { Self.sessionAuthErrorCodes.contains($0) } ?? true)
+        if classifyApprovalRead, !sessionAuthFailure,
+           let refusal = DomainError.approvalReadRefusal(
+               status: http.statusCode, code: refusedCode, message: envelope?.error?.message
+           ) {
+            throw refusal
+        }
+
         if http.statusCode == 401 {
-            guard let code = envelope?.error?.code, !Self.sessionAuthErrorCodes.contains(code) else {
+            guard let code = refusedCode, !Self.sessionAuthErrorCodes.contains(code) else {
                 throw DomainError.unauthorized
             }
             throw DomainError.serverRefused(code: code, message: envelope?.error?.message ?? "Server returned status 401")

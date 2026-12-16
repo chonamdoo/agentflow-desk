@@ -16,7 +16,16 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(WorkbenchGit, SOURCES;
     "dense", Dense, dense, || sv(&["#384 갤러리 커버리지 정리", "#901 로그 버퍼 캡 확인", "승인됨"]), None;
     "blocked", Blocked, blocked, || sv(&["Git · GitHub", "터미널", "대기 중", "+ 새 터미널"]), None;
     "long-text", LongText, long_text, || sv(&["터미널", LONG_TERM_LINE]), None;
+    "ansi-colors", Typical, ansi_colors, || sv(&["터미널", "ANSI 16 fg", "97;40 bright-white-on-black"]), None;
 );
+
+const ANSI_TERM_LINES: &[&str] = &[
+    "ANSI 16 fg",
+    "\u{1b}[30m30\u{1b}[0m \u{1b}[31m31\u{1b}[0m \u{1b}[32m32\u{1b}[0m \u{1b}[33m33\u{1b}[0m \u{1b}[34m34\u{1b}[0m \u{1b}[35m35\u{1b}[0m \u{1b}[36m36\u{1b}[0m \u{1b}[37m37\u{1b}[0m",
+    "\u{1b}[90m90\u{1b}[0m \u{1b}[91m91\u{1b}[0m \u{1b}[92m92\u{1b}[0m \u{1b}[93m93\u{1b}[0m \u{1b}[94m94\u{1b}[0m \u{1b}[95m95\u{1b}[0m \u{1b}[96m96\u{1b}[0m \u{1b}[97m97\u{1b}[0m",
+    "\u{1b}[97;40m97;40 bright-white-on-black\u{1b}[0m",
+    "\u{1b}[30;47m30;47 black-on-white\u{1b}[0m \u{1b}[93;44m93;44\u{1b}[0m \u{1b}[31;101m31;101\u{1b}[0m",
+];
 
 fn git_status(branch: &str, files: usize) -> SessionGitStatusResponse {
     let entries = (0..files)
@@ -140,5 +149,13 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             Vec::new(),
             &["$ cargo check", LONG_TERM_LINE],
         );
+    })
+}
+
+fn ansi_colors(fx: &mut FixtureCx) -> GalleryView {
+    build_pane(fx, |p, cx| {
+        p.set_tab(WorkbenchSectionTab::Terminal, cx);
+        p.set_context(None, Some("proj-1".into()), Some("sess-1".into()), None, cx);
+        p.seed_fixtures(None, Vec::new(), Vec::new(), ANSI_TERM_LINES);
     })
 }

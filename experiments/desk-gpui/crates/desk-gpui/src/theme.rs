@@ -785,6 +785,70 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     agents: generated_tokens::palette::LIGHT.agents,
 };
 
+pub const TERMINAL_MIN_CONTRAST: f32 = 4.5;
+const CONTRAST_LIGHT_TARGET: u32 = 0xffffff;
+const CONTRAST_DARK_TARGET: u32 = 0x000000;
+const CONTRAST_SEARCH_STEPS: u32 = 10;
+
+fn srgb_channel_linear(channel: u32) -> f32 {
+    let v = (channel & 0xff) as f32 / 255.0;
+    if v <= 0.03928 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn relative_luminance(hex: u32) -> f32 {
+    0.2126 * srgb_channel_linear(hex >> 16)
+        + 0.7152 * srgb_channel_linear(hex >> 8)
+        + 0.0722 * srgb_channel_linear(hex)
+}
+
+pub fn wcag_contrast_ratio(a: u32, b: u32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn mix_hex(from: u32, to: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((from >> shift) & 0xff) as f32;
+        let b = ((to >> shift) & 0xff) as f32;
+        ((a + (b - a) * t).round().clamp(0.0, 255.0) as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+pub fn ensure_min_contrast(fg: u32, bg: u32, min_ratio: f32) -> u32 {
+    let fg = fg & 0x00ff_ffff;
+    let bg = bg & 0x00ff_ffff;
+    if wcag_contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let targets = if relative_luminance(fg) >= relative_luminance(bg) {
+        [CONTRAST_LIGHT_TARGET, CONTRAST_DARK_TARGET]
+    } else {
+        [CONTRAST_DARK_TARGET, CONTRAST_LIGHT_TARGET]
+    };
+    for target in targets {
+        for step in 1..=CONTRAST_SEARCH_STEPS {
+            let candidate = mix_hex(fg, target, step as f32 / CONTRAST_SEARCH_STEPS as f32);
+            if wcag_contrast_ratio(candidate, bg) >= min_ratio {
+                return candidate;
+            }
+        }
+    }
+    if wcag_contrast_ratio(CONTRAST_LIGHT_TARGET, bg)
+        >= wcag_contrast_ratio(CONTRAST_DARK_TARGET, bg)
+    {
+        CONTRAST_LIGHT_TARGET
+    } else {
+        CONTRAST_DARK_TARGET
+    }
+}
+
 impl ThemePalette {
     pub fn for_mode(mode: ThemeMode) -> &'static Self {
         match mode {
@@ -805,6 +869,22 @@ impl ThemePalette {
             StatusTone::Human => self.human,
             StatusTone::Merged => self.merged,
         }
+    }
+
+    pub fn ansi_color(&self, index: u8) -> Option<u32> {
+        self.ansi_16.get(usize::from(index)).copied()
+    }
+
+    pub fn terminal_run_colors(&self, fg: Option<u8>, bg: Option<u8>) -> (u32, Option<u32>) {
+        let bg_hex = bg.and_then(|index| self.ansi_color(index));
+        let surface = bg_hex.unwrap_or(self.sunk);
+        let fg_hex = fg
+            .and_then(|index| self.ansi_color(index))
+            .unwrap_or(self.fg2);
+        (
+            ensure_min_contrast(fg_hex, surface, TERMINAL_MIN_CONTRAST),
+            bg_hex,
+        )
     }
 
     pub fn tint_bg(&self, hex: u32) -> Rgba {
