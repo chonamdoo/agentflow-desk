@@ -138,68 +138,23 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(revoked.state.approvals.isEmpty)
         XCTAssertTrue(revoked.state.decisionErrors.isEmpty)
         XCTAssertEqual(revoked.effects, [.sessionUnauthorized])
-        let settledRevocation = reducer.reduce(
-            state: failed.state,
-            intent: .accessLost("mobile_scope_denied", generation: failed.state.loadGeneration)
-        )
-        XCTAssertEqual(settledRevocation.state, failed.state)
-        let scopeLost = reducer.reduce(
-            state: inFlight,
-            intent: .accessLost("mobile_scope_denied", generation: inFlight.loadGeneration)
-        )
+        let scopeLost = reducer.reduce(state: inFlight, intent: .accessLost("mobile_scope_denied"))
         XCTAssertFalse(scopeLost.state.isLoading)
         XCTAssertTrue(scopeLost.state.approvals.isEmpty)
+        XCTAssertTrue(scopeLost.state.pendingSubmissionIds.isEmpty)
+        XCTAssertNil(scopeLost.state.selectedApprovalId)
         XCTAssertEqual(scopeLost.state.errorMessage, "mobile_scope_denied")
         XCTAssertTrue(scopeLost.effects.isEmpty)
-        let olderLoad = reducer.reduce(state: failed.state, intent: .load).state
-        let newerLoad = reducer.reduce(state: olderLoad, intent: .load).state
-        let olderRevoked = reducer.reduce(
-            state: newerLoad,
-            intent: .accessLost("mobile_scope_denied", generation: olderLoad.loadGeneration)
+        let restoredBeforeRevocation = reducer.reduce(
+            state: scopeLost.state,
+            intent: .loaded([highRisk], generation: inFlight.loadGeneration)
         )
-        XCTAssertTrue(olderRevoked.state.approvals.isEmpty)
-        XCTAssertTrue(olderRevoked.state.isLoading)
-        let newerOffline = reducer.reduce(
-            state: olderRevoked.state,
-            intent: .loadFailed("Offline", generation: newerLoad.loadGeneration, unauthorized: false)
-        )
-        XCTAssertTrue(newerOffline.state.approvals.isEmpty)
-        XCTAssertFalse(newerOffline.state.isLoading)
-        let decisionRevoked = reducer.reduce(state: failed.state, intent: .accessLost("forbidden", generation: nil))
-        XCTAssertTrue(decisionRevoked.state.approvals.isEmpty)
-        XCTAssertTrue(decisionRevoked.state.pendingSubmissionIds.isEmpty)
-        XCTAssertNil(decisionRevoked.state.selectedApprovalId)
-        let reauthorized = reducer.reduce(
-            state: olderRevoked.state,
-            intent: .loaded([highRisk], generation: newerLoad.loadGeneration)
-        )
+        XCTAssertTrue(restoredBeforeRevocation.state.approvals.isEmpty)
+        let reload = reducer.reduce(state: scopeLost.state, intent: .load).state
+        let reauthorized = reducer.reduce(state: reload, intent: .loaded([highRisk], generation: reload.loadGeneration))
         XCTAssertEqual(reauthorized.state.approvals.map(\.id), [highRisk.id])
         XCTAssertNil(reauthorized.state.errorMessage)
-        let lateRevocation = reducer.reduce(
-            state: reauthorized.state,
-            intent: .accessLost("mobile_scope_denied", generation: olderLoad.loadGeneration)
-        )
-        XCTAssertEqual(lateRevocation.state.approvals.map(\.id), [highRisk.id])
-        let lateUnauthorized = reducer.reduce(
-            state: reauthorized.state,
-            intent: .loadFailed("Unauthorized", generation: olderLoad.loadGeneration, unauthorized: true)
-        )
-        XCTAssertEqual(lateUnauthorized.state.approvals.map(\.id), [highRisk.id])
-        XCTAssertTrue(lateUnauthorized.effects.isEmpty)
-        let olderUnauthorized = reducer.reduce(
-            state: newerLoad,
-            intent: .loadFailed("Unauthorized", generation: olderLoad.loadGeneration, unauthorized: true)
-        )
-        XCTAssertTrue(olderUnauthorized.state.approvals.isEmpty)
-        XCTAssertEqual(olderUnauthorized.effects, [.sessionUnauthorized])
-        let offlineAfterUnauthorized = reducer.reduce(
-            state: olderUnauthorized.state,
-            intent: .loadFailed("Offline", generation: newerLoad.loadGeneration, unauthorized: false)
-        )
-        XCTAssertTrue(offlineAfterUnauthorized.state.approvals.isEmpty)
         let switched = reducer.reduce(state: failed.state, intent: .resetForConnectionChange)
-        let previousHost = reducer.reduce(state: switched.state, intent: .accessLost("No profile", generation: failed.state.loadGeneration))
-        XCTAssertNil(previousHost.state.errorMessage)
         XCTAssertTrue(switched.state.approvals.isEmpty)
         XCTAssertNil(switched.state.selectedApprovalId)
         let lateLoad = reducer.reduce(
@@ -223,6 +178,56 @@ final class MviReducersTests: XCTestCase {
         let reopenedLoad = reducer.reduce(state: refreshed.state, intent: .load).state
         let reopened = reducer.reduce(state: reopenedLoad, intent: .loaded([highRisk, lowRisk], generation: reopenedLoad.loadGeneration))
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
+    }
+
+    func testApprovalGate_OlderRevocationWithNewerReadStillPendingIsAccepted() {
+        var gate = ApprovalAccessGate()
+        let older = gate.begin()
+        let newer = gate.begin()
+        XCTAssertTrue(gate.revoke(older))
+        XCTAssertFalse(gate.settle(newer))
+        XCTAssertFalse(gate.revoke(newer))
+        XCTAssertFalse(gate.isCurrent(newer))
+    }
+
+    func testApprovalGate_RevocationOlderThanASettledReadIsIgnored() {
+        var gate = ApprovalAccessGate()
+        let older = gate.begin()
+        let newer = gate.begin()
+        XCTAssertTrue(gate.settle(newer))
+        XCTAssertFalse(gate.revoke(older))
+        XCTAssertTrue(gate.isCurrent(older))
+    }
+
+    func testApprovalGate_ReadsStartedBeforeRevocationCannotRestoreApprovals() {
+        var gate = ApprovalAccessGate()
+        let inboxRead = gate.begin()
+        let boardRead = gate.begin()
+        let decision = gate.begin()
+        XCTAssertTrue(gate.revoke(decision))
+        XCTAssertFalse(gate.settle(inboxRead))
+        XCTAssertFalse(gate.settle(boardRead))
+        let fresh = gate.begin()
+        XCTAssertTrue(gate.settle(fresh))
+    }
+
+    func testApprovalGate_ConnectionChangeDropsPreviousHostResults() {
+        var gate = ApprovalAccessGate()
+        let previousHost = gate.begin()
+        gate.invalidate()
+        let currentHost = gate.begin()
+        XCTAssertTrue(gate.settle(currentHost))
+        XCTAssertFalse(gate.revoke(previousHost))
+        XCTAssertFalse(gate.settle(previousHost))
+        XCTAssertTrue(gate.isCurrent(currentHost))
+    }
+
+    func testApprovalGate_SecondRevocationInTheSameEpochIsIgnored() {
+        var gate = ApprovalAccessGate()
+        let first = gate.begin()
+        let second = gate.begin()
+        XCTAssertTrue(gate.revoke(second))
+        XCTAssertFalse(gate.revoke(first))
     }
 
     func testGlobalHaltReducerEnforcesTwoStepRelease() {

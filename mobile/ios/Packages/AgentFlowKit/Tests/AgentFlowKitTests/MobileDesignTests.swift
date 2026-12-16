@@ -124,6 +124,11 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(revoked.state.filter, .all)
         let restored = reducer.reduce(state: revoked.state, intent: .loaded(BoardSnapshot(cards: [approval])))
         XCTAssertNil(restored.state.errorMessage)
+        let switchedHost = reducer.reduce(state: withApproval.state, intent: .approvalAccessLost(nil))
+        XCTAssertEqual(switchedHost.state.cards.map(\.id), ["blocked"])
+        XCTAssertNil(switchedHost.state.errorMessage)
+        let loading = reducer.reduce(state: switchedHost.state, intent: .load).state
+        XCTAssertFalse(reducer.reduce(state: loading, intent: .loadDiscarded).state.isLoading)
     }
 
     func testBoardCardMetaLineShowsTtlBiometricWaitAndRetryTime() {

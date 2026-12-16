@@ -43,8 +43,15 @@ private final class ConnectionEpoch {
 }
 
 @MainActor
-private final class ApprovalAccessRelay {
-    var clearBoardApprovals: (String) -> Void = { _ in }
+private final class ApprovalAccess {
+    var gate = ApprovalAccessGate()
+    var onRevoke: (DomainError) -> Void = { _ in }
+
+    func revoke(_ token: ApprovalReadToken, _ error: DomainError) -> Bool {
+        guard gate.revoke(token) else { return false }
+        onRevoke(error)
+        return true
+    }
 }
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
@@ -57,7 +64,7 @@ public final class AppStores {
     public let roomDetail: RoomDetailStore
     private let roomConnection = ConnectionEpoch()
     private let checklistConnection = ConnectionEpoch()
-    private let approvalConnection = ConnectionEpoch()
+    private let approvalAccess = ApprovalAccess()
 
     func resetBotConnection() {
         checklistConnection.current += 1
@@ -230,21 +237,20 @@ public final class AppStores {
             }
         }
 
-        let approvalEpoch = approvalConnection
-        let accessRelay = ApprovalAccessRelay()
+        let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
-            let startedEpoch = approvalEpoch.current
             Task {
                 switch effect {
                 case .fetchApprovals(let generation):
+                    let token = access.gate.begin()
                     do {
-                        dispatch(.loaded(try await loadApprovals.execute(), generation: generation))
-                    } catch DomainError.unauthorized {
-                        dispatch(.loadFailed(DomainError.unauthorized.localizedDescription, generation: generation, unauthorized: true))
+                        let items = try await loadApprovals.execute()
+                        guard access.gate.settle(token) else { return }
+                        dispatch(.loaded(items, generation: generation))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        guard startedEpoch == approvalEpoch.current else { return }
-                        dispatch(.accessLost(error.localizedDescription, generation: generation))
-                        accessRelay.clearBoardApprovals(error.localizedDescription)
+                        if !access.revoke(token, error) {
+                            dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
+                        }
                     } catch {
                         dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
@@ -253,13 +259,13 @@ public final class AppStores {
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
                 case .executeDecision(let approval, let decision, let reason):
+                    let token = access.gate.begin()
                     do {
                         dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        guard startedEpoch == approvalEpoch.current else { return }
-                        notifyIfUnauthorized(error)
-                        dispatch(.accessLost(error.localizedDescription, generation: nil))
-                        accessRelay.clearBoardApprovals(error.localizedDescription)
+                        if !access.revoke(token, error), access.gate.isCurrent(token) {
+                            dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
+                        }
                     } catch {
                         notifyIfUnauthorized(error)
                         if approval.source == .sessionTool { dispatch(.load) }
@@ -271,30 +277,30 @@ public final class AppStores {
         self.inbox = inbox
 
         let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
-            let startedEpoch = approvalEpoch.current
             Task {
                 switch effect {
                 case .fetchBoard:
+                    let token = access.gate.begin()
                     do {
-                        dispatch(.loaded(try await boardRepo.fetchBoard()))
+                        let snapshot = try await boardRepo.fetchBoard()
+                        guard access.gate.settle(token) else { return dispatch(.loadDiscarded) }
+                        dispatch(.loaded(snapshot))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        guard startedEpoch == approvalEpoch.current else {
-                            dispatch(.load)
-                            return
+                        if !access.revoke(token, error) {
+                            dispatch(access.gate.isCurrent(token) ? .loadFailed(error.localizedDescription) : .loadDiscarded)
                         }
-                        notifyIfUnauthorized(error)
-                        inbox.send(.accessLost(error.localizedDescription, generation: nil))
-                        dispatch(.approvalAccessLost(error.localizedDescription))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(access.gate.isCurrent(token) ? .loadFailed(error.localizedDescription) : .loadDiscarded)
                     }
                 }
             }
         }
         self.board = board
-        accessRelay.clearBoardApprovals = { [weak board] message in
-            board?.send(.approvalAccessLost(message))
+        access.onRevoke = { [weak inbox, weak board] error in
+            if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            inbox?.send(.accessLost(error.localizedDescription))
+            board?.send(.approvalAccessLost(error.localizedDescription))
         }
 
         let checklistEpoch = checklistConnection
@@ -1330,9 +1336,13 @@ public final class AppStores {
         ].joined(separator: "\u{1F}")
         defer { inboxBoundaryKey = key }
         guard let previous = inboxBoundaryKey, previous != key else { return }
-        approvalConnection.current += 1
+        approvalAccess.gate.invalidate()
         inbox.send(.resetForConnectionChange)
-        if profile != nil, !state.requiresRepair { inbox.send(.load) }
+        board.send(.approvalAccessLost(nil))
+        if profile != nil, !state.requiresRepair {
+            inbox.send(.load)
+            board.send(.load)
+        }
     }
 
     public static func resetStoresForConnectionBoundary(
