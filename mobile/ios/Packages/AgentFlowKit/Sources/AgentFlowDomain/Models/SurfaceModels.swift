@@ -75,6 +75,7 @@ public struct NotificationsState: Sendable, Equatable {
     public var filter: NotificationFilter
     public var isLoading: Bool
     public var errorMessage: String?
+    public fileprivate(set) var loadGeneration = 0
 
     public init(
         items: [NotificationItem] = [],
@@ -120,7 +121,7 @@ public enum NotificationsIntent: Sendable, Equatable {
     case readIdsRestored(Set<String>)
     case loaded([NotificationItem])
     case loadFailed(String)
-    case loadDiscarded
+    case loadDiscarded(generation: Int)
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
@@ -128,7 +129,7 @@ public enum NotificationsIntent: Sendable, Equatable {
 
 public enum NotificationsEffect: Sendable, Equatable {
     case restoreReadIds
-    case fetchNotifications
+    case fetchNotifications(generation: Int)
     case persistReadIds(Set<String>)
 }
 
@@ -144,7 +145,8 @@ public struct NotificationsReducer: MviReducer {
         case .load:
             next.isLoading = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.restoreReadIds, .fetchNotifications])
+            next.loadGeneration += 1
+            return ReduceResult(state: next, effects: [.restoreReadIds, .fetchNotifications(generation: next.loadGeneration)])
         case .readIdsRestored(let ids):
             next.readIds = ids
             return ReduceResult(state: next)
@@ -165,7 +167,8 @@ public struct NotificationsReducer: MviReducer {
             next.isLoading = false
             next.errorMessage = message
             return ReduceResult(state: next)
-        case .loadDiscarded:
+        case .loadDiscarded(let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
             return ReduceResult(state: next)
         case .select(let filter):

@@ -310,8 +310,9 @@ public final class AppStores {
                         access.revoke(token, error)
                     } catch {
                         guard access.isCurrent(token) else { return }
-                        if approval.source == .sessionTool { dispatch(.load) }
-                        let message = error is CancellationError || Task.isCancelled ? Self.approvalUnconfirmedMessage : error.localizedDescription
+                        let interrupted = error is CancellationError || Task.isCancelled
+                        if approval.source == .sessionTool || interrupted { dispatch(.load) }
+                        let message = interrupted ? Self.approvalUnconfirmedMessage : error.localizedDescription
                         dispatch(.decisionFailed(approvalId: approval.id, message: message))
                     }
                 }
@@ -1110,17 +1111,18 @@ public final class AppStores {
                 switch effect {
                 case .restoreReadIds:
                     dispatch(.readIdsRestored(readStore.load()))
-                case .fetchNotifications:
+                case .fetchNotifications(let generation):
+                    guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
                         let items = try await notificationRepo.fetchNotifications()
-                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                         dispatch(.loaded(items))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                         access.revoke(token, error)
                         dispatch(.loadFailed(error.localizedDescription))
                     } catch {
-                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
                     }

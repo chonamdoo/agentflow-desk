@@ -6,11 +6,25 @@ struct PendingToolApprovals: Decodable, Sendable {
     let approvals: [SessionToolRecord]
 }
 
-private let bidiControls = CharacterSet(charactersIn: "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}")
+private let hiddenCategories: Set<Unicode.GeneralCategory> = [
+    .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate
+]
+
+private extension Unicode.Scalar {
+    var isHiddenOrReordering: Bool {
+        let traits = properties
+        return traits.isDefaultIgnorableCodePoint || traits.isBidiControl || hiddenCategories.contains(traits.generalCategory)
+            || (traits.generalCategory == .spaceSeparator && self != " ")
+    }
+}
 
 private extension String {
     var isSafeToDisplay: Bool {
-        rangeOfCharacter(from: .controlCharacters) == nil && rangeOfCharacter(from: bidiControls) == nil
+        unicodeScalars.allSatisfy { !$0.isHiddenOrReordering && $0.properties.generalCategory != .control }
+    }
+
+    var isSafeToPreview: Bool {
+        unicodeScalars.allSatisfy { !$0.isHiddenOrReordering && ($0.value < 0x7F || $0.properties.generalCategory != .control) }
     }
 }
 
@@ -36,10 +50,10 @@ private extension JsonValue {
     var hasReliableToolPreview: Bool {
         switch self {
         case .double(let value): return abs(value) < 9_007_199_254_740_992
-        case .string(let value): return value.rangeOfCharacter(from: bidiControls) == nil
+        case .string(let value): return value.isSafeToPreview
         case .array(let values): return values.allSatisfy(\.hasReliableToolPreview)
         case .object(let values):
-            return values.keys.allSatisfy { $0.rangeOfCharacter(from: bidiControls) == nil } && values.values.allSatisfy(\.hasReliableToolPreview)
+            return values.keys.allSatisfy(\.isSafeToPreview) && values.values.allSatisfy(\.hasReliableToolPreview)
         default: return true
         }
     }

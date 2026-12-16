@@ -1944,10 +1944,12 @@ extension LiveRepositoryContractTests {
         let reorderedFolder = toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u202Efirst"#)
         let reorderedTool = toolFixture().replacingOccurrences(of: #""toolName":"Bash""#, with: #""toolName":"Bash\u202Ehsab""#)
         let reorderedProvider = toolFixture().replacingOccurrences(of: #""provider":"claude""#, with: #""provider":"claude\u2066x""#)
+        let hiddenInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""command":"cat READ\u200BME.md""#)
+        let wideSpaceInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""command":"rm a\u00A0b""#)
         let reorderedApproval = toolFixture().replacingOccurrences(of: #""approvalId":"a1""#, with: #""approvalId":"a1\u200F""#)
         for row in [
             toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys,
-            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider, reorderedApproval
+            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider, reorderedApproval, hiddenInput, wideSpaceInput
         ] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
@@ -1970,6 +1972,12 @@ extension LiveRepositoryContractTests {
         let decomposed = try XCTUnwrap(decomposedItems.first)
         XCTAssertTrue(composed.isIdentical(to: composed))
         XCTAssertFalse(composed.isIdentical(to: decomposed))
+        do {
+            _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("A different folder spelling was accepted")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "approval_changed")
+        }
         serveTool(toolFixture().replacingOccurrences(of: #""turnId":"t1""#, with: #""turnId":"t\u00e9""#))
         let composedTurnItems = try await repo.fetchPendingApprovals()
         let composedTurn = try XCTUnwrap(composedTurnItems.first)
@@ -1978,12 +1986,6 @@ extension LiveRepositoryContractTests {
         let decomposedTurn = try XCTUnwrap(decomposedTurnItems.first)
         XCTAssertEqual(composedTurn, decomposedTurn)
         XCTAssertFalse(composedTurn.isIdentical(to: decomposedTurn))
-        do {
-            _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
-            XCTFail("A different folder spelling was accepted")
-        } catch DomainError.serverRefused(let code, _) {
-            XCTAssertEqual(code, "approval_changed")
-        }
         serveTool(toolFixture())
         let items = try await repo.fetchPendingApprovals()
         let item = try XCTUnwrap(items.first)

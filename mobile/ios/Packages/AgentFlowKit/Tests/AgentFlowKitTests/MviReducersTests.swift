@@ -184,7 +184,9 @@ final class MviReducersTests: XCTestCase {
         let reducer = NotificationsReducer()
         let loading = reducer.reduce(state: NotificationsState(), intent: .load).state
         XCTAssertTrue(loading.isLoading)
-        let discarded = reducer.reduce(state: loading, intent: .loadDiscarded)
+        let newer = reducer.reduce(state: loading, intent: .load).state
+        XCTAssertTrue(reducer.reduce(state: newer, intent: .loadDiscarded(generation: loading.loadGeneration)).state.isLoading)
+        let discarded = reducer.reduce(state: newer, intent: .loadDiscarded(generation: newer.loadGeneration))
         XCTAssertFalse(discarded.state.isLoading)
         XCTAssertNil(discarded.state.errorMessage)
         XCTAssertTrue(discarded.effects.isEmpty)
