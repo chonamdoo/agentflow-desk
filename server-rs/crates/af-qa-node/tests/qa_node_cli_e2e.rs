@@ -3914,38 +3914,84 @@ async fn live_report_non_terminal_4xx_counts_toward_recovery_retry_cap() {
 }
 
 #[cfg(unix)]
-struct PgidDropGuard(u32);
+struct PgidDropGuard {
+    pgid: Option<u32>,
+    leader_identity: Option<ProcessIdentity>,
+}
 
 #[cfg(unix)]
-impl Drop for PgidDropGuard {
-    fn drop(&mut self) {
-        if is_safe_child_pgid(self.0) {
-            let target = format!("-{}", self.0);
-            let _ = StdCommand::new("/bin/kill")
-                .args(["-KILL", "--", target.as_str()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+impl PgidDropGuard {
+    fn new(pgid: u32) -> Self {
+        Self {
+            pgid: Some(pgid),
+            leader_identity: None,
         }
+    }
+
+    fn with_identity(identity: ProcessIdentity) -> Self {
+        Self {
+            pgid: Some(identity.pgid),
+            leader_identity: Some(identity),
+        }
+    }
+
+    fn set_identity(&mut self, identity: ProcessIdentity) {
+        self.leader_identity = Some(identity);
+    }
+
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+
+    fn is_reused_by_other(&self, pgid: u32) -> bool {
+        self.leader_identity.as_ref().is_some_and(|ident| {
+            matches!(
+                capture_process_identity(pgid),
+                Some(live) if live != *ident
+            )
+        })
+    }
+
+    fn kill_and_wait_gone(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        if !is_safe_child_pgid(pgid) || self.is_reused_by_other(pgid) {
+            return;
+        }
+        let target = format!("-{pgid}");
+        let _ = StdCommand::new("/bin/kill")
+            .args(["-KILL", "--", target.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while is_process_group_alive(pgid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_process_group_alive(pgid),
+            "process group {pgid} must be gone after SIGKILL"
+        );
     }
 }
 
 #[cfg(unix)]
-fn kill_and_wait_pgid_gone(pgid: u32) {
-    let target = format!("-{pgid}");
-    let _ = StdCommand::new("/bin/kill")
-        .args(["-KILL", "--", target.as_str()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while is_process_group_alive(pgid) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+impl Drop for PgidDropGuard {
+    fn drop(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        if !is_safe_child_pgid(pgid) || self.is_reused_by_other(pgid) {
+            return;
+        }
+        let target = format!("-{pgid}");
+        let _ = StdCommand::new("/bin/kill")
+            .args(["-KILL", "--", target.as_str()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    assert!(
-        !is_process_group_alive(pgid),
-        "process group {pgid} must be gone after SIGKILL"
-    );
 }
 
 #[cfg(unix)]
@@ -3961,12 +4007,13 @@ fn spawn_orphaned_member_process_group() -> (ProcessIdentity, PgidDropGuard) {
     .process_group(0);
     let mut child = cmd.spawn().expect("spawn orphaned-member leader");
     let pgid = child.id();
-    let guard = PgidDropGuard(pgid);
+    let mut guard = PgidDropGuard::new(pgid);
     let mut ready = [0u8; 1];
     std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut ready)
         .expect("read ready byte");
     assert_eq!(ready[0], b'r');
     let identity = capture_process_identity(pgid).expect("capture leader identity");
+    guard.set_identity(identity.clone());
     drop(child.stdin.take());
     let _ = child.wait();
     assert!(
@@ -3993,8 +4040,7 @@ async fn started_recovery_withholds_interrupted_report_while_process_group_is_st
         .push_back(make_claimed_job("req-next-android", "lease-next-android"));
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
 
-    let (identity, _guard) = spawn_orphaned_member_process_group();
-    let pgid = identity.pgid;
+    let (identity, mut guard) = spawn_orphaned_member_process_group();
 
     let cfg_path = root.join("config.json");
     let mut opts = RunOptions::from_config_path(&cfg_path);
@@ -4069,7 +4115,7 @@ async fn started_recovery_withholds_interrupted_report_while_process_group_is_st
         "must not claim a new job or report while platform process group is still alive"
     );
 
-    kill_and_wait_pgid_gone(pgid);
+    guard.kill_and_wait_gone();
 
     let recovered_second = runner
         .recover_stale_journals()
@@ -4100,6 +4146,88 @@ async fn started_recovery_withholds_interrupted_report_while_process_group_is_st
 
 #[cfg(unix)]
 #[tokio::test]
+async fn run_once_filters_only_unreaped_platform_and_still_claims_other_platform() {
+    let root = temp_dir("reap-multi-platform");
+    let secret_token = "cds_reap_multi_platform_token_1509";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    let mut ios_job = make_claimed_job("req-ios-ok", "lease-ios-ok");
+    ios_job.platform = "ios".to_string();
+    state.lock().expect("lock").claimed_jobs.push_back(ios_job);
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let (identity, mut guard) = spawn_orphaned_member_process_group();
+
+    let cfg_path = root.join("config.json");
+    let mut opts = RunOptions::from_config_path(&cfg_path);
+    opts.once = true;
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let entry = JournalEntry {
+        request_id: "req-unreaped-android-only".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-unreaped-android-only-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Started {
+            lease_id: "lease-unreaped-android-only".to_string(),
+            process: Some(identity),
+        },
+    };
+    journal
+        .reserve_exclusive(&entry)
+        .expect("seed android started journal");
+
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = runner
+        .run_once()
+        .await
+        .expect("run_once with android unreaped and ios healthy");
+    assert!(
+        matches!(
+            outcome,
+            RunOnceOutcome::Reported {
+                ref request_id,
+                ref platform,
+                ..
+            } if request_id == "req-ios-ok" && platform == "ios"
+        ),
+        "ios job must still be claimed and reported while android is unreaped, got {outcome:?}"
+    );
+    {
+        let st = state.lock().expect("lock");
+        let claim_req = st
+            .requests
+            .iter()
+            .find(|r| r.path == "/api/qa-node/claim")
+            .expect("claim request must be sent for ios");
+        assert_eq!(claim_req.json()["platforms"], json!(["ios"]));
+        assert!(
+            !st.requests
+                .iter()
+                .any(|r| r.path.contains("req-unreaped-android-only")),
+            "unreaped android entry must not report while still alive"
+        );
+    }
+
+    guard.kill_and_wait_gone();
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 1);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn gated_recovery_withholds_lease_actions_while_process_group_is_still_alive() {
     let root = temp_dir("reap-fail-gated");
     let secret_token = "cds_reap_fail_gated_token_1509";
@@ -4107,8 +4235,7 @@ async fn gated_recovery_withholds_lease_actions_while_process_group_is_still_ali
     state.lock().expect("lock").heartbeat_mode = HeartbeatMode::StaleLease409;
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
 
-    let (identity, _guard) = spawn_orphaned_member_process_group();
-    let pgid = identity.pgid;
+    let (identity, mut guard) = spawn_orphaned_member_process_group();
 
     let cfg_path = root.join("config.json");
     let opts = RunOptions::from_config_path(&cfg_path);
@@ -4159,7 +4286,7 @@ async fn gated_recovery_withholds_lease_actions_while_process_group_is_still_ali
         "must not check lease, report, or cancel-ack before process group is reaped"
     );
 
-    kill_and_wait_pgid_gone(pgid);
+    guard.kill_and_wait_gone();
 
     assert_eq!(
         runner
@@ -4210,12 +4337,13 @@ async fn started_recovery_escalates_sigkill_when_leader_exits_on_term_and_grandc
         .spawn()
         .expect("spawn leader with term-ignoring grandchild");
     let pgid = child.id();
-    let _guard = PgidDropGuard(pgid);
+    let mut guard = PgidDropGuard::new(pgid);
     let mut ready = [0u8; 1];
     std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut ready)
         .expect("read grandchild ready byte");
     assert_eq!(ready[0], b'r');
     let identity = capture_process_identity(pgid).expect("capture leader identity");
+    guard.set_identity(identity.clone());
     let reaper = std::thread::spawn(move || {
         let _ = child.wait();
     });
@@ -4261,6 +4389,7 @@ async fn started_recovery_escalates_sigkill_when_leader_exits_on_term_and_grandc
         !is_process_group_alive(pgid),
         "SIGKILL must reap term-ignoring grandchild even after leader exits on SIGTERM"
     );
+    guard.disarm();
     assert_eq!(
         state.lock().expect("lock").observed_pgid_alive_on_report,
         Some((pgid, false)),
@@ -4283,8 +4412,8 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
         .process_group(0);
     let mut boot_child = boot_cmd.spawn().expect("spawn boot mismatch child");
     let boot_pgid = boot_child.id();
-    let _boot_guard = PgidDropGuard(boot_pgid);
     let mut wrong_boot = capture_process_identity(boot_pgid).expect("capture boot child");
+    let mut boot_guard = PgidDropGuard::with_identity(wrong_boot.clone());
     wrong_boot.boot_id = "different-boot-id-1509".to_string();
     assert_eq!(
         reap_verified_process_group_async(&wrong_boot, Duration::from_millis(50)).await,
@@ -4296,6 +4425,7 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
     );
     let _ = boot_child.kill();
     let _ = boot_child.wait();
+    boot_guard.disarm();
 
     let mut zombie_cmd = StdCommand::new("/bin/sleep");
     zombie_cmd
@@ -4306,14 +4436,15 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
         .process_group(0);
     let mut zombie_child = zombie_cmd.spawn().expect("spawn unwaited child");
     let zombie_pgid = zombie_child.id();
-    let _zombie_guard = PgidDropGuard(zombie_pgid);
     let zombie_ident = capture_process_identity(zombie_pgid).expect("capture unwaited child");
+    let mut zombie_guard = PgidDropGuard::with_identity(zombie_ident.clone());
     assert_eq!(
         reap_verified_process_group_async(&zombie_ident, Duration::from_millis(50)).await,
         ReapOutcome::StillAlive,
         "unreaped child still in process table must report StillAlive"
     );
     let _ = zombie_child.wait();
+    zombie_guard.disarm();
     assert_eq!(
         reap_verified_process_group_async(&zombie_ident, Duration::from_millis(50)).await,
         ReapOutcome::AlreadyGone,
@@ -4329,8 +4460,8 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
         .process_group(0);
     let mut live_child = live_cmd.spawn().expect("spawn live child");
     let live_pgid = live_child.id();
-    let _live_guard = PgidDropGuard(live_pgid);
     let live_ident = capture_process_identity(live_pgid).expect("capture live child");
+    let mut live_guard = PgidDropGuard::with_identity(live_ident.clone());
     let reaper = std::thread::spawn(move || {
         let _ = live_child.wait();
     });
@@ -4340,4 +4471,5 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
     );
     let _ = reaper.join();
     assert!(!is_process_group_alive(live_pgid));
+    live_guard.disarm();
 }
