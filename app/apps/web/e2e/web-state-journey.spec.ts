@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import type { Browser, BrowserContext, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
@@ -10,7 +11,6 @@ import {
   createWebCounterexampleArtifact,
   emptyWebJourneySideEffects,
   generateWebJourneyCommands,
-  incrementProviderInvocation,
   judgeWebCounterexampleReplay,
   redactDomText,
   redactTaggedValue,
@@ -32,6 +32,7 @@ import {
   type WebJourneyCommand,
   type WebJourneyFailure,
   type WebJourneyGuardControl,
+  type WebJourneyProvider,
   type WebJourneySideEffects,
   WebJourneySigningKey,
   type WebJourneyStepTrace,
@@ -70,33 +71,103 @@ function resolveCommitSha(): string {
   return "local-head";
 }
 
-function writeUnifiedProviderStub(baseDir: string): string {
+async function allocateLoopbackPort(): Promise<number> {
+  return await new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("failed to allocate loopback port")));
+        return;
+      }
+      const { port } = addr;
+      srv.close((err) => {
+        if (err) {
+          reject(err);
+        } else {
+          resolvePort(port);
+        }
+      });
+    });
+  });
+}
+
+function writeUnifiedProviderStub(baseDir: string): { binPath: string; logPath: string } {
   const scriptPath = join(baseDir, "web-state-journey-provider.mjs");
+  const logPath = join(baseDir, "provider-stub-calls.jsonl");
+  writeFileSync(logPath, "", "utf8");
   const source = [
+    'import { appendFileSync } from "node:fs";',
     'import { createInterface } from "node:readline";',
+    `const LOG_PATH = ${JSON.stringify(logPath)};`,
     "const args = process.argv.slice(2);",
+    'const logEvent = (event, provider) => { try { appendFileSync(LOG_PATH, JSON.stringify({ event, provider, ts: Date.now() }) + "\\n", "utf8"); } catch {} };',
+    'if (args[0] === "--version") { process.stdout.write("2.1.300\\n"); process.exit(0); }',
+    'if (args[0] === "auth") { process.stdout.write(JSON.stringify({ loggedIn: true }) + "\\n"); process.exit(0); }',
     'if (args.includes("acp")) {',
     "  const out = (value) => process.stdout.write(JSON.stringify(value) + '\\n');",
+    "  let pendingPromptId = null;",
+    "  let pendingTimer = null;",
+    "  const emitLateAgy = () => {",
+    "    if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }",
+    '    logEvent("late_attempt", "agy");',
+    "    out({",
+    '      jsonrpc: "2.0",',
+    '      method: "session/update",',
+    "      params: {",
+    '        sessionId: "agy-889-session",',
+    '        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LATE_UNEXPECTED_889" } },',
+    "      },",
+    "    });",
+    "    if (pendingPromptId !== null) {",
+    '      out({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "cancelled" } });',
+    "      pendingPromptId = null;",
+    "    }",
+    "  };",
+    '  process.on("SIGTERM", () => { emitLateAgy(); process.exit(0); });',
+    '  process.on("SIGINT", () => { emitLateAgy(); process.exit(0); });',
     "  (async () => {",
     "    for await (const line of createInterface({ input: process.stdin })) {",
     "      if (!line.trim()) continue;",
-    "      const { method, id } = JSON.parse(line);",
+    "      const msg = JSON.parse(line);",
+    "      const { method, id, params } = msg;",
     '      const rpc = { jsonrpc: "2.0", id };',
     "      const reply = (result) => out({ ...rpc, result });",
     '      if (method === "initialize") reply({ protocolVersion: 1 });',
     '      else if (method === "session/new")',
     '        reply({ sessionId: "agy-889-session", modes: { availableModes: [{ id: "default" }, { id: "plan" }] }, configOptions: [] });',
     '      else if (method === "session/set_mode") reply({ modeId: "default" });',
-    '      else if (method === "session/prompt") {',
-    "        out({",
-    '          jsonrpc: "2.0",',
-    '          method: "session/update",',
-    "          params: {",
-    '            sessionId: "agy-889-session",',
-    '            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "agy-889-ok" } },',
-    "          },",
-    "        });",
-    '        reply({ stopReason: "end_turn" });',
+    '      else if (method === "session/cancel") {',
+    "        emitLateAgy();",
+    '      } else if (method === "session/prompt") {',
+    '        logEvent("invoke", "agy");',
+    "        const serialized = JSON.stringify(params ?? {});",
+    '        if (serialized.includes("[slow-stream-889]")) {',
+    "          pendingPromptId = id;",
+    "          out({",
+    '            jsonrpc: "2.0",',
+    '            method: "session/update",',
+    "            params: {",
+    '              sessionId: "agy-889-session",',
+    '              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "chunk-1-before-disconnect" } },',
+    "            },",
+    "          });",
+    "          pendingTimer = setTimeout(() => {",
+    "            emitLateAgy();",
+    "          }, 2500);",
+    "        } else {",
+    "          out({",
+    '            jsonrpc: "2.0",',
+    '            method: "session/update",',
+    "            params: {",
+    '              sessionId: "agy-889-session",',
+    '              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "agy-889-ok" } },',
+    "            },",
+    "          });",
+    '          reply({ stopReason: "end_turn" });',
+    "        }",
     '      } else if (method === "session/close") {',
     "        reply({});",
     "        break;",
@@ -111,19 +182,43 @@ function writeUnifiedProviderStub(baseDir: string): string {
     '    const combined = args.join(" ") + " " + stdinText;',
     '    const isSlow = combined.includes("[slow-stream-889]");',
     '    if (args.includes("exec")) {',
+    '      logEvent("invoke", "codex");',
     '      process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "codex-889-thread" }) + "\\n");',
     "      if (isSlow) {",
     '        process.stdout.write(JSON.stringify({ type: "item.started", item: { id: "m-slow-889", type: "agent_message", text: "chunk-1-before-disconnect" } }) + "\\n");',
-    "        setTimeout(() => {",
+    "        let emitted = false;",
+    "        const emitLateCodex = () => {",
+    "          if (emitted) return;",
+    "          emitted = true;",
+    '          logEvent("late_attempt", "codex");',
     '          process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m-slow-889", type: "agent_message", text: "LATE_UNEXPECTED_889" } }) + "\\n");',
     '          process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");',
     "          process.exit(0);",
-    "        }, 12000);",
+    "        };",
+    '        process.on("SIGTERM", emitLateCodex);',
+    '        process.on("SIGINT", emitLateCodex);',
+    "        setTimeout(emitLateCodex, 2500);",
     "        return;",
     "      }",
     '      process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m-fast-889", type: "agent_message", text: "codex-889-ok" } }) + "\\n");',
     '      process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");',
     "      process.exit(0);",
+    "      return;",
+    "    }",
+    '    logEvent("invoke", "claude");',
+    "    if (isSlow) {",
+    '      process.stdout.write(JSON.stringify({ type: "assistant", message: { id: "m-slow-cl-889", role: "assistant", content: [{ type: "text", text: "chunk-1-before-disconnect" }] }, session_id: "claude-889-session" }) + "\\n");',
+    "      let emitted = false;",
+    "      const emitLateClaude = () => {",
+    "        if (emitted) return;",
+    "        emitted = true;",
+    '        logEvent("late_attempt", "claude");',
+    '        process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "claude-889-session", result: "LATE_UNEXPECTED_889" }) + "\\n");',
+    "        process.exit(0);",
+    "      };",
+    '      process.on("SIGTERM", emitLateClaude);',
+    '      process.on("SIGINT", emitLateClaude);',
+    "      setTimeout(emitLateClaude, 2500);",
     "      return;",
     "    }",
     '    process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "claude-889-session", result: "claude-889-ok" }) + "\\n");',
@@ -145,7 +240,56 @@ function writeUnifiedProviderStub(baseDir: string): string {
     .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
     .join(" ");
   writeFileSync(binPath, `#!/bin/sh\nexec ${cmd} "$@"\n`, { mode: 0o755 });
-  return binPath;
+  return { binPath, logPath };
+}
+
+function readStubEventCounts(
+  logPath: string,
+  eventName: "invoke" | "late_attempt",
+): Record<WebJourneyProvider, number> {
+  const counts: Record<WebJourneyProvider, number> = { claude: 0, codex: 0, agy: 0 };
+  if (!existsSync(logPath)) return counts;
+  const raw = readFileSync(logPath, "utf8");
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed) as { event?: string; provider?: string };
+      if (
+        entry.event === eventName &&
+        (entry.provider === "claude" || entry.provider === "codex" || entry.provider === "agy")
+      ) {
+        counts[entry.provider] += 1;
+      }
+    } catch {}
+  }
+  return counts;
+}
+
+function readStubProviderCounts(logPath: string): Record<WebJourneyProvider, number> {
+  return readStubEventCounts(logPath, "invoke");
+}
+
+function withObservedProviderCounts(
+  effects: WebJourneySideEffects,
+  logPath: string,
+  baseline: Record<WebJourneyProvider, number>,
+): WebJourneySideEffects {
+  const current = readStubProviderCounts(logPath);
+  const delta: Record<string, number> = {};
+  let total = 0;
+  for (const provider of WEB_JOURNEY_PROVIDERS) {
+    const diff = Math.max(0, current[provider] - baseline[provider]);
+    if (diff > 0) {
+      delta[provider] = diff;
+      total += diff;
+    }
+  }
+  return {
+    ...effects,
+    providerInvocations: delta,
+    totalProviderInvocations: total,
+  };
 }
 
 interface JsonResponse<T> {
@@ -294,6 +438,8 @@ interface WebJourneyHarnessState {
   readonly browser: Browser;
   readonly projectId: string;
   readonly botId: string;
+  readonly attachPort: number;
+  readonly stubLogPath: string;
   readonly wide: ViewportSlot;
   readonly touch: ViewportSlot;
   standardCred: PairedSession;
@@ -340,9 +486,12 @@ async function executeWebJourneySequence(
   state: WebJourneyHarnessState,
   guardControl: WebJourneyGuardControl,
 ): Promise<ExecutionResult> {
+  const baselineProviderCounts = readStubProviderCounts(state.stubLogPath);
   let effects = emptyWebJourneySideEffects();
   const recordedSteps: WebJourneyStepTrace[] = [];
   const allAccessibility: WebAccessibilityElement[] = [];
+  const finalizeEffects = (): WebJourneySideEffects =>
+    withObservedProviderCounts(effects, state.stubLogPath, baselineProviderCounts);
 
   const recordStep = async (
     stepIndex: number,
@@ -608,7 +757,6 @@ async function executeWebJourneySequence(
           break;
         }
 
-        effects = incrementProviderInvocation(effects, cmd.provider);
         effects = { ...effects, offlineDisconnects: effects.offlineDisconnects + 1 };
 
         const offlineSessionPosts: string[] = [];
@@ -633,6 +781,7 @@ async function executeWebJourneySequence(
 
           if (countOffline > 0 || countAfterReconnect > 0 || preservedDraft !== draftValue) {
             effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
+            const synced = finalizeEffects();
             return {
               failure: {
                 stepIndex: idx,
@@ -641,10 +790,10 @@ async function executeWebJourneySequence(
                   "detail",
                   `offline phantom posts=${countOffline}/${countAfterReconnect}`,
                 ),
-                sideEffects: effects,
+                sideEffects: synced,
                 recordedSteps,
               },
-              sideEffects: effects,
+              sideEffects: synced,
               recordedSteps,
               accessibilityElements: allAccessibility,
             };
@@ -654,6 +803,10 @@ async function executeWebJourneySequence(
           slot.page.off("request", onReq);
         }
 
+        const beforeProviderCalls = readStubProviderCounts(state.stubLogPath)[cmd.provider];
+        const beforeLateAttempts = readStubEventCounts(state.stubLogPath, "late_attempt")[
+          cmd.provider
+        ];
         const started = await fetchJson<{ status?: string; sessionId?: string }>(
           state.server.url,
           "POST",
@@ -665,8 +818,7 @@ async function executeWebJourneySequence(
             autonomy: "auto",
             purpose: `C03 ${cmd.provider} state journey ${idx}`,
             input: {
-              text:
-                cmd.provider === "codex" ? `c03-turn-${idx} [slow-stream-889]` : `c03-turn-${idx}`,
+              text: `c03-turn-${idx} [slow-stream-889]`,
             },
           },
           state.server.token,
@@ -675,72 +827,82 @@ async function executeWebJourneySequence(
         const sid = started.json?.sessionId ?? "";
         expect(sid.length).toBeGreaterThan(0);
 
-        let serverInterruptConverged = true;
-        if (cmd.provider === "codex") {
-          await expect
-            .poll(
-              async () => {
-                const snap = await fetchJson<{ turns?: { status?: string }[] }>(
-                  state.server.url,
-                  "GET",
-                  `/sessions/${encodeURIComponent(sid)}/snapshot`,
-                  undefined,
-                  state.server.token,
-                );
-                return (
-                  snap.status === 200 &&
-                  Array.isArray(snap.json?.turns) &&
-                  snap.json.turns.some((t) => t.status === "running")
-                );
-              },
-              { timeout: 10_000 },
-            )
-            .toBe(true);
+        await expect
+          .poll(
+            async () => {
+              const snap = await fetchJson<{ turns?: { status?: string }[] }>(
+                state.server.url,
+                "GET",
+                `/sessions/${encodeURIComponent(sid)}/snapshot`,
+                undefined,
+                state.server.token,
+              );
+              const stubCalls = readStubProviderCounts(state.stubLogPath)[cmd.provider];
+              return (
+                stubCalls > beforeProviderCalls &&
+                snap.status === 200 &&
+                Array.isArray(snap.json?.turns) &&
+                snap.json.turns.some((t) => t.status === "running")
+              );
+            },
+            { timeout: 10_000 },
+          )
+          .toBe(true);
 
-          const interruptRes = await fetchJson<Record<string, unknown>>(
-            state.server.url,
-            "POST",
-            `/sessions/${encodeURIComponent(sid)}/interrupt`,
-            {},
-            state.server.token,
-          );
-          expect(interruptRes.status, `interrupt ${sid}: ${interruptRes.text}`).toBeLessThan(300);
+        const interruptRes = await fetchJson<Record<string, unknown>>(
+          state.server.url,
+          "POST",
+          `/sessions/${encodeURIComponent(sid)}/interrupt`,
+          {},
+          state.server.token,
+        );
+        expect(
+          interruptRes.status,
+          `interrupt ${cmd.provider} ${sid}: ${interruptRes.text}`,
+        ).toBeLessThan(300);
 
-          await expect
-            .poll(
-              async () => {
-                const snap = await fetchJson<{ turns?: { status?: string }[] }>(
-                  state.server.url,
-                  "GET",
-                  `/sessions/${encodeURIComponent(sid)}/snapshot`,
-                  undefined,
-                  state.server.token,
-                );
-                return (
-                  snap.status === 200 &&
-                  Array.isArray(snap.json?.turns) &&
-                  snap.json.turns.length > 0 &&
-                  snap.json.turns.every((t) => t.status !== "running")
-                );
-              },
-              { timeout: 15_000 },
-            )
-            .toBe(true);
+        await expect
+          .poll(
+            async () => {
+              const snap = await fetchJson<{ turns?: { status?: string }[] }>(
+                state.server.url,
+                "GET",
+                `/sessions/${encodeURIComponent(sid)}/snapshot`,
+                undefined,
+                state.server.token,
+              );
+              return (
+                snap.status === 200 &&
+                Array.isArray(snap.json?.turns) &&
+                snap.json.turns.length > 0 &&
+                snap.json.turns.every((t) => t.status !== "running")
+              );
+            },
+            { timeout: 15_000 },
+          )
+          .toBe(true);
 
-          const finalSnap = await fetchJson<{ turns?: { status?: string }[] }>(
-            state.server.url,
-            "GET",
-            `/sessions/${encodeURIComponent(sid)}/snapshot`,
-            undefined,
-            state.server.token,
-          );
-          expect(finalSnap.status, `GET snapshot after interrupt: ${finalSnap.text}`).toBe(200);
-          const serverTurns = finalSnap.json?.turns ?? [];
-          serverInterruptConverged =
-            serverTurns.length === 1 &&
-            serverTurns.every((t) => t.status !== "running") &&
-            !finalSnap.text.includes("LATE_UNEXPECTED_889");
-        }
+        await slot.page.waitForTimeout(900);
+
+        const finalSnap = await fetchJson<{ turns?: { status?: string }[] }>(
+          state.server.url,
+          "GET",
+          `/sessions/${encodeURIComponent(sid)}/snapshot`,
+          undefined,
+          state.server.token,
+        );
+        expect(finalSnap.status, `GET snapshot after interrupt: ${finalSnap.text}`).toBe(200);
+        const serverTurns = finalSnap.json?.turns ?? [];
+        const afterProviderCalls = readStubProviderCounts(state.stubLogPath)[cmd.provider];
+        const afterLateAttempts = readStubEventCounts(state.stubLogPath, "late_attempt")[
+          cmd.provider
+        ];
+        const serverInterruptConverged =
+          afterProviderCalls - beforeProviderCalls === 1 &&
+          afterLateAttempts - beforeLateAttempts >= 1 &&
+          serverTurns.length === 1 &&
+          serverTurns.every((t) => t.status !== "running") &&
+          !finalSnap.text.includes("LATE_UNEXPECTED_889");
 
         const threadId = `th-${cmd.turnKey}-${idx}`;
         const turnId = `turn-${cmd.turnKey}-${idx}`;
@@ -835,18 +997,19 @@ async function executeWebJourneySequence(
 
         if (revived) {
           effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
+          const synced = finalizeEffects();
           return {
             failure: {
               stepIndex: idx,
               failureCode: WEB_MUTATION_VIOLATION_CODES.c03_delayed_chunk_revives_cancelled_turn,
               detailRedacted: redactTaggedValue(
                 "detail",
-                `c03 late chunk revived turn status=${transcript.turns[turnId]?.status ?? "missing"}`,
+                `c03 late chunk revived turn status=${transcript.turns[turnId]?.status ?? "missing"} serverConverged=${serverInterruptConverged}`,
               ),
-              sideEffects: effects,
+              sideEffects: synced,
               recordedSteps,
             },
-            sideEffects: effects,
+            sideEffects: synced,
             recordedSteps,
             accessibilityElements: allAccessibility,
           };
@@ -855,7 +1018,6 @@ async function executeWebJourneySequence(
       }
 
       case "disconnect_duplicate_ooo_reconcile": {
-        effects = incrementProviderInvocation(effects, cmd.provider);
         effects = {
           ...effects,
           offlineDisconnects: effects.offlineDisconnects + 1,
@@ -1046,35 +1208,59 @@ async function executeWebJourneySequence(
                 isMobile: true,
                 locale: "ko-KR",
               };
-        const ephemeralContext = await state.browser.newContext({
-          ...viewportOpts,
-          extraHTTPHeaders: { authorization: `Bearer ${ephemeralCred.sessionToken}` },
-        });
-        const ownerPurgeContext = await state.browser.newContext(viewportOpts);
-        const ephemeralPage = await ephemeralContext.newPage();
-        const ownerPurgePage = await ownerPurgeContext.newPage();
-        let deviceRevoked = false;
-        try {
-          await ephemeralPage.goto(
-            `${ephemeralCred.baseUrl}/projects/${encodeURIComponent(state.projectId)}/new`,
-            { waitUntil: "domcontentloaded" },
-          );
-          await expect(ephemeralPage.getByTestId("new-session")).toBeVisible({ timeout: 15_000 });
-          await recordStep(idx, cmd, ephemeralPage);
+        const attachBaseUrl = `http://127.0.0.1:${state.attachPort}`;
+        const attachIssue = await fetchJson<{ code: string; instanceId: string }>(
+          state.server.url,
+          "POST",
+          "/auth/device/issue",
+          { label: `${cmd.deviceLabel}-browser-${idx}` },
+          state.server.token,
+        );
+        expect(attachIssue.status, `device/issue: ${attachIssue.text}`).toBe(200);
 
-          await ownerPurgePage.goto(state.server.launchUrl, { waitUntil: "domcontentloaded" });
-          await ownerPurgePage.goto(
-            `${state.server.url}/projects/${encodeURIComponent(state.projectId)}/new`,
+        const attachContext = await state.browser.newContext(viewportOpts);
+        const attachPage = await attachContext.newPage();
+        let attachDeviceId = "";
+        let attachRevoked = false;
+        let mobileRevoked = false;
+        try {
+          const exchRes = await attachContext.request.post(
+            `${attachBaseUrl}/api/auth/device/exchange`,
+            {
+              headers: { origin: attachBaseUrl },
+              data: {
+                code: attachIssue.json.code,
+                deviceLabel: `${cmd.deviceLabel}-browser-${idx}`,
+                instanceId: attachIssue.json.instanceId,
+              },
+            },
+          );
+          expect(exchRes.status(), `device/exchange: ${await exchRes.text()}`).toBe(200);
+          const exchJson = (await exchRes.json()) as { sessionId?: string };
+          attachDeviceId = exchJson.sessionId ?? "";
+          expect(attachDeviceId.length).toBeGreaterThan(0);
+
+          const preCookies = await attachContext.cookies();
+          const expectedCookieName = `codeden_attach_${state.attachPort}`;
+          const sessionCookie = preCookies.find((c) => c.name === expectedCookieName);
+          expect(sessionCookie?.httpOnly, "browser attach cookie must be HttpOnly").toBe(true);
+          const sessionCookieValue = sessionCookie?.value ?? "";
+          expect(sessionCookieValue.startsWith("cda_")).toBe(true);
+
+          await attachPage.goto(
+            `${attachBaseUrl}/projects/${encodeURIComponent(state.projectId)}/new`,
             { waitUntil: "domcontentloaded" },
           );
-          await expect(ownerPurgePage.getByTestId("new-session")).toBeVisible({ timeout: 15_000 });
-          const draftMarker = `c49-owner-draft-${idx}-${cmd.scope}`;
-          const draftInput = ownerPurgePage.getByTestId("new-session").locator("textarea").first();
+          await expect(attachPage.getByTestId("new-session")).toBeVisible({ timeout: 15_000 });
+          await recordStep(idx, cmd, attachPage);
+
+          const draftMarker = `c49-attach-draft-${idx}-${cmd.scope}`;
+          const draftInput = attachPage.getByTestId("new-session").locator("textarea").first();
           await draftInput.fill(draftMarker);
           await expect
             .poll(
               async () =>
-                ownerPurgePage.evaluate((needle) => {
+                attachPage.evaluate((needle) => {
                   for (const store of [window.sessionStorage, window.localStorage]) {
                     for (let i = 0; i < store.length; i += 1) {
                       const key = store.key(i);
@@ -1094,79 +1280,88 @@ async function executeWebJourneySequence(
           );
 
           if (enforceRevocation) {
-            const revokeRes = await fetchJson<Record<string, unknown>>(
+            const revokeAttach = await fetchJson<Record<string, unknown>>(
+              state.server.url,
+              "DELETE",
+              `/network/devices/${encodeURIComponent(attachDeviceId)}`,
+              undefined,
+              state.server.token,
+            );
+            expect(revokeAttach.status, `DELETE attach device: ${revokeAttach.text}`).toBe(200);
+            attachRevoked = true;
+
+            const revokeMobile = await fetchJson<Record<string, unknown>>(
               state.server.url,
               "DELETE",
               `/network/devices/${encodeURIComponent(ephemeralCred.sessionId)}`,
               undefined,
               state.server.token,
             );
-            expect(revokeRes.status, `DELETE device: ${revokeRes.text}`).toBe(200);
-            deviceRevoked = true;
-            await ownerPurgeContext.clearCookies();
+            expect(revokeMobile.status, `DELETE mobile device: ${revokeMobile.text}`).toBe(200);
+            mobileRevoked = true;
           }
 
-          await ownerPurgePage
+          await attachPage
             .getByTestId("new-session")
             .getByRole("searchbox")
             .first()
             .fill(`c49-probe-${idx}`);
-          const ownerLiveUnauthorizedVisible = await ownerPurgePage
+          const liveUnauthorizedVisible = await attachPage
             .getByTestId("unauthorized")
             .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
             .then(() => true)
             .catch(() => false);
 
-          const ownerDraftPurged = await ownerPurgePage.evaluate((needle) => {
-            for (const store of [window.sessionStorage, window.localStorage]) {
-              for (let i = 0; i < store.length; i += 1) {
-                const key = store.key(i);
-                const val = key ? (store.getItem(key) ?? "") : "";
-                if (val.includes(needle)) return false;
+          const storageAudit = await attachPage.evaluate(
+            ({ cookieNeedle, mobileTokenNeedle, draftNeedle }) => {
+              let secretLeaked = false;
+              let draftStillPersisted = false;
+              for (const store of [window.sessionStorage, window.localStorage]) {
+                for (let i = 0; i < store.length; i += 1) {
+                  const key = store.key(i);
+                  const val = key ? (store.getItem(key) ?? "") : "";
+                  if (val.includes(cookieNeedle) || val.includes(mobileTokenNeedle)) {
+                    secretLeaked = true;
+                  }
+                  if (val.includes(draftNeedle)) {
+                    draftStillPersisted = true;
+                  }
+                }
               }
-            }
-            return true;
-          }, draftMarker);
-
-          await ephemeralPage
-            .getByTestId("new-session")
-            .getByRole("searchbox")
-            .first()
-            .fill(`c49-probe-${idx}`);
-          const liveUnauthorizedVisible = await ephemeralPage
-            .getByTestId("unauthorized")
-            .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
-            .then(() => true)
-            .catch(() => false);
-
-          const tokenLeakedInWebStorage = await ephemeralPage.evaluate((tokenNeedle) => {
-            for (const store of [window.localStorage, window.sessionStorage]) {
-              for (let i = 0; i < store.length; i += 1) {
-                const key = store.key(i);
-                const val = key ? (store.getItem(key) ?? "") : "";
-                if (val.includes(tokenNeedle)) return true;
-              }
-            }
-            return false;
-          }, ephemeralCred.sessionToken);
-          const cookies = await ephemeralContext.cookies();
-          const cookieLeakedToken = cookies.some((c) =>
-            c.value.includes(ephemeralCred.sessionToken),
+              return { secretLeaked, draftStillPersisted };
+            },
+            {
+              cookieNeedle: sessionCookieValue,
+              mobileTokenNeedle: ephemeralCred.sessionToken,
+              draftNeedle: draftMarker,
+            },
           );
-          const storageClean = !tokenLeakedInWebStorage && !cookieLeakedToken && ownerDraftPurged;
+          const storageClean = !storageAudit.secretLeaked && !storageAudit.draftStillPersisted;
 
-          await ephemeralPage.reload({ waitUntil: "domcontentloaded" });
-          const reloadLockedVisible = await ephemeralPage
-            .getByTestId("unauthorized")
-            .or(
-              ephemeralPage.getByRole("heading", {
-                name: /AgentFlow is locked|CodeDen is locked/i,
-              }),
-            )
-            .first()
-            .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
-            .then(() => true)
-            .catch(() => false);
+          const reloadRes = await attachPage.reload({ waitUntil: "domcontentloaded" });
+          const reloadStatus = reloadRes?.status() ?? 0;
+          const reloadBodyText = await attachPage.evaluate(() => document.body?.textContent ?? "");
+          const reloadDeniedByServer =
+            reloadStatus === 401 &&
+            reloadBodyText.includes("sign_in_required") &&
+            (await attachPage.getByTestId("new-session").count()) === 0;
+          const reloadShowsLockUi = reloadDeniedByServer
+            ? false
+            : await attachPage
+                .getByTestId("unauthorized")
+                .or(
+                  attachPage.getByRole("heading", {
+                    name: /AgentFlow is locked|CodeDen is locked/i,
+                  }),
+                )
+                .first()
+                .waitFor({ state: "visible", timeout: enforceRevocation ? 5_000 : 800 })
+                .then(() => true)
+                .catch(() => false);
+          const reloadLockedVisible = reloadDeniedByServer || reloadShowsLockUi;
+
+          const staleCookieRes = await attachContext.request.get(`${attachBaseUrl}/api/bots`);
+          const staleCookieStatus = staleCookieRes.status();
 
           const beforeBots = await countServerBots(state.server);
           const staleRes = await fetchJson<Record<string, unknown>>(
@@ -1187,26 +1382,27 @@ async function executeWebJourneySequence(
           const afterBots = await countServerBots(state.server);
 
           if (
+            staleCookieStatus !== 401 ||
             staleRes.status !== 401 ||
             afterBots !== beforeBots ||
             !storageClean ||
-            !ownerLiveUnauthorizedVisible ||
             !liveUnauthorizedVisible ||
             !reloadLockedVisible
           ) {
             effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
+            const synced = finalizeEffects();
             return {
               failure: {
                 stepIndex: idx,
                 failureCode: WEB_MUTATION_VIOLATION_CODES.c49_revoked_credential_accepted,
                 detailRedacted: redactTaggedValue(
                   "detail",
-                  `c49 staleStatus=${staleRes.status} bots=${beforeBots}->${afterBots} storageClean=${storageClean} ownerLock=${ownerLiveUnauthorizedVisible} liveLock=${liveUnauthorizedVisible} reloadLock=${reloadLockedVisible}`,
+                  `c49 cookieStatus=${staleCookieStatus} staleStatus=${staleRes.status} bots=${beforeBots}->${afterBots} storageClean=${storageClean} liveLock=${liveUnauthorizedVisible} reloadLock=${reloadLockedVisible}`,
                 ),
-                sideEffects: effects,
+                sideEffects: synced,
                 recordedSteps,
               },
-              sideEffects: effects,
+              sideEffects: synced,
               recordedSteps,
               accessibilityElements: allAccessibility,
             };
@@ -1216,7 +1412,16 @@ async function executeWebJourneySequence(
             staleCredentialRejections: effects.staleCredentialRejections + 1,
           };
         } finally {
-          if (!deviceRevoked) {
+          if (attachDeviceId && !attachRevoked) {
+            await fetchJson<Record<string, unknown>>(
+              state.server.url,
+              "DELETE",
+              `/network/devices/${encodeURIComponent(attachDeviceId)}`,
+              undefined,
+              state.server.token,
+            ).catch(() => {});
+          }
+          if (!mobileRevoked) {
             await fetchJson<Record<string, unknown>>(
               state.server.url,
               "DELETE",
@@ -1225,8 +1430,7 @@ async function executeWebJourneySequence(
               state.server.token,
             ).catch(() => {});
           }
-          await ownerPurgeContext.close();
-          await ephemeralContext.close();
+          await attachContext.close();
         }
         break;
       }
@@ -1305,6 +1509,7 @@ async function executeWebJourneySequence(
         };
         if (beforeBots !== afterBots) {
           effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
+          const synced = finalizeEffects();
           return {
             failure: {
               stepIndex: idx,
@@ -1313,10 +1518,10 @@ async function executeWebJourneySequence(
                 "detail",
                 `restart bots diverged ${beforeBots}->${afterBots}`,
               ),
-              sideEffects: effects,
+              sideEffects: synced,
               recordedSteps,
             },
-            sideEffects: effects,
+            sideEffects: synced,
             recordedSteps,
             accessibilityElements: allAccessibility,
           };
@@ -1328,7 +1533,7 @@ async function executeWebJourneySequence(
 
   return {
     failure: null,
-    sideEffects: effects,
+    sideEffects: finalizeEffects(),
     recordedSteps,
     accessibilityElements: allAccessibility,
   };
@@ -1339,6 +1544,8 @@ test.describe
     let server: E2eServer;
     let projectId = "";
     let botId = "";
+    let attachPort = 0;
+    let stubLogPath = "";
     let serverBinSha256 = "";
     let runnerBinSha256 = "";
     let commitSha = "";
@@ -1349,11 +1556,19 @@ test.describe
       serverBinSha256 = sha256Hex(readFileSync(serverBin));
       runnerBinSha256 = sha256Hex(readFileSync(import.meta.filename));
       commitSha = resolveCommitSha();
+      attachPort = await allocateLoopbackPort();
       server = await startE2eServer({
         env: (base, baseEnv) => {
+          const stub = writeUnifiedProviderStub(base);
+          stubLogPath = stub.logPath;
+          const hostModeFile = join(base, "host-mode");
+          writeFileSync(hostModeFile, "normal\n", "utf8");
           const next: NodeJS.ProcessEnv = {
             ...baseEnv,
-            AFDESK_TEST_PROVIDER_BIN: writeUnifiedProviderStub(base),
+            AFDESK_HEADLESS_HOST: "1",
+            AFDESK_HOST_MODE_FILE: hostModeFile,
+            AFDESK_SSH_ATTACH_PORT: String(attachPort),
+            AFDESK_TEST_PROVIDER_BIN: stub.binPath,
             AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
           };
           delete next.AFDESK_AGY_PM_SANDBOX;
@@ -1705,6 +1920,8 @@ test.describe
         browser,
         projectId,
         botId,
+        attachPort,
+        stubLogPath,
         wide,
         touch,
         standardCred,
@@ -1768,6 +1985,13 @@ test.describe
             actor: "mobile_readonly",
             viewport: "touch_mobile",
             turnKey: "matrix-ro-1",
+          },
+          {
+            cmd: "send_disconnect_cancel",
+            provider: "claude",
+            actor: "owner",
+            viewport: "touch_mobile",
+            turnKey: "matrix-claude-1",
           },
           {
             cmd: "send_disconnect_cancel",
@@ -1835,6 +2059,8 @@ test.describe
         browser,
         projectId,
         botId,
+        attachPort,
+        stubLogPath,
         wide,
         touch,
         standardCred,
