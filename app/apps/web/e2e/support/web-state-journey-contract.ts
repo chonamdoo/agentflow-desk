@@ -11,8 +11,8 @@ export const WEB_PENDING_PLATFORM_ISSUES = ["#891", "#893", "#895"] as const;
 export const WEB_FIX_CONFIRMATION_RUNS = 2;
 export const WEB_MIN_SIGNING_KEY_BYTES = 16;
 
-const PROVENANCE_MAC_DOMAIN_V2 = "af-journey-runner:state-model:v2:provenance-mac:";
-const PROVENANCE_RUN_MAC_DOMAIN_V2 = "af-journey-runner:state-model:v2:current-run-mac:";
+const PROVENANCE_MAC_DOMAIN_V2 = "af-desk-web:state-model:v2:artifact-mac:";
+const PROVENANCE_RUN_MAC_DOMAIN_V2 = "af-desk-web:state-model:v2:current-run-mac:";
 const KEY_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const HEX12_PATTERN = /^[0-9a-f]{12}$/;

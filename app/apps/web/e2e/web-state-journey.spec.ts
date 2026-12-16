@@ -1523,6 +1523,82 @@ test.describe
       });
       expect(mcpRejected.exitCode).toBe(WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED);
 
+      const currentRunTamperedBeforeBuildCheck = judgeWebCounterexampleReplay({
+        recorded: signedArtifact,
+        currentRun: { ...currentRunOtherBin, buildId: "tampered-build-id" },
+        replayFailure: null,
+        mode: "same_build_only",
+        signingKey: keyA,
+      });
+      expect(currentRunTamperedBeforeBuildCheck.verdict).toBe("SIGNATURE_REJECTED");
+      expect(currentRunTamperedBeforeBuildCheck.exitCode).toBe(
+        WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED,
+      );
+
+      const currentRunMissingMac = judgeWebCounterexampleReplay({
+        recorded: signedArtifact,
+        currentRun: { ...currentRunSameBin, runMac: null },
+        replayFailure: null,
+        mode: "same_build_only",
+        signingKey: keyA,
+      });
+      expect(currentRunMissingMac.verdict).toBe("SIGNATURE_REJECTED");
+      expect(currentRunMissingMac.exitCode).toBe(WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED);
+
+      const currentRunWrongKey = judgeWebCounterexampleReplay({
+        recorded: signedArtifact,
+        currentRun: signCurrentRunProvenance(
+          {
+            authority: "class_a_runner",
+            surface: WEB_STATE_JOURNEY_SURFACE,
+            clientExecutionKind: WEB_STATE_JOURNEY_CLIENT_KIND,
+            commitSha: "wrong-key-commit",
+            buildId: "wrong-key-build",
+            serverBinSha256,
+            runnerBinSha256,
+          },
+          keyB,
+        ),
+        replayFailure: null,
+        mode: "same_build_only",
+        signingKey: keyA,
+      });
+      expect(currentRunWrongKey.verdict).toBe("SIGNATURE_REJECTED");
+      expect(currentRunWrongKey.exitCode).toBe(WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED);
+
+      const currentRunMcpRejected = judgeWebCounterexampleReplay({
+        recorded: signedArtifact,
+        currentRun: signCurrentRunProvenance(
+          {
+            authority: "exploration_mcp",
+            surface: WEB_STATE_JOURNEY_SURFACE,
+            clientExecutionKind: WEB_STATE_JOURNEY_CLIENT_KIND,
+            commitSha: "mcp-commit",
+            buildId: "mcp-build",
+            serverBinSha256: otherBinSha,
+            runnerBinSha256,
+          },
+          keyA,
+        ),
+        replayFailure: null,
+        mode: "same_build_only",
+        signingKey: keyA,
+      });
+      expect(currentRunMcpRejected.verdict).toBe("SIGNATURE_REJECTED");
+      expect(currentRunMcpRejected.exitCode).toBe(WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED);
+
+      const currentRunCrossDomainRejected = judgeWebCounterexampleReplay({
+        recorded: signedArtifact,
+        currentRun: { ...currentRunSameBin, runMac: signedArtifact.provenanceMac },
+        replayFailure: null,
+        mode: "same_build_only",
+        signingKey: keyA,
+      });
+      expect(currentRunCrossDomainRejected.verdict).toBe("SIGNATURE_REJECTED");
+      expect(currentRunCrossDomainRejected.exitCode).toBe(
+        WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED,
+      );
+
       const v1Rejected = judgeWebCounterexampleReplay({
         recorded: { ...signedArtifact, contractVersion: 1 },
         currentRun: currentRunOtherBin,
@@ -1901,6 +1977,30 @@ test.describe
           });
           expect(sameBinPassVerdict.verdict).toBe("FLAKY_PASS");
           expect(sameBinPassVerdict.exitCode).toBe(WEB_REPLAY_VERDICT_EXIT_CODE.FLAKY_PASS);
+
+          const tamperedCurrentRunVerdict = judgeWebCounterexampleReplay({
+            recorded: artifact,
+            currentRun: { ...currentRun, buildId: "tampered-replay-build" },
+            replayFailure: replayOutcome.failure,
+            mode: "same_build_only",
+            signingKey,
+          });
+          expect(tamperedCurrentRunVerdict.verdict).toBe("SIGNATURE_REJECTED");
+          expect(tamperedCurrentRunVerdict.exitCode).toBe(
+            WEB_REPLAY_VERDICT_EXIT_CODE.SIGNATURE_REJECTED,
+          );
+
+          const untrustedReplayVerdict = judgeWebCounterexampleReplay({
+            recorded: artifact,
+            currentRun,
+            replayFailure: replayOutcome.failure,
+            mode: "same_build_only",
+            signingKey: null,
+          });
+          expect(untrustedReplayVerdict.verdict).toBe("UNTRUSTED_LOCAL");
+          expect(untrustedReplayVerdict.exitCode).toBe(
+            WEB_REPLAY_VERDICT_EXIT_CODE.UNTRUSTED_LOCAL,
+          );
         }
       } finally {
         await wide.context.close();
