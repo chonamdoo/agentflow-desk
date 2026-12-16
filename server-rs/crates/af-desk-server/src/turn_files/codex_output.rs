@@ -37,19 +37,21 @@ fn redirect(command: &str) -> Option<String> {
             input.next_if_eq(&'>');
             break;
         }
-        let arg = word(&mut input)?;
-        if input.peek() == Some(&'>') && arg.bytes().all(|c| c.is_ascii_digit()) {
+        let mut raw = input.clone();
+        let numeric = raw.peek().is_some_and(char::is_ascii_digit);
+        if numeric && raw.find(|c| !c.is_ascii_digit()) == Some('>') {
             return None;
         }
+        word(&mut input)?;
     }
     let path = word(&mut input)?;
     if input.any(|c| c != ' ') {
         return None;
     }
-    let path = path.strip_prefix("./").unwrap_or(&path);
+    let path = path.trim_start_matches("./");
     if path
         .split('/')
-        .any(|part| matches!(part, "" | "." | ".." | ".git"))
+        .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
         || !path
             .chars()
             .all(|c| c.is_alphanumeric() || "_./- ".contains(c))
@@ -90,12 +92,19 @@ mod tests {
     fn accepts_only_a_single_literal_output_redirect() {
         for (command, expected) in [
             ("printf '%s\\n' hello > c882.txt", "c882.txt"),
+            ("echo '123'>out.txt", "out.txt"),
+            ("printf ''>out.txt", "out.txt"),
+            (r#"sh -c "echo ok > out""#, "out"),
+            ("echo foo > ././out", "out"),
+            ("echo 123 >out.txt", "out.txt"),
             ("echo ok >> './src/새 파일.md'", "src/새 파일.md"),
             (r#"/bin/zsh -lc 'printf "%s\n" ok > out'"#, "out"),
             (r#"bash -c 'printf '\''%s'\'' ok > out'"#, "out"),
         ] {
             assert_eq!(output_path(command).as_deref(), Some(expected), "{command}");
         }
+        let long = format!("echo {} > out", "a".repeat(super::super::MAX_TURN_PATCH));
+        assert_eq!(output_path(&long), None);
         for command in [
             "echo 'a > fake.txt'",
             "echo ok # > fake.txt",
@@ -103,6 +112,8 @@ mod tests {
             "echo ok > /dev/null",
             "echo ok > .git/config",
             "echo ok 2> error.txt",
+            "echo ok > .GIT/config",
+            "echo ok > sub/.Git/config",
             "echo ok > one > two",
             "printf x > $name",
             "printf x > file && true",
@@ -112,6 +123,7 @@ mod tests {
             "sh -c 'echo ok > file' || true",
             "true || echo ok > file",
             "printf $(pwd) > file",
+            r#"sh -c "echo $HOME > out""#,
             "cd subdir && echo hi > file",
         ] {
             assert_eq!(output_path(command), None, "{command}");

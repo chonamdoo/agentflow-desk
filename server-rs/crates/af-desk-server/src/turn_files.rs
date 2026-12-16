@@ -232,12 +232,16 @@ impl FileEvidence {
         match field(item, "type") {
             Some("file_change") => self.changes(item, pending),
             Some("command_execution") => {
-                if field(event, "type") == Some("item.completed")
-                    && item["exit_code"].as_i64() == Some(0)
-                    && item.get("status").is_none_or(|status| status == "completed")
-                    && let Some(path) = field(item, "command").and_then(codex_output::output_path)
-                {
-                    self.observe(field(item, "id"), &path, Action::Edit, State::Reported);
+                let output = match (field(event, "type"), item["exit_code"].as_i64()) {
+                    (Some("item.completed"), Some(0))
+                        if item.get("status").is_none_or(|status| status == "completed") =>
+                    {
+                        field(item, "command").and_then(codex_output::output_path)
+                    }
+                    _ => None,
+                };
+                if let Some(path) = &output {
+                    self.observe(field(item, "id"), path, Action::Edit, State::Reported);
                 }
                 let Some(actions) = item["command_actions"]
                     .as_array()
@@ -251,7 +255,9 @@ impl FileEvidence {
                     field(item, "status")
                 };
                 for action in actions.iter().filter(|a| field(a, "type") == Some("read")) {
-                    if let Some(path) = field(action, "path") {
+                    if let Some(path) = field(action, "path")
+                        && output.as_deref() != Some(path)
+                    {
                         self.observe(field(item, "id"), path, Action::Read, Action::Read.state(status, pending));
                     }
                 }
@@ -457,6 +463,46 @@ fn structured_patch(hunks: &Value) -> Option<(String, bool)> {
 mod tests {
     use super::*;
     use crate::session_runner::capture_test_cli_stream;
+
+    #[test]
+    fn codex_shell_output_requires_a_successful_completed_event() {
+        for (kind, status, exit, expected) in [
+            ("item.completed", Some("failed"), Some(0), false),
+            ("item.completed", Some("completed"), Some(1), false),
+            ("item.completed", Some("completed"), None, false),
+            ("item.completed", None, Some(0), true),
+            ("item.started", None, Some(0), false),
+            ("item.updated", None, Some(0), false),
+        ] {
+            let mut item = json!({"type":"command_execution","command":"echo hello > output.txt"});
+            if let Some(status) = status {
+                item["status"] = json!(status);
+            }
+            if let Some(exit) = exit {
+                item["exit_code"] = json!(exit);
+            }
+            let mut evidence = FileEvidence::default();
+            evidence.codex(&json!({"type":kind, "item":item}));
+            assert_eq!(evidence.has_records(), expected, "{kind} {status:?} {exit:?}");
+        }
+    }
+
+    #[test]
+    fn codex_shell_output_keeps_edits_when_read_actions_are_present() {
+        let mut evidence = FileEvidence::default();
+        evidence.codex(&json!({
+            "type":"item.completed",
+            "item":{
+                "id":"cmd","type":"command_execution","command":"echo hi > out","exit_code":0,
+                "command_actions":[{"type":"read","path":"out"},{"type":"read","path":"in"}]
+            }
+        }));
+        let result = evidence.finish(false).unwrap();
+        let files = result["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["action"], "edit");
+        assert_eq!(files[1]["action"], "read");
+    }
 
     #[test]
     fn turn_diff_caps_file_count_and_patch_bytes_before_persistence() {
