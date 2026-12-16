@@ -82,6 +82,7 @@ pub struct RoomRunRequest {
     pub deep_drill: bool,
     pub owner_initiated: bool,
     pub elevation_grant: af_protocol::policy::ElevationGrant,
+    pub initiator_kind: UsageInitiatorKind,
 }
 
 struct ActiveRoomRunGuard {
@@ -1505,6 +1506,7 @@ struct RoomCliRunParams<'a> {
     extra_readable_dirs: &'a [PathBuf],
     cwd_kind: crate::workspace_isolation::BotCwdKind,
     elevation_grant: af_protocol::policy::ElevationGrant,
+    initiator_kind: UsageInitiatorKind,
 }
 
 async fn persist_room_pass_usage(
@@ -1540,7 +1542,7 @@ async fn persist_room_pass_usage(
             role: format!("bot:{}", params.bot_id),
             source: "room".to_string(),
             automation_id: None,
-            initiator_kind: UsageInitiatorKind::from_grant(params.elevation_grant),
+            initiator_kind: params.initiator_kind,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: prefix_sha256.map(ToString::to_string),
@@ -2779,6 +2781,7 @@ struct RoomBotExecParams<'a> {
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
     elevation_grant: af_protocol::policy::ElevationGrant,
+    initiator_kind: UsageInitiatorKind,
 }
 
 async fn execute_single_room_bot_cli(
@@ -2803,6 +2806,7 @@ async fn execute_single_room_bot_cli(
         suppress_bot_deep_drill,
         attachments,
         elevation_grant,
+        initiator_kind,
     } = *exec;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     if let Err(stop) = check_room_run_allowed(
@@ -3065,6 +3069,7 @@ async fn execute_single_room_bot_cli(
                     extra_readable_dirs: &extra_readable_dirs,
                     cwd_kind: room_cwd_kind,
                     elevation_grant,
+                    initiator_kind,
                 },
                 cancel_rx,
             )
@@ -3122,6 +3127,7 @@ async fn execute_single_room_bot_cli(
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
+                initiator_kind,
             },
             cancel_rx,
         )
@@ -3213,6 +3219,7 @@ async fn execute_single_room_bot_cli(
                 extra_readable_dirs: &extra_readable_dirs,
                 cwd_kind: room_cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Absent,
+                initiator_kind,
             },
             cancel_rx,
         )
@@ -3514,6 +3521,7 @@ struct RoomDeepDrillEntryParams<'a> {
     effective_max_hops: usize,
     estop_epoch: i64,
     elevation_grant: af_protocol::policy::ElevationGrant,
+    initiator_kind: UsageInitiatorKind,
 }
 
 enum DeepDrillEntryOutcome {
@@ -3748,6 +3756,7 @@ async fn run_room_deep_drill_entry_pass1(
             extra_readable_dirs: &extra_readable_dirs,
             cwd_kind: room_cwd_kind,
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
+            initiator_kind: params.initiator_kind,
         },
         cancel_rx,
     )
@@ -3928,6 +3937,7 @@ async fn execute_room_chain(
             .clamp(1, MAX_EXECUTION_HOPS)
     };
     let mut active_elevation_grant = req.elevation_grant;
+    let mut active_initiator_kind = req.initiator_kind;
     let mut chain_deep_drill_used = false;
     if req.deep_drill
         && !initial_task_prompt.trim().is_empty()
@@ -4046,6 +4056,7 @@ async fn execute_room_chain(
                 effective_max_hops,
                 estop_epoch,
                 elevation_grant: active_elevation_grant,
+                initiator_kind: active_initiator_kind,
             },
             cancel_rx,
         )
@@ -4423,6 +4434,7 @@ async fn execute_room_chain(
                 suppress_bot_deep_drill,
                 attachments: &attachments,
                 elevation_grant: active_elevation_grant,
+                initiator_kind: active_initiator_kind,
             },
             cancel_rx,
         )
@@ -4770,6 +4782,8 @@ async fn execute_room_chain(
                                     })
                                     .await
                                     .unwrap_or(af_protocol::policy::ElevationGrant::Absent);
+                                    active_initiator_kind =
+                                        UsageInitiatorKind::from_grant(active_elevation_grant);
                                     activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
@@ -4899,6 +4913,8 @@ async fn execute_room_chain(
                                 .unwrap_or(af_protocol::policy::ElevationGrant::Absent),
                                 None => af_protocol::policy::ElevationGrant::Absent,
                             };
+                            active_initiator_kind =
+                                UsageInitiatorKind::from_grant(active_elevation_grant);
                             activity_tx.send_modify(|n| *n = n.wrapping_add(1));
                             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                             expected_chain_id = reopened
@@ -5705,6 +5721,7 @@ mod tests {
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            initiator_kind: UsageInitiatorKind::Owner,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -5821,6 +5838,7 @@ mod tests {
                 extra_readable_dirs: &[],
                 cwd_kind,
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
             };
             let (_cancel_tx, mut cancel_rx) = oneshot::channel();
             let TurnExecutionResult::Failed(failure) =
@@ -6016,6 +6034,7 @@ mod tests {
             extra_readable_dirs: &[],
             cwd_kind: crate::workspace_isolation::BotCwdKind::Isolated,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            initiator_kind: UsageInitiatorKind::Owner,
         };
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
         let outcome = run_room_cli_pass(&params, &mut cancel_rx).await;
@@ -6250,6 +6269,7 @@ mod tests {
             deep_drill: false,
             owner_initiated: true,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            initiator_kind: UsageInitiatorKind::Owner,
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),
@@ -7767,6 +7787,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
             },
             &mut cancel_rx,
         )
@@ -7818,6 +7839,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
             },
             &mut cancel_rx2,
         )
@@ -7870,6 +7892,7 @@ mod tests {
                 suppress_bot_deep_drill: true,
                 attachments: &[],
                 elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+                initiator_kind: UsageInitiatorKind::Owner,
             },
             &mut cancel_rx3,
         )

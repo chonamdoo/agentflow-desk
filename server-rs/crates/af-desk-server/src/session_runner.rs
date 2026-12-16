@@ -6062,6 +6062,9 @@ async fn run_session_bot_handoff(
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
+        let session_initiator = db
+            .session_usage_attribution(&session_id)?
+            .map_or(UsageInitiatorKind::Unknown, |attr| attr.initiator_kind);
         let (response, mut bot_turn) = prepare_bot_chat_turn(
             db,
             &bot_id,
@@ -6085,6 +6088,7 @@ async fn run_session_bot_handoff(
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
             turn.elevation_grant = provenance.grant;
+            turn.initiator_kind = session_initiator;
             if let Some(mut sel) = selected {
                 if sel.preserve_account_if_same_provider
                     && sel.account_id.is_none()

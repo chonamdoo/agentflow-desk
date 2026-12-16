@@ -206,6 +206,23 @@ export const AutomationSpend = z.object({
 });
 export type AutomationSpend = z.infer<typeof AutomationSpend>;
 
+export const UsageInitiatorKind = z.enum([
+  "owner",
+  "owner_routine",
+  "automation",
+  "agent",
+  "non_owner",
+  "unknown",
+]);
+export type UsageInitiatorKind = z.infer<typeof UsageInitiatorKind>;
+
+export const UsageInitiatorBucket = z.object({
+  key: UsageInitiatorKind.catch("unknown"),
+  label: z.string(),
+  totals: UsageTotals,
+});
+export type UsageInitiatorBucket = z.infer<typeof UsageInitiatorBucket>;
+
 /** `GET /api/usage/report`. */
 export const UsageReport = z.object({
   query: UsageQuery,
@@ -231,6 +248,7 @@ export const UsageReport = z.object({
   }),
   /** How each provider in the range is billed, for the "API-equivalent" label. */
   billing: z.record(ProviderId, BillingMode),
+  byInitiatorKind: z.array(UsageInitiatorBucket).default([]),
 });
 export type UsageReport = z.infer<typeof UsageReport>;
 
@@ -476,6 +494,7 @@ export const UsageBreakdownGroupBy = z.enum([
   "day",
   "af_run",
   "af_task",
+  "initiator_kind",
 ]);
 export type UsageBreakdownGroupBy = z.infer<typeof UsageBreakdownGroupBy>;
 

@@ -1497,18 +1497,20 @@ gates:
   | 루틴 디스패치, 자동화 실행, 봇 워크플로 단계(실행 종류 `Routine`·`Automation`·`WorkflowStep`) | `[미확인]` 기존 구독 소유자 전용의 분류 근거가 코드에서 확인되지 않아 거절. 허용 조건은 후속 절에서 정함 |
   | `mobile:standard` 요청(`Grant::MobileStandard`), MCP 호출 | `[미확인]` 같은 이유로 거절 |
   | 역할 턴·공장·블랙박스 노드(실행 종류 `RoleTurn`·`Factory`·`BlackBox`) | `[미확인]` 직접 API의 실행 표면으로 정하지 않았으므로 거절 |
-- **사용량 기록의 시작 주체 (`initiator_kind`, `#1546`).** `usage_ledger`의 모든 행은 그 프로바이더 턴을 누가 시작했는지를 `initiator_kind`(TEXT, NOT NULL, 기본값 `unknown`)에 남긴다. 이 값은 기록 전용이며 실행 허용·거절, 계정 전환, 중단 판정의 입력이 아니다(그 판정은 위의 소유자 전용 규칙과 §30이 정한다). 값은 아래 여섯 개로 닫혀 있고, 근거를 확인하지 못하면 `unknown`으로 남긴다(소유자로 추정하지 않는다).
+- **사용량 기록의 시작 주체 (`initiator_kind`, `#1546`).** `usage_ledger`의 모든 행은 그 프로바이더 턴을 누가 시작했는지를 `initiator_kind`(TEXT, NOT NULL, 기본값 `unknown`)에 남긴다. 이 값은 기록 전용이며 실행 허용·거절, 계정 전환, 중단 판정의 입력이 아니다(그 판정은 위의 소유자 전용 규칙과 §30이 정한다). **시작 주체는 실효 권한과 다르다.** 실효 권한(`startMeta.elevationGrant`, 봇 턴·방 실행의 좁혀진 권한 출처)은 PATCH·심화 단계·조정 중 좁힘으로 바뀔 수 있지만, 시작 주체는 시작한 요청자에서 한 번 정하고 실효 권한에서 다시 끌어내지 않는다. 값은 아래 여섯 개로 닫혀 있고, 근거를 확인하지 못하면 `unknown`으로 남긴다(소유자로 추정하지 않는다).
 
   | 값 | 기록하는 경우 |
   |---|---|
-  | `owner` | 권한 출처가 `Grant::Owner`인 시작. 세션은 `startedBy.kind = "user"`이고 자동화 실행 연결이 없으며 `startMeta.elevationGrant = "owner"`, 봇 턴(1:1·세션 안 봇 호출)과 방 실행은 그 턴·실행의 권한 출처가 `Owner` |
-  | `owner_routine` | 소유자가 설정한 봇 루틴 디스패치(`BotChatOrigin::Routine`) |
-  | `automation` | 자동화 실행에 연결된 세션(`sessions.automation_run_id` 또는 `automation_runs.session_id`). 소유자의 후속 턴도 세션 단위 값인 `automation`을 따른다 |
-  | `agent` | `startedBy.kind`가 `orchestrator`·`pm`·`automation`이고 자동화 실행 연결이 없는 세션(Desk 에이전트·봇·세션 토큰·일정이 연 세션) |
-  | `non_owner` | 권한 출처가 `Grant::MobileStandard`·`Grant::BotOrSessionToken`·`Grant::RequestBody`인 시작(세션의 `startMeta.elevationGrant`, 봇 턴·방 실행의 권한 출처) |
-  | `unknown` | 권한 출처가 `Absent`이거나 없음·읽을 수 없음, 세션 행을 찾지 못함, 이 열이 생기기 전의 행, 위 목록 밖의 값 |
+  | `owner` | 요청자의 권한 출처가 `Grant::Owner`인 시작 |
+  | `owner_routine` | 일정 디스패처가 실제로 실행한 봇 루틴 턴만. 위임·세션 안 호출·심화 단계는 이 값을 만들지 않는다 |
+  | `automation` | 자동화 엔진이 연 세션(엔진이 만들 때 정한다). 소유자의 후속 턴도 세션 단위 값인 `automation`을 따른다 |
+  | `agent` | 요청자 권한 출처가 `Owner`이거나 요청자가 없는 내부 경로이고 `startedBy.kind`가 `orchestrator`·`pm`·`automation`(봇·세션 시작은 `automation`으로 정규화)인 세션 |
+  | `non_owner` | 요청자의 권한 출처가 `Grant::MobileStandard`(소유자 미증명 모바일 표준 범위)·`Grant::BotOrSessionToken`·`Grant::RequestBody`인 시작 |
+  | `unknown` | 요청자 권한 출처가 `Absent`이거나 없음·읽을 수 없음, 시작 주체를 넘겨받지 못한 경로, 세션 행을 찾지 못함, 이 열이 생기기 전의 행, 위 목록 밖의 값 |
 
-  - **단위.** 세션 행은 세션 시작 단위로 정한다(후속 턴마다 다시 판정하지 않는다). 봇 턴과 방 실행은 그 턴·실행의 권한 출처로 정한다.
+  - **세션.** 세션을 만들 때 한 번 정해 `sessions.initiator_kind`(TEXT, NOT NULL, 기본값 `unknown`)에 둔다. 판정 순서는 (1) 자동화 엔진이 연 세션 → `automation`, (2) 요청자 권한 출처가 `Owner`가 아니면 `MobileStandard`·`BotOrSessionToken`·`RequestBody` → `non_owner`, `Absent` → `unknown`, (3) `startedBy.kind`가 에이전트 종류 → `agent`, (4) 권한 출처가 `Owner`로 확인되고 `startedBy.kind = "user"` → `owner`, (5) 그 밖 → `unknown`이다. 요청자 권한 출처는 그 HTTP 요청의 행위자 권한(`elevation_grant_for_actor`)이며 부모 세션과 좁힌 실효 권한이 아니다. 포크·사이드 채팅·파생 세션도 그 요청자로 정한다. 요청자가 없는 내부 경로는 만들 때의 `startedBy`·`startMeta.elevationGrant`·`automationRunId`로 같은 순서를 적용한다. 세션 PATCH(자율도·`elevationGrant` 변경 포함)는 이 열을 바꾸지 않고, 세션 사용량 행은 매 턴 이 열만 읽는다. 열이 생기기 전의 세션은 `unknown`이다.
+  - **봇 턴.** 턴은 시작 주체를 명시적으로 싣는다. 1:1 HTTP 메시지와 GenUI 제출은 요청자 권한 출처로, 일정 디스패치는 `owner_routine`으로 정한다. 세션 안 봇 호출은 그 세션의 `sessions.initiator_kind`를, 동료 위임과 하위 에이전트는 부모 턴의 값을 그대로 물려받는다. `BotChatOrigin`이나 좁혀진 권한 출처에서 끌어내지 않으며, 넘겨받지 못하면 `unknown`이다.
+  - **방 실행.** 실행 요청이 요청자 권한 출처로 정한 값을 싣고, 심화 단계(좁혀진 `Absent`로 실행되는 단계 포함)는 실행의 값을 물려받는다. 대기열 메시지로 이어지는 턴은 그 메시지 요청자의 권한 출처로, 조정(steer) 후속은 조정한 요청자들의 좁힌 권한 출처로 다시 정한다(소유자와 비소유자가 섞이면 `non_owner`).
   - **덮어쓰기 금지.** 같은 `(session_id, turn_id)`에 다시 기록해도(재시도·전환 재기록) 처음 기록한 `initiator_kind`를 바꾸지 않는다. `unknown`이나 비소유자 값이 나중 기록으로 `owner`가 되는 경로는 없다.
   - **집계.** 합계(`totals`)와 기존 묶음은 바뀌지 않는다. `GET /api/usage/report`는 `byInitiatorKind`(다른 `by*` 묶음과 같은 `UsageBucket` 형식, 키는 위 값)를 더하고, `POST /api/usage/breakdown`은 `groupBy: "initiator_kind"`(별칭 `by_initiator_kind`)로 같은 묶음을 돌려준다. 저장된 값이 위 목록 밖이면 읽을 때 `unknown` 묶음에 넣는다. 소유자 몫은 `owner`·`owner_routine`이고, 나머지 넷은 모두 소유자 밖으로 센다.
 - **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다. 직접 API 런타임 바인딩은 이 예외에 들어가지 않는다. 직접 API의 다중 사용자 공유(운영자 키를 여러 사용자가 쓰는 경우 포함)는 별도 사용자 결정 전까지 닫혀 있다.
@@ -2415,7 +2417,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
-| 1 | §26.7에 `usage_ledger.initiator_kind`의 여섯 값(`owner`·`owner_routine`·`automation`·`agent`·`non_owner`·`unknown`), 세션·봇·방 시작 경로별 분류, 근거가 없을 때의 `unknown` 기록(기본값 포함), 같은 턴 재기록 시 덮어쓰기 금지, `byInitiatorKind`·`groupBy: "initiator_kind"` 집계 규칙을 정했다. 기록 전용이라 실행·중단·전환 판정은 바뀌지 않으므로 `design/model` 변경은 없다 | 병합되지 않은 `feat/agy-d-t3`의 시작 주체 기록이 `main`에 없었다. 그 브랜치는 열 기본값을 `owner`로 두고 모르는 경우 일부를 소유자로 추정했으므로, 이 계약은 기본값과 미확인 경로를 `unknown`으로 닫는다 | `af-desk-db`(`migrate.rs`, `write_usage.rs`, `read.rs`, `models.rs`), `af-desk-server`(`session_runner.rs`, `bot_chat_runner.rs`, `room_runner.rs`, `features/read_api/usage.rs`) |
+| 1 | §26.7에 `usage_ledger.initiator_kind`의 여섯 값(`owner`·`owner_routine`·`automation`·`agent`·`non_owner`·`unknown`), 세션·봇·방 시작 경로별 분류, 근거가 없을 때의 `unknown` 기록(기본값 포함), 같은 턴 재기록 시 덮어쓰기 금지, `byInitiatorKind`·`groupBy: "initiator_kind"` 집계 규칙을 정했다. 시작 주체를 실효 권한과 나눠 세션은 만들 때 `sessions.initiator_kind`에 한 번 두고(PATCH 불변, 판정 순서 명시), 봇 턴·방 실행은 명시적으로 싣고 위임·세션 안 호출·심화 단계는 부모 값을 물려받게 했다(`MobileStandard`는 소유자 미증명). 기록 전용이라 실행·중단·전환 판정은 바뀌지 않으므로 `design/model` 변경은 없다 | 병합되지 않은 `feat/agy-d-t3`의 시작 주체 기록이 `main`에 없었다. 그 브랜치는 열 기본값을 `owner`로 두고 모르는 경우 일부를 소유자로 추정했으므로, 이 계약은 기본값과 미확인 경로를 `unknown`으로 닫는다 | `af-desk-db`(`migrate.rs`, `write_sessions.rs`, `write_usage.rs`, `read.rs`, `models.rs`), `af-desk-server`(`session_runner.rs`, `bot_chat_runner.rs`, `room_runner.rs`, `automation_engine.rs`, `routes_batch3`, `features/read_api/usage.rs`), `app/packages/contracts` |
 
 ### 2026-12-16, 계약 보강 (§34 CR2 지속 승인 기억 와이어 형식, `#999`)
 

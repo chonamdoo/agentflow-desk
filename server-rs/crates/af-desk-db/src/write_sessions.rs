@@ -14,6 +14,7 @@ use crate::read::{
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+use crate::write_usage::UsageInitiatorKind;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1511,7 +1512,25 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     input: &Value,
     data_dir: Option<&Path>,
 ) -> Result<(SessionRecord, i64), DbError> {
-    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default())
+    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default(), None)
+}
+
+fn session_start_initiator_kind(input: &Value, start_meta: Option<&Value>) -> UsageInitiatorKind {
+    let grant = start_meta
+        .and_then(|m| m.get("elevationGrant"))
+        .cloned()
+        .and_then(|v| serde_json::from_value::<af_protocol::policy::ElevationGrant>(v).ok());
+    let automation_linked = ["automationRunId", "automation_run_id"].iter().any(|key| {
+        input
+            .get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|run| !run.trim().is_empty())
+    });
+    UsageInitiatorKind::for_session_start(
+        input.get("startedBy").unwrap_or(&Value::Null),
+        grant,
+        automation_linked,
+    )
 }
 
 fn create_session_on_conn_with_git_refs(
@@ -1519,6 +1538,7 @@ fn create_session_on_conn_with_git_refs(
     input: &Value,
     data_dir: Option<&Path>,
     git_refs: &SessionGitRefs<'_>,
+    initiator: Option<UsageInitiatorKind>,
 ) -> Result<(SessionRecord, i64), DbError> {
     let id = input
         .get("id")
@@ -1732,6 +1752,8 @@ fn create_session_on_conn_with_git_refs(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let initiator_kind =
+        initiator.unwrap_or_else(|| session_start_initiator_kind(input, start_meta_val.as_ref()));
     let status = input
         .get("status")
         .and_then(Value::as_str)
@@ -1849,8 +1871,8 @@ fn create_session_on_conn_with_git_refs(
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             id,
             project_id,
@@ -1876,7 +1898,8 @@ fn create_session_on_conn_with_git_refs(
             forked_from,
             account_id,
             issue_json,
-            start_meta_json
+            start_meta_json,
+            initiator_kind.as_str()
         ],
     )?;
     tx.execute(
@@ -1987,6 +2010,22 @@ impl DeskDb {
     }
 
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
+        self.create_session_with_initiator(input, None)
+    }
+
+    pub fn create_session_initiated(
+        &self,
+        input: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        self.create_session_with_initiator(input, Some(initiator))
+    }
+
+    fn create_session_with_initiator(
+        &self,
+        input: &Value,
+        initiator: Option<UsageInitiatorKind>,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
         let detected_branch = self.resolve_public_session_git_branch(input)?;
         let git_refs = SessionGitRefs {
@@ -1995,7 +2034,13 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+                create_session_on_conn_with_git_refs(
+                    tx,
+                    input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    initiator,
+                )
             })
         })
     }
@@ -2006,6 +2051,26 @@ impl DeskDb {
         branch: Option<&str>,
         base_branch: Option<&str>,
     ) -> Result<(SessionRecord, i64), DbError> {
+        self.create_derived_session_with_initiator(input, branch, base_branch, None)
+    }
+
+    pub fn create_derived_session_initiated(
+        &self,
+        input: &Value,
+        branch: Option<&str>,
+        base_branch: Option<&str>,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        self.create_derived_session_with_initiator(input, branch, base_branch, Some(initiator))
+    }
+
+    fn create_derived_session_with_initiator(
+        &self,
+        input: &Value,
+        branch: Option<&str>,
+        base_branch: Option<&str>,
+        initiator: Option<UsageInitiatorKind>,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
         let git_refs = SessionGitRefs {
             branch,
@@ -2013,7 +2078,13 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+                create_session_on_conn_with_git_refs(
+                    tx,
+                    input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    initiator,
+                )
             })
         })
     }
@@ -4165,6 +4236,24 @@ impl DeskDb {
         source_id: &str,
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
+        self.fork_session_with_initiator(source_id, body, None)
+    }
+
+    pub fn fork_session_initiated(
+        &self,
+        source_id: &str,
+        body: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        self.fork_session_with_initiator(source_id, body, Some(initiator))
+    }
+
+    fn fork_session_with_initiator(
+        &self,
+        source_id: &str,
+        body: &Value,
+        initiator: Option<UsageInitiatorKind>,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
         let title = body
             .get("title")
@@ -4263,13 +4352,31 @@ impl DeskDb {
             "forkedFrom": forked_from,
             "accountId": source.account_id
         });
-        self.create_session(&input)
+        self.create_session_with_initiator(&input, initiator)
     }
 
     pub fn create_side_chat_session(
         &self,
         source_id: &str,
         body: &Value,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        self.create_side_chat_session_with_initiator(source_id, body, None)
+    }
+
+    pub fn create_side_chat_session_initiated(
+        &self,
+        source_id: &str,
+        body: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        self.create_side_chat_session_with_initiator(source_id, body, Some(initiator))
+    }
+
+    fn create_side_chat_session_with_initiator(
+        &self,
+        source_id: &str,
+        body: &Value,
+        initiator: Option<UsageInitiatorKind>,
     ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
         source.validate_wire_role()?;
@@ -4372,7 +4479,7 @@ impl DeskDb {
             "forkedFrom": forked_from,
             "accountId": source.account_id
         });
-        self.create_session(&input)
+        self.create_session_with_initiator(&input, initiator)
     }
 
     pub fn enqueue_session_message(

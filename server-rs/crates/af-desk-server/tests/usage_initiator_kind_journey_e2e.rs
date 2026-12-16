@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,16 @@ impl Fixture {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        self.request_as(Some(TOKEN), method, path, body).await
+    }
+
+    async fn request_as(
+        &self,
+        token: Option<&str>,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -79,8 +89,10 @@ impl Fixture {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", format!("127.0.0.1:{port}"))
-            .header("authorization", format!("Bearer {TOKEN}"));
+            .header("host", format!("127.0.0.1:{port}"));
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
         if !bytes.is_empty() {
             builder = builder.header("content-type", "application/json");
         }
@@ -129,6 +141,72 @@ impl Fixture {
             .expect("query")
             .map(|row| row.expect("row"))
             .collect()
+    }
+
+    fn ledger_kind_sets(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(self.root.join("data").join("agentflow.db"))
+                .expect("open ledger db");
+        let mut stmt = conn
+            .prepare("SELECT session_id, initiator_kind FROM usage_ledger")
+            .expect("prepare");
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for row in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .expect("query")
+        {
+            let (sid, kind) = row.expect("row");
+            out.entry(sid).or_default().insert(kind);
+        }
+        out
+    }
+
+    async fn pair_mobile_standard(&self) -> String {
+        let (st, issued) = self
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{issued}");
+        let (st, exchanged) = self
+            .request_as(
+                None,
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": issued["code"],
+                    "env": issued["environmentId"],
+                    "deviceId": "initiator-mobile-device",
+                    "deviceName": "Initiator Mobile",
+                    "platform": "android"
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("mobile sessionToken")
+            .to_string()
+    }
+
+    async fn create_bot(&self, bot_id: &str, execution_mode: &str) {
+        let (status, bot) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                Some(json!({
+                    "botId": bot_id,
+                    "slug": bot_id,
+                    "displayName": bot_id,
+                    "agentHarness": "codex",
+                    "model": "gpt-5.4",
+                    "executionMode": execution_mode
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{bot}");
     }
 
     async fn finish(self) {
@@ -397,6 +475,204 @@ async fn session_bot_room_and_automation_starts_record_initiator_kind_over_http(
         1,
         "{breakdown}"
     );
+
+    fx.finish().await;
+}
+
+fn kinds_of(sets: &BTreeMap<String, BTreeSet<String>>, sid: &str) -> Vec<String> {
+    sets.get(sid)
+        .unwrap_or_else(|| panic!("no ledger rows for {sid}: {sets:?}"))
+        .iter()
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn initiator_follows_the_starter_not_the_effective_grant_over_http() {
+    let fx = Fixture::start().await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let cwd = repo_dir.display().to_string();
+    let mobile = fx.pair_mobile_standard().await;
+
+    let (status, mobile_sess) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "provider": "claude", "cwd": cwd, "text": "mobile-start" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{mobile_sess}");
+    let mobile_sid = mobile_sess["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&mobile_sid, 1).await;
+    let (status, patched) = fx
+        .request(
+            Method::PATCH,
+            &format!("/api/sessions/{mobile_sid}"),
+            Some(json!({ "autonomy": "full" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, follow) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{mobile_sid}/messages"),
+            Some(json!({ "text": "owner-follow-up" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{follow}");
+    fx.wait_usage_turns(&mobile_sid, 2).await;
+
+    let (status, owner_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "provider": "claude", "cwd": cwd, "text": "owner-start" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{owner_sess}");
+    let owner_sid = owner_sess["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&owner_sid, 1).await;
+    let (status, patched) = fx
+        .request_as(
+            Some(&mobile),
+            Method::PATCH,
+            &format!("/api/sessions/{owner_sid}"),
+            Some(json!({ "autonomy": "supervised" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let (status, follow) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{owner_sid}/messages"),
+            Some(json!({ "text": "owner-after-mobile-patch" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{follow}");
+    fx.wait_usage_turns(&owner_sid, 2).await;
+
+    let (status, mobile_side) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            &format!("/api/sessions/{owner_sid}/side-chat"),
+            Some(json!({ "question": "mobile side question" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{mobile_side}");
+    let mobile_side_sid = mobile_side["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&mobile_side_sid, 1).await;
+    let (status, owner_side) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{owner_sid}/side-chat"),
+            Some(json!({ "question": "owner side question" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{owner_side}");
+    let owner_side_sid = owner_side["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&owner_side_sid, 1).await;
+
+    fx.create_bot("handoff-bot", "single_pass").await;
+    let (status, agent_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "cwd": cwd,
+                "startedBy": { "kind": "orchestrator" },
+                "text": "@handoff-bot check the handoff"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent_sess}");
+    let agent_sid = agent_sess["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&agent_sid, 1).await;
+
+    fx.create_bot("deleg-host", "single_pass").await;
+    fx.create_bot("deleg-target", "single_pass").await;
+    let (status, delegated) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            "/api/bots/deleg-host/messages",
+            Some(json!({ "content": "@deleg-target delegate the check", "clientMessageId": "deleg-1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{delegated}");
+    fx.wait_usage_turns("bot:deleg-target", 1).await;
+    fx.wait_usage_turns("bot:deleg-host", 1).await;
+
+    fx.create_bot("routine-bot", "single_pass").await;
+    let (status, routine) = fx
+        .request(
+            Method::POST,
+            "/api/bots/routine-bot/routines",
+            Some(json!({
+                "routineId": "rt-initiator",
+                "name": "Initiator Routine",
+                "prompt": "routine check",
+                "scheduleType": "interval",
+                "intervalSeconds": 3600
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{routine}");
+    let (status, run) = fx
+        .request(
+            Method::POST,
+            "/api/bots/routine-bot/routines/rt-initiator/run",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    fx.wait_usage_turns("bot:routine-bot", 1).await;
+
+    fx.create_bot("drill-bot", "rewrite_and_execute").await;
+    let (status, room) = fx
+        .request(
+            Method::POST,
+            "/api/rooms",
+            Some(json!({
+                "roomId": "room-drill-1",
+                "name": "Drill Room",
+                "mode": "pipeline",
+                "memberBotIds": ["drill-bot"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            "/api/rooms/room-drill-1/messages",
+            Some(json!({ "content": "@drill-bot drill-topic" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fx.wait_usage_turns("room:room-drill-1", 2).await;
+
+    let sets = fx.ledger_kind_sets();
+    assert_eq!(kinds_of(&sets, &mobile_sid), ["non_owner"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, &owner_sid), ["owner"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, &mobile_side_sid), ["non_owner"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, &owner_side_sid), ["owner"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, &agent_sid), ["agent"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, "bot:deleg-host"), ["non_owner"], "{sets:?}");
+    assert_eq!(
+        kinds_of(&sets, "bot:deleg-target"),
+        ["non_owner"],
+        "{sets:?}"
+    );
+    assert_eq!(
+        kinds_of(&sets, "bot:routine-bot"),
+        ["owner_routine"],
+        "{sets:?}"
+    );
+    assert_eq!(kinds_of(&sets, "room:room-drill-1"), ["owner"], "{sets:?}");
 
     fx.finish().await;
 }

@@ -1971,7 +1971,15 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let create_quoted_sources = crate::approved_recall::quoted_sources_from_body(&body);
-        let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
+        let create_initiator = af_desk_db::UsageInitiatorKind::for_session_start(
+            resolved.get("startedBy").unwrap_or(&Value::Null),
+            Some(create_actor_grant),
+            false,
+        );
+        let created_res = run_db(ctx.db, move |db| {
+            db.create_session_initiated(&resolved, create_initiator)
+        })
+        .await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
@@ -2741,7 +2749,11 @@ pub async fn handle(
                         return Err(agy_ro_conflict_err());
                     }
                     let registry = session_registry(db, &source)?;
-                    let (mut session, seq) = db.fork_session(&sid, &resolved)?;
+                    let (mut session, seq) = db.fork_session_initiated(
+                        &sid,
+                        &resolved,
+                        af_desk_db::UsageInitiatorKind::from_grant(fork_actor_grant),
+                    )?;
                     registry.session(&mut session);
                     Ok((session, seq))
                 })
@@ -3373,7 +3385,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             req_body.insert("turnId".to_string(), Value::String(tid));
         }
         let registry = session_registry(db, &source)?;
-        let (session, seq) = db.create_side_chat_session(&sid_create, &Value::Object(req_body))?;
+        let (session, seq) = db.create_side_chat_session_initiated(
+            &sid_create,
+            &Value::Object(req_body),
+            af_desk_db::UsageInitiatorKind::from_grant(side_actor_grant),
+        )?;
         Ok((session, seq, registry))
     })
     .await;

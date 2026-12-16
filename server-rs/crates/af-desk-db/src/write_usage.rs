@@ -61,21 +61,27 @@ impl UsageInitiatorKind {
         }
     }
 
-    fn from_session_row(
-        started_by_raw: &str,
-        start_meta_raw: Option<&str>,
+    pub fn for_session_start(
+        started_by: &Value,
+        grant: Option<ElevationGrant>,
         automation_linked: bool,
     ) -> Self {
         if automation_linked {
             return Self::Automation;
         }
-        match extract_started_by_kind(started_by_raw).as_str() {
-            "user" => start_meta_raw
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|meta| meta.get("elevationGrant").cloned())
-                .and_then(|grant| serde_json::from_value::<ElevationGrant>(grant).ok())
-                .map_or(Self::Unknown, Self::from_grant),
-            "orchestrator" | "pm" | "automation" => Self::Agent,
+        match grant {
+            Some(ElevationGrant::Absent) => return Self::Unknown,
+            Some(
+                ElevationGrant::MobileStandard
+                | ElevationGrant::BotOrSessionToken
+                | ElevationGrant::RequestBody,
+            ) => return Self::NonOwner,
+            Some(ElevationGrant::Owner) | None => {}
+        }
+        let normalized = crate::write_sessions::normalize_started_by_value(started_by);
+        match normalized.get("kind").and_then(Value::as_str) {
+            Some("orchestrator" | "pm" | "automation") => Self::Agent,
+            Some("user") if grant == Some(ElevationGrant::Owner) => Self::Owner,
             _ => Self::Unknown,
         }
     }
@@ -293,8 +299,7 @@ struct RawSessionAttributionRow {
     role: String,
     started_by: String,
     automation_run_id: Option<String>,
-    start_meta: Option<String>,
-    automation_linked: bool,
+    initiator_kind: String,
 }
 
 #[derive(Debug, Clone)]
@@ -762,8 +767,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let row: Option<RawSessionAttributionRow> = conn
                 .query_row(
-                    "SELECT project_id, provider, account_id, model, role, started_by, automation_run_id, start_meta,
-                            EXISTS(SELECT 1 FROM automation_runs ar WHERE ar.session_id = sessions.id)
+                    "SELECT project_id, provider, account_id, model, role, started_by, automation_run_id, initiator_kind
                      FROM sessions WHERE id = ?1 LIMIT 1",
                     [session_id],
                     |r| {
@@ -775,8 +779,7 @@ impl DeskDb {
                             role: r.get(4)?,
                             started_by: r.get(5)?,
                             automation_run_id: r.get(6)?,
-                            start_meta: r.get(7)?,
-                            automation_linked: r.get(8)?,
+                            initiator_kind: r.get(7)?,
                         })
                     },
                 )
@@ -789,8 +792,7 @@ impl DeskDb {
                 role,
                 started_by: started_by_raw,
                 automation_run_id,
-                start_meta,
-                automation_linked,
+                initiator_kind: stored_initiator_kind,
             }) = row
             else {
                 return Ok(None);
@@ -826,14 +828,7 @@ impl DeskDb {
                 extract_started_by_kind(&started_by_raw)
             };
             let source = source_of_session(&started_by_kind, autonomy_mode.as_deref());
-            let initiator_kind = UsageInitiatorKind::from_session_row(
-                &started_by_raw,
-                start_meta.as_deref(),
-                automation_linked
-                    || automation_run_id
-                        .as_deref()
-                        .is_some_and(|run| !run.trim().is_empty()),
-            );
+            let initiator_kind = UsageInitiatorKind::parse(&stored_initiator_kind);
             Ok(Some(SessionUsageAttribution {
                 project_id,
                 provider,

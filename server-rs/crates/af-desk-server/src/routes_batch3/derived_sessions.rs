@@ -1184,6 +1184,11 @@ async fn run_handoff_or_review(
         };
 
     let derived_started_by = derived_started_by_for_actor(ctx.actor);
+    let derived_initiator = af_desk_db::UsageInitiatorKind::for_session_start(
+        &derived_started_by,
+        Some(crate::policy_shadow::elevation_grant_for_actor(ctx.actor)),
+        false,
+    );
     let host_mode_derived = ctx.host_state.current_mode();
     let data_dir_pre = ctx.data_dir.to_path_buf();
     let derived_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
@@ -1500,10 +1505,11 @@ async fn run_handoff_or_review(
         if let Some(ref synced_branch) = source_branch_for_sync {
             db.sync_session_branch(&source_id_for_cap, synced_branch)?;
         }
-        let (created, _) = db.create_derived_session(
+        let (created, _) = db.create_derived_session_initiated(
             &create_input,
             Some(&new_branch_for_db),
             Some(&base_branch_for_db),
+            derived_initiator,
         )?;
         let turn_info = db.append_session_turn_message(
             &created.id,

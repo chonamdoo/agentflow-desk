@@ -1457,7 +1457,8 @@ pub async fn execute_manual_automation_run(
                 if let Some(ref pid) = eff {
                     si["projectId"] = json!(pid);
                 }
-                let (sess, _) = db.create_session(&si)?;
+                let (sess, _) =
+                    db.create_session_initiated(&si, af_desk_db::UsageInitiatorKind::Automation)?;
                 let run = db.create_automation_run_with_details(run_spec(
                     &auto.id,
                     eff.as_deref(),
@@ -1776,7 +1777,10 @@ async fn execute_automation_run_inner(
         let (session_opt, run_status) = if update_in_progress {
             (None, "failed")
         } else {
-            let (session, _) = db.create_session(&session_input)?;
+            let (session, _) = db.create_session_initiated(
+                &session_input,
+                af_desk_db::UsageInitiatorKind::Automation,
+            )?;
             (Some(session), "running")
         };
         let run = db.create_automation_run_with_details(run_spec(

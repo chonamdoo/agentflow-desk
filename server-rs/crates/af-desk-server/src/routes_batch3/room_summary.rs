@@ -395,6 +395,9 @@ async fn handle_summarize_new_chain(
                             ctx.actor,
                         ),
                         elevation_grant: crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+                        initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
+                            crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+                        ),
                     },
                 );
             }

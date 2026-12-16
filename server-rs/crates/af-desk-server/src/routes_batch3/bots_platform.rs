@@ -2551,6 +2551,7 @@ async fn room_delivery_action(
                     deep_drill,
                     owner_initiated,
                     elevation_grant: grant,
+                    initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
                 },
                 Some(claim.turn_seq),
             );
@@ -2668,6 +2669,9 @@ async fn handle_rooms_route(
                                             ctx.actor,
                                         ),
                                     elevation_grant: grant,
+                                    initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
+                                        grant,
+                                    ),
                                 },
                             );
                         }
@@ -3077,6 +3081,9 @@ async fn handle_rooms_route(
                                 deep_drill: room_deep_drill,
                                 owner_initiated,
                                 elevation_grant: room_msg_grant,
+                                initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
+                                    room_msg_grant,
+                                ),
                             },
                         );
                     } else if is_stop_and_send && !has_members {
@@ -3204,6 +3211,7 @@ async fn handle_rooms_route(
                                 ctx.actor,
                             ),
                             elevation_grant: grant,
+                            initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
                         },
                     );
                     Some(json_response_opts(
