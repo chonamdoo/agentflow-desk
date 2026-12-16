@@ -6,6 +6,11 @@
     "brandInset": 18,
     "logo": 30
   },
+  "subscriptions": {
+    "panelWidth": 352,
+    "windowMinWidth": 136,
+    "viewportInset": 12
+  },
   "headerHeight": 60,
   "homeLogo": 52,
   "macHeaderHeight": 58,

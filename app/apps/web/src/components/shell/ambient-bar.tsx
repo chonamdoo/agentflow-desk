@@ -2,6 +2,7 @@ import {
   isAgentEnvelope,
   type ProviderFailoverPayload,
   type RateLimitWindow,
+  type UiLanguage,
   type UsageCostStatus,
   type UsageTotals,
 } from "@codeden/contracts";
@@ -25,6 +26,7 @@ import { toast } from "sonner";
 import { AfGlobalHoldButton } from "@/components/af/af-hold-banner";
 import { type BotsStatusPayload, postToggleEstop } from "@/components/bots/bots-api";
 import { Hotkey } from "@/components/common/bits";
+import { useNow } from "@/components/factory-view/hooks";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -36,7 +38,13 @@ import {
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
-import { money, PROVIDER_NAMES } from "@/components/usage/format";
+import {
+  currentLimit,
+  money,
+  PROVIDER_NAMES,
+  quotaPeriod,
+  remainingLimit,
+} from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -406,19 +414,21 @@ interface QuotaSummary {
   resetsAt: string | null;
 }
 
-function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSummary[] {
+function summarizeProviderQuotas(
+  windows: readonly RateLimitWindow[],
+  lang: UiLanguage,
+  now: number,
+): QuotaSummary[] {
   const byAccount = new Map<string, RateLimitWindow>();
   for (const w of windows) {
-    if (w.stale) continue;
+    if (!currentLimit(w, now)) continue;
     const key = w.accountId ?? `default:${w.provider}`;
     const prev = byAccount.get(key);
     if (!prev) {
       byAccount.set(key, w);
       continue;
     }
-    const prevUsed = prev.usedPercent ?? (prev.status === "limited" ? 100 : -1);
-    const nextUsed = w.usedPercent ?? (w.status === "limited" ? 100 : -1);
-    if (nextUsed > prevUsed) {
+    if ((remainingLimit(w) ?? Infinity) < (remainingLimit(prev) ?? Infinity)) {
       byAccount.set(key, w);
     }
   }
@@ -427,13 +437,8 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
     providerCounts.set(w.provider, (providerCounts.get(w.provider) ?? 0) + 1);
   }
   return Array.from(byAccount.entries()).map(([accountKey, w]) => {
-    const usedPercent =
-      w.usedPercent !== null
-        ? Math.max(0, Math.min(100, Math.round(w.usedPercent)))
-        : w.status === "limited"
-          ? 100
-          : null;
-    const remainingPercent = usedPercent !== null ? Math.max(0, 100 - usedPercent) : null;
+    const remainingPercent = remainingLimit(w);
+    const usedPercent = remainingPercent === null ? null : 100 - remainingPercent;
     const providerName = PROVIDER_NAMES[w.provider] ?? w.provider;
     const hasMultiple = (providerCounts.get(w.provider) ?? 0) > 1;
     const label =
@@ -448,7 +453,7 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
       remainingPercent,
       usedPercent,
       status: w.status,
-      windowLabel: w.label,
+      windowLabel: quotaPeriod(w, lang),
       resetsAt: w.resetsAt,
     };
   });
@@ -515,7 +520,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const client = useClient();
   const usageApi = useUsageApi();
   const { data: snapshot } = useSnapshot();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const nowMs = useNow();
   const queryClient = useQueryClient();
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
@@ -636,8 +642,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       : t("ambient.todayUnavailable");
 
   const quotas = useMemo(
-    () => summarizeProviderQuotas(rateLimits.data?.windows ?? []),
-    [rateLimits.data?.windows],
+    () => summarizeProviderQuotas(rateLimits.data?.windows ?? [], lang, nowMs),
+    [rateLimits.data?.windows, lang, nowMs],
   );
 
   const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
@@ -752,7 +758,9 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
                       title={titleText}
                       className="q cursor-pointer border-0 bg-transparent p-0 transition-opacity hover:opacity-90"
                     >
-                      <span className="nm">{quota.label}</span>
+                      <span className="nm">
+                        {quota.label} · {quota.windowLabel}
+                      </span>
                       {displayPct !== null ? (
                         <>
                           <span className="bar">

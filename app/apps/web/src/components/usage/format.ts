@@ -1,4 +1,10 @@
-import type { BillingMode, SubagentCost, UsageTotals } from "@codeden/contracts";
+import type {
+  BillingMode,
+  RateLimitWindow,
+  SubagentCost,
+  UiLanguage,
+  UsageTotals,
+} from "@codeden/contracts";
 
 /** "$3.20", "$0.042", "$1,284"; estimates read "≈ $3.20". */
 export function money(n: number, estimated = false): string {
@@ -148,3 +154,28 @@ export const PROVIDER_NAMES: Record<string, string> = {
   cursor: "Cursor",
   gemini: "Gemini CLI",
 };
+
+export function isFiveHourWindow(windowId: string) {
+  return ["5h", "five_hour", "5-hour"].includes(windowId.trim().toLowerCase());
+}
+
+export function quotaPeriod(window: RateLimitWindow, lang: UiLanguage) {
+  if (lang !== "ko") return window.label;
+  const id = window.windowId.trim().toLowerCase();
+  if (isFiveHourWindow(id)) return "5시간";
+  if (["weekly", "seven_day", "7d"].includes(id)) return "주간";
+  if (["weekly-opus", "seven_day_opus"].includes(id)) return "주간 (Opus)";
+  if (["weekly-sonnet", "seven_day_sonnet"].includes(id)) return "주간 (Sonnet)";
+  if (id === "daily" || id === "1d") return "일간";
+  if (id === "account") return "계정";
+  return window.label;
+}
+
+export function currentLimit(window: RateLimitWindow, now: number) {
+  return !window.stale && (window.resetsAt === null || Date.parse(window.resetsAt) > now);
+}
+
+export function remainingLimit(window?: RateLimitWindow) {
+  if (window?.status === "limited") return 0;
+  return window?.usedPercent == null ? null : 100 - Math.round(window.usedPercent);
+}
