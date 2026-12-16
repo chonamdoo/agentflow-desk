@@ -8,7 +8,10 @@ mod mobile;
 mod sessions;
 mod studio;
 
-pub(crate) use sessions::{conversation_quote_state, conversation_quote_state_for_data_dir};
+pub(crate) use sessions::{
+    approved_recall_state_for_data_dir, conversation_quote_state,
+    conversation_quote_state_for_data_dir,
+};
 
 pub use af_protocol::capabilities::{
     CAPABILITIES_SCHEMA, CAPABILITY_UNAVAILABLE_CODE, Capabilities, CapabilityId as Capability,

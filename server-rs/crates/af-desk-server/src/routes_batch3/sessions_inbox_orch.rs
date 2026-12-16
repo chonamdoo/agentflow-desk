@@ -1883,6 +1883,8 @@ pub async fn handle(
             .map(ToString::to_string);
         let create_actor = ctx.actor.to_string();
         let create_data_dir = ctx.data_dir.to_path_buf();
+        let create_direct_owner_launch = crate::approved_recall::body_is_direct_owner_launch(&body);
+        let create_exclude_memory_ids = crate::approved_recall::exclude_memory_ids_from_body(&body);
         let create_quote_check = run_db(ctx.db, move |db| {
             let mut body_for_quotes = body;
             match crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
@@ -1911,6 +1913,7 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let mut created_applied_quotes: Option<Value> = None;
+        let mut created_applied_memory_ids: Vec<String> = Vec::new();
         if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
@@ -1938,6 +1941,7 @@ pub async fn handle(
             let sid_c = session.id.clone();
             let project_id_for_art = session.project_id.clone();
             let data_dir_for_db = ctx.data_dir.to_path_buf();
+            let recall_actor = ctx.actor.to_string();
             let turn_res = run_db(ctx.db, move |db| {
                 let turn_val = db.append_session_turn_guarded(
                     &sid_c,
@@ -1951,10 +1955,25 @@ pub async fn handle(
                     TurnOrigin::Owner,
                 )?;
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
+                let mut applied_memory_ids = Vec::new();
                 if !is_dup {
                     if let Some(ref audit) = create_pending_recall_audit {
                         audit.record_allow(db, &sid_c);
                     }
+                    applied_memory_ids = crate::approved_recall::plan_new_session_recall_on_db(
+                        db,
+                        &data_dir_for_db,
+                        &crate::approved_recall::NewSessionRecallRequest {
+                            actor: &recall_actor,
+                            session_id: &sid_c,
+                            turn_id: turn_val
+                                .get("turnId")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                            direct_owner_launch: create_direct_owner_launch,
+                            exclude_memory_ids: &create_exclude_memory_ids,
+                        },
+                    );
                     crate::policy_shadow::record_last_turn_provenance_db(
                         db,
                         &sid_c,
@@ -1980,11 +1999,12 @@ pub async fn handle(
                     saved_attachments
                 };
                 let refreshed = db.get_session(&sid_c)?;
-                Ok((refreshed, turn_val, attachments))
+                Ok((refreshed, turn_val, attachments, applied_memory_ids))
             })
             .await;
             match turn_res {
-                Ok((refreshed, turn_val, attachments)) => {
+                Ok((refreshed, turn_val, attachments, applied_memory_ids)) => {
+                    created_applied_memory_ids = applied_memory_ids;
                     session = refreshed;
                     seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
                     created_applied_quotes = turn_val.get("appliedQuotes").cloned();
@@ -2032,6 +2052,9 @@ pub async fn handle(
         });
         if let Some(applied) = created_applied_quotes {
             resp_payload["appliedQuotes"] = applied;
+        }
+        if !created_applied_memory_ids.is_empty() {
+            resp_payload["appliedMemoryIds"] = json!(created_applied_memory_ids);
         }
         return Some(json_response_opts(
             StatusCode::CREATED,

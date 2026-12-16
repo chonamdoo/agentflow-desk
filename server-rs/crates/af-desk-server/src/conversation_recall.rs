@@ -326,7 +326,7 @@ pub async fn handle_get_item_source(
     }
 }
 
-fn map_db_error_to_recall_code(err: &DbError) -> &'static str {
+pub fn map_db_error_to_recall_code(err: &DbError) -> &'static str {
     match err {
         DbError::NotFound { code, .. }
         | DbError::Conflict { code, .. }
@@ -374,10 +374,23 @@ fn first_raw_source_ids(raw_quote_refs: &Value) -> (Option<String>, Option<Strin
     (sid, iid)
 }
 
-fn body_requests_persistent_memory(body: &Value) -> Result<bool, RecallError> {
+fn body_requests_persistent_memory(
+    body: &Value,
+    approved_recall_enabled: bool,
+) -> Result<bool, RecallError> {
     for key in ["promoteToMemory", "approveMemory", "approveRecall"] {
         match body.get(key) {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) if approved_recall_enabled => {
+                return Err(RecallError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request",
+                    message: format!(
+                        "{key} is not accepted; approve memories through /api/recall/memories"
+                    ),
+                    capability: None,
+                });
+            }
             Some(Value::Bool(true)) => return Ok(true),
             Some(_) => {
                 return Err(RecallError {
@@ -388,6 +401,11 @@ fn body_requests_persistent_memory(body: &Value) -> Result<bool, RecallError> {
                 });
             }
         }
+    }
+    if approved_recall_enabled {
+        af_desk_db::approved_recall::parse_exclude_memory_ids(body.get("excludeMemoryIds"))
+            .map_err(map_db_error_to_recall)?;
+        return Ok(false);
     }
     match body.get("excludeMemoryIds") {
         None | Some(Value::Null) => Ok(false),
@@ -448,7 +466,10 @@ fn validate_and_prepare_quotes_inner(
         QuoteGateTarget::NewSession { .. } => None,
     };
     let client_message_id = extract_optional_client_message_id(body);
-    if body_requests_persistent_memory(body)? {
+    if body_requests_persistent_memory(
+        body,
+        crate::approved_recall::approved_recall_enabled(data_dir),
+    )? {
         let mut entry = RecallAuditEntry::new(
             actor,
             "one_shot_quote",
@@ -863,6 +884,22 @@ pub async fn build_turn_one_shot_quote_block(
     })
     .await
     .map_err(map_db_error_to_recall)?
+}
+
+pub async fn build_turn_reference_block(
+    db: &std::sync::Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    turn_id: &str,
+) -> Result<Option<String>, RecallError> {
+    let quote_block = build_turn_one_shot_quote_block(db, data_dir, session, turn_id).await?;
+    let memory_block =
+        crate::approved_recall::build_turn_approved_memory_block(db, data_dir, session, turn_id)
+            .await;
+    Ok(match (quote_block, memory_block) {
+        (Some(quotes), Some(memories)) => Some(format!("{memories}\n\n{quotes}")),
+        (quotes, memories) => quotes.or(memories),
+    })
 }
 
 #[cfg(test)]

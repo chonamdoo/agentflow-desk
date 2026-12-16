@@ -8496,7 +8496,7 @@ pub fn spawn_session_turn_with_provenance(
             release_active_turn_slot(&state, &session.id, &turn_id);
             return;
         }
-        let initial_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
+        let initial_quote_block = match crate::conversation_recall::build_turn_reference_block(
             &db, &data_dir, &session, &turn_id,
         )
         .await
@@ -9192,7 +9192,7 @@ pub fn spawn_session_turn_with_provenance(
                 );
                 base_unquoted_effective_prompt = effective_prompt.clone();
                 let reseed_quote_ready =
-                    match crate::conversation_recall::build_turn_one_shot_quote_block(
+                    match crate::conversation_recall::build_turn_reference_block(
                         &db,
                         &data_dir,
                         &reseed_session,
@@ -9339,7 +9339,7 @@ pub fn spawn_session_turn_with_provenance(
                     break;
                 }
                 if has_one_shot_quotes {
-                    match crate::conversation_recall::build_turn_one_shot_quote_block(
+                    match crate::conversation_recall::build_turn_reference_block(
                         &db, &data_dir, &session, &turn_id,
                     )
                     .await
@@ -10851,7 +10851,7 @@ async fn execute_session_failover_attempt(
         backup_extra_readable_dirs.push(staged_dir.clone());
     }
     let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
-    let failover_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
+    let failover_quote_block = match crate::conversation_recall::build_turn_reference_block(
         ctx.db,
         ctx.data_dir,
         &attempt_session,

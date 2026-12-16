@@ -396,6 +396,64 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
     );
     assert_eq!(provider_call_count(&count_file), 1);
 
+    let settings_path = root.join("data").join("settings.json");
+    let mut settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
+            .expect("parse settings");
+    settings["sessions"]["approvedRecall"] = json!(true);
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&settings).expect("encode settings"),
+    )
+    .expect("write settings");
+    let (st, snap_cr2, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_cr2["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    for (method, path) in [
+        (Method::GET, "/api/recall/memories".to_string()),
+        (Method::POST, "/api/recall/memories".to_string()),
+        (Method::GET, "/api/recall/memories/mem-001".to_string()),
+        (Method::DELETE, "/api/recall/memories/mem-001".to_string()),
+        (
+            Method::POST,
+            "/api/recall/memories/mem-001/revoke".to_string(),
+        ),
+    ] {
+        let (st, err, _) = http_req(port, method.clone(), &path, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{method} {path} {err}");
+        assert_eq!(err["error"]["capability"], "sessions.approved_recall");
+    }
+    let (st, err_exclude_on, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": { "text": "Attempt excludeMemoryIds with setting on" },
+            "excludeMemoryIds": ["mem-001"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_exclude_on}");
+    assert_eq!(
+        err_exclude_on["error"]["capability"],
+        "sessions.approved_recall"
+    );
+    assert_eq!(provider_call_count(&count_file), 1);
+    let db_path = root.join("data").join("agentflow.db");
+    let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open db");
+    let cr2_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('approved_recall_memories', 'approved_recall_injections')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count cr2 tables");
+    assert_eq!(cr2_tables, 0);
+    drop(conn);
+
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
