@@ -449,6 +449,29 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
                 );
             }
         }
+        if link == 1 && att == RN && hs == 0 {
+            let mut t = *s;
+            t[5] = 0;
+            if c.gate_loss_reports_interrupted {
+                t[1] = 4;
+                t[8] = 6;
+                env(
+                    "auth:시작 직후 임대 확인에서 401/403(임대 생존 중 노드 폐기) → 자식 종료·기기 반납 → [변이] BLOCKED(interrupted) 를 Reporting 저널에"
+                        .to_string(),
+                    t,
+                );
+            } else {
+                t[1] = 0;
+                t[2] = 0;
+                t[4] = 2;
+                t[8] = 5;
+                env(
+                    "auth:시작 직후 임대 확인에서 401/403(임대 생존 중 노드 폐기) → 자식 종료·기기 반납 → 저널을 Completed(lease_lost)로 닫음, 보고·cancel-ack 없음"
+                        .to_string(),
+                    t,
+                );
+            }
+        }
         for (r, name) in [(1, "PASS"), (2, "FAIL"), (3, "BLOCKED")] {
             let mut t = *s;
             t[1] = 4;
@@ -482,8 +505,10 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         }
     }
     if up && h == 4 && rw == 0 {
-        let recovery_accepted =
-            att == UK && (jres == 4 || jres == 6) && (cq == 0 || c.recovery_ignores_cancel) && !c.reject_recovery;
+        let recovery_accepted = att == UK
+            && (jres == 4 || jres == 6)
+            && (cq == 0 || c.recovery_ignores_cancel)
+            && !c.reject_recovery;
         let ok_state = att == RN || recovery_accepted || (c.accept_late_result && att == UK);
         if ok_state && hs == 0 && res == 0 {
             if att == UK && !(jres == 4 && cq == 0) {
@@ -809,5 +834,36 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_loss_401_403_covers_live_running_lease_without_counterexamples() {
+        let res = explore(
+            INIT13,
+            &Cfg13::default(),
+            false,
+            trans13,
+            sinks13,
+            None::<fn(&State13) -> &'static str>,
+            None::<fn(&State13) -> bool>,
+        );
+        assert!(
+            found(&res).is_empty(),
+            "design must remain counterexample-free: {:?}",
+            found(&res)
+        );
+        let saw_live_lease_revoked = res
+            .state_table
+            .iter()
+            .any(|s| s[0] == RN && s[1] == 0 && s[2] == 0 && s[4] == 2 && s[5] == 0 && s[8] == 5);
+        assert!(
+            saw_live_lease_revoked,
+            "model must explore 401/403 gate loss while server lease is still RN && hs == 0"
+        );
     }
 }

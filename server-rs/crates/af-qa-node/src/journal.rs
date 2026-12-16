@@ -42,6 +42,10 @@ pub enum JournalState {
     Starting {
         lease_id: String,
     },
+    Gated {
+        lease_id: String,
+        process: Option<ProcessIdentity>,
+    },
     Started {
         lease_id: String,
         process: Option<ProcessIdentity>,
@@ -102,6 +106,18 @@ impl JournalEntry {
             reserved_at: self.reserved_at.clone(),
             updated_at: now_iso(),
             state: JournalState::Starting { lease_id },
+        }
+    }
+
+    pub fn with_gated(&self, lease_id: String, process: Option<ProcessIdentity>) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::Gated { lease_id, process },
         }
     }
 

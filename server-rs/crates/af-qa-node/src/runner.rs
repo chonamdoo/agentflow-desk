@@ -27,6 +27,11 @@ pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
 const STARTED_RETRY_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_BACKOFF: Duration = Duration::from_millis(200);
+const GATE_LEASE_CHECK_MAX_TOTAL: Duration = Duration::from_secs(15);
+
+pub fn gate_lease_check_budget(lease_ttl_ms: u64) -> Duration {
+    Duration::from_millis((lease_ttl_ms / 2).max(1)).min(GATE_LEASE_CHECK_MAX_TOTAL)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReportDelivery {
@@ -339,6 +344,44 @@ impl QaNodeRunner {
                         recovered += 1;
                     }
                 }
+                JournalState::Gated { lease_id, process } => {
+                    if let Some(ref ident) = process {
+                        let _ =
+                            reap_verified_process_group_async(ident, Duration::from_millis(400))
+                                .await;
+                    }
+                    match self
+                        .check_gate_lease_once(
+                            &entry.request_id,
+                            &entry.platform,
+                            entry.attempt,
+                            &lease_id,
+                            gate_lease_check_budget(self.options.lease_ttl_ms),
+                        )
+                        .await
+                    {
+                        GateCheck::Open => {
+                            if self
+                                .journal_interrupted_report(&entry, lease_id)
+                                .await?
+                                .closes_journal()
+                            {
+                                recovered += 1;
+                            }
+                        }
+                        GateCheck::CancelRequested => {
+                            if self.finish_cancel(&entry, &lease_id).await? {
+                                recovered += 1;
+                            }
+                        }
+                        GateCheck::LeaseLost => {
+                            let closed = entry.with_completed(lease_id, "lease_lost");
+                            self.journal.update_atomic(&closed)?;
+                            recovered += 1;
+                        }
+                        GateCheck::Unconfirmed => {}
+                    }
+                }
                 JournalState::Started { lease_id, process } => {
                     if let Some(ref ident) = process {
                         let _ =
@@ -544,33 +587,75 @@ impl QaNodeRunner {
             .unwrap_or_else(|| ClientError::Transport("started failed after retries".to_string())))
     }
 
+    async fn check_gate_lease_once(
+        &self,
+        request_id: &str,
+        platform: &str,
+        attempt: i64,
+        lease_id: &str,
+        attempt_timeout: Duration,
+    ) -> GateCheck {
+        let gate_client = self.client.clone().with_timeout(attempt_timeout);
+        match tokio::time::timeout(
+            attempt_timeout,
+            gate_client.heartbeat(
+                request_id,
+                platform,
+                attempt,
+                lease_id,
+                &self.config.node_id,
+                self.options.lease_ttl_ms,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(hb)) if hb.should_cancel() => GateCheck::CancelRequested,
+            Ok(Ok(hb)) if hb.confirms_running_lease() => GateCheck::Open,
+            Ok(Ok(_)) => GateCheck::Unconfirmed,
+            Ok(Err(ClientError::HttpStatus {
+                status: 409,
+                ref code,
+                ..
+            })) if code == "attempt_cancelled" => GateCheck::CancelRequested,
+            Ok(Err(ref err)) if is_lease_abort_error(err) => GateCheck::LeaseLost,
+            Ok(Err(_)) | Err(_) => GateCheck::Unconfirmed,
+        }
+    }
+
     async fn confirm_lease_before_gate(&self, job: &ClaimedJob) -> GateCheck {
+        let budget = gate_lease_check_budget(self.options.lease_ttl_ms);
+        let deadline = tokio::time::Instant::now() + budget;
         for attempt in 0..GATE_LEASE_CHECK_ATTEMPTS {
             if attempt > 0 {
-                tokio::time::sleep(GATE_LEASE_CHECK_BACKOFF).await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let backoff = GATE_LEASE_CHECK_BACKOFF.min(remaining / 2);
+                if !backoff.is_zero() {
+                    tokio::time::sleep(backoff).await;
+                }
             }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let attempts_left = (GATE_LEASE_CHECK_ATTEMPTS - attempt) as u32;
+            let attempt_timeout = (remaining / attempts_left)
+                .max(Duration::from_millis(1))
+                .min(remaining);
             match self
-                .client
-                .heartbeat(
+                .check_gate_lease_once(
                     &job.request_id,
                     &job.platform,
                     job.attempt,
                     &job.lease_id,
-                    &self.config.node_id,
-                    self.options.lease_ttl_ms,
+                    attempt_timeout,
                 )
                 .await
             {
-                Ok(hb) if hb.should_cancel() => return GateCheck::CancelRequested,
-                Ok(hb) if hb.confirms_running_lease() => return GateCheck::Open,
-                Ok(_) => {}
-                Err(ClientError::HttpStatus {
-                    status: 409,
-                    ref code,
-                    ..
-                }) if code == "attempt_cancelled" => return GateCheck::CancelRequested,
-                Err(ref err) if is_lease_abort_error(err) => return GateCheck::LeaseLost,
-                Err(_) => {}
+                GateCheck::Unconfirmed => {}
+                decided => return decided,
             }
         }
         GateCheck::Unconfirmed
@@ -684,14 +769,28 @@ impl QaNodeRunner {
 
         let mut handle = self.executor.start(job_ctx);
         let process = handle.wait_ready().await;
-        let started_entry = starting_entry.with_started(job.lease_id.clone(), process);
-        self.journal.update_atomic(&started_entry)?;
-        match self.confirm_lease_before_gate(&job).await {
-            GateCheck::Open => handle.release().await,
-            GateCheck::Unconfirmed => handle.withhold("lease_check_unavailable"),
+        let gated_entry = starting_entry.with_gated(job.lease_id.clone(), process.clone());
+        if let Err(err) = self.journal.update_atomic(&gated_entry) {
+            handle.cancel().await;
+            return Err(RunnerError::Journal(err));
+        }
+        let active_entry = match self.confirm_lease_before_gate(&job).await {
+            GateCheck::Open => {
+                let started_entry = gated_entry.with_started(job.lease_id.clone(), process);
+                if let Err(err) = self.journal.update_atomic(&started_entry) {
+                    handle.cancel().await;
+                    return Err(RunnerError::Journal(err));
+                }
+                handle.release().await;
+                started_entry
+            }
+            GateCheck::Unconfirmed => {
+                handle.withhold("lease_check_unavailable");
+                gated_entry
+            }
             GateCheck::CancelRequested => {
                 handle.cancel().await;
-                self.finish_cancel(&started_entry, &job.lease_id).await?;
+                self.finish_cancel(&gated_entry, &job.lease_id).await?;
                 return Ok(RunOnceOutcome::Cancelled {
                     request_id: job.request_id,
                     platform: job.platform,
@@ -701,7 +800,7 @@ impl QaNodeRunner {
             }
             GateCheck::LeaseLost => {
                 handle.cancel().await;
-                let closed = started_entry.with_completed(job.lease_id.clone(), "lease_lost");
+                let closed = gated_entry.with_completed(job.lease_id.clone(), "lease_lost");
                 self.journal.update_atomic(&closed)?;
                 return Ok(RunOnceOutcome::LeaseLost {
                     request_id: job.request_id,
@@ -710,7 +809,7 @@ impl QaNodeRunner {
                     lease_id: job.lease_id,
                 });
             }
-        }
+        };
 
         let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
         hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -732,7 +831,7 @@ impl QaNodeRunner {
                     ).await {
                         Ok(hb) if hb.should_cancel() => {
                             handle.cancel().await;
-                            self.finish_cancel(&started_entry, &job.lease_id).await?;
+                            self.finish_cancel(&active_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {
                                 request_id: job.request_id,
                                 platform: job.platform,
@@ -742,7 +841,7 @@ impl QaNodeRunner {
                         }
                         Err(ref err) if is_lease_abort_error(err) => {
                             handle.cancel().await;
-                            self.finish_cancel(&started_entry, &job.lease_id).await?;
+                            self.finish_cancel(&active_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {
                                 request_id: job.request_id,
                                 platform: job.platform,
@@ -798,7 +897,7 @@ impl QaNodeRunner {
                     };
                     let result_sha = compute_report_sha256(&blocked_report);
                     blocked_report.result_sha256 = Some(result_sha.clone());
-                    let reporting_entry = started_entry.with_reporting(
+                    let reporting_entry = active_entry.with_reporting(
                         job.lease_id.clone(),
                         blocked_report.clone(),
                         result_sha,
@@ -850,7 +949,7 @@ impl QaNodeRunner {
         let result_sha = compute_report_sha256(&report_req);
         report_req.result_sha256 = Some(result_sha.clone());
         let reporting_entry =
-            started_entry.with_reporting(job.lease_id.clone(), report_req.clone(), result_sha);
+            active_entry.with_reporting(job.lease_id.clone(), report_req.clone(), result_sha);
         self.journal.update_atomic(&reporting_entry)?;
 
         match self
@@ -1007,5 +1106,14 @@ fn classify_artifact_error(rel_path: &str, err: &ClientError) -> ArtifactUploadF
             code: "artifact_upload_error".to_string(),
             message: other.to_string(),
         },
+    }
+}
+
+pub fn run_once_exit_code(outcome: &RunOnceOutcome) -> u8 {
+    match outcome {
+        RunOnceOutcome::HygieneBlocked { .. } => 3,
+        RunOnceOutcome::ArtifactUploadFailed { .. } => 6,
+        RunOnceOutcome::LeaseLost { .. } => 7,
+        _ => 0,
     }
 }
