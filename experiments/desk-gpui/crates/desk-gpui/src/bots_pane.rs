@@ -4906,6 +4906,10 @@ impl BotsPane {
         self.active_room_id.as_deref()
     }
 
+    pub fn selected_bot_id(&self) -> Option<&str> {
+        self.selected_bot_id.as_deref()
+    }
+
     pub fn room_summary_by_id(&self, room_id: &str) -> Option<&RoomSummary> {
         self.room_details
             .get(room_id)

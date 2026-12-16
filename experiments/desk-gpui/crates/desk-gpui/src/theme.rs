@@ -292,6 +292,18 @@ pub mod settings_layout {
     pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
 }
 
+pub mod project_home_layout {
+    pub const CONTENT_MAX: f32 = super::thread_layout::READING_MAX_WIDTH_PX;
+    pub const STARTER_HEIGHT: f32 = 112.0;
+    pub const STARTER_GRID_MIN: f32 = 700.0;
+    pub const HERO_TILE: f32 = 52.0;
+    pub const HEADLINE: f32 = 32.0;
+    pub const DESKTOP_RAIL_MIN: f32 = 970.0;
+    pub fn rail_width(viewport: f32) -> f32 {
+        (viewport * 0.18).clamp(228.0, 266.0)
+    }
+}
+
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = super::component_size::COMPOSER_MAX_WIDTH;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;

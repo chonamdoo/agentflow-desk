@@ -219,9 +219,59 @@ impl HomeProjectRequestUiState {
         }
     }
 
+    pub(crate) fn candidate_target(&self, project_id: &str) -> Option<HomeProjectTarget> {
+        let Self::Ambiguous { candidates, .. } = self else {
+            return None;
+        };
+        candidates
+            .iter()
+            .find(|c| c.project_id == project_id)
+            .map(|c| HomeProjectTarget {
+                project_id: c.project_id.clone(),
+                project_name: c.project_name.clone(),
+                target_epoch: Some(c.target_epoch.clone()),
+            })
+    }
+
+    pub(crate) fn reconcile_target_change(
+        &mut self,
+        next_project_id: Option<&str>,
+    ) -> Option<String> {
+        let Self::Ambiguous {
+            content,
+            candidates,
+            confirming_project_id,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if confirming_project_id.is_some() {
+            return None;
+        }
+        if let Some(pid) = next_project_id
+            && candidates.iter().any(|c| c.project_id == pid)
+        {
+            return None;
+        }
+        let preserved = content.clone();
+        *self = Self::Idle;
+        Some(preserved)
+    }
+
     pub(crate) fn dismiss(&mut self) {
         *self = Self::Idle;
     }
+}
+
+pub(crate) fn routed_directive(
+    text: &str,
+    has_explicit_target: bool,
+) -> Option<ParsedHomeProjectDirective> {
+    if has_explicit_target {
+        return None;
+    }
+    parse_home_project_directive(text)
 }
 
 pub(crate) fn parse_home_project_directive(text: &str) -> Option<ParsedHomeProjectDirective> {
@@ -1048,6 +1098,93 @@ mod tests {
                 content: "Fix flaky test".into(),
             }
         );
+        assert_eq!(state.begin_confirm("p-b"), None);
+    }
+
+    #[test]
+    fn ambiguous_target_change_preserves_candidate_for_explicit_confirm_and_recovers_on_detach() {
+        let selection = SendMessageModelSelection {
+            provider: Some("claude".into()),
+            model: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+            account_id: "acct-1".into(),
+        };
+        let mut state = HomeProjectRequestUiState::Idle;
+        state.apply_request_result(
+            "dup".into(),
+            "배포 상태를 확인해 줘".into(),
+            Some(selection.clone()),
+            Ok(HomeProjectRequestResponse::AmbiguousProjectTarget {
+                binding_id: "hb-2".into(),
+                home_message_id: "hm-2".into(),
+                reason: "multiple_matches".into(),
+                candidates: vec![
+                    HomeProjectCandidate {
+                        project_id: "p-a".into(),
+                        project_name: "Dup Alpha".into(),
+                        target_epoch: "ep-a".into(),
+                    },
+                    HomeProjectCandidate {
+                        project_id: "p-b".into(),
+                        project_name: "Dup Beta".into(),
+                        target_epoch: "ep-b".into(),
+                    },
+                ],
+                wakes: 0,
+            }),
+            |_| None,
+        );
+
+        let target_a = state.candidate_target("p-a").expect("candidate target");
+        assert_eq!(target_a.target_epoch.as_deref(), Some("ep-a"));
+        assert_eq!(state.reconcile_target_change(Some("p-a")), None);
+        assert!(matches!(state, HomeProjectRequestUiState::Ambiguous { .. }));
+
+        assert_eq!(state.reconcile_target_change(Some("p-b")), None);
+        let (bid, body) = state
+            .begin_confirm("p-b")
+            .expect("explicit confirm after suggestion apply");
+        assert_eq!(bid, "hb-2");
+        assert_eq!(body.content, "배포 상태를 확인해 줘");
+        assert_eq!(body.target_project_id, "p-b");
+        assert_eq!(body.target_epoch, "ep-b");
+        assert_eq!(body.model_selection, Some(selection.clone()));
+
+        assert_eq!(state.reconcile_target_change(None), None);
+        assert!(matches!(
+            state,
+            HomeProjectRequestUiState::Ambiguous {
+                confirming_project_id: Some(_),
+                ..
+            }
+        ));
+
+        state.apply_confirm_result("hb-2", Err("일시 오류".into()), |_| None);
+        let restored_on_other = state.reconcile_target_change(Some("p-outside"));
+        assert_eq!(restored_on_other.as_deref(), Some("배포 상태를 확인해 줘"));
+        assert_eq!(state, HomeProjectRequestUiState::Idle);
+        assert_eq!(state.begin_confirm("p-b"), None);
+
+        state.apply_request_result(
+            "dup".into(),
+            "두 번째 요청".into(),
+            Some(selection),
+            Ok(HomeProjectRequestResponse::AmbiguousProjectTarget {
+                binding_id: "hb-3".into(),
+                home_message_id: "hm-3".into(),
+                reason: "multiple_matches".into(),
+                candidates: vec![HomeProjectCandidate {
+                    project_id: "p-a".into(),
+                    project_name: "Dup Alpha".into(),
+                    target_epoch: "ep-a".into(),
+                }],
+                wakes: 0,
+            }),
+            |_| None,
+        );
+        let restored_on_clear = state.reconcile_target_change(None);
+        assert_eq!(restored_on_clear.as_deref(), Some("두 번째 요청"));
+        assert_eq!(state, HomeProjectRequestUiState::Idle);
     }
 
     #[test]

@@ -1959,6 +1959,8 @@ pub struct ThreadPane {
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
+    suppress_empty_placeholder: bool,
+    pub(crate) send_held_by_modal: bool,
 }
 
 impl ThreadPane {
@@ -2142,7 +2144,13 @@ impl ThreadPane {
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
             work_items_layout_probe: None,
+            suppress_empty_placeholder: false,
+            send_held_by_modal: false,
         }
+    }
+
+    pub fn set_suppress_empty_placeholder(&mut self, suppress: bool) {
+        self.suppress_empty_placeholder = suppress;
     }
 
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
@@ -4004,6 +4012,10 @@ impl ThreadPane {
         }
     }
 
+    pub(crate) fn forget_restored_send(&mut self, id: u64) {
+        self.outbox.entries.remove(&id);
+    }
+
     pub fn finish_send(
         &mut self,
         id: u64,
@@ -4056,6 +4068,13 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
+                self.working_last_attachments.retain(|kept| {
+                    !intent
+                        .content
+                        .files
+                        .iter()
+                        .any(|file| file.path == kept.path)
+                });
                 self.reset_working_tracking();
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
@@ -4312,7 +4331,7 @@ impl ThreadPane {
         cx.notify();
     }
 
-    fn is_search_filtering(&self) -> bool {
+    pub(crate) fn is_search_filtering(&self) -> bool {
         self.search_list_state.is_some()
     }
 
@@ -4615,7 +4634,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
-        if self.is_session_archived() {
+        if self.send_held_by_modal || self.is_session_archived() {
             return;
         }
         if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
@@ -6551,6 +6570,11 @@ impl Render for ThreadPane {
             .as_deref()
             .and_then(|sel| self.items.iter().find(|it| it.id == sel).cloned());
 
+        let show_starter_surface = self.suppress_empty_placeholder
+            && !self.loading
+            && item_count == 0
+            && !self.search_open
+            && !self.is_search_filtering();
         let mut root = div()
             .id("thread-pane")
             .key_context("ThreadPane")
@@ -6568,9 +6592,10 @@ impl Render for ThreadPane {
             }))
             .flex()
             .flex_col()
-            .min_h_0()
-            .size_full()
-            .overflow_hidden()
+            .when(show_starter_surface, |d| d.w_full().flex_shrink_0())
+            .when(!show_starter_surface, |d| {
+                d.flex_1().min_h_0().size_full().overflow_hidden()
+            })
             .bg(rgb(palette.bg));
 
         if self.show_header {
@@ -6948,6 +6973,7 @@ impl Render for ThreadPane {
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .overflow_hidden()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -7174,7 +7200,11 @@ impl Render for ThreadPane {
                 })
         };
 
-        let mut root = root.child(body);
+        let mut root = if show_starter_surface {
+            root
+        } else {
+            root.child(body)
+        };
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
             let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
             root = root.child(

@@ -60,6 +60,9 @@ pub mod ops_workbench_layout;
 pub mod pane_layout_audit;
 #[path = "../project_header_layout.rs"]
 pub mod project_header_layout;
+#[cfg(unix)]
+#[path = "../project_home_layout_real_server_journey.rs"]
+pub mod project_home_layout_real_server_journey;
 #[path = "../qa_commit_sha_and_artifact_journey.rs"]
 pub mod qa_commit_sha_and_artifact_journey;
 #[cfg(unix)]
