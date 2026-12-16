@@ -477,6 +477,12 @@ async fn run_gate_fault(fault: GateFault) {
     }
 
     let gated = run_node().await;
+    assert_eq!(
+        gated.status.code(),
+        Some(7),
+        "{fault:?}: gate lease loss must exit with code 7: {}",
+        describe(&gated)
+    );
     let stdout: Value = serde_json::from_slice(&gated.stdout).unwrap_or(Value::Null);
     assert_eq!(
         stdout["outcome"],

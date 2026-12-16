@@ -219,6 +219,9 @@ impl ExecutionHandle {
     }
 
     pub async fn cancel(&mut self) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.go.take();
+        }
         if let Some(cancel) = self.cancel_fn.take() {
             cancel().await;
         }
@@ -905,6 +908,22 @@ pub fn capture_process_identity(pgid: u32) -> Option<ProcessIdentity> {
     let boot_id = current_boot_id()?;
     let pid_arg = pgid.to_string();
     for ps_bin in ["/bin/ps", "/usr/bin/ps", "ps"] {
+        let Ok(stat_out) = std::process::Command::new(ps_bin)
+            .args(["-p", pid_arg.as_str(), "-o", "stat="])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !stat_out.status.success() {
+            return None;
+        }
+        let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_string();
+        if stat.is_empty() || stat.starts_with('Z') || stat.starts_with('z') {
+            return None;
+        }
         let Ok(out) = std::process::Command::new(ps_bin)
             .args(["-p", pid_arg.as_str(), "-o", "lstart="])
             .env("LC_ALL", "C")
@@ -912,7 +931,7 @@ pub fn capture_process_identity(pgid: u32) -> Option<ProcessIdentity> {
             .stderr(Stdio::null())
             .output()
         else {
-            continue;
+            return None;
         };
         if !out.status.success() {
             return None;
@@ -1200,6 +1219,21 @@ impl QaExecutor for AppQaCliExecutor {
                 && is_process_group_alive(group_id)
             {
                 let _ = signal_process_group(group_id, "TERM");
+                let term_deadline = tokio::time::Instant::now() + CANCEL_REAP_GRACE;
+                while is_process_group_alive(group_id)
+                    && tokio::time::Instant::now() < term_deadline
+                {
+                    tokio::time::sleep(PGID_POLL_INTERVAL).await;
+                }
+                if is_process_group_alive(group_id) {
+                    let _ = signal_process_group(group_id, "KILL");
+                    let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                    while is_process_group_alive(group_id)
+                        && tokio::time::Instant::now() < kill_deadline
+                    {
+                        tokio::time::sleep(PGID_POLL_INTERVAL).await;
+                    }
+                }
             }
             let output = if !job_for_task.result_json_path.exists() {
                 let step = match status {

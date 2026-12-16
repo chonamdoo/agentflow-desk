@@ -11,7 +11,7 @@ use af_qa_node::executor::AppQaCliExecutor;
 use af_qa_node::probe::SystemDeviceProbe;
 use af_qa_node::runner::{
     DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_TTL_MS, DEFAULT_POLL_MS, PairParams, QaNodeRunner,
-    RunOnceOutcome, RunOptions, RunnerError, run_pair, run_status,
+    RunOptions, RunnerError, run_once_exit_code, run_pair, run_status,
 };
 
 const USAGE: &str = "\
@@ -372,11 +372,7 @@ async fn cmd_run(args: &[String]) -> u8 {
                 } else {
                     println!("{outcome:?}");
                 }
-                match outcome {
-                    RunOnceOutcome::HygieneBlocked { .. } => 3,
-                    RunOnceOutcome::ArtifactUploadFailed { .. } => 6,
-                    _ => 0,
-                }
+                run_once_exit_code(&outcome)
             }
             Err(err) => {
                 eprintln!(
