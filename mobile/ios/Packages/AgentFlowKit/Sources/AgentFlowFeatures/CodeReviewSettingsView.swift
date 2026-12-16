@@ -103,7 +103,8 @@ public final class CodeReviewSettingsViewModel {
             draft: activeDraft,
             baseline: baselineDraft,
             canEditWorkspace: canEditWorkspace,
-            isSaving: isSaving
+            isSaving: isSaving,
+            isLoadingStatus: isLoadingStatus
         )
     }
 
@@ -111,10 +112,33 @@ public final class CodeReviewSettingsViewModel {
         self.canEditWorkspace = canEditWorkspace
     }
 
+    public func resetForConnectionChange(canEditWorkspace: Bool) {
+        contextSeq += 1
+        statusSeq += 1
+        mutationSeq += 1
+        self.canEditWorkspace = canEditWorkspace
+        context = nil
+        selectedProjectId = ""
+        status = nil
+        clearDraftOverride()
+        isLoadingContext = false
+        isLoadingStatus = false
+        isSaving = false
+        loadError = nil
+        policyError = nil
+        saveSuccessMessage = nil
+        pendingFloorConfirmation = nil
+    }
+
     public func loadInitial(client: any ReviewConfigClientProtocol) async {
         contextSeq += 1
+        statusSeq += 1
+        mutationSeq += 1
         let seq = contextSeq
         isLoadingContext = true
+        isLoadingStatus = false
+        isSaving = false
+        pendingFloorConfirmation = nil
         loadError = nil
         policyError = nil
         saveSuccessMessage = nil
@@ -347,8 +371,10 @@ public final class CodeReviewSettingsViewModel {
               !isSaving else { return }
 
         let targetProjectId = selectedProjectId
+        statusSeq += 1
         mutationSeq += 1
         let seq = mutationSeq
+        isLoadingStatus = false
         isSaving = true
         saveSuccessMessage = nil
         policyError = nil
@@ -369,22 +395,26 @@ public final class CodeReviewSettingsViewModel {
         }
     }
 
-    public func confirmFloorChange(client: any ReviewConfigClientProtocol) async {
+    public func confirmFloorChange(
+        _ targetFloor: ReviewFloor,
+        client: any ReviewConfigClientProtocol
+    ) async {
+        pendingFloorConfirmation = nil
         guard canEditWorkspace else {
-            pendingFloorConfirmation = nil
             policyError = ReviewPolicyLogic.formatError(
                 DomainError.serverRefused(code: "mobile_readonly", message: "읽기 전용 연결에서는 승인 하한을 변경할 수 없습니다.")
             )
             return
         }
         guard !selectedProjectId.isEmpty,
-              let targetFloor = pendingFloorConfirmation,
               status?.supportsReviewConfig == true,
               !isSaving else { return }
 
         let targetProjectId = selectedProjectId
+        statusSeq += 1
         mutationSeq += 1
         let seq = mutationSeq
+        isLoadingStatus = false
         isSaving = true
         policyError = nil
         saveSuccessMessage = nil
@@ -394,13 +424,11 @@ public final class CodeReviewSettingsViewModel {
             )
             guard selectedProjectId == targetProjectId, seq == mutationSeq else { return }
             self.status = response.status
-            pendingFloorConfirmation = nil
             saveSuccessMessage = "독립 승인 하한을 변경했습니다."
             isSaving = false
         } catch {
             guard selectedProjectId == targetProjectId, seq == mutationSeq else { return }
             policyError = ReviewPolicyLogic.formatError(error)
-            pendingFloorConfirmation = nil
             isSaving = false
         }
     }
@@ -452,7 +480,7 @@ struct SettingsCodeReviewGate: View {
                     onOpenAccounts: onOpenAccounts
                 )
                 .task(id: connectionIdentity) {
-                    viewModel.syncConnection(canEditWorkspace: connection.state.canEditWorkspace)
+                    viewModel.resetForConnectionChange(canEditWorkspace: connection.state.canEditWorkspace)
                     await viewModel.loadInitial(client: resolvedClient)
                 }
                 .onChange(of: connection.state.canEditWorkspace) { _, editable in
@@ -548,19 +576,21 @@ public struct CodeReviewSettingsView: View {
                 get: { viewModel.pendingFloorConfirmation != nil },
                 set: { if !$0 { viewModel.pendingFloorConfirmation = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("확인", role: viewModel.pendingFloorConfirmation == .single ? .destructive : nil) {
-                Task { await viewModel.confirmFloorChange(client: client) }
+            titleVisibility: .visible,
+            presenting: viewModel.pendingFloorConfirmation
+        ) { targetFloor in
+            Button("확인", role: targetFloor == .single ? .destructive : nil) {
+                viewModel.pendingFloorConfirmation = nil
+                Task { await viewModel.confirmFloorChange(targetFloor, client: client) }
             }
             .accessibilityIdentifier("code-review-floor-confirm-btn")
             Button("취소", role: .cancel) {
                 viewModel.pendingFloorConfirmation = nil
             }
             .accessibilityIdentifier("code-review-floor-cancel-btn")
-        } message: {
+        } message: { targetFloor in
             Text(
-                viewModel.pendingFloorConfirmation == .single
+                targetFloor == .single
                     ? "단일 하한은 이 프로젝트의 모든 워크플로에 적용되며 1개 제공자 승인만으로 통과 기준이 낮아집니다."
                     : "교차 제공자 하한은 서로 다른 제공자의 독립 승인 2건을 요구합니다."
             )

@@ -99,6 +99,11 @@ private actor ReviewServerStub {
     var currentPolicyRounds: Int = 2
     var nextConfigError: (status: Int, code: String, message: String)?
     var nextConfigOk: Bool = true
+    var includeDuplicateProject: Bool = false
+
+    func setIncludeDuplicateProject(_ enabled: Bool) {
+        includeDuplicateProject = enabled
+    }
 
     func setParallelReviewState(_ state: String?) {
         parallelReviewState = state
@@ -124,13 +129,17 @@ private actor ReviewServerStub {
             if let parallelReviewState {
                 items["af.parallel_review"] = ["state": parallelReviewState]
             }
+            var snapshotProjects: [[String: Any]] = [
+                ["id": "proj-1", "name": "Alpha", "archivedAt": NSNull()],
+                ["id": "proj-2", "name": "Beta", "archivedAt": NSNull()],
+                ["id": "proj-old", "name": "Archived", "archivedAt": "2026-12-01T00:00:00Z"]
+            ]
+            if includeDuplicateProject {
+                snapshotProjects.append(["id": "proj-1", "name": "Alpha Duplicate", "archivedAt": NSNull()])
+            }
             let payload: [String: Any] = [
                 "capabilities": ["schema": 1, "items": items],
-                "projects": [
-                    ["id": "proj-1", "name": "Alpha", "archivedAt": NSNull()],
-                    ["id": "proj-2", "name": "Beta", "archivedAt": NSNull()],
-                    ["id": "proj-old", "name": "Archived", "archivedAt": "2026-12-01T00:00:00Z"]
-                ],
+                "projects": snapshotProjects,
                 "af": [
                     "projects": [
                         ["id": "proj-1", "hold": NSNull()],
@@ -349,6 +358,25 @@ private actor StubReviewConfigClient: ReviewConfigClientProtocol {
     var fetchStatusCalls: [(projectId: String, refresh: Bool)] = []
     var updateCalls: [UpdateReviewPolicyRequest] = []
     var floorCalls: [UpdateReviewFloorRequest] = []
+    private var suspendNextRefresh = false
+    private var refreshStartedContinuation: CheckedContinuation<Void, Never>?
+    private var refreshResumeContinuation: CheckedContinuation<Void, Never>?
+
+    func armSuspendedRefresh() {
+        suspendNextRefresh = true
+    }
+
+    func waitUntilRefreshStarted() async {
+        if refreshResumeContinuation != nil { return }
+        await withCheckedContinuation { continuation in
+            refreshStartedContinuation = continuation
+        }
+    }
+
+    func releaseSuspendedRefresh() {
+        refreshResumeContinuation?.resume()
+        refreshResumeContinuation = nil
+    }
 
     init(
         contextResult: Result<ReviewWorkspaceContext, Error>,
@@ -380,6 +408,14 @@ private actor StubReviewConfigClient: ReviewConfigClientProtocol {
 
     func fetchReviewStatus(projectId: String, refresh: Bool) async throws -> ReviewStatus {
         fetchStatusCalls.append((projectId, refresh))
+        if refresh && suspendNextRefresh {
+            suspendNextRefresh = false
+            await withCheckedContinuation { continuation in
+                refreshResumeContinuation = continuation
+                refreshStartedContinuation?.resume()
+                refreshStartedContinuation = nil
+            }
+        }
         guard let res = statusResults[projectId] else {
             throw DomainError.networkFailure("missing stub status for \(projectId)")
         }
@@ -890,6 +926,18 @@ final class CodeReviewSettingsTests: XCTestCase {
         )
         XCTAssertEqual(unusableBadges.map(\.kind), [.unavailable])
         XCTAssertTrue(unusableBadges.first?.detail?.contains("custom_sandbox_lock_42") == true)
+
+        let combinedUnusable = ReviewUnit(provider: "codex", loggedIn: true, usable: false, reason: "no_launcher")
+        let combinedBadges = ReviewPolicyLogic.classifyUnitLifecycleBadges(
+            unit: combinedUnusable,
+            accounts: [],
+            windows: [ReviewRateLimitWindow(provider: "codex", windowId: "5h_window", status: "limited", usedPercent: 100)],
+            projectHeld: true,
+            activeRunSlots: []
+        )
+        XCTAssertTrue(combinedBadges.contains(where: { $0.kind == .quota5h }))
+        XCTAssertTrue(combinedBadges.contains(where: { $0.kind == .held }))
+        XCTAssertTrue(combinedBadges.contains(where: { $0.kind == .unavailable && ($0.detail?.contains("no_launcher") == true) }))
     }
 
     @MainActor
@@ -950,8 +998,7 @@ final class CodeReviewSettingsTests: XCTestCase {
         roVm.requestFloorChange(.single)
         XCTAssertNil(roVm.pendingFloorConfirmation)
         XCTAssertEqual(roVm.policyError?.isReadOnly, true)
-        roVm.pendingFloorConfirmation = .single
-        await roVm.confirmFloorChange(client: stub)
+        await roVm.confirmFloorChange(.single, client: stub)
         XCTAssertNil(roVm.pendingFloorConfirmation)
         let updateCountAfter = await stub.updateCalls.count
         let floorCountAfter = await stub.floorCalls.count
@@ -960,7 +1007,7 @@ final class CodeReviewSettingsTests: XCTestCase {
     }
 
     @MainActor
-    func testViewModelDisabledCapabilityFiresZeroReviewCallsAndFloorConfirmationWorks() async {
+    func testViewModelDisabledCapabilityFiresZeroReviewCallsAndFloorConfirmationWorks() async throws {
         let disabledStub = StubReviewConfigClient(
             contextResult: .success(ReviewWorkspaceContext(parallelReviewAvailable: false, projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")]))
         )
@@ -988,14 +1035,88 @@ final class CodeReviewSettingsTests: XCTestCase {
 
         vm.requestFloorChange(.single)
         XCTAssertEqual(vm.pendingFloorConfirmation, .single)
-        await vm.confirmFloorChange(client: stub)
+        let capturedFloor = try XCTUnwrap(vm.pendingFloorConfirmation)
+        vm.pendingFloorConfirmation = nil
+        await vm.confirmFloorChange(capturedFloor, client: stub)
         XCTAssertNil(vm.pendingFloorConfirmation)
         XCTAssertEqual(vm.status?.parsedFloor, .single)
         let floorCalls = await stub.floorCalls
         XCTAssertEqual(floorCalls, [UpdateReviewFloorRequest(projectId: "proj-1", floor: .single, confirm: true)])
     }
 
+    @MainActor
+    func testSaveInvalidatesInFlightRefreshAndConnectionSwitchClearsStaleHostState() async throws {
+        let rev1 = sampleStatus(revision: "rev-1")
+        let rev2 = sampleStatus(
+            revision: "rev-2",
+            policy: ReviewPolicy(
+                revision: "rev-2",
+                parallel: true,
+                maxRounds: 3,
+                slots: rev1.policy?.slots ?? []
+            )
+        )
+        let context = ReviewWorkspaceContext(
+            parallelReviewAvailable: true,
+            projects: [ReviewProjectOption(id: "proj-1", name: "Alpha")]
+        )
+        let stub = StubReviewConfigClient(
+            contextResult: .success(context),
+            statusResults: ["proj-1": .success(rev1)]
+        )
+        await stub.setUpdateResult(.success(ReviewMutationResponse(ok: true, status: rev2)))
+
+        let vm = CodeReviewSettingsViewModel(canEditWorkspace: true)
+        await vm.loadInitial(client: stub)
+        vm.setMaxRounds(3)
+        XCTAssertTrue(vm.canSave)
+
+        await stub.armSuspendedRefresh()
+        let refreshTask = Task {
+            await vm.refresh(client: stub, clearDraft: false)
+        }
+        await stub.waitUntilRefreshStarted()
+        XCTAssertTrue(vm.isLoadingStatus)
+        XCTAssertFalse(vm.canSave)
+
+        await vm.savePolicy(client: stub)
+        XCTAssertEqual(vm.status?.revision, "rev-2")
+        XCTAssertEqual(vm.status?.policy?.maxRounds, 3)
+
+        await stub.releaseSuspendedRefresh()
+        await refreshTask.value
+        XCTAssertEqual(vm.status?.revision, "rev-2")
+        XCTAssertFalse(vm.isLoadingStatus)
+
+        vm.setMaxRounds(1)
+        XCTAssertTrue(vm.isDirty)
+        let hostBStub = StubReviewConfigClient(
+            contextResult: .failure(DomainError.networkFailure("host B unreachable"))
+        )
+        vm.resetForConnectionChange(canEditWorkspace: true)
+        XCTAssertNil(vm.status)
+        XCTAssertNil(vm.activeDraft)
+        XCTAssertFalse(vm.canSave)
+        await vm.loadInitial(client: hostBStub)
+        XCTAssertNil(vm.status)
+        XCTAssertNil(vm.activeDraft)
+        XCTAssertEqual(vm.loadError, "host B unreachable")
+        await vm.savePolicy(client: hostBStub)
+        let hostBMutations = await hostBStub.updateCalls.count
+        XCTAssertEqual(hostBMutations, 0)
+    }
+
+    func testDuplicateProjectIdsInSnapshotDoNotCrashContextLoading() async throws {
+        let server = ReviewServerStub()
+        await server.setIncludeDuplicateProject(true)
+        let client = try await makeLiveClient(server: server, scope: .standard)
+        let context = try await client.loadWorkspaceContext()
+        XCTAssertEqual(context.projects.map(\.id), ["proj-1", "proj-2"])
+        XCTAssertEqual(context.projects.first?.name, "Alpha")
+    }
+
     func testSettingsHubCapabilityGatingAndModelSettingsParallelReviewFlag() throws {
+        XCTAssertEqual(DeskPreference.matches("코드 리뷰"), [])
         XCTAssertEqual(DeskPreference.matches("코드 리뷰", parallelReviewAvailable: false), [])
         XCTAssertEqual(DeskPreference.matches("코드 리뷰", parallelReviewAvailable: true), [.codeReview])
         XCTAssertEqual(DeskPreference.matches("병렬 리뷰", parallelReviewAvailable: true), [.codeReview])

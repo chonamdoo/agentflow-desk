@@ -61,7 +61,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     static func matches(
         _ raw: String,
         utilityModelAvailable: Bool = false,
-        parallelReviewAvailable: Bool = true
+        parallelReviewAvailable: Bool = false
     ) -> [Self] {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return allCases.filter { item in

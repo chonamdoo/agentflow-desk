@@ -1258,12 +1258,16 @@ public enum ReviewPolicyLogic {
         }
         if hasAuthLost {
             seenKinds.insert(.authLost)
+            let reasonSuffix = unit.reason.flatMap { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : " (\(trimmed))"
+            } ?? ""
             badges.append(
                 ReviewLifecycleBadge(
                     id: "\(unit.provider)-auth_lost",
                     kind: .authLost,
                     label: "권한 상실",
-                    detail: "인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다.",
+                    detail: "인증이 해제되었거나 로그인 확인이 필요합니다. 재인증 후 새 시도로만 채택됩니다.\(reasonSuffix)",
                     tone: .failed
                 )
             )
@@ -1348,27 +1352,31 @@ public enum ReviewPolicyLogic {
                     tone: .done
                 )
             )
-        } else if badges.isEmpty && !unit.usable {
-            let reasonKey = unit.reason ?? (unit.disabled ? "disabled" : "unknown")
-            let detail: String = {
-                switch reasonKey {
-                case "disabled": return "설정에서 비활성화된 프로바이더입니다. (\(reasonKey))"
-                case "not_pinned": return "프로젝트 kit에 고정(pinned)되지 않아 리뷰어로 실행할 수 없습니다. (\(reasonKey))"
-                case "no_launcher": return "프로바이더 실행기(CLI)가 확인되지 않았습니다. (\(reasonKey))"
-                case "no_backend": return "샌드박스 실행 백엔드가 준비되지 않았습니다. (\(reasonKey))"
-                case "unknown": return "프로바이더 실행 가능 여부를 확인할 수 없습니다. (\(reasonKey))"
-                default: return "리뷰어 실행 조건 미충족 (\(reasonKey))."
-                }
-            }()
-            badges.append(
-                ReviewLifecycleBadge(
-                    id: "\(unit.provider)-unavailable",
-                    kind: .unavailable,
-                    label: "사용 불가",
-                    detail: detail,
-                    tone: .idle
+        } else if !unit.usable {
+            let trimmedReason = unit.reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasExplicitNonAuthReason = trimmedReason.map { !$0.isEmpty && $0 != "logged_out" && $0 != "no_credential" } ?? false
+            if badges.isEmpty || hasExplicitNonAuthReason {
+                let reasonKey = (trimmedReason?.isEmpty == false ? trimmedReason : nil) ?? (unit.disabled ? "disabled" : "unknown")
+                let detail: String = {
+                    switch reasonKey {
+                    case "disabled": return "설정에서 비활성화된 프로바이더입니다. (\(reasonKey))"
+                    case "not_pinned": return "프로젝트 kit에 고정(pinned)되지 않아 리뷰어로 실행할 수 없습니다. (\(reasonKey))"
+                    case "no_launcher": return "프로바이더 실행기(CLI)가 확인되지 않았습니다. (\(reasonKey))"
+                    case "no_backend": return "샌드박스 실행 백엔드가 준비되지 않았습니다. (\(reasonKey))"
+                    case "unknown": return "프로바이더 실행 가능 여부를 확인할 수 없습니다. (\(reasonKey))"
+                    default: return "리뷰어 실행 조건 미충족 (\(reasonKey))."
+                    }
+                }()
+                badges.append(
+                    ReviewLifecycleBadge(
+                        id: "\(unit.provider)-unavailable",
+                        kind: .unavailable,
+                        label: "사용 불가",
+                        detail: detail,
+                        tone: .idle
+                    )
                 )
-            )
+            }
         }
 
         return badges
@@ -1514,10 +1522,11 @@ public enum ReviewPolicyLogic {
         draft: ReviewPolicyDraft?,
         baseline: ReviewPolicyDraft?,
         canEditWorkspace: Bool,
-        isSaving: Bool
+        isSaving: Bool,
+        isLoadingStatus: Bool = false
     ) -> Bool {
         guard let status, let draft, let baseline else { return false }
-        guard canEditWorkspace, status.supportsPolicyConfig, !isSaving else { return false }
+        guard canEditWorkspace, status.supportsPolicyConfig, !isSaving, !isLoadingStatus else { return false }
         guard accountBlockers(draft: draft, status: status).isEmpty else { return false }
         return draft != baseline || status.stackConflict
     }

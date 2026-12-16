@@ -107,7 +107,7 @@ public final class LiveReviewConfigClient: ReviewConfigClientProtocol, Sendable 
                 && snapshot.capabilities?.items?[ReviewConfigContract.capabilityId]?.state == "available"
 
             let activeProjects = (snapshot.projects ?? []).filter { $0.archivedAt == nil }
-            let projectNameById = Dictionary(uniqueKeysWithValues: activeProjects.map { ($0.id, $0.name) })
+            let projectNameById = Dictionary(activeProjects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
             let projects: [ReviewProjectOption] = {
                 if let afProjects = snapshot.af?.projects, !afProjects.isEmpty {
                     return afProjects.map { afProject in
