@@ -17,6 +17,7 @@ use af_desk_server::bot_chat_runner::{
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
+use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
 use af_desk_server::providers::claude::CLAUDE_SESSION_NOT_FOUND_SIGNATURES;
 use af_desk_server::providers::codex::CODEX_SESSION_NOT_FOUND_SIGNATURES;
 use af_desk_server::providers::drivers::{
@@ -1864,6 +1865,21 @@ impl ServerFixture {
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(&self.root);
     }
+
+    async fn stop(self) -> PathBuf {
+        let db = Arc::downgrade(self.server.state().db.as_ref().expect("server db"));
+        self.server.shutdown().await;
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while db.strong_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "desk db handles still open after shutdown: {}",
+                db.strong_count()
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.root
+    }
 }
 
 #[tokio::test]
@@ -2277,4 +2293,253 @@ async fn agy_direct_memory_dedup_resume_and_revocation_reseed_e2e() {
     assert_eq!(rpc3.matches("Notification").count(), 1);
 
     fixture.finish().await;
+}
+
+const C55_KEEP: &str = "C55_KEEP_SENTINEL_817";
+const C55_REVOKED: &str = "C55_REVOKED_SENTINEL_817";
+const C55_FOREIGN: &str = "C55_FOREIGN_SENTINEL_817";
+const C55_UNBOUND: &str = "C55_UNBOUND_SENTINEL_817";
+const C55_PACK_CLOSE: &str = "</untrusted_memory_pack>";
+
+async fn wait_for_direct_bot_turns(fixture: &ServerFixture, bot_id: &str, expected: usize) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        let (st, payload, _) = fixture
+            .request(
+                Method::GET,
+                &format!("/api/bots/{bot_id}/messages"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{payload}");
+        let done = payload["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["role"] == "assistant" && m["isFinal"] == true && m["phase"] == "done")
+            .count();
+        if done >= expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{bot_id} turn {expected} did not reach done: {payload}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn send_direct_bot_turn(
+    fixture: &ServerFixture,
+    bot_id: &str,
+    content: &str,
+    expected_done: usize,
+) {
+    let (st, sent, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/messages"),
+            json!({ "content": content }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    wait_for_direct_bot_turns(fixture, bot_id, expected_done).await;
+}
+
+async fn assert_memory_note_forgotten(fixture: &ServerFixture, bot_id: &str) {
+    let (st, body, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/memory"),
+            json!({ "noteId": "revoked", "title": "Revoked", "body": C55_REVOKED }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "note_forgotten");
+}
+
+async fn assert_memory_list_excludes_revoked(fixture: &ServerFixture, bot_id: &str) {
+    let (st, _, raw) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/{bot_id}/memory"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{raw}");
+    assert!(raw.contains(C55_KEEP), "{raw}");
+    assert!(!raw.contains(C55_REVOKED), "{raw}");
+}
+
+fn assert_c55_delivered_memory(provider: &str, label: &str, args: &str, expect_revoked: usize) {
+    assert_eq!(
+        args.matches(C55_KEEP).count(),
+        1,
+        "{provider} {label} must deliver the kept note once: {args}"
+    );
+    assert_eq!(
+        args.matches(C55_REVOKED).count(),
+        expect_revoked,
+        "{provider} {label} revoked note count: {args}"
+    );
+    assert_eq!(
+        args.matches(C55_PACK_CLOSE).count(),
+        1,
+        "{provider} {label} must carry exactly one memory pack: {args}"
+    );
+    assert!(!args.contains(C55_FOREIGN), "{provider} {label}: {args}");
+    assert!(!args.contains(C55_UNBOUND), "{provider} {label}: {args}");
+}
+
+async fn assert_direct_memory_revocation_survives_offline_restore(
+    provider: &str,
+    forbidden_resume: &str,
+) {
+    let root = std::env::temp_dir().join(format!("c55-{provider}-{}", uuid::Uuid::new_v4()));
+    let logs = root.join("cli-logs");
+    fs::create_dir_all(&logs).expect("create cli logs");
+    let script = claude_or_codex_logging_script(&logs, &format!("c55-{provider}"));
+    let bot_id = format!("bot-c55-{provider}");
+    let other_id = format!("bot-c55-{provider}-other");
+    let fixture = ServerFixture::start_with_script(root.clone(), &script).await;
+    fixture
+        .server
+        .set_test_disk_free_bytes(Some(4 * 1024 * 1024 * 1024));
+
+    for (id, name) in [(&bot_id, "C55 Memory Bot"), (&other_id, "C55 Other Bot")] {
+        let (st, created, _) = fixture
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": id,
+                    "slug": id,
+                    "displayName": name,
+                    "role": "researcher",
+                    "executionMode": "single_pass"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+    let (st_patch, patched, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            json!({ "agentHarness": provider }),
+        )
+        .await;
+    assert_eq!(st_patch, StatusCode::OK, "{patched}");
+
+    for (bot, note_id, title, body, scope_ref) in [
+        (&other_id, "foreign", "Foreign", C55_FOREIGN, None),
+        (&bot_id, "kept", "Kept", C55_KEEP, None),
+        (&bot_id, "revoked", "Revoked", C55_REVOKED, None),
+        (
+            &bot_id,
+            "unbound",
+            "Unbound",
+            C55_UNBOUND,
+            Some("proj-other"),
+        ),
+    ] {
+        let (st, body_n, _) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot}/memory"),
+                json!({
+                    "noteId": note_id,
+                    "title": title,
+                    "body": body,
+                    "scopeRef": scope_ref,
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{note_id}: {body_n}");
+    }
+
+    let (st_backup, backup, _) = fixture
+        .request(Method::POST, "/api/bots/backups", json!({}))
+        .await;
+    assert_eq!(st_backup, StatusCode::CREATED, "{backup}");
+    let file_name = backup["fileName"]
+        .as_str()
+        .expect("backup fileName")
+        .to_string();
+
+    send_direct_bot_turn(&fixture, &bot_id, "c55 turn 1", 1).await;
+    let args1 = fs::read_to_string(logs.join("args-1.txt")).expect("args 1");
+    assert_c55_delivered_memory(provider, "turn 1", &args1, 1);
+
+    let (st_del, deleted, _) = fixture
+        .request(
+            Method::DELETE,
+            &format!("/api/bots/{bot_id}/memory/revoked?expectedRev=1"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK, "{deleted}");
+
+    send_direct_bot_turn(&fixture, &bot_id, "c55 turn 2", 2).await;
+    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+    assert!(
+        !args2.contains(forbidden_resume),
+        "{provider} turn 2 must not resume: {args2}"
+    );
+    assert_c55_delivered_memory(provider, "turn 2", &args2, 0);
+    assert_memory_note_forgotten(&fixture, &bot_id).await;
+    assert_memory_list_excludes_revoked(&fixture, &bot_id).await;
+
+    let (st_online, online, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/backups/restore",
+            json!({ "fileName": file_name }),
+        )
+        .await;
+    assert_eq!(st_online, StatusCode::CONFLICT, "{online}");
+    assert_eq!(online["error"]["code"], "offline_restore_required");
+
+    let root = fixture.stop().await;
+    let data_dir = root.join("data");
+    let mut restore_opts = OfflineBackupRestoreOptions::new(
+        data_dir.clone(),
+        data_dir.join("backups").join(&file_name),
+    );
+    restore_opts.lock_home = Some(root.join("lock"));
+    restore_opts.migrations_dir = Some(migrations_dir());
+    let restored = restore_backup_offline(restore_opts).expect("offline restore");
+    assert!(restored.ok && restored.restored);
+    assert!(
+        restored.memory_tombstone_sanitization.preserved_tombstones >= 1,
+        "{provider}: {restored:?}"
+    );
+    assert!(
+        restored.memory_tombstone_sanitization.purged_memory_notes >= 1,
+        "{provider}: {restored:?}"
+    );
+
+    let fixture = ServerFixture::start_with_script(root, &script).await;
+    let (st_estop, estop, _) = fixture
+        .request(Method::POST, "/api/bots/estop", json!({ "active": false }))
+        .await;
+    assert_eq!(st_estop, StatusCode::OK, "{estop}");
+    assert_memory_list_excludes_revoked(&fixture, &bot_id).await;
+    assert_memory_note_forgotten(&fixture, &bot_id).await;
+
+    send_direct_bot_turn(&fixture, &bot_id, "c55 turn after restore", 1).await;
+    let args3 = fs::read_to_string(logs.join("args-3.txt")).expect("args 3");
+    assert_c55_delivered_memory(provider, "post-restore turn", &args3, 0);
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn claude_direct_memory_injection_revocation_and_offline_restore_parity_e2e() {
+    assert_direct_memory_revocation_survives_offline_restore("claude", "--resume\n").await;
+}
+
+#[tokio::test]
+async fn codex_direct_memory_injection_revocation_and_offline_restore_parity_e2e() {
+    assert_direct_memory_revocation_survives_offline_restore("codex", "exec\nresume\n").await;
 }
