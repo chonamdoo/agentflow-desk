@@ -1698,6 +1698,7 @@ pub struct FactoryIncidentsPane {
     field_bounds: [Option<Bounds<Pixels>>; 7],
     field_caret_pos: [Option<Point<Pixels>>; 7],
     field_single_lines: [Option<ShapedLine>; 7],
+    field_scroll_x: [Pixels; 7],
     vision_wrapped_lines: Vec<WrappedLine>,
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
@@ -1766,6 +1767,7 @@ impl FactoryIncidentsPane {
             field_bounds: [None; 7],
             field_caret_pos: [None; 7],
             field_single_lines: [const { None }; 7],
+            field_scroll_x: [Pixels::ZERO; 7],
             vision_wrapped_lines: Vec::new(),
             vision_text_origin: None,
             main_scroll: ScrollHandle::new(),
@@ -3003,7 +3005,7 @@ impl FactoryIncidentsPane {
         if let (Some(bounds), Some(line)) =
             (self.field_bounds[ix], self.field_single_lines[ix].as_ref())
         {
-            let rel_x = (point.x - bounds.left()).max(px(0.0));
+            let rel_x = single_line_hit_x(point.x, bounds.left(), self.field_scroll_x[ix]);
             let idx = line.closest_index_for_x(rel_x).min(text.len());
             return floor_char_boundary(text, idx);
         }
@@ -5656,6 +5658,28 @@ impl Render for FactoryIncidentsPane {
 
 const VISION_LINE_HEIGHT_PX: f32 = space::S5U;
 const VISION_MIN_CONTENT_HEIGHT_PX: f32 = dim::legacy::D220;
+const FIELD_CARET_WIDTH_PX: f32 = space::legacy::PX1_5;
+
+fn single_line_scroll_x(
+    previous_scroll: Pixels,
+    caret_x: Pixels,
+    content_width: Pixels,
+    viewport_width: Pixels,
+) -> Pixels {
+    let caret_width = px(FIELD_CARET_WIDTH_PX);
+    let max_scroll = (content_width + caret_width - viewport_width).max(Pixels::ZERO);
+    let mut scroll = previous_scroll.clamp(Pixels::ZERO, max_scroll);
+    if caret_x < scroll {
+        scroll = caret_x;
+    } else if caret_x + caret_width > scroll + viewport_width {
+        scroll = caret_x + caret_width - viewport_width;
+    }
+    scroll.clamp(Pixels::ZERO, max_scroll)
+}
+
+fn single_line_hit_x(point_x: Pixels, field_left: Pixels, scroll_x: Pixels) -> Pixels {
+    (point_x - field_left + scroll_x).max(Pixels::ZERO)
+}
 
 struct FiFieldHook {
     pane: Entity<FactoryIncidentsPane>,
@@ -5680,6 +5704,7 @@ struct FiFieldPrepaint {
     line_height_px: f32,
     caret_pos: Point<Pixels>,
     wrap_width: Pixels,
+    scroll_x: Pixels,
 }
 
 impl IntoElement for FiFieldHook {
@@ -5909,6 +5934,7 @@ impl gpui::Element for FiFieldHook {
                 line_height_px,
                 caret_pos,
                 wrap_width,
+                scroll_x: Pixels::ZERO,
             });
         }
 
@@ -5923,12 +5949,14 @@ impl gpui::Element for FiFieldHook {
                 pane.field_bounds[ix] = Some(bounds);
                 pane.field_caret_pos[ix] = Some(origin);
                 pane.field_single_lines[ix] = None;
+                pane.field_scroll_x[ix] = Pixels::ZERO;
             });
             return Some(FiFieldPrepaint {
                 lines: FiFieldLines::Single(Box::new(shaped)),
                 line_height_px,
                 caret_pos: origin,
                 wrap_width,
+                scroll_x: Pixels::ZERO,
             });
         }
 
@@ -5945,18 +5973,24 @@ impl gpui::Element for FiFieldHook {
             .text_system()
             .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = floor_char_boundary(&single_line, self.selected.end);
-        let caret_pos = gpui::point(bounds.left() + shaped.x_for_index(cursor_utf8), origin.y);
+        let caret_x = shaped.x_for_index(cursor_utf8);
+        let previous_scroll = self.pane.read(cx).field_scroll_x[ix];
+        let scroll_x =
+            single_line_scroll_x(previous_scroll, caret_x, shaped.width, bounds.size.width);
+        let caret_pos = gpui::point(bounds.left() + caret_x - scroll_x, origin.y);
         let shaped_clone = shaped.clone();
         self.pane.update(cx, |pane, _| {
             pane.field_bounds[ix] = Some(bounds);
             pane.field_caret_pos[ix] = Some(caret_pos);
             pane.field_single_lines[ix] = Some(shaped_clone);
+            pane.field_scroll_x[ix] = scroll_x;
         });
         Some(FiFieldPrepaint {
             lines: FiFieldLines::Single(Box::new(shaped)),
             line_height_px,
             caret_pos,
             wrap_width,
+            scroll_x,
         })
     }
 
@@ -5985,6 +6019,7 @@ impl gpui::Element for FiFieldHook {
                 let sel_color = rgba(self.palette.text_selection_bg);
                 match state.lines {
                     FiFieldLines::Single(line) => {
+                        let origin = gpui::point(origin.x - state.scroll_x, origin.y);
                         if self.focused
                             && !self.text.is_empty()
                             && self.selected.start < self.selected.end
@@ -6050,7 +6085,7 @@ impl gpui::Element for FiFieldHook {
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             state.caret_pos,
-                            size(px(space::legacy::PX1_5), px(space::legacy::PX18)),
+                            size(px(FIELD_CARET_WIDTH_PX), px(space::legacy::PX18)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));
@@ -6062,6 +6097,56 @@ impl gpui::Element for FiFieldHook {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spot_check_note_single_line_scroll_keeps_caret_and_last_glyph_visible() {
+        use gpui::{Pixels, px};
+        let caret_w = px(super::FIELD_CARET_WIDTH_PX);
+        let viewport = px(320.0);
+        let glyph = px(7.0);
+        let chars = 240usize;
+        let content = glyph * chars as f32;
+
+        let at_end = super::single_line_scroll_x(Pixels::ZERO, content, content, viewport);
+        assert!(at_end > Pixels::ZERO);
+        let visible_caret = content - at_end;
+        assert!(visible_caret >= Pixels::ZERO);
+        assert!(visible_caret + caret_w <= viewport);
+        let last_glyph_left = content - glyph - at_end;
+        assert!(last_glyph_left >= Pixels::ZERO);
+
+        let back_one = super::single_line_scroll_x(at_end, content - glyph, content, viewport);
+        assert_eq!(back_one, at_end);
+
+        let home = super::single_line_scroll_x(at_end, Pixels::ZERO, content, viewport);
+        assert_eq!(home, Pixels::ZERO);
+
+        let mid_caret = glyph * 120.0;
+        let mid = super::single_line_scroll_x(home, mid_caret, content, viewport);
+        assert!(mid_caret - mid >= Pixels::ZERO);
+        assert!(mid_caret - mid + caret_w <= viewport);
+
+        let short = glyph * 10.0;
+        let shrunk = super::single_line_scroll_x(at_end, short, short, viewport);
+        assert_eq!(shrunk, Pixels::ZERO);
+    }
+
+    #[test]
+    fn spot_check_note_click_after_scroll_maps_to_scrolled_text_offset() {
+        use gpui::{Pixels, px};
+        assert_eq!(
+            super::single_line_hit_x(px(60.0), px(40.0), px(500.0)),
+            px(520.0)
+        );
+        assert_eq!(
+            super::single_line_hit_x(px(60.0), px(40.0), Pixels::ZERO),
+            px(20.0)
+        );
+        assert_eq!(
+            super::single_line_hit_x(px(10.0), px(40.0), Pixels::ZERO),
+            Pixels::ZERO
+        );
+    }
+
     #[test]
     fn analyze_vision_markdown_counts_sections_and_protected_globs() {
         let doc = "\
