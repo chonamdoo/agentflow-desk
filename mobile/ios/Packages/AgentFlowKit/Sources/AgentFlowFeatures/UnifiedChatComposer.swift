@@ -192,6 +192,15 @@ struct UnifiedChatComposer: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
     @State private var availableWidth = ComposerLayoutMetrics.maxWidth
+    private enum InputTool {
+        case camera, photos, file, voice, recall, mention
+        case room(String)
+        case quick(String)
+    }
+
+    @State private var showingTools = false
+    @State private var pendingTool: InputTool?
+    @State private var usageState = ComposerUsageState()
     @State private var showCameraSheet = false
     @State private var showPhotosPicker = false
     @State private var showFileImporter = false
@@ -290,8 +299,10 @@ struct UnifiedChatComposer: View {
         ComposerUsageSource.sessionID(for: modelConfig?.target, roomID: roomUsageID)
     }
 
-    private var hasRoomPlusMenuItems: Bool {
-        (attachments != nil && !isInputDisabled)
+    private var hasTools: Bool {
+        usageSource != nil
+            || (onRecallQuote != nil && !isInputDisabled)
+            || (attachments != nil && !isInputDisabled)
             || (!isInputDisabled && !isSending)
             || !roomTools.isEmpty
             || (!quickActions.isEmpty && onQuickAction != nil)
@@ -309,11 +320,7 @@ struct UnifiedChatComposer: View {
         let inRoom = replyTargetConfig != nil && modelConfig == nil
         let currentAttachments = attachments?.wrappedValue ?? []
         let compact = availableWidth < ComposerLayoutMetrics.buttonTouchTarget * 6
-        let wide = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 8
         let showEffort = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 9
-        let showVoice = !inRoom || voiceController.state.isListening
-            || (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && currentAttachments.isEmpty)
-
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             VoiceStatusBanner(
                 state: voiceController.state,
@@ -330,86 +337,11 @@ struct UnifiedChatComposer: View {
                     VoiceListeningStrip(onStop: { voiceController.stopListening() })
                 }
 
-                if let replyTargetConfig {
+                if let replyTargetConfig, !inRoom || (replyTargetConfig.visibilityMemberCount ?? 0) > 0 {
                     HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                        Menu {
-                            Button {
-                                replyTargetConfig.onSelect(.auto)
-                            } label: {
-                                if replyTargetConfig.selection == .auto {
-                                    Label("자동 (기본)", systemImage: "checkmark")
-                                } else {
-                                    Text("자동 (기본)")
-                                }
-                            }
-                            Button {
-                                replyTargetConfig.onSelect(.all)
-                            } label: {
-                                if replyTargetConfig.selection == .all {
-                                    Label("모든 봇", systemImage: "checkmark")
-                                } else {
-                                    Text("모든 봇")
-                                }
-                            }
-                            if !replyTargetConfig.candidates.isEmpty {
-                                Divider()
-                                ForEach(replyTargetConfig.candidates) { candidate in
-                                    let candidateTarget = RoomReplyTarget.bot(
-                                        botId: candidate.botId,
-                                        displayName: candidate.displayName
-                                    )
-                                    Button {
-                                        replyTargetConfig.onSelect(candidateTarget)
-                                    } label: {
-                                        if replyTargetConfig.selection == candidateTarget {
-                                            Label(candidate.displayName, systemImage: "checkmark")
-                                        } else {
-                                            Text(candidate.displayName)
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            let isExplicit = replyTargetConfig.selection != .auto
-                            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
-                                Image(systemName: "bubble.left.and.bubble.right")
-                                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
-                                    .fixedSize()
-                                Text(replyTargetConfig.contextLabelKo)
-                                    .font(AgentFlowFont.xxs.weight(.semibold))
-                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                Image(systemName: "chevron.down")
-                                    .font(AgentFlowFont.xxxs.weight(.semibold))
-                                    .foregroundStyle(isExplicit ? palette.accent : palette.fg3)
-                                    .fixedSize()
-                                    .background(
-                                        GeometryReader { proxy in
-                                            Color.clear.preference(
-                                                key: ComposerActionFramePreferenceKey.self,
-                                                value: ["composer-reply-target-chevron": proxy.frame(in: .global)]
-                                            )
-                                        }
-                                    )
-                            }
-                            .padding(.leading, AgentFlowSpace.u1)
-                            .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                            .background(
-                                GeometryReader { proxy in
-                                    Color.clear.preference(
-                                        key: ComposerActionFramePreferenceKey.self,
-                                        value: ["composer-reply-target-chip": proxy.frame(in: .global)]
-                                    )
-                                }
-                            )
-                            .contentShape(Rectangle())
+                        if !inRoom {
+                            replyTargetMenu(replyTargetConfig, palette: palette)
                         }
-                        .composerDisabled(replyTargetConfig.isDisabled)
-                        .accessibilityLabel(replyTargetConfig.contextLabelKo)
-                        .accessibilityIdentifier("room-reply-target-menu")
 
                         Spacer(minLength: AgentFlowSpace.u2)
 
@@ -503,14 +435,16 @@ struct UnifiedChatComposer: View {
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .topLeading)
-                    if showVoice && compact { voiceMicControl }
                 }
 
                 HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                    if inRoom ? hasRoomPlusMenuItems : ((!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) || (onRecallQuote != nil && !isInputDisabled)) {
-                        plusMenuButton(palette: palette, chipFill: chipFill, inRoom: inRoom)
+                    if hasTools {
+                        plusMenuButton(palette: palette, inRoom: inRoom)
                     }
                     Spacer(minLength: 0)
+                    if inRoom, let replyTargetConfig {
+                        replyTargetMenu(replyTargetConfig, palette: palette)
+                    }
                     if let modelConfig {
                         if let target = modelConfig.target {
                             ComposerModelPicker(
@@ -532,24 +466,6 @@ struct UnifiedChatComposer: View {
                             )
                             .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                         }
-                    }
-                    if let usageSource, let usageID, !usageID.isEmpty {
-                        let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
-                        ComposerUsageButton(
-                            repository: usageSource.repository,
-                            compactionRepository: usageSource.compactionRepository,
-                            scope: scope,
-                            busy: isRunning || isSending,
-                            wide: wide,
-                            canMutate: usageSource.canMutateCompaction,
-                            mutationDisabledReason: usageSource.mutationDisabledReason
-                        )
-                            .id(scope)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
-                    }
-                    if showVoice && !compact {
-                        voiceMicControl.layoutPriority(1)
                     }
                     primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
                         .layoutPriority(1)
@@ -712,116 +628,132 @@ struct UnifiedChatComposer: View {
             )
     }
 
-    @ViewBuilder
-    private func plusMenuButton(palette: AgentFlowPalette, chipFill: Color, inRoom: Bool) -> some View {
+    private func replyTargetMenu(_ replyTargetConfig: UnifiedComposerReplyTargetConfig, palette: AgentFlowPalette) -> some View {
         Menu {
-            if attachments != nil && !isInputDisabled {
-                #if os(iOS)
-                if CameraImagePickerSheet.isCameraAvailable {
-                    Button {
-                        showCameraSheet = true
-                    } label: {
-                        Label("카메라 촬영", systemImage: "camera")
-                    }
-                }
-                Button {
-                    showPhotosPicker = true
-                } label: {
-                    Label("사진 선택", systemImage: "photo.on.rectangle")
-                }
-                #endif
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label("파일 선택", systemImage: "paperclip")
+            Button {
+                replyTargetConfig.onSelect(.auto)
+            } label: {
+                if replyTargetConfig.selection == .auto {
+                    Label("자동 (기본)", systemImage: "checkmark")
+                } else {
+                    Text("자동 (기본)")
                 }
             }
-            if inRoom && !isInputDisabled && !isSending {
+            Button {
+                replyTargetConfig.onSelect(.all)
+            } label: {
+                if replyTargetConfig.selection == .all {
+                    Label("모든 봇", systemImage: "checkmark")
+                } else {
+                    Text("모든 봇")
+                }
+            }
+            if !replyTargetConfig.candidates.isEmpty {
                 Divider()
-                Button {
-                    voiceController.toggleListening(currentText: text) { updated in
-                        text = updated
-                    }
-                } label: {
-                    Label(
-                        voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
-                        systemImage: voiceController.state.isActive ? "mic.slash" : "mic"
+                ForEach(replyTargetConfig.candidates) { candidate in
+                    let candidateTarget = RoomReplyTarget.bot(
+                        botId: candidate.botId,
+                        displayName: candidate.displayName
                     )
-                }
-                .accessibilityIdentifier("room-composer-voice-menu-item")
-            }
-            if !roomTools.isEmpty {
-                Divider()
-                ForEach(roomTools) { tool in
                     Button {
-                        tool.action()
+                        replyTargetConfig.onSelect(candidateTarget)
                     } label: {
-                        Label(tool.title, systemImage: tool.systemImage)
-                    }
-                    .accessibilityIdentifier(tool.id)
-                }
-            }
-            if let onRecallQuote, !isInputDisabled, !inRoom {
-                if attachments != nil {
-                    Divider()
-                }
-                Button {
-                    onRecallQuote()
-                } label: {
-                    Label("이전 지시 인용", systemImage: "text.quote")
-                }
-                .accessibilityIdentifier("composer-recall-quote-menu-item")
-            }
-            if !quickActions.isEmpty, let onQuickAction {
-                if attachments != nil && !isInputDisabled {
-                    Divider()
-                }
-                ForEach(quickActions) { item in
-                    Button {
-                        onQuickAction(item.destination)
-                    } label: {
-                        Label(item.title, systemImage: item.systemImage)
+                        if replyTargetConfig.selection == candidateTarget {
+                            Label(candidate.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(candidate.displayName)
+                        }
                     }
                 }
             }
         } label: {
-            Group {
-                if inRoom {
-                    Image(systemName: "plus")
-                        .font(.system(size: AgentFlowLegacyTypeSize.v19, weight: .regular))
-                        .foregroundStyle(palette.fg)
-                        .frame(
-                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                        )
-                        .contentShape(Circle())
-                } else {
-                    Circle()
-                        .fill(chipFill)
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                        .frame(width: 34, height: 34)
-                        .overlay {
-                            Image(systemName: "plus")
-                                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                                .foregroundStyle(palette.fg2)
+            let isExplicit = replyTargetConfig.selection != .auto
+            HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
+                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                    .fixedSize()
+                Text(replyTargetConfig.contextLabelKo)
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                    .foregroundStyle(isExplicit ? palette.accent : palette.fg3)
+                    .fixedSize()
+                    .background(
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: ComposerActionFramePreferenceKey.self,
+                                value: ["composer-reply-target-chevron": proxy.frame(in: .global)]
+                            )
                         }
-                        .frame(
-                            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                            minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                        )
-                        .contentShape(Circle())
-                }
+                    )
             }
+            .padding(.leading, AgentFlowSpace.u1)
+            .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
+            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: ComposerActionFramePreferenceKey.self,
+                        value: ["composer-reply-target-chip": proxy.frame(in: .global)]
+                    )
+                }
+            )
+            .contentShape(Rectangle())
         }
-        #if os(macOS)
-        .menuStyle(.button)
+        .composerDisabled(replyTargetConfig.isDisabled)
+        .accessibilityLabel(replyTargetConfig.contextLabelKo)
+        .accessibilityIdentifier("room-reply-target-menu")
+    }
+
+    private func selectTool(_ tool: InputTool) {
+        pendingTool = tool
+        showingTools = false
+    }
+
+    private func performTool() {
+        defer { pendingTool = nil }
+        guard let pendingTool else { return }
+        switch pendingTool {
+        case .quick(let id):
+            if let item = quickActions.first(where: { $0.id == id }) {
+                onQuickAction?(item.destination)
+            }
+        case .room(let id):
+            roomTools.first(where: { $0.id == id })?.action()
+        case .camera, .photos, .file:
+            guard attachments != nil, !isInputDisabled else { return }
+            if case .camera = pendingTool { showCameraSheet = true }
+            if case .photos = pendingTool { showPhotosPicker = true }
+            if case .file = pendingTool { showFileImporter = true }
+        case .voice:
+            guard !isInputDisabled, !isSending else { return }
+            voiceController.toggleListening(currentText: text) { text = $0 }
+        case .recall:
+            guard !isInputDisabled else { return }
+            onRecallQuote?()
+        case .mention:
+            guard !isInputDisabled, !isSending, candidateTitle != nil else { return }
+            text += text.isEmpty || text.last?.isWhitespace == true ? "@" : " @"
+            isFocused.wrappedValue = true
+        }
+    }
+
+    private func plusMenuButton(palette: AgentFlowPalette, inRoom: Bool) -> some View {
+        Button {
+            isFocused.wrappedValue = false
+            showingTools = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                .foregroundStyle(palette.fg)
+                .frame(minWidth: ComposerLayoutMetrics.buttonTouchTarget, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                .contentShape(Rectangle())
+        }
         .buttonStyle(.plain)
-        #endif
-        .menuIndicator(.hidden)
-        .frame(
-            minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-            minHeight: ComposerLayoutMetrics.buttonTouchTarget
-        )
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -830,34 +762,103 @@ struct UnifiedChatComposer: View {
                 )
             }
         )
-        .help("추가")
-        .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
-        .accessibilityHint("추가 메뉴를 엽니다")
+        .accessibilityLabel("입력 도구")
         .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
         .fixedSize(horizontal: true, vertical: false)
         .layoutPriority(1)
-    }
-
-    @ViewBuilder
-    private var voiceMicControl: some View {
-        VoiceMicButton(
-            isListening: voiceController.state.isActive,
-            isDisabled: isInputDisabled || isSending,
-            identifier: voiceButtonIdentifier,
-            onTap: {
-                voiceController.toggleListening(currentText: text) { updated in
-                    text = updated
+        .onChange(of: usageSource?.profile) { _, _ in
+            pendingTool = nil
+            showingTools = false
+            usageState.resetForConnectionChange()
+        }
+        .sheet(isPresented: $showingTools, onDismiss: performTool) {
+            NavigationStack {
+                List {
+                    Section {
+                        if attachments != nil && !isInputDisabled {
+                            Button { selectTool(.file) } label: {
+                                Label("파일 추가", systemImage: "paperclip")
+                            }
+                            #if os(iOS)
+                            Button { selectTool(.photos) } label: {
+                                Label("사진 선택", systemImage: "photo.on.rectangle")
+                            }
+                            if CameraImagePickerSheet.isCameraAvailable {
+                                Button { selectTool(.camera) } label: {
+                                    Label("카메라 촬영", systemImage: "camera")
+                                }
+                            }
+                            #endif
+                        }
+                        if !isInputDisabled && !isSending {
+                            if candidateTitle != nil {
+                                Button { selectTool(.mention) } label: {
+                                    Label("봇 멘션", systemImage: "at")
+                                }
+                            }
+                            Button { selectTool(.voice) } label: {
+                                Label(voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
+                                      systemImage: voiceController.state.isActive ? "mic.slash" : "mic")
+                            }
+                            .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
+                        }
+                    }
+                    Section {
+                        ForEach(roomTools) { tool in
+                            Button { selectTool(.room(tool.id)) } label: {
+                                Label(tool.title, systemImage: tool.systemImage)
+                            }
+                            .accessibilityIdentifier(tool.id)
+                        }
+                        if onRecallQuote != nil, !isInputDisabled, !inRoom {
+                            Button { selectTool(.recall) } label: {
+                                Label("이전 지시 인용", systemImage: "text.quote")
+                            }
+                            .accessibilityIdentifier("composer-recall-quote-menu-item")
+                        }
+                        if onQuickAction != nil {
+                            ForEach(quickActions) { item in
+                                Button { selectTool(.quick(item.id)) } label: {
+                                    Label(item.title, systemImage: item.systemImage)
+                                }
+                                .accessibilityIdentifier(item.id)
+                            }
+                        }
+                    }
+                    if let usageSource {
+                        Section {
+                            if let usageID, !usageID.isEmpty {
+                                let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
+                                ComposerUsageButton(
+                                    repository: usageSource.repository,
+                                    compactionRepository: usageSource.compactionRepository,
+                                    scope: scope,
+                                    busy: isRunning || isSending,
+                                    state: $usageState,
+                                    canMutate: usageSource.canMutateCompaction,
+                                    mutationDisabledReason: usageSource.mutationDisabledReason
+                                )
+                                .id(scope)
+                            }
+                            MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
+                        }
+                    }
+                }
+                .tint(palette.fg)
+                .navigationTitle("입력 도구")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("닫기") { showingTools = false }
+                            .accessibilityIdentifier("composer-tools-close")
+                    }
                 }
             }
-        )
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: ComposerActionFramePreferenceKey.self,
-                    value: [voiceButtonIdentifier: proxy.frame(in: .global)]
-                )
-            }
-        )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     @ViewBuilder

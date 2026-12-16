@@ -87,6 +87,7 @@ public struct HomeConnectionPillState: Sendable, Equatable {
 
 public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     public enum Destination: Sendable, Equatable {
+        case openMaterials
         case fillPrompt(String)
         case openConfirmations
         case openProjects
@@ -406,6 +407,12 @@ public enum HomeComposerStateHelper {
 }
 
 public enum HomeQuickAccessAction: String, CaseIterable, Sendable, Equatable, Hashable {
+    case compose
+    case search
+    case bots
+    case approvals
+    case schedules
+    case usage
     case projects
     case qa
     case notifications
@@ -452,6 +459,24 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
                 systemImage: "folder"
             ),
             HomeQuickAccessItem(
+                id: .bots,
+                title: "내 봇과 그룹",
+                subtitle: "봇과 그룹 대화 열기",
+                systemImage: "bubble.left.and.bubble.right"
+            ),
+            HomeQuickAccessItem(
+                id: .approvals,
+                title: "확인함",
+                subtitle: "실행 전 확인할 요청",
+                systemImage: "checkmark.circle"
+            ),
+            HomeQuickAccessItem(
+                id: .schedules,
+                title: "일정",
+                subtitle: "예약 작업 확인",
+                systemImage: "calendar"
+            ),
+            HomeQuickAccessItem(
                 id: .qa,
                 title: "모바일 QA",
                 subtitle: qaPendingCount > 0 ? "승인 대기 \(qaPendingCount)건" : "요청 조회 · 결과 확인",
@@ -474,6 +499,12 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
                 systemImage: "stop.circle",
                 badgeText: estopActive ? "멈춤 중" : nil,
                 badgeTone: estopActive ? .failed : nil
+            ),
+            HomeQuickAccessItem(
+                id: .usage,
+                title: "내 사용량",
+                subtitle: "모델별 사용량 확인",
+                systemImage: "chart.bar"
             ),
             HomeQuickAccessItem(
                 id: .settings,

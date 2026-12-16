@@ -329,6 +329,9 @@ public enum AgentFlowDuration {
 }
 
 public enum AgentFlowLayout {
+    public static let drawerMaxWidth: CGFloat = 336
+    public static let drawerBackdropWidth: CGFloat = 40
+    public static let drawerRadius: CGFloat = 22
     public static let confirmationHeight: CGFloat = AgentFlowComponentSize.controlLg + AgentFlowSpace.u1
     /// Additive bottom clearance inside vertical ScrollViews so bottom cards, buttons, and captions never clip
     /// behind the translucent tab bar or home indicator across iPhone sizes and Dynamic Type scales.

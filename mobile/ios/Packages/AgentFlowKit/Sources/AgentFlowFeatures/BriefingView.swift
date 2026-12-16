@@ -25,6 +25,10 @@ public struct BriefingView: View {
     private let onOpenNotifications: () -> Void
     private let onOpenHalt: () -> Void
     private let onOpenSettings: () -> Void
+    private let onNewSession: (ProjectSummary) -> Void
+    private let onOpenBots: () -> Void
+    private let onOpenSchedules: () -> Void
+    private let onOpenUsage: () -> Void
     private let onOpenAppUpdates: () -> Void
     private let onPair: () -> Void
 
@@ -69,6 +73,10 @@ public struct BriefingView: View {
         onOpenNotifications: @escaping () -> Void = {},
         onOpenHalt: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
+        onNewSession: @escaping (ProjectSummary) -> Void = { _ in },
+        onOpenBots: @escaping () -> Void = {},
+        onOpenSchedules: @escaping () -> Void = {},
+        onOpenUsage: @escaping () -> Void = {},
         onOpenAppUpdates: @escaping () -> Void = {},
         onPair: @escaping () -> Void = {}
     ) {
@@ -91,6 +99,10 @@ public struct BriefingView: View {
         self.onOpenNotifications = onOpenNotifications
         self.onOpenHalt = onOpenHalt
         self.onOpenSettings = onOpenSettings
+        self.onNewSession = onNewSession
+        self.onOpenBots = onOpenBots
+        self.onOpenSchedules = onOpenSchedules
+        self.onOpenUsage = onOpenUsage
         self.onOpenAppUpdates = onOpenAppUpdates
         self.onPair = onPair
     }
@@ -140,7 +152,7 @@ public struct BriefingView: View {
         .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: state.selectedProjectName ?? "AgentFlow",
+                title: isConnected && projects != nil ? state.selectedProjectName ?? "프로젝트 선택" : "AgentFlow",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -148,7 +160,14 @@ public struct BriefingView: View {
                     composerFocused = false
                     quickAccessPresented = true
                 },
-                onTapPill: { handlePillAction(topPill.action) }
+                onTapPill: { handlePillAction(topPill.action) },
+                onChooseProject: isConnected && projects != nil ? {
+                    composerFocused = false
+                    focusComposerAfterTargetDismiss = false
+                    choosingTarget = true
+                } : nil,
+                projectFocus: $targetButtonFocused,
+                targetDisabled: state.isSending
             )
             .background(palette.bg)
         }
@@ -193,55 +212,7 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        Button {
-                            composerFocused = false
-                            focusComposerAfterTargetDismiss = false
-                            choosingTarget = true
-                        } label: {
-                            HStack(spacing: AgentFlowSpace.u1) {
-                                if let title = HomeComposerStateHelper.targetTitle(state) {
-                                    Label(title, systemImage: "folder")
-                                        .lineLimit(1)
-                                } else {
-                                    Label("프로젝트 선택", systemImage: "folder")
-                                        .labelStyle(.iconOnly)
-                                }
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(AgentFlowFont.xxxs.weight(.semibold))
-                                    .accessibilityHidden(true)
-                            }
-                            .font(AgentFlowFont.xxs.weight(.medium))
-                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .disabled(state.isSending)
-                        .accessibilityFocused($targetButtonFocused)
-                        .accessibilityIdentifier("home-project-target")
-                        Spacer(minLength: AgentFlowSpace.u1)
-                        if state.selectedProjectId != nil,
-                           projects.state.serverCapabilities.supportsProjectsMaterials {
-                            Button {
-                                composerFocused = false
-                                browsingMaterials = true
-                            } label: {
-                                Label("최근 자료", systemImage: "doc.text")
-                                    .font(AgentFlowFont.xxs.weight(.medium))
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .disabled(state.isSending)
-                            .accessibilityIdentifier("home-project-materials-button")
-                        }
-                        Button { searching = true } label: {
-                            Label("전체 검색", systemImage: "magnifyingglass")
-                                .labelStyle(.iconOnly)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .keyboardShortcut("k")
-                    }
-                    .padding(.horizontal, AgentFlowSpace.u4)
+                    Color.clear.frame(height: .zero)
                     .sheet(isPresented: $choosingTarget, onDismiss: {
                         if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterTargetDismiss) {
                             focusComposerAfterTargetDismiss = false
@@ -288,7 +259,10 @@ public struct BriefingView: View {
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
                         if case .fillPrompt = $0.destination { return suggestions }
                         return true
-                    },
+                    } + (isConnected && state.selectedProjectId != nil && !state.isSending
+                        && projects?.state.serverCapabilities.supportsProjectsMaterials == true
+                        ? [HomeComposerQuickAction(id: "home-project-materials-button", title: "최근 자료", systemImage: "doc.text", destination: .openMaterials)]
+                        : []),
                     onQuickAction: handleComposerQuickAction,
                     attachments: allowsHomeAttachments ? Binding(
                         get: { orchestrator.state.attachments },
@@ -383,6 +357,7 @@ public struct BriefingView: View {
             }
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in
+            pendingQuickAccessAction = nil
             quickAccessPresented = false
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
@@ -405,7 +380,7 @@ public struct BriefingView: View {
             guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
             await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
-        .sheet(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
+        .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
             HomeQuickAccessSheet(
                 items: HomeQuickAccessItem.items(
                     unreadCount: unreadCount,
@@ -432,12 +407,10 @@ public struct BriefingView: View {
                 onOpenAppUpdates: {
                     pendingOpenUpdatesAfterQuickAccess = true
                     quickAccessPresented = false
-                }
+                },
+                selectedAccount: state.selectedModel?.accountId,
+                workspaceAvailable: isConnected && projects != nil
             )
-            .presentationDetents([.fraction(0.75), .large])
-            .presentationContentInteraction(.scrolls)
-            .presentationDragIndicator(.visible)
-            .presentationCornerRadius(AgentFlowRadius.xl2)
         }
         .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: executePendingDeviceUpdateAction) {
             DeviceUpdateMenuSheet(
@@ -718,6 +691,11 @@ public struct BriefingView: View {
 
     private func handleComposerQuickAction(_ destination: HomeComposerQuickAction.Destination) {
         switch destination {
+        case .openMaterials:
+            guard connection.state.activeProfile != nil, !orchestrator.state.isSending,
+                  orchestrator.state.selectedProjectId != nil,
+                  projects?.state.serverCapabilities.supportsProjectsMaterials == true else { return }
+            browsingMaterials = true
         case .fillPrompt(let prompt):
             applyStarterDraft(prompt)
         case .openConfirmations:
@@ -766,6 +744,22 @@ public struct BriefingView: View {
         guard let action = pendingQuickAccessAction else { return }
         pendingQuickAccessAction = nil
         switch action {
+        case .compose:
+            if let project = projects?.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
+                onNewSession(project)
+            } else {
+                onOpenProjects()
+            }
+        case .search:
+            searching = true
+        case .bots:
+            onOpenBots()
+        case .approvals:
+            onOpenConfirmations()
+        case .schedules:
+            onOpenSchedules()
+        case .usage:
+            onOpenUsage()
         case .projects:
             onOpenProjects()
         case .qa:

@@ -2,6 +2,42 @@ import XCTest
 
 final class WorkspaceRealServerUITests: XCTestCase {
     @MainActor
+    func testMobileToolsAndDrawerEvidence() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let drawer = app.buttons["home-drawer-button"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: 12))
+        let tools = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["composer-plus", "home-composer-plus"])).firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        XCTAssertTrue(tools.isHittable)
+        XCTAssertGreaterThanOrEqual(tools.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(tools.frame.height, 44)
+        capture("home")
+        tools.tap()
+        let close = app.buttons["composer-tools-close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["파일 추가"].exists)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "음성 입력")).firstMatch.exists)
+        capture("input-tools")
+        close.tap()
+        drawer.tap()
+        XCTAssertTrue(app.staticTexts["내 봇과 그룹"].waitForExistence(timeout: 5))
+        let closeDrawer = app.buttons["home-drawer-close"]
+        XCTAssertTrue(closeDrawer.isHittable)
+        XCTAssertTrue(app.staticTexts["내 사용량"].isHittable)
+        capture("menu")
+        closeDrawer.tap()
+        XCTAssertTrue(tools.isHittable)
+    }
+
+    @MainActor
     func testEditVisionAndReadItAfterRelaunch() throws {
         continueAfterFailure = false
         let projectId = try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_VISION_PROJECT_ID"], "빈 비전이 있는 격리 시험 프로젝트 ID가 필요합니다.")

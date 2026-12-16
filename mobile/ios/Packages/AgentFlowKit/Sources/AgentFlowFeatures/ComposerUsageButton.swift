@@ -374,11 +374,10 @@ struct ComposerUsageButton: View {
     let compactionRepository: (any SessionCompactionPolicyRepository)?
     let scope: ComposerUsageScope
     let busy: Bool
-    let wide: Bool
     let canMutate: Bool
     let mutationDisabledReason: String?
     @Environment(\.colorScheme) private var colorScheme
-    @State private var state = ComposerUsageState()
+    @Binding private var state: ComposerUsageState
     @State private var expanded = false
     @State private var refresh = 0
 
@@ -387,7 +386,7 @@ struct ComposerUsageButton: View {
         compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
         scope: ComposerUsageScope,
         busy: Bool,
-        wide: Bool,
+        state: Binding<ComposerUsageState>,
         canMutate: Bool = true,
         mutationDisabledReason: String? = nil
     ) {
@@ -395,7 +394,7 @@ struct ComposerUsageButton: View {
         self.compactionRepository = compactionRepository ?? (repository as? any SessionCompactionPolicyRepository)
         self.scope = scope
         self.busy = busy
-        self.wide = wide
+        self._state = state
         self.canMutate = canMutate
         self.mutationDisabledReason = mutationDisabledReason
     }
@@ -431,9 +430,11 @@ struct ComposerUsageButton: View {
                             }
                         }
                         .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
-                        if wide && usage.percent != nil {
-                            Text(label).font(AgentFlowFont.xxs).lineLimit(1)
-                        }
+                        Text("컨텍스트")
+                        Spacer()
+                        Text(reading.stale ? "이전 사용량 · " + label : label)
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg2)
                     }
                     .frame(minWidth: ComposerLayoutMetrics.buttonTouchTarget, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                     .contentShape(Rectangle())
@@ -456,6 +457,9 @@ struct ComposerUsageButton: View {
                     .frame(idealWidth: AgentFlowComponentSize.composerPanel, idealHeight: 420)
                     .presentationDetents([.medium, .large])
                 }
+            } else {
+                Label("컨텍스트 · 사용량 미확인", systemImage: "circle.dashed")
+                    .foregroundStyle(palette.fg2)
             }
         }
         .onChange(of: scope) { _, _ in

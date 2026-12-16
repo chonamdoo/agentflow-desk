@@ -239,14 +239,14 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(disconnectedActions.map(\.destination), [.openPair, .openProjects])
     }
 
-    func testQuickAccessItemsCoverAllSixDestinationsAndBadges() {
+    func testQuickAccessItemsCoverAllDestinationsAndBadges() {
         let items = HomeQuickAccessItem.items(
             unreadCount: 5,
             qaPendingCount: 2,
             estopActive: true,
             activeHostLabel: "Mac Studio"
         )
-        XCTAssertEqual(items.map(\.id), [.projects, .qa, .notifications, .halt, .settings, .pair])
+        XCTAssertEqual(items.map(\.id), [.projects, .bots, .approvals, .schedules, .qa, .notifications, .halt, .usage, .settings, .pair])
 
         let qa = items.first { $0.id == .qa }
         XCTAssertEqual(qa?.title, "모바일 QA")
