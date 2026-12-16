@@ -202,7 +202,12 @@ export async function dispatchBotMessageOrFallback(
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
   });
   if (!runResult.ok) {
-    return { kind: "error", error: runResult.error, fromChat: false };
+    return {
+      kind: "error",
+      error: runResult.error,
+      statusCode: runResult.statusCode,
+      fromChat: false,
+    };
   }
   return { kind: "run", result: runResult };
 }
