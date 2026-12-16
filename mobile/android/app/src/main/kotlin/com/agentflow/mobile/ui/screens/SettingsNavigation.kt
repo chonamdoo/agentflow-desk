@@ -51,6 +51,7 @@ internal enum class SettingsPage(val area: SettingsArea, val title: String, val 
     BOTS(SettingsArea.WORKSPACE, "봇 관리", "봇 프로필, 색상, 스킬과 자동화"),
     CHANNELS(SettingsArea.WORKSPACE, "연결 · 채널", "외부 채널과 소셜 계정 상태"),
     FLOW(SettingsArea.WORKSPACE, "작업 흐름 · 에이전트", "작업과 PR, 예약 작업, 운영 점검"),
+    REVIEW(SettingsArea.WORKSPACE, "코드 리뷰", "병렬 리뷰, 계정별 리뷰어와 최대 라운드"),
     COST(SettingsArea.WORKSPACE, "사용량 · 예산", "비용, 구독 한도와 예산 알림"),
     DEVICES(SettingsArea.SYSTEM, "기기 · 업데이트", "기기 연결, 지문 인증과 문제 해결 정보"),
     INCIDENTS(SettingsArea.SYSTEM, "안전 · 장애 이력", "장애 기록과 대응"),
