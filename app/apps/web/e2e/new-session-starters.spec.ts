@@ -49,6 +49,14 @@ function makeTempGithubRemoteRepo(dir: string): string {
   return dir;
 }
 
+function isSessionDiffReadPath(rawUrl: string): boolean {
+  try {
+    return /^\/api\/sessions\/[^/]+\/diff$/.test(new URL(rawUrl).pathname);
+  } catch {
+    return false;
+  }
+}
+
 async function expectNoHorizontalScroll(page: Page, label: string) {
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
@@ -85,6 +93,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
   const page = await context.newPage();
   const mutations: { method: string; url: string }[] = [];
   const sessionPosts: string[] = [];
+  const sessionDiffReads: string[] = [];
   const githubIssueCalls: string[] = [];
 
   try {
@@ -101,6 +110,10 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
         githubIssueCalls.push(`${method} ${url}`);
       }
       if (url.includes("/api/") && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+        if (method === "POST" && isSessionDiffReadPath(url)) {
+          sessionDiffReads.push(url);
+          return;
+        }
         if (!url.includes("/api/policy/evaluate")) {
           mutations.push({ method, url });
         }
@@ -269,6 +282,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     }
 
     await context.setOffline(true);
+    await expect(page.getByText(/오프라인 상태여서|offline/i).first()).toBeVisible();
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();
     await page.getByTestId("starter-guide-close").click();
@@ -276,6 +290,7 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
 
     expect(mutations).toEqual([]);
     expect(sessionPosts).toEqual([]);
+    expect(sessionDiffReads).toEqual([]);
     expect(githubIssueCalls).toEqual([]);
 
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${localProjectId}/new`);
@@ -284,11 +299,10 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await input.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//);
     const sessionPath = `/api${new URL(page.url()).pathname}`;
-    expect(
-      sessionPosts
-        .map((url) => new URL(url).pathname)
-        .filter((path) => path !== `${sessionPath}/diff`),
-    ).toEqual(["/api/sessions"]);
+    expect(sessionPosts.map((url) => new URL(url).pathname)).toEqual(["/api/sessions"]);
+    expect(sessionDiffReads.every((url) => new URL(url).pathname === `${sessionPath}/diff`)).toBe(
+      true,
+    );
     expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
@@ -611,7 +625,12 @@ process.exit(1);
 
           if (theme === "dark" && vp.name === "1280x800") {
             const sessionPosts: string[] = [];
+            const sessionDiffReads: string[] = [];
             page.on("request", (req) => {
+              if (req.method() === "POST" && isSessionDiffReadPath(req.url())) {
+                sessionDiffReads.push(req.url());
+                return;
+              }
               if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
                 sessionPosts.push(req.url());
               }
@@ -628,10 +647,17 @@ process.exit(1);
               });
             await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
             await expect(link).toBeVisible();
+            expect(sessionPosts).toEqual([]);
+            expect(sessionDiffReads).toEqual([]);
 
             await link.click();
             await page.waitForURL(new RegExp(`/sessions/${failedSessionId}`), { timeout: 10_000 });
             expect(sessionPosts).toEqual([]);
+            expect(
+              sessionDiffReads.every(
+                (url) => new URL(url).pathname === `/api/sessions/${failedSessionId}/diff`,
+              ),
+            ).toBe(true);
 
             await page.goto(`${server.url}/projects/${projectA.id}/new`, {
               waitUntil: "networkidle",
