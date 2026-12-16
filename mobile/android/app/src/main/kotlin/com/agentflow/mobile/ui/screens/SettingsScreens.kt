@@ -169,6 +169,10 @@ fun SettingsScreen(
         return
     }
     BackHandler { page = null }
+    if (current == SettingsPage.REVIEW) {
+        CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier)
+        return
+    }
     ScreenList(modifier = modifier, spacing = AgentFlowSpacing.s3u) {
         item { BackHeader(onBack = { page = null }, label = "설정") }
         item { ScreenTitle(current.title, subtitle = current.detail) }
