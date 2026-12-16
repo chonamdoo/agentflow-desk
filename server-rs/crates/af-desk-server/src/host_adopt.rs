@@ -159,6 +159,12 @@ pub struct SqliteRestoreSanitizationReport {
     pub estopped_rooms: u64,
     pub halted_room_chains: u64,
     pub saturated_guard_ledgers: u64,
+    #[serde(default)]
+    pub revoked_restored_mcp_tokens: u64,
+    #[serde(default)]
+    pub archived_restored_provider_accounts: u64,
+    #[serde(default)]
+    pub carried_forward_key_generations: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,22 +710,7 @@ pub fn restore_backup_offline(
             &abs_backup,
             opts.migrations_dir.as_deref(),
             |live_db, staged_db| {
-                let live_snapshot = if live_db.is_file() {
-                    read_db_safety_snapshot(live_db).map_err(|err| DbError::Conflict {
-                        code: "backup_restore_failed",
-                        message: err.message,
-                    })?
-                } else {
-                    DbSafetySnapshot::default()
-                };
-                sanitize_and_verify_restored_desk_db(
-                    staged_db,
-                    &live_snapshot.epochs,
-                    live_snapshot.estop_active,
-                    live_snapshot.estop_epoch,
-                    now_ms,
-                )
-                .map_err(|err| match err.code {
+                let to_db_err = |err: HostAdoptError| match err.code {
                     HostAdoptErrorCode::AdoptVerificationFailed => DbError::Conflict {
                         code: "backup_verification_failed",
                         message: err.message,
@@ -728,7 +719,39 @@ pub fn restore_backup_offline(
                         code: "backup_restore_failed",
                         message: err.message,
                     },
-                })
+                };
+                let (live_snapshot, live_credentials) = if live_db.is_file() {
+                    let safety =
+                        read_db_safety_snapshot(live_db).map_err(|err| DbError::Conflict {
+                            code: "backup_restore_failed",
+                            message: err.message,
+                        })?;
+                    let credentials = read_live_credential_snapshot(live_db).map_err(|err| {
+                        DbError::Conflict {
+                            code: "backup_restore_failed",
+                            message: err.message,
+                        }
+                    })?;
+                    (safety, Some(credentials))
+                } else {
+                    (DbSafetySnapshot::default(), None)
+                };
+                let mut report = sanitize_and_verify_restored_desk_db(
+                    staged_db,
+                    &live_snapshot.epochs,
+                    live_snapshot.estop_active,
+                    live_snapshot.estop_epoch,
+                    now_ms,
+                )
+                .map_err(to_db_err)?;
+                sanitize_restored_credentials(
+                    staged_db,
+                    live_credentials.as_ref(),
+                    now_ms,
+                    &mut report,
+                )
+                .map_err(to_db_err)?;
+                Ok(report)
             },
         )
         .map_err(|err| match err {
@@ -1134,6 +1157,296 @@ pub(crate) fn read_db_safety_snapshot(db_path: &Path) -> Result<DbSafetySnapshot
     }
 
     Ok(snapshot)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LiveCredentialSnapshot {
+    active_account_ids: HashSet<String>,
+    key_generations: BTreeMap<String, (i64, Option<String>)>,
+}
+
+pub(crate) fn read_live_credential_snapshot(
+    db_path: &Path,
+) -> Result<LiveCredentialSnapshot, HostAdoptError> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_stage_err)?;
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_stage_err)?;
+    let tables = list_sqlite_tables(&conn)?;
+    let mut snapshot = LiveCredentialSnapshot::default();
+
+    if tables.contains("provider_accounts") {
+        require_sqlite_columns(&conn, "provider_accounts", &["id", "archived_at"])?;
+        let mut stmt = conn
+            .prepare("SELECT id FROM provider_accounts WHERE archived_at IS NULL")
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            snapshot
+                .active_account_ids
+                .insert(row.map_err(sqlite_stage_err)?);
+        }
+    }
+
+    if tables.contains("provider_account_key_generations") {
+        require_sqlite_columns(
+            &conn,
+            "provider_account_key_generations",
+            &["account_id", "generation", "registration_id"],
+        )?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT account_id, generation, registration_id FROM provider_account_key_generations",
+            )
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            let (account_id, generation, registration_id) = row.map_err(sqlite_stage_err)?;
+            snapshot
+                .key_generations
+                .insert(account_id, (generation, registration_id));
+        }
+    }
+
+    Ok(snapshot)
+}
+
+fn read_staged_key_generations(conn: &Connection) -> Result<BTreeMap<String, i64>, HostAdoptError> {
+    let mut stmt = conn
+        .prepare("SELECT account_id, generation FROM provider_account_key_generations")
+        .map_err(sqlite_stage_err)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(sqlite_stage_err)?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (account_id, generation) = row.map_err(sqlite_stage_err)?;
+        out.insert(account_id, generation);
+    }
+    Ok(out)
+}
+
+fn carry_forward_staged_credentials(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    live: Option<&LiveCredentialSnapshot>,
+    now_iso: &str,
+    report: &mut SqliteRestoreSanitizationReport,
+) -> Result<(BTreeSet<String>, BTreeMap<String, i64>), HostAdoptError> {
+    let mut archived_ids = BTreeSet::new();
+    let mut expected_generations = BTreeMap::new();
+
+    if tables.contains("mcp_tokens") {
+        require_sqlite_columns(conn, "mcp_tokens", &["token_hash", "revoked_at"])?;
+        let changed = conn
+            .execute(
+                "UPDATE mcp_tokens SET revoked_at = ?1 WHERE revoked_at IS NULL",
+                params![now_iso],
+            )
+            .map_err(sqlite_stage_err)?;
+        report.revoked_restored_mcp_tokens += changed as u64;
+    }
+
+    let Some(live) = live else {
+        return Ok((archived_ids, expected_generations));
+    };
+
+    let has_generations = tables.contains("provider_account_key_generations");
+    if has_generations {
+        require_sqlite_columns(
+            conn,
+            "provider_account_key_generations",
+            &["account_id", "generation", "registration_id"],
+        )?;
+        let staged = read_staged_key_generations(conn)?;
+        for (account_id, (generation, registration_id)) in &live.key_generations {
+            if staged
+                .get(account_id)
+                .is_none_or(|staged_gen| *staged_gen < *generation)
+            {
+                conn.execute(
+                    "INSERT INTO provider_account_key_generations (account_id, generation, registration_id)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                         generation = excluded.generation,
+                         registration_id = excluded.registration_id",
+                    params![account_id, generation, registration_id],
+                )
+                .map_err(sqlite_stage_err)?;
+                report.carried_forward_key_generations += 1;
+            }
+            expected_generations.insert(account_id.clone(), *generation);
+        }
+    }
+
+    if tables.contains("provider_accounts") {
+        require_sqlite_columns(
+            conn,
+            "provider_accounts",
+            &["id", "enabled", "updated_at", "archived_at"],
+        )?;
+        let stale_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT id FROM provider_accounts WHERE archived_at IS NULL")
+                .map_err(sqlite_stage_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sqlite_stage_err)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let id = row.map_err(sqlite_stage_err)?;
+                if !live.active_account_ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        for account_id in stale_ids {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = ?1, enabled = 0, updated_at = ?1
+                 WHERE id = ?2",
+                params![now_iso, account_id],
+            )
+            .map_err(sqlite_stage_err)?;
+            if has_generations {
+                conn.execute(
+                    "INSERT INTO provider_account_key_generations (account_id, generation, registration_id)
+                     VALUES (?1, 1, NULL)
+                     ON CONFLICT(account_id) DO UPDATE SET
+                         generation = provider_account_key_generations.generation + 1,
+                         registration_id = NULL",
+                    params![account_id],
+                )
+                .map_err(sqlite_stage_err)?;
+            }
+            archived_ids.insert(account_id);
+        }
+        report.archived_restored_provider_accounts += archived_ids.len() as u64;
+    }
+
+    Ok((archived_ids, expected_generations))
+}
+
+fn verify_staged_credentials_read_only(
+    conn: &Connection,
+    tables: &HashSet<String>,
+    archived_ids: &BTreeSet<String>,
+    expected_generations: &BTreeMap<String, i64>,
+) -> Result<(), HostAdoptError> {
+    assert_zero_rows(
+        conn,
+        tables,
+        "mcp_tokens",
+        "SELECT COUNT(*) FROM mcp_tokens WHERE revoked_at IS NULL",
+        "Post-restore verification failed closed: restored MCP token remains active",
+    )?;
+    for account_id in archived_ids {
+        let still_usable: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_accounts
+                 WHERE id = ?1 AND (archived_at IS NULL OR enabled != 0)",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_verify_err)?;
+        if still_usable != 0 {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                format!(
+                    "Post-restore verification failed closed: revoked provider account {account_id} remains usable"
+                ),
+            ));
+        }
+        if tables.contains("provider_account_key_generations") {
+            let live_registration: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_account_key_generations
+                     WHERE account_id = ?1 AND registration_id IS NOT NULL",
+                    params![account_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_verify_err)?;
+            if live_registration != 0 {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!(
+                        "Post-restore verification failed closed: revoked provider account {account_id} keeps a key registration"
+                    ),
+                ));
+            }
+        }
+    }
+    if !expected_generations.is_empty() {
+        let staged = read_staged_key_generations(conn)?;
+        for (account_id, floor) in expected_generations {
+            if staged.get(account_id).is_none_or(|g| *g < *floor) {
+                return Err(HostAdoptError::new(
+                    HostAdoptErrorCode::AdoptVerificationFailed,
+                    format!(
+                        "Post-restore verification failed closed: key generation for {account_id} regressed below live floor {floor}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn sanitize_restored_credentials(
+    staged_db_path: &Path,
+    live: Option<&LiveCredentialSnapshot>,
+    now_ms: i64,
+    report: &mut SqliteRestoreSanitizationReport,
+) -> Result<(), HostAdoptError> {
+    let now_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let (archived_ids, expected_generations) = {
+        let conn = Connection::open(staged_db_path).map_err(sqlite_stage_err)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = DELETE;",
+        )
+        .map_err(sqlite_stage_err)?;
+        let tables = list_sqlite_tables(&conn)?;
+        let mut staged_report = report.clone();
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(sqlite_stage_err)?;
+        match carry_forward_staged_credentials(&conn, &tables, live, &now_iso, &mut staged_report) {
+            Ok(out) => {
+                conn.execute_batch("COMMIT;").map_err(sqlite_stage_err)?;
+                *report = staged_report;
+                out
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(err);
+            }
+        }
+    };
+
+    remove_sqlite_sidecars(staged_db_path);
+
+    let verify_conn = Connection::open_with_flags(staged_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(sqlite_verify_err)?;
+    verify_conn
+        .execute_batch("PRAGMA busy_timeout = 5000;")
+        .map_err(sqlite_verify_err)?;
+    let tables = list_sqlite_tables(&verify_conn)?;
+    verify_staged_credentials_read_only(&verify_conn, &tables, &archived_ids, &expected_generations)
 }
 
 fn restore_saturation_day_keys(now_ms: i64) -> [String; 3] {
