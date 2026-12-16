@@ -425,6 +425,98 @@ class ApprovalEmptyErrorParityTest {
     }
 
     @Test
+    fun boardScreenRetryAfterServerErrorTransitionsDirectlyToAuthoritativeEmpty() {
+        val feedError = ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.SERVER_ERROR,
+            message = "서버 오류로 승인 요청을 불러오지 못했습니다 (HTTP 500).",
+            httpStatus = 500,
+        )
+        val homeState = mutableStateOf(
+            HomeReducer.reduce(
+                HomeUiState(activeHost = host()),
+                HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(approvalFeedState = feedError)),
+            ).state,
+        )
+        var retried = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = homeState.value,
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = {
+                            retried += 1
+                            homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
+                        },
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText(ApprovalReadFailureKind.SERVER_ERROR.titleKo()).assertIsDisplayed()
+        composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, retried)
+        homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
+        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText(ApprovalReadFailureKind.SERVER_ERROR.titleKo()).assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인 목록을 불러오는 중입니다.").assertCountEquals(0)
+        composeRule.onAllNodesWithText("다시 시도").assertCountEquals(0)
+        composeRule.onAllNodesWithText("정지").assertCountEquals(0)
+    }
+
+    @Test
+    fun boardScreenRetryAfterOfflineTransitionsDirectlyToAuthoritativeEmpty() {
+        val homeState = mutableStateOf(
+            HomeReducer.reduce(
+                HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                HomeUiIntent.LoadFailed("Failed to connect to /127.0.0.1:19122"),
+            ).state,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = homeState.value,
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = {
+                            homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
+                        },
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
+        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("최신 상태를 받지 못했습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인 목록을 불러오는 중입니다.").assertCountEquals(0)
+        composeRule.onAllNodesWithText("다시 시도").assertCountEquals(0)
+        composeRule.onAllNodesWithText("Failed to connect", substring = true).assertCountEquals(0)
+    }
+
+    @Test
     fun approvalDetailTreatsSyntheticConnectionLostAsNonAuthoritative() {
         val homeState = HomeUiState(
             activeHost = host(),
