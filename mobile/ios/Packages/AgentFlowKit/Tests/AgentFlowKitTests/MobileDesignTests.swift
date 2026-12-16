@@ -127,26 +127,31 @@ final class MobileDesignTests: XCTestCase {
         let switchedHost = reducer.reduce(state: withApproval.state, intent: .approvalAccessLost(nil))
         XCTAssertEqual(switchedHost.state.cards.map(\.id), ["blocked"])
         XCTAssertNil(switchedHost.state.errorMessage)
-        let olderRead = reducer.reduce(state: withApproval.state, intent: .load).state
-        let newerRead = reducer.reduce(state: olderRead, intent: .load).state
-        let newest = reducer.reduce(
-            state: newerRead,
-            intent: .loaded(BoardSnapshot(cards: [card("blocked", state: .blocked, kind: .controller)]), generation: newerRead.loadGeneration)
+        let firstRead = reducer.reduce(state: withApproval.state, intent: .load)
+        let firstGeneration = firstRead.state.loadGeneration
+        let queued = reducer.reduce(state: firstRead.state, intent: .load)
+        XCTAssertTrue(queued.effects.isEmpty)
+        XCTAssertEqual(queued.state.loadGeneration, firstGeneration)
+        let afterFirst = reducer.reduce(
+            state: queued.state,
+            intent: .loaded(BoardSnapshot(cards: [card("blocked", state: .blocked, kind: .controller)]), generation: firstGeneration)
         )
+        XCTAssertEqual(afterFirst.effects, [.fetchBoard(generation: firstGeneration + 1)])
+        XCTAssertTrue(afterFirst.state.isLoading)
+        XCTAssertEqual(afterFirst.state.cards.map(\.id), ["blocked"])
         let lateSnapshot = reducer.reduce(
-            state: newest.state,
-            intent: .loaded(BoardSnapshot(cards: [approval]), generation: olderRead.loadGeneration)
+            state: afterFirst.state,
+            intent: .loaded(BoardSnapshot(cards: [approval]), generation: firstGeneration)
         )
         XCTAssertEqual(lateSnapshot.state.cards.map(\.id), ["blocked"])
-        let lateFailure = reducer.reduce(state: newest.state, intent: .loadFailed("forbidden", generation: olderRead.loadGeneration))
+        let lateFailure = reducer.reduce(state: afterFirst.state, intent: .loadFailed("forbidden", generation: firstGeneration))
         XCTAssertNil(lateFailure.state.errorMessage)
-        let reloading = reducer.reduce(state: newest.state, intent: .load).state
-        XCTAssertTrue(reducer.reduce(state: reloading, intent: .loadDiscarded(generation: olderRead.loadGeneration)).state.isLoading)
-        XCTAssertFalse(reducer.reduce(state: reloading, intent: .loadDiscarded(generation: reloading.loadGeneration)).state.isLoading)
-        let revokedWhileLoading = reducer.reduce(state: reloading, intent: .approvalAccessLost("forbidden"))
+        XCTAssertTrue(reducer.reduce(state: afterFirst.state, intent: .loadDiscarded(generation: firstGeneration)).state.isLoading)
+        XCTAssertFalse(reducer.reduce(state: afterFirst.state, intent: .loadDiscarded(generation: firstGeneration + 1)).state.isLoading)
+        let revokedWhileLoading = reducer.reduce(state: afterFirst.state, intent: .approvalAccessLost("forbidden"))
         let staleAfterRevocation = reducer.reduce(
             state: revokedWhileLoading.state,
-            intent: .loaded(BoardSnapshot(cards: [approval]), generation: reloading.loadGeneration)
+            intent: .loaded(BoardSnapshot(cards: [approval]), generation: firstGeneration + 1)
         )
         XCTAssertFalse(staleAfterRevocation.state.cards.contains { $0.id == approval.id })
     }

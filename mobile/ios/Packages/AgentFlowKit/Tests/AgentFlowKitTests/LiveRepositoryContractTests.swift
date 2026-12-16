@@ -1938,7 +1938,14 @@ extension LiveRepositoryContractTests {
         let collidingKeys = toolFixture().replacingOccurrences(
             of: #""command":"pwd""#, with: #""files":{"\u00e9":"first","e\u0301":"second"}"#
         )
-        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys] {
+        let reorderedInput = toolFixture().replacingOccurrences(
+            of: #""command":"pwd""#, with: #""file_path":"\u202Etxt.etadpu\u202C""#
+        )
+        let reorderedFolder = toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u202Efirst"#)
+        for row in [
+            toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys,
+            reorderedInput, reorderedFolder
+        ] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
             let item = try XCTUnwrap(items.first)
@@ -1951,6 +1958,16 @@ extension LiveRepositoryContractTests {
                 XCTAssertEqual(code, "mobile_tool_risk_blocked")
             }
             XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+        }
+        serveTool(toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u00e9"#))
+        let composedItems = try await repo.fetchPendingApprovals()
+        let composed = try XCTUnwrap(composedItems.first)
+        serveTool(toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/e\u0301"#))
+        do {
+            _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("A different folder spelling was accepted")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "approval_changed")
         }
         serveTool(toolFixture())
         let items = try await repo.fetchPendingApprovals()

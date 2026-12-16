@@ -46,7 +46,8 @@ private final class ConnectionEpoch {
 private final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
-    private var decisions: [ApprovalReadToken: [Task<Void, Never>]] = [:]
+    var approvalsBlocked: () -> Bool = { false }
+    private var decisions: [UUID: (task: Task<Void, Never>, approves: Bool)] = [:]
 
     func isCurrent(_ token: ApprovalReadToken) -> Bool {
         gate.isCurrent(token)
@@ -56,19 +57,27 @@ private final class ApprovalAccess {
         gate.begin()
     }
 
-    func trackDecision(_ task: Task<Void, Never>, token: ApprovalReadToken) {
-        guard gate.isCurrent(token) else { return task.cancel() }
-        decisions[token, default: []].append(task)
+    func trackDecision(_ id: UUID, task: Task<Void, Never>, approves: Bool, token: ApprovalReadToken) {
+        guard gate.isCurrent(token), !(approves && approvalsBlocked()) else { return task.cancel() }
+        decisions[id] = (task, approves)
+    }
+
+    func finishDecision(_ id: UUID) {
+        decisions[id] = nil
     }
 
     func invalidate() {
         gate.invalidate()
-        cancelDecisions()
+        decisions.values.forEach { $0.task.cancel() }
+        decisions.removeAll()
     }
 
-    func cancelDecisions() {
-        decisions.values.joined().forEach { $0.cancel() }
-        decisions.removeAll()
+    func cancelApprovalsIfBlocked() {
+        guard approvalsBlocked() else { return }
+        for (id, entry) in decisions where entry.approves {
+            entry.task.cancel()
+            decisions[id] = nil
+        }
     }
 
     func revoke(_ token: ApprovalReadToken, _ error: DomainError) {
@@ -264,6 +273,7 @@ public final class AppStores {
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
             let token = access.begin()
+            let decisionId = UUID()
             let task = Task {
                 switch effect {
                 case .fetchApprovals(let generation):
@@ -279,11 +289,16 @@ public final class AppStores {
                         dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
                 case .observeApprovals(let approvals):
+                    guard access.isCurrent(token) else { return }
                     await approvalAlerts.observe(approvals)
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
                 case .executeDecision(let approval, let decision, let reason):
+                    defer { access.finishDecision(decisionId) }
                     guard access.isCurrent(token) else { return }
+                    guard decision == .deny || !access.approvalsBlocked() else {
+                        return dispatch(.decisionFailed(approvalId: approval.id, message: Self.approvalStoppedMessage))
+                    }
                     do {
                         let outcome = try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)
                         guard access.isCurrent(token) else { return }
@@ -296,11 +311,14 @@ public final class AppStores {
                     } catch {
                         guard access.isCurrent(token) else { return }
                         if approval.source == .sessionTool { dispatch(.load) }
-                        dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
+                        let message = error is CancellationError ? Self.approvalStoppedMessage : error.localizedDescription
+                        dispatch(.decisionFailed(approvalId: approval.id, message: message))
                     }
                 }
             }
-            if case .executeDecision = effect { access.trackDecision(task, token: token) }
+            if case .executeDecision(_, let decision, _) = effect {
+                access.trackDecision(decisionId, task: task, approves: decision != .deny, token: token)
+            }
         }
         self.inbox = inbox
 
@@ -924,12 +942,13 @@ public final class AppStores {
             notifyIfUnauthorized: notifyIfUnauthorized
         )
 
-        self.halt = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
+        let haltStore = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .fetchEstop:
                     do {
                         dispatch(.updated(try await estopRepo.fetchEstopState()))
+                        access.cancelApprovalsIfBlocked()
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.failed("정지 상태를 확인하지 못했습니다: \(error.localizedDescription)"))
@@ -937,6 +956,7 @@ public final class AppStores {
                 case .engageEstop(let reason):
                     do {
                         dispatch(.updated(try await haltUseCase.engage(reason: reason)))
+                        access.cancelApprovalsIfBlocked()
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.failed(error.localizedDescription))
@@ -951,6 +971,7 @@ public final class AppStores {
                 }
             }
         }
+        self.halt = haltStore
 
         self.orchestrator = OrchestratorStore(initialState: OrchestratorState(), reducer: OrchestratorReducer()) { effect, send in
             let host = connection.state.activeProfile?.id
@@ -1091,7 +1112,9 @@ public final class AppStores {
                     dispatch(.readIdsRestored(readStore.load()))
                 case .fetchNotifications:
                     do {
-                        dispatch(.loaded(try await notificationRepo.fetchNotifications()))
+                        let items = try await notificationRepo.fetchNotifications()
+                        guard access.isCurrent(token) else { return }
+                        dispatch(.loaded(items))
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                         dispatch(.loadFailed(error.localizedDescription))
@@ -1152,6 +1175,7 @@ public final class AppStores {
                 case .fetchHostStatus:
                     do {
                         dispatch(.statusLoaded(try await hostModeRepo.fetchHostStatus()))
+                        access.cancelApprovalsIfBlocked()
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
@@ -1169,6 +1193,9 @@ public final class AppStores {
             }
         }
         self.hostMode = hostMode
+        access.approvalsBlocked = { [weak haltStore, weak hostMode] in
+            (haltStore?.state.estop.active ?? false) || MobileBotActionGate.isHostBlocked(hostMode?.state.status?.mode)
+        }
 
         let qa = QaStore(initialState: QaState(), reducer: QaReducer()) { effect, dispatch in
             Task {
@@ -1813,16 +1840,17 @@ extension AppStores {
     }
 
     public func cancelApprovalDecisionsIfBlocked() {
-        if halt.state.estop.active || MobileBotActionGate.isHostBlocked(hostMode.state.status?.mode) {
-            approvalAccess.cancelDecisions()
-        }
+        approvalAccess.cancelApprovalsIfBlocked()
     }
+
+    static let approvalStoppedMessage = "정지 또는 호스트 대기 상태라 승인을 보내지 않았습니다. 상태를 확인한 뒤 다시 시도하세요."
+
 
     public func refreshData() {
         syncConnectionBoundary()
         guard !connection.state.requiresRepair else { return }
         syncSessionScope()
-        if !board.state.isLoading { board.send(.load) }
+        board.send(.load)
         if !inbox.state.isLoading { inbox.send(.load) }
         bots.send(.load)
         projects.send(.load)

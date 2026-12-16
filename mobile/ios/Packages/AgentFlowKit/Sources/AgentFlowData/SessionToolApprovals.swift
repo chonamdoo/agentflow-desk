@@ -6,6 +6,14 @@ struct PendingToolApprovals: Decodable, Sendable {
     let approvals: [SessionToolRecord]
 }
 
+private let bidiControls = CharacterSet(charactersIn: "\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}")
+
+private extension String {
+    var isSafeToDisplay: Bool {
+        rangeOfCharacter(from: .controlCharacters) == nil && rangeOfCharacter(from: bidiControls) == nil
+    }
+}
+
 private func literalKeyCount(_ value: Any) -> Int {
     if let object = value as? NSDictionary {
         return object.count + object.allValues.reduce(0) { $0 + literalKeyCount($1) }
@@ -28,8 +36,10 @@ private extension JsonValue {
     var hasReliableToolPreview: Bool {
         switch self {
         case .double(let value): return abs(value) < 9_007_199_254_740_992
+        case .string(let value): return value.rangeOfCharacter(from: bidiControls) == nil
         case .array(let values): return values.allSatisfy(\.hasReliableToolPreview)
-        case .object(let values): return values.values.allSatisfy(\.hasReliableToolPreview)
+        case .object(let values):
+            return values.keys.allSatisfy { $0.rangeOfCharacter(from: bidiControls) == nil } && values.values.allSatisfy(\.hasReliableToolPreview)
         default: return true
         }
     }
@@ -75,8 +85,7 @@ struct SessionToolRecord: Decodable, Sendable {
         let reliable = inputIntact && toolInput != .null && toolInput.hasReliableToolPreview
         let input = reliable ? String(decoding: try encoder.encode(toolInput), as: UTF8.self) : "입력 원문을 정확히 표시할 수 없습니다. 데스크톱에서 확인하세요."
         func displayable(_ value: String?) -> String? {
-            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, value.isSafeToDisplay else { return nil }
             return value
         }
         let project = displayable(projectId)
@@ -148,7 +157,7 @@ extension LiveAgentFlowRepository {
                   current.runId == item.runId, current.sessionTool?.turnId == binding.turnId,
                   current.botName == item.botName, current.actionId == item.actionId,
                   current.payloadSha256 == item.payloadSha256,
-                  decision == .deny || current == item else {
+                  decision == .deny || (current == item && current.hasSameDisplayedBytes(as: item)) else {
                 throw DomainError.serverRefused(code: "approval_changed", message: "요청이 변경되거나 만료됐습니다. 목록을 다시 확인하세요.")
             }
             try Task.checkCancellation()
@@ -167,5 +176,14 @@ extension LiveAgentFlowRepository {
             }
             return ApprovalOutcome(approvalId: item.id, decision: decision, acceptedByServer: true, message: "처리 결과를 접수했습니다.")
         }
+    }
+}
+
+private extension ApprovalRequest {
+    func hasSameDisplayedBytes(as other: ApprovalRequest) -> Bool {
+        authorityTarget.utf8.elementsEqual(other.authorityTarget.utf8)
+            && botExplanation.utf8.elementsEqual(other.botExplanation.utf8)
+            && title.utf8.elementsEqual(other.title.utf8)
+            && authorityTool.utf8.elementsEqual(other.authorityTool.utf8)
     }
 }
