@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="./experiments/desk-gpui/assets/app-icon-macos.svg" width="88" height="88" alt="AgentFlow Desk 앱 아이콘" />
+  <img src="./design/ui/agentflow/assets/agentflow.svg" width="88" height="88" alt="AgentFlow Desk 앱 아이콘" />
   <h1>AgentFlow Desk</h1>
   <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>

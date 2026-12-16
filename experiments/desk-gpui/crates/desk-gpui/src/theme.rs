@@ -5,6 +5,46 @@ use gpui::{
     point, px, rgb, rgba,
 };
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShellMetrics {
+    pub sidebar: SidebarMetrics,
+    pub header_height: f32,
+    pub home_logo: f32,
+    mac_header_height: f32,
+    compact_header_height: f32,
+    compact_home_logo: f32,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SidebarMetrics {
+    pub logo: f32,
+}
+
+impl ShellMetrics {
+    pub fn top_bar_height(&self, viewport: f32) -> f32 {
+        if viewport < project_home_layout::STARTER_GRID_MIN {
+            self.compact_header_height
+        } else {
+            self.mac_header_height
+        }
+    }
+
+    pub fn home_logo_size(&self, width: f32) -> f32 {
+        if width < project_home_layout::STARTER_GRID_MIN {
+            self.compact_home_logo
+        } else {
+            self.home_logo
+        }
+    }
+}
+
+pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../../design/tokens/web-shell.json"))
+            .expect("invalid shared shell dimensions")
+    });
+
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = generated_tokens::BRAND_AMBER_HEX;
 pub const BRAND_TILE_BG_HEX: u32 = generated_tokens::palette::DARK.brand_tile_bg;
@@ -413,7 +453,6 @@ pub mod modal_layout {
 pub mod workspace_empty {
     pub const CARD_MAX_WIDTH_PX: f32 = 380.0;
     pub const BRAND_TILE_SIZE_PX: f32 = 56.0;
-    pub const BRAND_MARK_ICON_PX: f32 = 28.0;
     pub const BUTTON_ICON_PX: f32 = 13.5;
     pub const SHORTCUTS_MAX_WIDTH_PX: f32 = 270.0;
 }
@@ -545,7 +584,6 @@ pub mod type_scale {
         pub const LH_24: f32 = 24.0;
         pub const T14_5: f32 = 14.5;
         pub const T15: f32 = 15.0;
-        pub const T16: f32 = 16.0;
         pub const T16_5: f32 = 16.5;
         pub const T18: f32 = 18.0;
         pub const T20: f32 = 20.0;
@@ -1465,6 +1503,11 @@ mod tests {
         assert_eq!(light.needs, generated_tokens::palette::LIGHT.needs);
         assert_eq!(light.line, generated_tokens::palette::LIGHT.line);
         assert_eq!(light.line2, generated_tokens::palette::LIGHT.line2);
+        for palette in [dark, light] {
+            for line in [palette.line, palette.line2] {
+                assert_eq!(rgba(line).a, 1.0);
+            }
+        }
         assert_eq!(light.diff_add, generated_tokens::palette::LIGHT.diff_add);
         assert_eq!(light.agents[1], generated_tokens::palette::LIGHT.agents[1]);
         assert_eq!(light.agents[6], generated_tokens::palette::LIGHT.agents[6]);
@@ -1562,6 +1605,7 @@ mod tests {
                 (12.5, 18.0),
                 (14.0, 22.0),
                 (15.5, 22.0),
+                (type_scale::MESSAGE, type_scale::LH_MESSAGE),
                 (19.0, 26.0),
                 (27.0, 34.0),
                 (40.0, 44.0)
@@ -1623,7 +1667,6 @@ mod tests {
             type_scale::legacy::T13_5,
             type_scale::legacy::T14_5,
             type_scale::legacy::T15,
-            type_scale::legacy::T16,
             type_scale::legacy::T16_5,
             type_scale::legacy::T18,
             type_scale::legacy::T20,
@@ -1633,7 +1676,7 @@ mod tests {
         assert_eq!(
             type_legacy,
             [
-                9.5, 10.5, 11.5, 12.0, 13.0, 13.5, 14.5, 15.0, 16.0, 16.5, 18.0, 20.0, 22.0, 26.0
+                9.5, 10.5, 11.5, 12.0, 13.0, 13.5, 14.5, 15.0, 16.5, 18.0, 20.0, 22.0, 26.0
             ]
         );
         assert!(

@@ -11,7 +11,6 @@ SERVER_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-desk-server"
 SKILLS_MCP_BIN_SRC="$REPO_ROOT/server-rs/target/release/desk-skills"
 SKILLS_CLI_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skills"
 SKILL_EVAL_LOOP_BIN_SRC="$REPO_ROOT/server-rs/target/release/af-skill-eval-loop"
-ICON_SVG="$ROOT_DIR/assets/app-icon-macos.svg"
 APP_DIR="$ROOT_DIR/dist/AgentFlow.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -52,124 +51,7 @@ fi
 cp "$SKILL_EVAL_LOOP_BIN_SRC" "$RESOURCES_DIR/bin/af-skill-eval-loop"
 chmod +x "$RESOURCES_DIR/bin/af-skill-eval-loop"
 
-TMP_ICON_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_ICON_DIR"' EXIT
-ICONSET_DIR="$TMP_ICON_DIR/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
-MASTER_PNG="$TMP_ICON_DIR/master-1024.png"
-
-# Render vector SVG artwork cleanly to 1024x1024 PNG via CoreGraphics (exact #0B0D12 squircle + #F5A93C chevron)
-swift - "$MASTER_PNG" "$REPO_ROOT/design/tokens/colors.json" <<'SWIFT'
-import AppKit
-import CoreGraphics
-import Foundation
-import ImageIO
-import UniformTypeIdentifiers
-
-let outPath = CommandLine.arguments[1]
-struct Palette: Decodable {
-    struct Token: Decodable {
-        let id: String
-        let dark: [String: String]
-    }
-    let tokens: [Token]
-
-    func color(_ id: String) -> CGColor {
-        guard let hex = tokens.first(where: { $0.id == id })?.dark["gpui"],
-              hex.count == 7, hex.first == "#", let rgb = UInt32(hex.dropFirst(), radix: 16) else { exit(1) }
-        return CGColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
-                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
-}
-
-let palette = try JSONDecoder().decode(Palette.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
-let size = 1024
-let colorSpace = CGColorSpaceCreateDeviceRGB()
-guard let ctx = CGContext(
-    data: nil,
-    width: size,
-    height: size,
-    bitsPerComponent: 8,
-    bytesPerRow: 0,
-    space: colorSpace,
-    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-) else { exit(1) }
-
-ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
-ctx.translateBy(x: 0, y: CGFloat(size))
-ctx.scaleBy(x: 1, y: -1)
-
-let squircle = CGMutablePath()
-squircle.move(to: CGPoint(x: 512, y: 0))
-squircle.addCurve(to: CGPoint(x: 51.2, y: 51.2), control1: CGPoint(x: 204.8, y: 0), control2: CGPoint(x: 102.4, y: 0))
-squircle.addCurve(to: CGPoint(x: 0, y: 512), control1: CGPoint(x: 0, y: 102.4), control2: CGPoint(x: 0, y: 204.8))
-squircle.addCurve(to: CGPoint(x: 51.2, y: 972.8), control1: CGPoint(x: 0, y: 921.6), control2: CGPoint(x: 0, y: 921.6))
-squircle.addCurve(to: CGPoint(x: 512, y: 1024), control1: CGPoint(x: 102.4, y: 1024), control2: CGPoint(x: 204.8, y: 1024))
-squircle.addCurve(to: CGPoint(x: 972.8, y: 972.8), control1: CGPoint(x: 921.6, y: 1024), control2: CGPoint(x: 921.6, y: 1024))
-squircle.addCurve(to: CGPoint(x: 1024, y: 512), control1: CGPoint(x: 1024, y: 921.6), control2: CGPoint(x: 1024, y: 819.2))
-squircle.addCurve(to: CGPoint(x: 972.8, y: 51.2), control1: CGPoint(x: 1024, y: 102.4), control2: CGPoint(x: 1024, y: 102.4))
-squircle.addCurve(to: CGPoint(x: 512, y: 0), control1: CGPoint(x: 921.6, y: 0), control2: CGPoint(x: 819.2, y: 0))
-squircle.closeSubpath()
-
-ctx.setFillColor(palette.color("tile_bg"))
-ctx.addPath(squircle)
-ctx.fillPath()
-
-ctx.translateBy(x: 512, y: 512)
-ctx.scaleBy(x: 0.72, y: 0.72)
-ctx.translateBy(x: -512, y: -512)
-
-ctx.setFillColor(palette.color("tile_fg"))
-
-// Emblem A-chevron legs matching assets/app-icon-macos.svg
-let stroke = CGPath(
-    roundedRect: CGRect(x: 372, y: 588, width: 280, height: 90),
-    cornerWidth: 45,
-    cornerHeight: 45,
-    transform: nil
-)
-ctx.addPath(stroke)
-ctx.fillPath()
-
-let leftLeg = CGMutablePath()
-leftLeg.move(to: CGPoint(x: 478, y: 190))
-leftLeg.addLine(to: CGPoint(x: 546, y: 190))
-leftLeg.addQuadCurve(to: CGPoint(x: 587, y: 218), control: CGPoint(x: 576, y: 190))
-leftLeg.addLine(to: CGPoint(x: 783, y: 738))
-leftLeg.addQuadCurve(to: CGPoint(x: 746, y: 792), control: CGPoint(x: 796, y: 774))
-leftLeg.addLine(to: CGPoint(x: 706, y: 792))
-leftLeg.addQuadCurve(to: CGPoint(x: 665, y: 764), control: CGPoint(x: 678, y: 792))
-leftLeg.addLine(to: CGPoint(x: 512, y: 400))
-leftLeg.addLine(to: CGPoint(x: 359, y: 764))
-leftLeg.addQuadCurve(to: CGPoint(x: 318, y: 792), control: CGPoint(x: 346, y: 792))
-leftLeg.addLine(to: CGPoint(x: 278, y: 792))
-leftLeg.addQuadCurve(to: CGPoint(x: 241, y: 738), control: CGPoint(x: 228, y: 774))
-leftLeg.addLine(to: CGPoint(x: 437, y: 218))
-leftLeg.addQuadCurve(to: CGPoint(x: 478, y: 190), control: CGPoint(x: 448, y: 190))
-leftLeg.closeSubpath()
-ctx.addPath(leftLeg)
-ctx.fillPath()
-
-guard let image = ctx.makeImage(),
-      let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: outPath) as CFURL, UTType.png.identifier as CFString, 1, nil)
-else { exit(1) }
-CGImageDestinationAddImage(dest, image, nil)
-if !CGImageDestinationFinalize(dest) { exit(1) }
-SWIFT
-
-if [ -f "$ICON_SVG" ] && [ -f "$MASTER_PNG" ]; then
-  sips -z 16 16 "$MASTER_PNG" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
-  sips -z 32 32 "$MASTER_PNG" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
-  sips -z 32 32 "$MASTER_PNG" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
-  sips -z 64 64 "$MASTER_PNG" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
-  sips -z 128 128 "$MASTER_PNG" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
-  sips -z 256 256 "$MASTER_PNG" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
-  sips -z 256 256 "$MASTER_PNG" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
-  sips -z 512 512 "$MASTER_PNG" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
-  sips -z 512 512 "$MASTER_PNG" --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
-  cp "$MASTER_PNG" "$ICONSET_DIR/icon_512x512@2x.png"
-  iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
-fi
+cp "$REPO_ROOT/design/ui/agentflow/icons/macos/AgentFlow.icns" "$RESOURCES_DIR/AppIcon.icns"
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -1,3 +1,4 @@
+import { preview } from "./preview.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const require = createRequire(new URL("../../../app/apps/web/package.json", import.meta.url));
@@ -11,7 +12,7 @@ async function openPage(width, height) {
 }
 const errors = [];
 let samples = 0;
-async function checkComposer(screen, selector, mentions, skills, mentionTitle) {
+async function checkComposer(screen, selector, mentions, skills) {
   const input = screen.locator(selector);
   const menu = screen.locator("#af-candidates");
   const options = menu.locator('[role="option"]');
@@ -39,9 +40,10 @@ async function checkComposer(screen, selector, mentions, skills, mentionTitle) {
   for (const [prefix, names] of [["@", mentions], ["/", skills]]) {
     await input.fill("검토 " + prefix);
     await menu.waitFor();
-    const category = prefix === "@" ? mentionTitle : "명령어 및 스킬";
+    const category = prefix === "@" ? "봇과 파일 멘션" : "스킬과 명령";
     assert.equal(await menu.getAttribute("aria-label"), category);
-    assert.equal(await menu.evaluate(el => getComputedStyle(el, "::before").content), JSON.stringify(category));
+    const headings = await menu.locator(".af-cap").allTextContents();
+    assert.deepEqual(headings.map(s => s.split("·")[0].trim()).filter(s => s !== "고정 스킬"), prefix === "@" ? ["봇","파일"] : ["스킬","명령"]);
     const labels = await options.evaluateAll(rows => rows.map(row => row.getAttribute("aria-label")));
     assert.deepEqual(labels.toSorted(), names.toSorted());
     await active(labels[0]);
@@ -58,16 +60,20 @@ async function checkComposer(screen, selector, mentions, skills, mentionTitle) {
     await input.press("Escape");
     await closed("취소 " + prefix);
     await input.fill(prefix + "없는후보");
+    assert.equal(await options.count(), 0);
+    await menu.locator('[role="status"]').waitFor();
+    await input.press("Escape");
     await closed(prefix + "없는후보");
   }
-  const project = mentions.includes("@README.md");
+  const project = selector === "#prompt";
   await input.fill(project ? "다시 @read" : "다시 @딥");
   await options.click();
   await closed(project ? "다시 @README.md " : selector === "#prompt" ? "다시 @딥 드릴 " : "다시 @deep-drill ");
   await input.fill("이동 @");
   await menu.waitFor();
+  const first = await selected.getAttribute("aria-label");
   await input.press("Tab");
-  await closed("이동 @", false);
+  await closed("이동 " + first.slice(first.lastIndexOf("@")) + " ");
   await input.fill("검토 /");
   await menu.waitFor();
   await input.blur();
@@ -78,30 +84,29 @@ async function checkComposer(screen, selector, mentions, skills, mentionTitle) {
   await closed("선택 /");
   samples++;
 }
+const mentions = ["딥 드릴 @deep-drill", "PR 리뷰 @pr-review", "UI 디자인 @ui-design", "글 다듬기 @writing-editor", "일정 도우미 @schedule-helper", "@README.md", "@package.json", "@AGENTS.md", "@bot.json"];
+const skills = ["/skill:multi-platform-ui-design", "/skill:code-review", "/skill:bug-investigation", "/skill:schedule-helper", "/skill:write-for-work", "/skill:summary", "/side", "/btw", "/fork", "/mcp", "/model", "/effort"];
 try {
   for (const device of ["Mac", "Web", "iOS", "Android"]) {
     const page = await openPage(1700, 1070);
     for (const theme of ["dark", "light"]) {
       for (const id of ["d-start", "d-writing"]) {
-        await page.goto(new URL("wireframes.html?device=" + device + "#" + id, import.meta.url).href);
-        await page.selectOption("#theme", theme);
+        const frame = await preview(page, device, theme, id);
         assert.equal(await page.locator("#dev").inputValue(), device);
-        const screen = page.frameLocator("#stage iframe").first();
-        const mentions = id === "d-start" ? ["딥 드릴 @deep-drill", "PR 리뷰 @pr-review", "UI 디자인 @ui-design",
-          "글 다듬기 @writing-editor", "일정 도우미 @schedule-helper"] : ["@README.md", "@package.json"];
-        await checkComposer(screen, ".composer textarea", mentions, ["/write-for-work", "/code-review"], id === "d-start" ? "봇" : "파일");
+        const screen = frame;
+        await checkComposer(screen, ".composer textarea", mentions, skills);
       }
     }
     await page.close();
   }
   for (const width of [360, 1280]) {
     const page = await openPage(width, 820);
-    await page.goto(new URL("project-flow.html", import.meta.url).href);
-    const project = () => checkComposer(page, "#prompt", ["@신청 검토", "@딥 드릴"], ["/리뷰", "/요약"], "멘션");
+    const frame = await preview(page, width < 600 ? "Android" : "Web", "dark", "project-flow");
+    const project = () => checkComposer(frame, "#prompt", [...mentions, "검토 안 된 에이전트 작업 @pending-review", "버그 조사 @bug-investigation", "워크스페이스 정리 @workspace-cleanup", "이메일 요약 @email-summary"], skills);
     await project();
-    await page.locator("[data-act=options]").click();
-    await page.locator("dialog [data-act=theme]").click();
-    await page.locator("html.light").waitFor();
+    await frame.locator("[data-act=options]").click();
+    await frame.locator("dialog [data-act=theme]").click();
+    await frame.locator("html.light").waitFor();
     await project();
     await page.close();
   }

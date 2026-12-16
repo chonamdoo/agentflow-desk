@@ -10,10 +10,12 @@ import { Logo } from "@/components/shell/logo";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
+import { resolveSidebarWidth } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
@@ -25,19 +27,28 @@ afterEach(() => {
 });
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
-  it("renders the official A-monogram Logo with standard, optical small, and tile variants", () => {
-    const standard = renderWithClient(<Logo className="size-6" />);
-    const svg = standard.container.querySelector("svg");
-    expect(svg?.getAttribute("viewBox")).toBe("0 0 1024 1024");
-    expect(svg?.querySelector("path")?.getAttribute("stroke-width")).toBeNull();
-    standard.unmount();
+  it("fits the default sidebar to the window without overwriting a resized width", () => {
+    expect(resolveSidebarWidth(null, 1024)).toBe(shellMetrics.sidebar.minWidth);
+    expect(resolveSidebarWidth(null, 1360)).toBe(1360 * shellMetrics.sidebar.viewportShare);
+    expect(resolveSidebarWidth(null, 1440)).toBe(shellMetrics.sidebar.maxWidth);
+    expect(resolveSidebarWidth(300, 1440)).toBe(300);
+  });
 
-    const small = renderWithClient(<Logo className="size-4" small />);
-    expect(small.container.querySelector("path")?.getAttribute("stroke-width")).toBe("36");
-    small.unmount();
-
-    const tiled = renderWithClient(<Logo className="size-12" tile />);
-    expect(tiled.container.querySelector("span")?.className).toContain("bg-[var(--tile-bg)]");
+  it("keeps the common logo at full size in the shell, rail, and sidebar tile", () => {
+    const view = renderWithClient(
+      <>
+        <Logo className="size-6" />
+        <Logo className="size-4" small />
+        <Logo className="size-12" tile />
+      </>,
+    );
+    const logos = view.container.querySelectorAll('img[data-slot="brand-logo"]');
+    expect(logos).toHaveLength(3);
+    for (const [index, size] of ["size-6", "size-4", "size-12"].entries()) {
+      expect(logos[index]?.classList.contains(size)).toBe(true);
+      expect(logos[index]?.getAttribute("src")).toBe("/favicon.svg");
+      expect(logos[index]?.getAttribute("aria-hidden")).toBe("true");
+    }
   });
 
   it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {
@@ -260,6 +271,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
     expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
+    expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
+    expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));
     expect(screen.getByTestId("sidebar-inbox")).toBeTruthy();
     expect(screen.getByTestId("sidebar-projects")).toBeTruthy();
     expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();

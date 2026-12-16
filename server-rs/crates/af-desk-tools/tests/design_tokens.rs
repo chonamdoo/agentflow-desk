@@ -83,11 +83,11 @@ fn live_repo_design_tokens_match_source_of_truth() {
     .expect("load live design token bundle");
     assert_eq!(bundle.colors.tokens.len(), 39);
     assert_eq!(bundle.primitives.radii.len(), 7);
-    assert_eq!(bundle.primitives.typography.len(), 8);
+    assert_eq!(bundle.primitives.typography.len(), 9);
     assert_eq!(bundle.primitives.borders.len(), 3);
-    assert_eq!(bundle.primitives.durations.len(), 4);
+    assert_eq!(bundle.primitives.durations.len(), 6);
     assert_eq!(bundle.primitives.opacity.len(), 5);
-    assert_eq!(bundle.primitives.component_sizes.len(), 14);
+    assert_eq!(bundle.primitives.component_sizes.len(), 15);
 
     let drift = check_design_tokens(&root, &bundle, &[TokenTarget::Web], CheckOptions::default())
         .expect("check live design tokens");
@@ -148,7 +148,7 @@ fn color_token_single_injection_propagates_to_all_four_platforms_and_preserves_u
     let before_ios = fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios");
 
     let mutated_colors = colors_raw.replace(
-        "\"dark\": { \"web\": \"oklch(0.73 0.145 240)\", \"gpui\": \"#70cfe8\", \"android\": \"#70CFE8\", \"ios\": \"#70CFE8\" }",
+        "\"dark\": { \"web\": \"#bed6ff\", \"gpui\": \"#bed6ff\", \"android\": \"#70CFE8\", \"ios\": \"#70CFE8\" }",
         "\"dark\": { \"web\": \"oklch(0.74 0.155 242)\", \"gpui\": \"#72d2eb\", \"android\": \"#72D2EB\", \"ios\": \"#72D2EB\" }",
     );
     assert_ne!(mutated_colors, colors_raw, "color mutation must apply");
@@ -612,7 +612,7 @@ fn build_valid_android_wiring(bundle: &af_desk_tools::design_tokens::DesignToken
         out.push_str(&format!("    val {s} = GeneratedAgentFlowBorder.{s}\n"));
     }
     out.push_str("}\nobject AgentFlowDuration {\n");
-    for token in &bundle.primitives.durations {
+    for token in bundle.primitives.mobile_durations() {
         let s = &token.symbols.kotlin;
         out.push_str(&format!(
             "    const val {s} = GeneratedAgentFlowDuration.{s}\n"
@@ -631,14 +631,14 @@ fn build_valid_android_wiring(bundle: &af_desk_tools::design_tokens::DesignToken
         ));
     }
     out.push_str("}\nobject AgentFlowComponentSize {\n");
-    for token in &bundle.primitives.component_sizes {
+    for token in bundle.primitives.mobile_component_sizes() {
         let s = &token.symbols.kotlin;
         out.push_str(&format!(
             "    val {s} = GeneratedAgentFlowComponentSize.{s}\n"
         ));
     }
     out.push_str("}\nobject AgentFlowTypeScale {\n");
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         let s = &token.symbols.kotlin;
         out.push_str(&format!(
             "    val {s}Size = GeneratedAgentFlowTypeScale.{s}Size\n    val {s}LineHeight = GeneratedAgentFlowTypeScale.{s}LineHeight\n"
@@ -691,7 +691,7 @@ fn build_valid_ios_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBun
         ));
     }
     out.push_str("}\npublic enum AgentFlowDuration {\n");
-    for token in &bundle.primitives.durations {
+    for token in bundle.primitives.mobile_durations() {
         let s = &token.symbols.swift;
         out.push_str(&format!(
             "    public static let {s}: TimeInterval = GeneratedAgentFlowDuration.{s}\n"
@@ -710,21 +710,21 @@ fn build_valid_ios_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBun
         ));
     }
     out.push_str("}\npublic enum AgentFlowComponentSize {\n");
-    for token in &bundle.primitives.component_sizes {
+    for token in bundle.primitives.mobile_component_sizes() {
         let s = &token.symbols.swift;
         out.push_str(&format!(
             "    public static let {s}: CGFloat = GeneratedAgentFlowComponentSize.{s}\n"
         ));
     }
     out.push_str("}\npublic enum AgentFlowTypeSize {\n");
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         let s = &token.symbols.swift;
         out.push_str(&format!(
             "    public static let {s}: CGFloat = GeneratedAgentFlowTypeSize.{s}\n"
         ));
     }
     out.push_str("}\npublic enum AgentFlowFont {\n");
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         let s = &token.symbols.swift;
         out.push_str(&format!(
             "    public static let {s} = Font.system(size: GeneratedAgentFlowTypeSize.{s}, weight: .regular)\n"
@@ -1358,4 +1358,73 @@ fn fractional_border_token_generates_all_four_platforms_and_rejects_invalid_or_d
         }),
         "manual border::FOCUS in GPUI theme.rs must be rejected: {gpui_const_drift:?}"
     );
+}
+
+#[test]
+fn web_gpui_targets_do_not_change_mobile_outputs() {
+    let root = repo_root();
+    let mut bundle = load_bundle(
+        &root.join(COLORS_SOURCE_REL),
+        &root.join(PRIMITIVES_SOURCE_REL),
+    )
+    .expect("load tokens");
+    let before = render_all(&bundle).expect("all targets");
+    bundle.primitives.typography.retain(|t| t.id != "message");
+    bundle
+        .primitives
+        .durations
+        .retain(|t| !matches!(t.id.as_str(), "dur_enter" | "dur_exit"));
+    bundle
+        .primitives
+        .component_sizes
+        .retain(|t| t.id != "r_button");
+    let without = render_all(&bundle).expect("shared targets");
+    for target in [TokenTarget::Android, TokenTarget::Ios] {
+        assert_eq!(before[target.rel_path()], without[target.rel_path()]);
+    }
+    for (target, symbols) in [
+        (
+            TokenTarget::Web,
+            ["--t-message", "--dur-exit", "--dur-enter", "--r-button"],
+        ),
+        (
+            TokenTarget::Gpui,
+            ["MESSAGE", "DUR_EXIT", "DUR_ENTER", "BUTTON_RADIUS"],
+        ),
+    ] {
+        for symbol in symbols {
+            assert!(before[target.rel_path()].contains(symbol), "{symbol}");
+            assert!(!without[target.rel_path()].contains(symbol), "{symbol}");
+        }
+    }
+}
+
+#[test]
+fn required_tokens_cannot_be_restricted_and_unknown_targets_are_rejected() {
+    let tmp = TempDir::new().expect("temp");
+    let (_, primitives) = seed_sources(&repo_root(), tmp.path());
+    let path = tmp.path().join(PRIMITIVES_SOURCE_REL);
+    for (id, targets) in [
+        ("body", "web_gpui"),
+        ("control_md", "web_gpui"),
+        ("dur_1", "web_gpui"),
+        ("body", "unknown"),
+    ] {
+        let raw = primitives.replace(
+            &format!("\"id\": \"{id}\","),
+            &format!("\"id\": \"{id}\", \"targets\": \"{targets}\","),
+        );
+        assert_ne!(primitives, raw);
+        fs::write(&path, raw).expect("update source");
+        let err =
+            load_bundle(&tmp.path().join(COLORS_SOURCE_REL), &path).expect_err("invalid target");
+        assert!(
+            err.contains(if targets == "unknown" {
+                "unknown variant"
+            } else {
+                "must target all platforms"
+            }),
+            "{err}"
+        );
+    }
 }

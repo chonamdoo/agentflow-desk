@@ -2,6 +2,7 @@
 
 use crate::theme::space;
 use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use gpui::{
@@ -12,7 +13,6 @@ pub struct DeskAssets;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconName {
-    BrandMark,
     Home,
     Folder,
     Settings,
@@ -54,8 +54,7 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 39] = [
-        IconName::BrandMark,
+    pub const ALL: [IconName; 38] = [
         IconName::Home,
         IconName::Folder,
         IconName::Settings,
@@ -108,7 +107,6 @@ impl IconName {
 
     pub fn path(self) -> &'static str {
         match self {
-            IconName::BrandMark => "icons/brand-mark.svg",
             IconName::Home => "icons/home.svg",
             IconName::Folder => "icons/folder.svg",
             IconName::Settings => "icons/settings.svg",
@@ -152,7 +150,6 @@ impl IconName {
 
     pub fn bytes(self) -> &'static [u8] {
         match self {
-            IconName::BrandMark => include_bytes!("../../../assets/icons/brand-mark.svg"),
             IconName::Home => include_bytes!("../../../assets/icons/home.svg"),
             IconName::Folder => include_bytes!("../../../assets/icons/folder.svg"),
             IconName::Settings => include_bytes!("../../../assets/icons/settings.svg"),
@@ -195,6 +192,19 @@ impl IconName {
             IconName::Download => include_bytes!("../../../assets/icons/download.svg"),
         }
     }
+}
+
+pub fn brand_logo(size_px: f32) -> gpui::Img {
+    static LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../../../design/ui/agentflow/icons/web/icon-192x192.png")
+                .to_vec(),
+        ))
+    });
+    gpui::img(Arc::clone(&LOGO))
+        .size(px(size_px))
+        .flex_shrink_0()
 }
 
 pub fn bot_shape_icon(shape_index: usize, size_px: f32) -> IconName {

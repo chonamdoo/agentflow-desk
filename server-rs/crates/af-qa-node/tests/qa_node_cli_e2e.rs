@@ -91,6 +91,7 @@ enum HeartbeatMode {
     Ok,
     CancelRequested,
     StaleLease409,
+    StaleLeaseCancelRequested409,
     Unavailable503,
     Body(Value),
     Rejected(StatusCode),
@@ -100,6 +101,7 @@ enum HeartbeatMode {
 #[derive(Debug, Clone)]
 enum ReportResponse {
     Ok,
+    StaleCancelRequested,
     Error {
         status: StatusCode,
         code: String,
@@ -155,6 +157,16 @@ impl MockDeskState {
             lock_journal_dir_on_heartbeat: false,
         }
     }
+}
+
+fn stale_lease_cancel_requested_body() -> Value {
+    json!({
+        "error": {
+            "code": "stale_lease",
+            "message": "QA attempt lease has expired",
+            "cancelRequested": true
+        }
+    })
 }
 
 async fn spawn_mock_desk(
@@ -374,6 +386,9 @@ async fn handle_mock_request(
                         }
                     }),
                 ),
+                HeartbeatMode::StaleLeaseCancelRequested409 => {
+                    (StatusCode::CONFLICT, stale_lease_cancel_requested_body())
+                }
                 HeartbeatMode::Rejected(status) => (
                     status,
                     json!({
@@ -504,6 +519,9 @@ async fn handle_mock_request(
                             "state": "reported"
                         }),
                     ),
+                    ReportResponse::StaleCancelRequested => {
+                        (StatusCode::CONFLICT, stale_lease_cancel_requested_body())
+                    }
                     ReportResponse::Error {
                         status,
                         code,
@@ -4713,4 +4731,212 @@ async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_
     let _ = reaper.join();
     assert!(!is_process_group_alive(live_pgid));
     live_guard.disarm();
+}
+
+fn cancel_acks_for(state: &Arc<Mutex<MockDeskState>>, request_id: &str) -> Vec<Value> {
+    state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.path == format!("/api/qa-node/jobs/{request_id}/android/1/cancel-ack"))
+        .map(RecordedRequest::json)
+        .collect()
+}
+
+#[tokio::test]
+async fn live_report_stale_lease_with_cancel_requested_sends_cancel_ack_and_plain_stale_does_not() {
+    let root = temp_dir("live-stale-cancel");
+    let secret_token = "cds_live_stale_cancel_token_1460";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-stale-cancel", "lease-stale-cancel"));
+        st.report_responses
+            .push_back(ReportResponse::StaleCancelRequested);
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+    let cfg_path = root.join("config.json");
+    let make_runner = || {
+        let mut opts = RunOptions::from_config_path(&cfg_path);
+        opts.once = true;
+        QaNodeRunner::new(
+            make_config(&base_url, secret_token),
+            Arc::new(make_android_probe()),
+            Arc::new(CountingExecutor {
+                calls: Arc::new(AtomicUsize::new(0)),
+                output: blocked_output(),
+            }),
+            opts,
+        )
+        .expect("create runner")
+    };
+    let journal = JobJournal::new(RunOptions::from_config_path(&cfg_path).journal_dir);
+
+    let runner = make_runner();
+    let outcome = runner.run_once().await.expect("run_once");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-stale-cancel".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-stale-cancel".to_string(),
+        }
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-stale-cancel"),
+        JournalState::Completed {
+            lease_id: "lease-stale-cancel".to_string(),
+            outcome: "cancelled".to_string(),
+        }
+    );
+    let acks = cancel_acks_for(&state, "req-stale-cancel");
+    assert_eq!(acks.len(), 1, "a pending user cancel is acked once");
+    assert_eq!(acks[0]["leaseId"], "lease-stale-cancel");
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 0);
+
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-stale-plain", "lease-stale-plain"));
+        st.report_responses.push_back(report_err(
+            StatusCode::CONFLICT,
+            "stale_lease",
+            "QA attempt lease has expired",
+        ));
+    }
+    let plain = make_runner();
+    plain.run_once().await.expect("plain run_once");
+    assert_eq!(
+        journal_state_of(&journal, "req-stale-plain"),
+        JournalState::Completed {
+            lease_id: "lease-stale-plain".to_string(),
+            outcome: "report_terminal".to_string(),
+        }
+    );
+    assert!(
+        cancel_acks_for(&state, "req-stale-plain").is_empty(),
+        "a late report without a cancel request leaves the attempt unknown"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn recovery_report_stale_lease_with_cancel_requested_keeps_cancel_acking_until_acked() {
+    let root = temp_dir("rec-stale-cancel");
+    let secret_token = "cds_rec_stale_cancel_token_1460";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.report_responses
+            .push_back(ReportResponse::StaleCancelRequested);
+        st.cancel_ack_unavailable = 4;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+    let opts = RunOptions::from_config_path(&root.join("config.json"));
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    journal
+        .reserve_exclusive(&JournalEntry {
+            request_id: "req-rec-sc".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            app_qa_run_id: "dq-req-rec-sc-android-1".to_string(),
+            reserved_at: "2026-12-17T00:00:00.000Z".to_string(),
+            updated_at: "2026-12-17T00:00:01.000Z".to_string(),
+            state: JournalState::Reporting {
+                lease_id: "lease-rec-sc".to_string(),
+                body: Box::new(sample_blocked_report("lease-rec-sc")),
+                result_sha256: "d".repeat(64),
+                client_error_retries: 0,
+            },
+        })
+        .expect("seed journal");
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("first pass"),
+        0
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-rec-sc"),
+        JournalState::CancelAcking {
+            lease_id: "lease-rec-sc".to_string(),
+        }
+    );
+    assert_eq!(
+        runner.recover_stale_journals().await.expect("second pass"),
+        1
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-rec-sc"),
+        JournalState::Completed {
+            lease_id: "lease-rec-sc".to_string(),
+            outcome: "cancelled".to_string(),
+        }
+    );
+    let reports = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .filter(|r| r.path == "/api/qa-node/jobs/req-rec-sc/android/1/report")
+        .count();
+    assert_eq!(reports, 1, "the rejected report is not sent again");
+    assert_eq!(cancel_acks_for(&state, "req-rec-sc").len(), 5);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn gate_stale_lease_with_cancel_requested_reaps_the_child_and_acks_the_cancel() {
+    let tag = "gate-stale-cancel";
+    let run = run_gate_job_with_heartbeat(tag, HeartbeatMode::StaleLeaseCancelRequested409).await;
+    assert!(!run.ran, "app-qa must not start on a cancelled attempt");
+    assert_eq!(
+        run.outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: format!("req-{tag}"),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: format!("lease-{tag}"),
+        }
+    );
+    assert!(
+        !run.requests.iter().any(|r| r.path.ends_with("/report")),
+        "a cancelled attempt sends no result"
+    );
+    assert_eq!(
+        run.requests
+            .iter()
+            .filter(|r| r.path.ends_with("/cancel-ack"))
+            .count(),
+        1
+    );
+    assert!(run.gate_process.is_some(), "the gate child was started");
+    assert!(
+        !run.gate_alive_on_return,
+        "the gate child is reaped before the cancel-ack"
+    );
+    assert_eq!(
+        run.journal,
+        vec![JournalState::Completed {
+            lease_id: format!("lease-{tag}"),
+            outcome: "cancelled".to_string(),
+        }]
+    );
+    assert_eq!((run.recovered_after, run.requests_after_recovery), (0, 0));
 }

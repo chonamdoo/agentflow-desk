@@ -12311,8 +12311,8 @@ impl BotsPane {
                 .max_w_full()
                 .flex()
                 .flex_col()
-                .text_size(px(type_scale::legacy::T13))
-                .line_height(px(type_scale::legacy::LH_19))
+                .text_size(px(type_scale::MESSAGE))
+                .line_height(px(type_scale::LH_MESSAGE))
                 .text_color(rgb(palette.fg))
                 .when_some(
                     (!is_user).then(|| self.layout_probe.clone()).flatten(),
@@ -17934,13 +17934,7 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
         .flex()
         .flex_col()
         .gap(px(space::S2U));
-    let md_style = MarkdownBlockStyle {
-        palette,
-        base_color: params.base_color,
-        code_bg: params.code_bg,
-        text_size_px: 13.0,
-        line_height_px: 20.0,
-    };
+    let md_style = MarkdownBlockStyle::message(palette, params.base_color, params.code_bg);
     let md_ctx = MarkdownBlockTextCtx {
         card_ix: params.card_ix,
         section: params.section,
@@ -18109,13 +18103,7 @@ fn render_assistant_markdown_blocks_with_params(
         .flex()
         .flex_col()
         .gap(px(space::S2U));
-    let md_style = MarkdownBlockStyle {
-        palette,
-        base_color: params.base_color,
-        code_bg: params.code_bg,
-        text_size_px: 13.0,
-        line_height_px: 20.0,
-    };
+    let md_style = MarkdownBlockStyle::message(palette, params.base_color, params.code_bg);
     let md_ctx = MarkdownBlockTextCtx {
         card_ix: params.card_ix,
         section: params.section,
@@ -19891,8 +19879,8 @@ fn render_chat_message_bubble(
                     .max_w_full()
                     .flex()
                     .flex_col()
-                    .text_size(px(type_scale::legacy::T13_5))
-                    .line_height(px(type_scale::LH_BODY))
+                    .text_size(px(type_scale::MESSAGE))
+                    .line_height(px(type_scale::LH_MESSAGE))
                     .text_color(rgb(palette.fg))
                     .when_some(layout_probe.cloned(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {

@@ -1,0 +1,37 @@
+{
+  "Claude": {
+    "owner": "Anthropic",
+    "source": "https://claude.com/",
+    "url": "https://claude.com/icon.png",
+    "license": "Official product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "index.html"
+  },
+  "Codex": {
+    "owner": "OpenAI",
+    "source": "https://chatgpt.com/codex",
+    "url": "https://images.ctfassets.net/8su2tbn87fck/37ep8OPlSuUYpcTFkkW9NO/1a6381ac6612a83ec6d07b3fac5c5228/Blossom_4k_Icon_1.png?w=250&q=80&fm=webp",
+    "license": "Official product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "index.html"
+  },
+  "AGY": {
+    "owner": "Google",
+    "source": "https://antigravity.google/",
+    "url": "https://antigravity.google/assets/image/antigravity-logo.png",
+    "license": "Official product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "index.html"
+  },
+  "Gemini": {
+    "owner": "Google",
+    "source": "https://gemini.google.com/",
+    "url": "https://www.gstatic.com/lamda/images/gemini_sparkle_4g_512_lt_f94943af3be039176192d.png",
+    "license": "Official product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "index.html"
+  },
+  "OpenAI": {
+    "owner": "OpenAI",
+    "source": "https://openai.com/brand/",
+    "url": "https://openai.com/favicon.svg",
+    "license": "Official product mark. Rights retained by its owner. No separate license asserted.",
+    "location": "index.html"
+  }
+}

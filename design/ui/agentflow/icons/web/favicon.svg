@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 128 128" width="1024" height="1024" role="img" aria-label="AgentFlow">
+<title>AgentFlow</title>
+<defs>
+ <path id="shell" d="M64 1C91 1 103 1 113 8C125 16 127 28 127 64C127 99 125 111 113 120C103 127 91 127 64 127C37 127 25 127 15 120C3 111 1 99 1 64S3 17 15 8C25 1 37 1 64 1Z"/>
+ <radialGradient id="navy" cx=".23" cy="0" r="1.14">
+  <stop stop-color="#314b78"/><stop offset=".44" stop-color="#1b3156"/><stop offset=".86" stop-color="#101e3a"/><stop offset="1" stop-color="#09132a"/>
+ </radialGradient>
+ <linearGradient id="rim" x1=".28" y1="0" x2=".55" y2="1">
+  <stop stop-color="#829bc0"/><stop offset=".27" stop-color="#3b5171"/><stop offset=".77" stop-color="#0b142a"/><stop offset="1" stop-color="#435675"/>
+ </linearGradient>
+ <linearGradient id="aqua" gradientUnits="userSpaceOnUse" x1="72" y1="43" x2="107" y2="99">
+  <stop stop-color="#147d87"/><stop offset=".31" stop-color="#26bca7"/><stop offset=".75" stop-color="#36d7b9"/><stop offset="1" stop-color="#12aa9b"/>
+ </linearGradient>
+ <linearGradient id="side" gradientUnits="userSpaceOnUse" x1="76" y1="76" x2="98" y2="64">
+  <stop stop-color="#035c74" stop-opacity=".6"/><stop offset=".56" stop-color="#6effdd" stop-opacity=".12"/><stop offset=".91" stop-color="#baffed" stop-opacity=".52"/><stop offset="1" stop-color="#ddfff7" stop-opacity=".18"/>
+ </linearGradient>
+ <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="60" y1="17" x2="31" y2="105">
+  <stop stop-color="#8bceff"/><stop offset=".24" stop-color="#68abff"/><stop offset=".55" stop-color="#407ffd"/><stop offset=".83" stop-color="#2757d9"/><stop offset="1" stop-color="#4073f1"/>
+ </linearGradient>
+ <linearGradient id="curve" gradientUnits="userSpaceOnUse" x1="36.8" y1="56" x2="58" y2="67">
+  <stop stop-color="#e5f5ff" stop-opacity=".52"/><stop offset=".36" stop-color="#9fd3ff" stop-opacity=".14"/><stop offset=".68" stop-color="#2163fa" stop-opacity="0"/><stop offset="1" stop-color="#1438bc" stop-opacity=".38"/>
+ </linearGradient>
+ <linearGradient id="bridge" gradientUnits="userSpaceOnUse" x1="57" y1="69" x2="58" y2="91">
+  <stop stop-color="#98ffe7"/><stop offset=".33" stop-color="#63f1cd"/><stop offset=".72" stop-color="#37dabb"/><stop offset="1" stop-color="#18ab9d"/>
+ </linearGradient>
+ <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="59" y1="74" x2="95" y2="74">
+  <stop stop-color="#009d8d" stop-opacity="0"/><stop offset="1" stop-color="#087782" stop-opacity=".65"/>
+ </linearGradient>
+ <filter id="shadow" x="-50%" y="-50%" width="200%" height="220%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="3.5"/></filter>
+ <filter id="contact" x="-60%" y="-60%" width="220%" height="240%"><feGaussianBlur stdDeviation="2"/></filter>
+ <path id="right" d="M53.6 36.2A11.8 11.8 0 0 1 74.4 25L108.3 87.4A11.8 11.8 0 0 1 87.5 98.6Z"/>
+ <path id="left" d="M53.6 25A11.8 11.8 0 0 1 74.4 36.2L40.5 98.6A11.8 11.8 0 0 1 19.7 87.4Z"/>
+ <path id="arm" d="M43 69.5H73.4Q82 69.5 86 76.9L94 91.6Q90.7 90.5 86.5 90.5H43A10.5 10.5 0 0 1 43 69.5Z"/>
+ <clipPath id="inside"><use xlink:href="#right"/></clipPath>
+ <clipPath id="across"><use xlink:href="#left"/></clipPath>
+ <g id="eyes" fill="#0a2443">
+  <rect x="-6.4" y="-3.8" width="4.7" height="8.9" rx="2.35"/>
+  <rect x="1.8" y="-4.9" width="4.7" height="8.9" rx="2.35"/>
+ </g>
+</defs>
+<use xlink:href="#shell" fill="#071126" stroke="url(#rim)" stroke-width="1.5"/>
+<use xlink:href="#shell" transform="translate(.75 .45) scale(.988 .973)" fill="url(#navy)" stroke="url(#rim)" stroke-width="1.35"/>
+<g transform="translate(0 5)" fill="#020c21" opacity=".76" filter="url(#shadow)">
+ <use xlink:href="#right"/><use xlink:href="#left"/><use xlink:href="#arm"/>
+</g>
+<use xlink:href="#right" y="2.2" fill="#076374"/>
+<use xlink:href="#right" fill="url(#aqua)"/>
+<use xlink:href="#right" fill="url(#side)"/>
+<g clip-path="url(#inside)">
+ <use xlink:href="#left" x="2" y="4" fill="#04285b" opacity=".68" filter="url(#shadow)"/>
+ <use xlink:href="#arm" y="3" fill="#044963" opacity=".55" filter="url(#contact)"/>
+</g>
+<use xlink:href="#left" y="2.2" fill="#183798"/>
+<use xlink:href="#left" fill="url(#blue)"/>
+<use xlink:href="#left" fill="url(#curve)"/>
+<path d="M29 71L53.8 25.5Q60 15 70 21.2" stroke="#d5eeff" opacity=".55" fill="none" stroke-linecap="round"/>
+<use xlink:href="#eyes" x="64" y="31.4"/>
+<g clip-path="url(#across)"><use xlink:href="#arm" y="4.4" fill="#082057" opacity=".73" filter="url(#contact)"/></g>
+<use xlink:href="#arm" y="1.8" fill="#087e82"/>
+<use xlink:href="#arm" fill="url(#bridge)"/>
+<use xlink:href="#arm" fill="url(#fade)"/>
+<path d="M33.4 77Q35.8 69.9 43.3 69.9H72.8" fill="none" stroke="#d2fff3" stroke-linecap="round" opacity=".6"/>
+<use xlink:href="#eyes" x="45.2" y="80"/>
+</svg>
