@@ -34,6 +34,7 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "textDocument/didChange",
     "textDocument/didClose",
     "textDocument/definition",
+    "textDocument/typeDefinition",
     "textDocument/references",
     "textDocument/hover",
     "textDocument/documentSymbol",
@@ -78,6 +79,8 @@ pub enum ReadQueryKind {
     DocumentSymbols,
     WorkspaceSymbols,
     Diagnostics,
+    TypeDefinition,
+    Impact,
 }
 
 pub fn validate_readonly_method(method: &str) -> Result<(), LspError> {
@@ -236,6 +239,7 @@ pub struct LspConnection {
     reader_task: JoinHandle<()>,
 }
 
+#[derive(Clone, Copy)]
 pub struct DocumentPositionQuery<'a> {
     pub canonical_doc: &'a PathBuf,
     pub language_id: &'a str,
@@ -322,6 +326,7 @@ impl LspConnection {
                         "didSave": false
                     },
                     "definition": { "linkSupport": true },
+                    "typeDefinition": { "linkSupport": true },
                     "references": {},
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
@@ -475,6 +480,25 @@ impl LspConnection {
         &self,
         query: DocumentPositionQuery<'_>,
     ) -> Result<Vec<NormalizedLocation>, LspError> {
+        self.position_locations("textDocument/definition", query, None)
+            .await
+    }
+
+    pub async fn type_definition(
+        &self,
+        query: DocumentPositionQuery<'_>,
+    ) -> Result<Vec<NormalizedLocation>, LspError> {
+        self.position_locations("textDocument/typeDefinition", query, None)
+            .await
+    }
+
+    async fn position_locations(
+        &self,
+        method: &'static str,
+        query: DocumentPositionQuery<'_>,
+        context: Option<Value>,
+    ) -> Result<Vec<NormalizedLocation>, LspError> {
+        validate_readonly_method(method)?;
         let deadline = Instant::now() + query.timeout;
         let (uri, text, _) = self
             .sync_document(
@@ -489,15 +513,15 @@ impl LspConnection {
             query.utf8_character,
             self.position_encoding,
         );
+        let mut params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": query.line, "character": encoded_col }
+        });
+        if let (Some(ctx), Some(obj)) = (context, params.as_object_mut()) {
+            obj.insert("context".to_string(), ctx);
+        }
         let raw = self
-            .send_request(
-                "textDocument/definition",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": query.line, "character": encoded_col }
-                }),
-                remaining_from(deadline),
-            )
+            .send_request(method, params, remaining_from(deadline))
             .await?;
         Ok(self.normalize_locations(&raw).await)
     }
@@ -507,32 +531,12 @@ impl LspConnection {
         query: DocumentPositionQuery<'_>,
         include_declaration: bool,
     ) -> Result<Vec<NormalizedLocation>, LspError> {
-        let deadline = Instant::now() + query.timeout;
-        let (uri, text, _) = self
-            .sync_document(
-                query.canonical_doc,
-                query.language_id,
-                query.override_text,
-                remaining_from(deadline),
-            )
-            .await?;
-        let encoded_col = convert_utf8_col_to_encoding(
-            line_at(&text, query.line),
-            query.utf8_character,
-            self.position_encoding,
-        );
-        let raw = self
-            .send_request(
-                "textDocument/references",
-                json!({
-                    "textDocument": { "uri": uri },
-                    "position": { "line": query.line, "character": encoded_col },
-                    "context": { "includeDeclaration": include_declaration }
-                }),
-                remaining_from(deadline),
-            )
-            .await?;
-        Ok(self.normalize_locations(&raw).await)
+        self.position_locations(
+            "textDocument/references",
+            query,
+            Some(json!({ "includeDeclaration": include_declaration })),
+        )
+        .await
     }
 
     pub async fn hover(
