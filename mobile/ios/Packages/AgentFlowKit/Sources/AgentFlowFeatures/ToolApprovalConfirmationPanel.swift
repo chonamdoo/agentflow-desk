@@ -21,7 +21,13 @@ struct ToolApprovalConfirmationPanel: View {
     let canConfirm: Bool
     let onApprove: () -> Void
     let onCancel: () -> Void
-    @AccessibilityFocusState private var cancelFocused: Bool
+    @AccessibilityFocusState private var focus: ConfirmationFocus?
+    @State private var lastFocus = ConfirmationFocus.cancel
+
+    enum ConfirmationFocus: Hashable {
+        case approve
+        case cancel
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -61,7 +67,13 @@ struct ToolApprovalConfirmationPanel: View {
         .tint(palette.ring)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape, onCancel)
-        .onAppear { cancelFocused = true }
+        .onChange(of: focus) {
+            if let focus { lastFocus = focus }
+        }
+    }
+
+    private func restoreFocus(_ target: ConfirmationFocus) {
+        if lastFocus == target { focus = target }
     }
 
     private var details: some View {
@@ -103,6 +115,8 @@ struct ToolApprovalConfirmationPanel: View {
         }
         .buttonStyle(.plain)
         .disabled(!canConfirm)
+        .accessibilityFocused($focus, equals: .approve)
+        .onAppear { restoreFocus(.approve) }
         .accessibilityIdentifier(Self.approveId)
         .background(frameReporter(Self.approveId))
     }
@@ -116,7 +130,8 @@ struct ToolApprovalConfirmationPanel: View {
         }
         .buttonStyle(.plain)
         .keyboardShortcut(.cancelAction)
-        .accessibilityFocused($cancelFocused)
+        .accessibilityFocused($focus, equals: .cancel)
+        .onAppear { restoreFocus(.cancel) }
         .accessibilityIdentifier(Self.cancelId)
         .background(frameReporter(Self.cancelId))
     }
