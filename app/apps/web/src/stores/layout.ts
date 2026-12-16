@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { shellMetrics } from "@/lib/shell-metrics";
 
 export type RightTab =
   | "diff"
@@ -29,7 +30,8 @@ const MIN_CHAT_WIDTH = 320;
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
 export function resolveSidebarWidth(saved: number | null, viewportWidth: number) {
-  return saved ?? clamp(viewportWidth * 0.18, 224, 258);
+  const { minWidth, maxWidth, viewportShare } = shellMetrics.sidebar;
+  return saved ?? clamp(viewportWidth * viewportShare, minWidth, maxWidth);
 }
 
 export type RightPanelLayout =

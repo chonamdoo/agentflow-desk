@@ -1314,9 +1314,12 @@ pub(crate) fn render_home_starter_surface(
                 .flex_col()
                 .items_center()
                 .gap(px(space::S1_5U))
-                .when(!compact_vertical, |row| {
-                    row.child(crate::icons::brand_logo(project_home_layout::HERO_TILE))
-                })
+                .child(
+                    crate::icons::brand_logo(
+                        crate::theme::SHELL_METRICS.home_logo_size(workspace_width),
+                    )
+                    .id("home-brand-logo"),
+                )
                 .child(
                     div()
                         .text_size(px(if compact_vertical {

@@ -527,7 +527,6 @@ fn project_directory(
 }
 
 use theme::SIDEBAR_WIDTH_PX;
-const TOP_HEADER_HEIGHT_PX: f32 = space::legacy::PX52;
 const STATUS_BAR_HEIGHT_PX: f32 = space::legacy::PX30;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
 
@@ -2169,6 +2168,17 @@ pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static st
     } else {
         "새 대화"
     }
+}
+
+fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top(px(space::legacy::PX5))
+        .right(px(space::legacy::PX5))
+        .size(px(space::legacy::PX6_5))
+        .rounded_full()
+        .bg(rgb(color))
 }
 
 fn header_icon_button(
@@ -14901,7 +14911,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         confirm_count: usize,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let session_title = self.active_session_title(cx);
         let active_proj = self.active_project();
         let project_name = active_proj.map(|p| p.name.as_str());
@@ -15085,6 +15095,7 @@ impl DeskApp {
             })
             .child(
                 status_pill(palette, status_glyph, status_label, status_tone)
+                    .flex_shrink_0()
                     .id("header-status-pill"),
             );
 
@@ -15248,6 +15259,9 @@ impl DeskApp {
                             format!("Diff · PR · {diff_count}")
                         };
                         header_icon_button(button, label, palette)
+                    })
+                    .when(compact && diff_count > 0, |button| {
+                        button.child(header_notification_dot("header-diff-dot", palette.running))
                     })
                     .when(!compact, |button| button.child("Diff · PR"))
                     .when(!compact && diff_count > 0, |d| {
@@ -15426,16 +15440,10 @@ impl DeskApp {
                         })),
                     ))
                     .when(has_unread_dot, |btn| {
-                        btn.child(
-                            div()
-                                .id("header-confirm-bell-dot")
-                                .absolute()
-                                .top(px(space::legacy::PX5))
-                                .right(px(space::legacy::PX5))
-                                .size(px(space::legacy::PX6_5))
-                                .rounded_full()
-                                .bg(rgb(palette.needs)),
-                        )
+                        btn.child(header_notification_dot(
+                            "header-confirm-bell-dot",
+                            palette.needs,
+                        ))
                     }),
             )
             .child(
@@ -15488,7 +15496,10 @@ impl DeskApp {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
         };
         div()
-            .h(px(TOP_HEADER_HEIGHT_PX))
+            .id("workspace-top-header")
+            .h(px(
+                crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
+            ))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -22040,7 +22051,13 @@ mod tests {
         assert_eq!(normalize_session_title("PM: mobile"), "mobile 대화");
         assert_eq!(normalize_session_title("결제 오류 수정"), "결제 오류 수정");
         assert_eq!(SIDEBAR_WIDTH_PX, 260.0);
-        assert_eq!(TOP_HEADER_HEIGHT_PX, 52.0);
+        let metrics = &crate::theme::SHELL_METRICS;
+        assert_eq!(metrics.top_bar_height(640.), 64.);
+        assert_eq!(metrics.top_bar_height(900.), 58.);
+        assert_eq!(metrics.home_logo_size(640.), 46.);
+        assert_eq!(metrics.home_logo_size(900.), 52.);
+        assert_eq!(metrics.header_height, 60.);
+        assert_eq!(metrics.sidebar.logo, 30.);
         assert_eq!(STATUS_BAR_HEIGHT_PX, 30.0);
     }
 

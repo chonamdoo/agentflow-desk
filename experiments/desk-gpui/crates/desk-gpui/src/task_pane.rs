@@ -1444,7 +1444,7 @@ impl Render for TaskListPane {
         };
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(space::legacy::PX52))
+            .h(px(crate::theme::SHELL_METRICS.header_height))
             .w_full()
             .flex_shrink_0()
             .pl(px(brand_header_pad_left))
@@ -1461,13 +1461,16 @@ impl Render for TaskListPane {
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
-                    .gap(px(space::S2U))
+                    .gap(px(space::S2_5U))
                     .cursor_pointer()
                     .on_click(move |_, _, _| on_brand_home())
-                    .child(crate::icons::brand_logo(space::legacy::PX23))
+                    .child(
+                        crate::icons::brand_logo(crate::theme::SHELL_METRICS.sidebar.logo)
+                            .id("sidebar-brand-logo"),
+                    )
                     .child(
                         div()
-                            .text_size(px(type_scale::legacy::T13_5))
+                            .text_size(px(type_scale::H2))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()

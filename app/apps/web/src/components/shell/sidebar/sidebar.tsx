@@ -36,6 +36,7 @@ import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { shellMetrics, sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
@@ -313,12 +314,18 @@ export function Sidebar({
 
   return (
     <aside
-      style={{ width }}
+      style={{ ...sidebarPalette, width }}
       data-testid="app-sidebar"
-      className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
+      className="flex h-full shrink-0 flex-col overflow-hidden border-r border-line bg-[var(--shell-sidebar-light)] text-sidebar-foreground dark:bg-[var(--shell-sidebar-dark)]"
     >
-      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-5">
-        <Logo tile className="size-[var(--sz-avatar-sm)]" />
+      <div
+        style={{
+          height: shellMetrics.headerHeight,
+          paddingInline: shellMetrics.sidebar.brandInset,
+        }}
+        className="flex shrink-0 items-center gap-[var(--s2_5u)] border-b border-line"
+      >
+        <Logo tile size={shellMetrics.sidebar.logo} />
         <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
           AgentFlow
         </span>
@@ -352,7 +359,7 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="mx-2.5 mt-3 flex shrink-0 items-center rounded-xl border border-line bg-[var(--s1)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
+      <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-xl border border-line bg-[var(--s2)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
         <button
           type="button"
           data-testid="sidebar-search-btn"
@@ -366,7 +373,7 @@ export function Sidebar({
         <input
           type="search"
           data-testid="sidebar-filter-input"
-          className="h-[var(--sz-control-lg)] min-w-0 flex-1 bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
+          className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
           aria-label={t("nav.filterProjects")}
           placeholder={t("nav.filterProjects")}
           value={filter}
@@ -377,7 +384,10 @@ export function Sidebar({
           className="mr-[var(--s2_5u)] shrink-0"
         />
       </div>
-      <nav className="flex flex-col px-2.5 pt-3" data-testid="sidebar-tree-root">
+      <nav
+        className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)] [--wash:var(--tile-bg)] [--on-wash:var(--tile-fg)]"
+        data-testid="sidebar-tree-root"
+      >
         <NavRow href="/" link={{ to: "/" }}>
           <Home className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-home" />
           <span className="min-w-0 flex-1 truncate font-medium">{t("nav.home")}</span>
@@ -432,7 +442,7 @@ export function Sidebar({
         data-testid="sidebar-projects"
         className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
       >
-        <div className="flex min-w-0 flex-col gap-3 px-2.5 pb-[calc(var(--s7u)+var(--s2u))]">
+        <div className="flex min-w-0 flex-col gap-3 px-[var(--s3u)] pb-[calc(var(--s7u)+var(--s2u))]">
           {pinned.length > 0 && (
             <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">

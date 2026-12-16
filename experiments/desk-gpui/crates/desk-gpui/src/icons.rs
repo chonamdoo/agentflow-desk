@@ -198,10 +198,8 @@ pub fn brand_logo(size_px: f32) -> gpui::Img {
     static LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
         Arc::new(gpui::Image::from_bytes(
             gpui::ImageFormat::Png,
-            include_bytes!(
-                "../../../../../design/ui/agentflow/icons/macos/AgentFlow.iconset/icon_128x128.png"
-            )
-            .to_vec(),
+            include_bytes!("../../../../../design/ui/agentflow/icons/web/icon-192x192.png")
+                .to_vec(),
         ))
     });
     gpui::img(Arc::clone(&LOGO))

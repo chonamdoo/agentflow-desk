@@ -5,6 +5,46 @@ use gpui::{
     point, px, rgb, rgba,
 };
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ShellMetrics {
+    pub sidebar: SidebarMetrics,
+    pub header_height: f32,
+    pub home_logo: f32,
+    mac_header_height: f32,
+    compact_header_height: f32,
+    compact_home_logo: f32,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SidebarMetrics {
+    pub logo: f32,
+}
+
+impl ShellMetrics {
+    pub fn top_bar_height(&self, viewport: f32) -> f32 {
+        if viewport < project_home_layout::STARTER_GRID_MIN {
+            self.compact_header_height
+        } else {
+            self.mac_header_height
+        }
+    }
+
+    pub fn home_logo_size(&self, width: f32) -> f32 {
+        if width < project_home_layout::STARTER_GRID_MIN {
+            self.compact_home_logo
+        } else {
+            self.home_logo
+        }
+    }
+}
+
+pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../../design/tokens/web-shell.json"))
+            .expect("invalid shared shell dimensions")
+    });
+
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
 pub const BRAND_AMBER_HEX: u32 = generated_tokens::BRAND_AMBER_HEX;
 pub const BRAND_TILE_BG_HEX: u32 = generated_tokens::palette::DARK.brand_tile_bg;

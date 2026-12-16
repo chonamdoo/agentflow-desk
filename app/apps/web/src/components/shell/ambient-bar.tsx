@@ -43,6 +43,7 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
@@ -142,9 +143,10 @@ export function AmbientTopBar({
     <>
       <div
         data-testid="ambient-bar"
+        style={{ height: shellMetrics.headerHeight }}
         data-estop={estopActive ? "active" : "idle"}
         className={cn(
-          "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex md:h-14",
+          "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex",
           estopActive
             ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
             : "border-[var(--line)] bg-[var(--bg)]",

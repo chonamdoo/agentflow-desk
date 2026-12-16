@@ -10,10 +10,12 @@ import { Logo } from "@/components/shell/logo";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
+import { resolveSidebarWidth } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { renderWithClient } from "./utils";
 
@@ -25,6 +27,13 @@ afterEach(() => {
 });
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
+  it("fits the default sidebar to the window without overwriting a resized width", () => {
+    expect(resolveSidebarWidth(null, 1024)).toBe(shellMetrics.sidebar.minWidth);
+    expect(resolveSidebarWidth(null, 1360)).toBe(1360 * shellMetrics.sidebar.viewportShare);
+    expect(resolveSidebarWidth(null, 1440)).toBe(shellMetrics.sidebar.maxWidth);
+    expect(resolveSidebarWidth(300, 1440)).toBe(300);
+  });
+
   it("keeps the common logo at full size in the shell, rail, and sidebar tile", () => {
     const view = renderWithClient(
       <>
@@ -262,6 +271,9 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     renderWithClient(<Sidebar width={260} />, createMockClient(), { withRouter: true });
 
     expect(await screen.findByTestId("sidebar-home")).toBeTruthy();
+    const mark = screen.getByTestId("app-sidebar").querySelector('[data-slot="brand-logo"]');
+    expect(mark?.getAttribute("width")).toBe(String(shellMetrics.sidebar.logo));
+    expect(mark?.getAttribute("height")).toBe(String(shellMetrics.sidebar.logo));
     expect(screen.getByTestId("sidebar-inbox")).toBeTruthy();
     expect(screen.getByTestId("sidebar-projects")).toBeTruthy();
     expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
