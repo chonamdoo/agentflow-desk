@@ -112,9 +112,9 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
         tileBg: GeneratedAgentFlowDarkColors.tileBg,
         tileFg: GeneratedAgentFlowDarkColors.tileFg,
-        accent: GeneratedAgentFlowDarkColors.ring,
+        accent: Color(red: 149.0 / 255.0, green: 188.0 / 255.0, blue: 255.0 / 255.0),
         accentTint: GeneratedAgentFlowDarkColors.tileBg,
-        accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
+        accentTintInk: Color(red: 164.0 / 255.0, green: 200.0 / 255.0, blue: 255.0 / 255.0),
         action: GeneratedAgentFlowDarkColors.action,
         actionInk: GeneratedAgentFlowDarkColors.actionInk,
         userBubbleBg: GeneratedAgentFlowDarkColors.s2,
@@ -163,15 +163,15 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowLightColors.emberInk,
         tileBg: GeneratedAgentFlowLightColors.tileBg,
         tileFg: GeneratedAgentFlowLightColors.tileFg,
-        accent: GeneratedAgentFlowLightColors.ring,
+        accent: Color(red: 42.0 / 255.0, green: 88.0 / 255.0, blue: 174.0 / 255.0),
         accentTint: GeneratedAgentFlowLightColors.tileBg,
-        accentTintInk: GeneratedAgentFlowLightColors.tileFg,
+        accentTintInk: Color(red: 34.0 / 255.0, green: 75.0 / 255.0, blue: 155.0 / 255.0),
         action: GeneratedAgentFlowLightColors.action,
         actionInk: GeneratedAgentFlowLightColors.actionInk,
         userBubbleBg: GeneratedAgentFlowLightColors.s2,
         userBubbleFg: GeneratedAgentFlowLightColors.fg,
         stopBg: Color(red: 246.0 / 255.0, green: 226.0 / 255.0, blue: 228.0 / 255.0),
-        stopFg: GeneratedAgentFlowLightColors.failed,
+        stopFg: Color(red: 185.0 / 255.0, green: 28.0 / 255.0, blue: 34.0 / 255.0),
         running: GeneratedAgentFlowLightColors.running,
         needs: GeneratedAgentFlowLightColors.needs,
         done: GeneratedAgentFlowLightColors.done,
@@ -272,6 +272,7 @@ public enum AgentFlowComponentSize {
     public static let controlLg: CGFloat = GeneratedAgentFlowComponentSize.controlLg
     public static let avatarSm: CGFloat = GeneratedAgentFlowComponentSize.avatarSm
     public static let avatarMd: CGFloat = GeneratedAgentFlowComponentSize.avatarMd
+    public static let avatarOpticalCutoff: CGFloat = 20
     public static let composerMaxWidth: CGFloat = GeneratedAgentFlowComponentSize.composerMaxWidth
     public static let composerMinHeight: CGFloat = GeneratedAgentFlowComponentSize.composerMinHeight
     public static let composerRadius: CGFloat = GeneratedAgentFlowComponentSize.composerRadius
@@ -385,7 +386,7 @@ public enum AgentFlowElevation: Sendable {
         case .lift2:
             return isDark ? Color.black.opacity(0.52) : lightShadowTint.opacity(0.13)
         case .lift3:
-            return isDark ? Color.black.opacity(AgentFlowOpacity.scrim) : lightShadowTint.opacity(0.18)
+            return isDark ? Color.black.opacity(0.68) : lightShadowTint.opacity(0.18)
         }
     }
 
