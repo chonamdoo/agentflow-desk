@@ -70,7 +70,7 @@ use crate::features::workflows::af_workflow_codec::{
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::inbox_pane::InboxItemView;
-use crate::new_session_modal::NewSessionSubmit;
+use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
 use crate::server_host::{ManagedDeskServer, ServerLaunchOptions, ensure_local_desk_running};
 use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
@@ -338,6 +338,37 @@ pub enum BackendMsg {
     OptimisticRemoveInboxItem(String),
     OptimisticRemoveBotApproval(String),
     OpenNewSessionModal,
+    RequestStarterIssues {
+        project_id: String,
+        request_seq: u64,
+    },
+    RevalidateStarterIssue {
+        project_id: String,
+        number: i64,
+        expected_repo: Option<String>,
+        for_send: bool,
+        request_seq: u64,
+    },
+    StarterIssuesLoaded {
+        connection: u64,
+        project_id: String,
+        request_seq: u64,
+        result: Result<
+            Box<desk_protocol::StarterIssuesListResponse>,
+            desk_protocol::StarterIssuesApiError,
+        >,
+    },
+    StarterIssueRevalidated {
+        connection: u64,
+        project_id: String,
+        number: i64,
+        for_send: bool,
+        request_seq: u64,
+        result: Result<
+            Box<desk_protocol::StarterIssueRevalidationResponse>,
+            desk_protocol::StarterIssuesApiError,
+        >,
+    },
     OpenAddProjectModal,
     CloseAddProjectModal,
     AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
@@ -1008,6 +1039,14 @@ impl BackendMsg {
                 ..
             }
             | Self::AfReviewFloorSaved {
+                connection: generation,
+                ..
+            }
+            | Self::StarterIssuesLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::StarterIssueRevalidated {
                 connection: generation,
                 ..
             }
@@ -1953,7 +1992,7 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         purpose: None,
         title: None,
         text: Some(submit.text),
-        attachments: Vec::new(),
+        attachments: submit.attachments,
         create_worktree: None,
     }
 }
@@ -2148,6 +2187,14 @@ impl BackendController {
 
     pub(crate) fn connection_generation(&self) -> u64 {
         self.realtime_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_session_revoked(&self) -> bool {
+        self.client_slot
+            .lock()
+            .expect("client slot")
+            .as_ref()
+            .is_some_and(DeskClient::is_session_revoked)
     }
 
     fn client_for_view(&self, connection: u64) -> Option<DeskClient> {
@@ -3539,6 +3586,102 @@ impl BackendController {
             }
             let _ = tx.send(BackendMsg::SessionStarted(res)).await;
         });
+    }
+
+    pub fn load_starter_issues(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        connection: u64,
+        project_id: String,
+        request_seq: u64,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::SessionsStarterIssues,
+        ) {
+            return false;
+        }
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::StarterIssuesLoaded {
+                connection,
+                project_id,
+                request_seq,
+                result: Err(desk_protocol::StarterIssuesApiError::offline(
+                    "Desk 서버에 연결되지 않았습니다.",
+                )),
+            });
+            return true;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .list_starter_issues(
+                    &project_id,
+                    Some(desk_protocol::DEFAULT_STARTER_ISSUES_LIMIT),
+                )
+                .await
+                .map(Box::new)
+                .map_err(|err| desk_protocol::StarterIssuesApiError::from_desk_error(&err));
+            let _ = tx
+                .send(BackendMsg::StarterIssuesLoaded {
+                    connection,
+                    project_id,
+                    request_seq,
+                    result: res,
+                })
+                .await;
+        });
+        true
+    }
+
+    pub fn revalidate_starter_issue(
+        &self,
+        capabilities: Option<&desk_protocol::Capabilities>,
+        req: StarterIssueRevalidationRequest,
+    ) -> bool {
+        if !desk_protocol::is_capability_available(
+            capabilities,
+            desk_protocol::CapabilityId::SessionsStarterIssues,
+        ) {
+            return false;
+        }
+        let Some(client) = self.client_for_view(req.connection) else {
+            let _ = self.ui_tx.try_send(BackendMsg::StarterIssueRevalidated {
+                connection: req.connection,
+                project_id: req.project_id,
+                number: req.number,
+                for_send: req.for_send,
+                request_seq: req.request_seq,
+                result: Err(desk_protocol::StarterIssuesApiError::offline(
+                    "Desk 서버에 연결되지 않았습니다.",
+                )),
+            });
+            return true;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .revalidate_starter_issue(
+                    &req.project_id,
+                    req.number,
+                    req.expected_repo.as_deref(),
+                    req.for_send,
+                )
+                .await
+                .map(Box::new)
+                .map_err(|err| desk_protocol::StarterIssuesApiError::from_desk_error(&err));
+            let _ = tx
+                .send(BackendMsg::StarterIssueRevalidated {
+                    connection: req.connection,
+                    project_id: req.project_id,
+                    number: req.number,
+                    for_send: req.for_send,
+                    request_seq: req.request_seq,
+                    result: res,
+                })
+                .await;
+        });
+        true
     }
 
     pub fn update_session_model(

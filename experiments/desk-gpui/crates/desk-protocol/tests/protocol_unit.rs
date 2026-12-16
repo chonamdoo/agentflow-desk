@@ -39,6 +39,7 @@ fn sample_snapshot(seq: u64) -> Snapshot {
             created_at: "2026-11-26T00:00:00.000Z".to_string(),
             updated_at: "2026-11-26T00:00:00.000Z".to_string(),
             archived_at: None,
+            kill_switch: false,
         }],
         sessions: vec![],
         archived_session_counts: Default::default(),

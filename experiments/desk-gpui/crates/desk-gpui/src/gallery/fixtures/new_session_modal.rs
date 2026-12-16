@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use desk_protocol::{
-    AccountAuthState, AccountQuotaSnapshot, HostCompatibility, ProfileIsolation, ProviderAccount,
-    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus,
+    AccountAuthState, AccountQuotaSnapshot, CAPABILITIES_SCHEMA, Capabilities, CapabilityId,
+    CapabilityState, HostCompatibility, HostMode, ProfileIsolation, ProviderAccount,
+    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus, StarterIssueItem,
+    StarterIssueLinkSource, StarterIssueReasonKind, StarterIssuesListResponse, StarterIssuesStatus,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -11,7 +14,10 @@ use crate::gallery::registry::{
 };
 use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
 use crate::new_session_modal::{
-    NEW_SESSION_SUBTITLE_KO, NewSessionModal, ProjectOption, format_conflict_feedback,
+    NEW_SESSION_SUBTITLE_KO, NewSessionModal, ProjectOption, STARTER_EXAMPLES_SECTION_KO,
+    STARTER_HEADING_KO, STARTER_ISSUE_DETAIL_TITLE_KO, STARTER_ISSUE_DRAFT_KO,
+    STARTER_ISSUE_OPEN_SESSION_KO, STARTER_ISSUE_VIEW_KO, STARTER_ISSUES_SECTION_KO,
+    format_conflict_feedback,
 };
 
 const SOURCES: &[&str] = &["new_session_modal.rs"];
@@ -61,6 +67,28 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_conflict_error),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::NewSessionModal,
+        state: "starter-issues",
+        class: StateClass::Typical,
+        build: starter_issues,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_starter_issues),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::NewSessionModal,
+        state: "starter-issues-readonly",
+        class: StateClass::Blocked,
+        build: starter_issues_readonly,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(expected_starter_issues_readonly),
+        min_nodes: None,
+    },
 ];
 
 fn expected_typical() -> Vec<String> {
@@ -102,6 +130,28 @@ fn expected_conflict_error() -> Vec<String> {
             Some("sess-99"),
             Some("project_lock"),
         ),
+        "작업 시작".to_string(),
+    ]
+}
+
+fn expected_starter_issues() -> Vec<String> {
+    vec![
+        "새 작업 시작".to_string(),
+        STARTER_HEADING_KO.to_string(),
+        STARTER_ISSUES_SECTION_KO.to_string(),
+        STARTER_EXAMPLES_SECTION_KO.to_string(),
+        STARTER_ISSUE_VIEW_KO.to_string(),
+        STARTER_ISSUE_DRAFT_KO.to_string(),
+        "작업 시작".to_string(),
+    ]
+}
+
+fn expected_starter_issues_readonly() -> Vec<String> {
+    vec![
+        "새 작업 시작".to_string(),
+        STARTER_HEADING_KO.to_string(),
+        STARTER_ISSUE_DETAIL_TITLE_KO.to_string(),
+        STARTER_ISSUE_OPEN_SESSION_KO.to_string(),
         "작업 시작".to_string(),
     ]
 }
@@ -167,6 +217,95 @@ fn conflict_error(fx: &mut FixtureCx) -> GalleryView {
             Some("sess-99"),
             Some("project_lock"),
         ));
+    })
+}
+
+fn sample_starter_caps() -> Capabilities {
+    let mut items = BTreeMap::new();
+    items.insert(
+        CapabilityId::SessionsStarterIssues.id().to_string(),
+        CapabilityState::Available,
+    );
+    Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items,
+    }
+}
+
+fn sample_starter_issue_item() -> StarterIssueItem {
+    StarterIssueItem {
+        repo: "acme/desk".to_string(),
+        number: 42,
+        title: "로그인 후 흰 화면 재현 확인".to_string(),
+        state: "open".to_string(),
+        reason_kind: StarterIssueReasonKind::NeedsConfirmation,
+        last_activity_at: "2026-12-16T12:00:00Z".to_string(),
+        latest_session_id: Some("sess-prev-42".to_string()),
+        latest_session_title: Some("로그인 화면 디버깅".to_string()),
+        linked_session_count: 2,
+        link_source: StarterIssueLinkSource::Session,
+    }
+}
+
+fn starter_issues(fx: &mut FixtureCx) -> GalleryView {
+    build_modal(fx, |m| {
+        m.state.set_capabilities(Some(sample_starter_caps()));
+        m.state.sync_options(
+            vec![ProjectOption {
+                id: "proj-1".to_string(),
+                name: "데모 프로젝트".to_string(),
+            }],
+            vec!["claude".to_string(), "codex".to_string()],
+        );
+        let (_, seq) = m
+            .state
+            .begin_starter_issues_load()
+            .expect("begin starter load");
+        let _ = m.state.apply_starter_issues_result(
+            0,
+            "proj-1",
+            seq,
+            Ok(StarterIssuesListResponse {
+                status: StarterIssuesStatus::Ok,
+                repo: Some("acme/desk".to_string()),
+                synced_at: Some("2026-12-16T12:00:00Z".to_string()),
+                stale_after_sec: 900,
+                items: vec![sample_starter_issue_item()],
+            }),
+        );
+    })
+}
+
+fn starter_issues_readonly(fx: &mut FixtureCx) -> GalleryView {
+    build_modal(fx, |m| {
+        m.state.set_capabilities(Some(sample_starter_caps()));
+        m.state.sync_options(
+            vec![ProjectOption {
+                id: "proj-1".to_string(),
+                name: "데모 프로젝트".to_string(),
+            }],
+            vec!["claude".to_string()],
+        );
+        let item = sample_starter_issue_item();
+        let (_, seq) = m
+            .state
+            .begin_starter_issues_load()
+            .expect("begin starter load");
+        let _ = m.state.apply_starter_issues_result(
+            0,
+            "proj-1",
+            seq,
+            Ok(StarterIssuesListResponse {
+                status: StarterIssuesStatus::Ok,
+                repo: Some("acme/desk".to_string()),
+                synced_at: Some("2026-12-16T12:00:00Z".to_string()),
+                stale_after_sec: 900,
+                items: vec![item.clone()],
+            }),
+        );
+        m.state.starter_preview_issue = Some(item);
+        m.state
+            .sync_runtime_status(false, HostMode::Normal, false, false, true);
     })
 }
 

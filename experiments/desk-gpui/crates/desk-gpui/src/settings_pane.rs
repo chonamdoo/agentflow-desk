@@ -6439,6 +6439,7 @@ pub fn measure_settings_pane_layout_in_window(
         created_at: "2026-11-30T00:00:00Z".to_string(),
         updated_at: "2026-11-30T00:00:00Z".to_string(),
         archived_at: None,
+        kill_switch: false,
     }];
 
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
@@ -7252,6 +7253,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             archived_at: None,
+            kill_switch: false,
         };
         assert_eq!(resolve_project_autonomy(&proj, "auto"), "auto");
         assert_eq!(resolve_project_autonomy(&proj, "full"), "full");

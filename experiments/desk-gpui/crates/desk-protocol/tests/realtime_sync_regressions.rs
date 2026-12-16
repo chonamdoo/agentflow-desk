@@ -38,6 +38,7 @@ fn sample_project(id: &str, name: &str) -> Project {
         kind: "local".to_string(),
         github: None,
         archived_at: None,
+        kill_switch: false,
         created_at: "2026-11-29T00:00:00.000Z".to_string(),
         updated_at: "2026-11-29T00:00:00.000Z".to_string(),
     }
