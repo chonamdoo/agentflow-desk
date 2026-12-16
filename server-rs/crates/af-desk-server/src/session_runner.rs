@@ -8878,21 +8878,6 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let first_launch_prompt = crate::approved_recall::take_first_delivery_memory_block(
-            &db,
-            &data_dir,
-            &session.id,
-            &turn_id,
-            !is_queued_recovery,
-        )
-        .await
-        .map(|memory_block| {
-            crate::approved_recall::prepend_approved_memory_block(
-                &effective_prompt,
-                &memory_block,
-                has_one_shot_quotes,
-            )
-        });
         let launch_session_turn = |launch_prompt: &str| {
             provider.try_launch_in(
                 Some(&data_dir),
@@ -8928,14 +8913,53 @@ pub fn spawn_session_turn_with_provenance(
                 },
             )
         };
-        let memory_free_transport = first_launch_prompt.as_ref().and_then(|_| {
-            launch_session_turn(&effective_prompt)
-                .ok()
-                .map(|transport| transport.with_trace(&trace))
+        let prepare_claude_auto_fallback = |transport| {
+            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
+                crate::providers::claude::ClaudeAutoFallbackRequest {
+                    provider,
+                    permission,
+                    resolved_account_id: resolved_account_id.as_deref(),
+                    account_env: &runtime_account_env,
+                    cli_binary: &cli.binary,
+                    model: effective_session_model.as_deref(),
+                },
+                transport,
+            )
+        };
+        let recall_first_delivery =
+            !is_queued_recovery && crate::approved_recall::approved_recall_enabled(&data_dir);
+        let memory_free_transport = recall_first_delivery
+            .then(|| {
+                launch_session_turn(&effective_prompt)
+                    .ok()
+                    .map(|transport| transport.with_trace(&trace))
+            })
+            .flatten();
+        let withhold_memory = recall_first_delivery
+            && memory_free_transport.as_ref().is_none_or(|free| {
+                prepare_claude_auto_fallback(free.clone())
+                    .1
+                    .as_ref()
+                    .is_some_and(
+                        crate::providers::claude::ClaudeAutoFallbackSession::uses_cached_fallback,
+                    )
+            });
+        let first_launch_prompt = crate::approved_recall::take_first_delivery_memory_block(
+            &db,
+            &data_dir,
+            &session.id,
+            &turn_id,
+            !is_queued_recovery,
+            withhold_memory,
+        )
+        .await
+        .map(|memory_block| {
+            crate::approved_recall::prepend_approved_memory_block(
+                &effective_prompt,
+                &memory_block,
+                has_one_shot_quotes,
+            )
         });
-        let memory_withheld_without_free_transport =
-            first_launch_prompt.is_some() && memory_free_transport.is_none();
-        let first_launch_prompt = first_launch_prompt.filter(|_| memory_free_transport.is_some());
         let launched_transport = match launch_session_turn(
             first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
         ) {
@@ -8962,19 +8986,6 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        let prepare_claude_auto_fallback = |transport| {
-            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
-                crate::providers::claude::ClaudeAutoFallbackRequest {
-                    provider,
-                    permission,
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    account_env: &runtime_account_env,
-                    cli_binary: &cli.binary,
-                    model: effective_session_model.as_deref(),
-                },
-                transport,
-            )
-        };
         let (mut active_transport, active_claude_auto_fallback, memory_still_injected) =
             crate::approved_recall::prepare_first_launch_without_cached_fallback_memory(
                 launched_transport,
@@ -8982,10 +8993,9 @@ pub fn spawn_session_turn_with_provenance(
                 memory_free_transport.as_ref(),
                 prepare_claude_auto_fallback,
             );
-        let memory_withheld = memory_withheld_without_free_transport
-            || (first_launch_prompt.is_some() && !memory_still_injected);
+        let memory_withheld_after_launch = first_launch_prompt.is_some() && !memory_still_injected;
         let first_launch_prompt = first_launch_prompt.filter(|_| memory_still_injected);
-        if memory_withheld {
+        if memory_withheld_after_launch {
             crate::approved_recall::record_memory_withheld(&db, &session.id).await;
         }
 

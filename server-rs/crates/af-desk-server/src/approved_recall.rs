@@ -384,6 +384,32 @@ pub fn take_first_delivery_memory_block_on_db(
     )
 }
 
+fn withhold_first_delivery_memories_gated(
+    db: &DeskDb,
+    enabled: bool,
+    session_id: &str,
+    turn_id: &str,
+) {
+    if !enabled {
+        return;
+    }
+    match db.take_turn_recall_memories(session_id, turn_id, false, &[]) {
+        Ok(mut selection) => {
+            for skipped in &mut selection.skipped {
+                skipped.reason_code = ERR_MEMORY_FALLBACK_WITHHELD.to_string();
+            }
+            audit_selection(
+                db,
+                "session_runner",
+                "memory_recall_deliver",
+                session_id,
+                &selection,
+            );
+        }
+        Err(err) => record_delivery_failure(db, session_id, map_db_error_to_recall_code(&err)),
+    }
+}
+
 fn take_first_delivery_memory_block_gated(
     db: &DeskDb,
     enabled: bool,
@@ -428,12 +454,22 @@ pub async fn take_first_delivery_memory_block(
     session_id: &str,
     turn_id: &str,
     first_delivery: bool,
+    withhold: bool,
 ) -> Option<String> {
     let sid = session_id.to_string();
     let tid = turn_id.to_string();
     let data_dir_owned = data_dir.to_path_buf();
     let sid_audit = sid.clone();
     match run_db(db, move |db| {
+        if first_delivery && withhold {
+            withhold_first_delivery_memories_gated(
+                db,
+                approved_recall_enabled(&data_dir_owned),
+                &sid,
+                &tid,
+            );
+            return Ok(None);
+        }
         Ok(take_first_delivery_memory_block_on_db(
             db,
             &data_dir_owned,
@@ -1642,6 +1678,173 @@ mod tests {
             )
             .is_empty()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn run_owner_turn_to_idle(
+        db: &std::sync::Arc<DeskDb>,
+        state: &std::sync::Arc<crate::routes_batch3::Batch3State>,
+        dir: &Path,
+        session_id: &str,
+        text: &str,
+        plan_recall: bool,
+    ) -> Vec<String> {
+        let turn = db
+            .append_session_turn_message(
+                session_id,
+                "messages",
+                &json!({ "text": text }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let thread_id = turn["threadId"].as_str().expect("thread").to_string();
+        let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
+        let planned = if plan_recall {
+            plan_new_session_recall_on_db(
+                db,
+                dir,
+                &NewSessionRecallRequest {
+                    actor: "desktop_owner:local-human",
+                    session_id,
+                    turn_id: &turn_id,
+                    direct_owner_launch: true,
+                    exclude_memory_ids: &[],
+                    quoted_sources: &[],
+                    scope: &RecallProjectScope::Unrestricted,
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
+            db: std::sync::Arc::clone(db),
+            state: std::sync::Arc::clone(state),
+            realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
+            data_dir: dir.to_path_buf(),
+            session: db.get_session(session_id).expect("load"),
+            thread_id,
+            turn_id: turn_id.clone(),
+            prompt: text.to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+            turn_wake: None,
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let finished = db
+                .session_snapshot(session_id, None)
+                .expect("snapshot")
+                .turns
+                .iter()
+                .any(|t| t.id == turn_id && t.status != "running" && t.status != "queued");
+            if finished && db.get_session(session_id).expect("session").status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        planned
+    }
+
+    #[tokio::test]
+    async fn runner_cached_claude_fallback_withholds_memory_and_audits_only_deny() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("af-cr2-runner-cached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let calls = dir.join("claude-calls.log");
+        let cli = dir.join("claude");
+        let script = format!(
+            "#!/bin/sh\nmode=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = '--permission-mode' ]; then mode=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf 'MODE=%s ARGS=%s' \"$mode\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$mode\" = 'auto' ]; then\n  echo \"error: option '--permission-mode <mode>' argument 'auto' is invalid choice. Allowed choices are acceptEdits, bypassPermissions, dontAsk, plan.\" >&2\n  exit 1\nfi\nprintf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-cr2\"}}\\n'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cli-cr2\",\"result\":\"ok\"}}\\n'\n",
+            log = calls.display(),
+        );
+        std::fs::write(&cli, script).expect("script");
+        let mut perms = std::fs::metadata(&cli).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).expect("perms");
+
+        let db = std::sync::Arc::new(
+            DeskDb::open(
+                &dir.join("desk.sqlite"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
+        enable_for_test_data_dir(&dir);
+        let pid = db
+            .create_project(&json!({
+                "name": "CR2 runner cached",
+                "slug": "cr2-runner-cached",
+                "path": dir.display().to_string()
+            }))
+            .expect("project")
+            .0
+            .id;
+        let new_session = || {
+            db.create_session(&json!({
+                "projectId": pid,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("session")
+            .0
+            .id
+        };
+        let memory_text = "SYNTH_RUNNER_CACHED_MEMORY";
+        let src = new_session();
+        let (src_item, _) = owner_turn(&db, &src, memory_text);
+        let memory = db
+            .approve_recall_memory(&ApproveRecallMemoryInput {
+                actor: "desktop_owner:local-human",
+                source: &source_ref(&src, &src_item, memory_text),
+                pinned: false,
+                supersedes_id: None,
+            })
+            .expect("approve")
+            .memory;
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+
+        let warm = new_session();
+        run_owner_turn_to_idle(&db, &state, &dir, &warm, "warm the cache", false).await;
+        let warm_log = std::fs::read_to_string(&calls).expect("log");
+        assert!(
+            warm_log.contains("MODE=auto") && warm_log.contains("MODE=acceptEdits"),
+            "{warm_log}"
+        );
+        let audit_before = db.list_recall_audit(1000).expect("audit").len();
+
+        let recall = new_session();
+        let planned =
+            run_owner_turn_to_idle(&db, &state, &dir, &recall, "start with recall", true).await;
+        assert_eq!(planned, vec![memory.memory_id.clone()]);
+        let full_log = std::fs::read_to_string(&calls).expect("log");
+        let recall_calls: Vec<&str> = full_log.lines().skip(warm_log.lines().count()).collect();
+        assert_eq!(recall_calls.len(), 1, "{full_log}");
+        assert!(
+            recall_calls[0].starts_with("MODE=acceptEdits"),
+            "{full_log}"
+        );
+        assert!(!full_log.contains(memory_text), "{full_log}");
+
+        let audits = db.list_recall_audit(1000).expect("audit");
+        let deliveries: Vec<_> = audits
+            .iter()
+            .filter(|a| {
+                a.action == "memory_recall_deliver"
+                    && a.target_session_id.as_deref() == Some(recall.as_str())
+            })
+            .collect();
+        assert!(audits.len() > audit_before);
+        assert!(!deliveries.is_empty());
+        assert!(deliveries.iter().all(|a| a.decision == "deny"
+            && a.reason_code.as_deref() == Some(ERR_MEMORY_FALLBACK_WITHHELD)
+            && a.memory_id.as_deref() == Some(memory.memory_id.as_str())));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
