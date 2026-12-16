@@ -351,6 +351,31 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     expect(mapBotStateToStatus("estopped")).toBe("paused");
   });
 
+  it("omits aria-describedby without a description so Radix reports no missing description", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { rerender } = render(
+      <ActionSheetDialog open onOpenChange={vi.fn()} title="운영 오류" testId="sheet-no-desc">
+        <p>본문</p>
+      </ActionSheetDialog>,
+    );
+    expect(screen.getByTestId("sheet-no-desc").hasAttribute("aria-describedby")).toBe(false);
+    expect(warn.mock.calls.flat().join(" ")).not.toContain("aria-describedby");
+
+    rerender(
+      <ActionSheetDialog
+        open
+        onOpenChange={vi.fn()}
+        title="운영 오류"
+        description="설명"
+        testId="sheet-no-desc"
+      >
+        <p>본문</p>
+      </ActionSheetDialog>,
+    );
+    const describedBy = screen.getByTestId("sheet-no-desc").getAttribute("aria-describedby");
+    expect(describedBy ? document.getElementById(describedBy)?.textContent : null).toBe("설명");
+  });
+
   it("rejects empty, whitespace-only, and missing roomId in postCreateBotRoom", async () => {
     vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(jsonResponse({ ok: true, room: { roomId: "", name: "Empty" } }))
