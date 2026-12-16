@@ -767,6 +767,12 @@ pub enum BackendMsg {
         project_id: String,
         result: Result<String, String>,
     },
+    ReviewOutcomesLoaded {
+        connection: u64,
+        project_id: String,
+        sequence: u64,
+        result: Result<serde_json::Value, Option<u16>>,
+    },
     AfReviewStatusLoaded {
         connection: u64,
         project_id: String,
@@ -1023,6 +1029,10 @@ impl BackendMsg {
                 ..
             }
             | Self::AfWorkflowModelDefaultsPatched {
+                connection: generation,
+                ..
+            }
+            | Self::ReviewOutcomesLoaded {
                 connection: generation,
                 ..
             }
@@ -7780,6 +7790,29 @@ impl BackendController {
         }
         self.load_af_review_status(connection, project_id, refresh, request_seq);
         true
+    }
+
+    pub fn load_review_outcomes(&self, connection: u64, project_id: String, sequence: u64) {
+        let client = self.client_for_view(connection);
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => match client.get_review_outcomes(&project_id).await {
+                    Ok(report) => Ok(report),
+                    Err(DeskError::HttpStatus { status, .. }) => Err(Some(status)),
+                    Err(_) => Err(None),
+                },
+                None => Err(None),
+            };
+            let _ = tx
+                .send(BackendMsg::ReviewOutcomesLoaded {
+                    connection,
+                    project_id,
+                    sequence,
+                    result,
+                })
+                .await;
+        });
     }
 
     fn load_af_review_status(

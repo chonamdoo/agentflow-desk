@@ -37,6 +37,7 @@ import {
   ProjectChecksResponse,
   ProjectMaterialPreviewResponse,
   ProjectMaterialsListResponse,
+  ProjectReviewOutcomes,
   PromoteSessionResponse,
   ProviderCliUpdateStatus,
   ProviderCliUpdateTriggerResponse,
@@ -483,6 +484,12 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     listGlobalSlashCommands: (provider) =>
       get(`/commands${provider ? `?provider=${enc(provider)}` : ""}`, (v) =>
         SlashCommandList.parse(v),
+      ),
+    getProjectReviewOutcomes: (id, signal) =>
+      get(
+        `/projects/${enc(id)}/review-outcomes`,
+        (v) => ProjectReviewOutcomes.parse(v),
+        signal ? { signal } : {},
       ),
     listProjectChecks: (id) =>
       get(`/projects/${enc(id)}/checks`, (v) => ProjectChecksResponse.parse(v).checks),

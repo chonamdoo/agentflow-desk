@@ -1831,7 +1831,7 @@ fn section_card(title: &str, subtitle: &str, palette: &'static ThemePalette) -> 
         )
 }
 
-fn chip_button(
+pub(crate) fn chip_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,

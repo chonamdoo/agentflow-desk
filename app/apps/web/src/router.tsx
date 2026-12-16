@@ -63,6 +63,10 @@ const SessionPage = lazyRouteComponent(() => import("@/routes/session"), "Sessio
 const SettingsPage = lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage");
 const SetupPage = lazyRouteComponent(() => import("@/routes/setup"), "SetupPage");
 const ThinkPage = lazyRouteComponent(() => import("@/routes/think"), "ThinkPage");
+const ProjectReviewPage = lazyRouteComponent(
+  () => import("@/routes/project-review"),
+  "ProjectReviewPage",
+);
 const VisionPage = lazyRouteComponent(() => import("@/routes/vision"), "VisionPage");
 
 /**
@@ -282,6 +286,15 @@ const factoryViewRoute = createRoute({
   }),
 });
 
+const projectReviewRoute = createRoute({
+  getParentRoute: () => shell,
+  path: "/projects/$projectId/review",
+  component: withPage(ProjectReviewPage, function ProjectReview() {
+    const { projectId } = projectReviewRoute.useParams();
+    return <ProjectReviewPage key={projectId} projectId={projectId} />;
+  }),
+});
+
 const visionRoute = createRoute({
   getParentRoute: () => shell,
   path: "/projects/$projectId/vision",
@@ -387,6 +400,7 @@ const routeTree = rootRoute.addChildren([
     newAutomationRoute,
     automationRoute,
     factoryItemRoute,
+    projectReviewRoute,
     visionRoute,
     createRoute({
       getParentRoute: () => shell,
