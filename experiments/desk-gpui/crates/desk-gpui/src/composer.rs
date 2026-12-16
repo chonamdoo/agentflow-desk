@@ -1657,6 +1657,36 @@ pub fn add_composer_attachments(
     (added, errors)
 }
 
+pub(crate) fn merge_prefill_text(existing: &str, incoming: &str) -> Option<String> {
+    let incoming = incoming.trim();
+    if incoming.is_empty() {
+        return None;
+    }
+    if existing.trim().is_empty() {
+        return Some(incoming.to_string());
+    }
+    if contains_prefill_block(existing, incoming) {
+        return Some(existing.to_string());
+    }
+    let separator = if existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Some(format!("{existing}{separator}{incoming}"))
+}
+
+fn contains_prefill_block(existing: &str, block: &str) -> bool {
+    existing.match_indices(block).any(|(start, _)| {
+        let before = existing[..start].trim_end_matches([' ', '\t']);
+        let after = existing[start + block.len()..].trim_start_matches([' ', '\t', '\r']);
+        (before.is_empty() || before.ends_with('\n'))
+            && (after.is_empty() || after.starts_with('\n'))
+    })
+}
+
 pub fn remove_composer_attachment(existing: &mut Vec<ComposerAttachment>, path: &Path) -> bool {
     let before = existing.len();
     existing.retain(|item| item.path != path);
@@ -2394,6 +2424,56 @@ pub(crate) fn render_attach_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_merge_keeps_the_typed_draft_and_appends_new_text_once() {
+        let merged = "draft\n\ntask";
+        assert_eq!(merge_prefill_text("", "  task  "), Some("task".to_string()));
+        assert_eq!(merge_prefill_text("draft", "task"), Some(merged.to_string()));
+        assert_eq!(merge_prefill_text(merged, "task"), Some(merged.to_string()));
+        assert_eq!(merge_prefill_text("draft", "   "), None);
+    }
+
+    #[test]
+    fn prefill_merge_preserves_draft_whitespace_verbatim() {
+        let draft = "    indented line\n\tsecond\n";
+        assert_eq!(
+            merge_prefill_text(draft, "  task-1  "),
+            Some("    indented line\n\tsecond\n\ntask-1".to_string())
+        );
+        assert_eq!(
+            merge_prefill_text("draft\n\n", "task-1"),
+            Some("draft\n\ntask-1".to_string())
+        );
+        assert_eq!(
+            merge_prefill_text("  draft  ", "task-1"),
+            Some("  draft  \n\ntask-1".to_string())
+        );
+    }
+
+    #[test]
+    fn prefill_merge_does_not_treat_a_longer_task_as_a_duplicate() {
+        assert_eq!(
+            merge_prefill_text("task-10", "task-1"),
+            Some("task-10\n\ntask-1".to_string())
+        );
+        assert_eq!(
+            merge_prefill_text("see task-1x here\n", "task-1"),
+            Some("see task-1x here\n\ntask-1".to_string())
+        );
+    }
+
+    #[test]
+    fn prefill_merge_keeps_the_draft_unchanged_for_an_exact_duplicate_block() {
+        for (draft, incoming) in [
+            ("task-1", "task-1"),
+            ("  task-1\n", "task-1"),
+            ("intro\n\ntask-1\n", " task-1 "),
+            ("intro\n\tbranch: a\n\tbody\n", "branch: a\n\tbody"),
+        ] {
+            assert_eq!(merge_prefill_text(draft, incoming), Some(draft.to_string()));
+        }
+    }
 
     #[test]
     fn composer_layout_reserves_actions_at_compact_widths() {

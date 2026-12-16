@@ -5405,6 +5405,54 @@ impl DeskApp {
             .or_else(|| self.active_project_id.clone())
     }
 
+    fn prefill_new_branch_task(
+        &mut self,
+        project_id: Option<String>,
+        prefill_text: Option<String>,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_pid = resolve_new_task_target_project(
+            project_id.clone(),
+            self.active_project_id.as_deref(),
+            &self.projects,
+        );
+        let draft_pid = self.active_draft_project_id();
+        let plan = plan_new_branch_prefill(
+            self.new_task_draft_mode,
+            self.thread_pane.read(cx).has_unsent_draft(),
+            draft_pid.as_deref(),
+            target_pid.as_deref(),
+        );
+        match plan {
+            DraftPrefillPlan::KeepDraft => {
+                self.action_notice = Some((NEW_BRANCH_DRAFT_KEPT_NOTICE.to_string(), true));
+                cx.notify();
+                return;
+            }
+            DraftPrefillPlan::MergeIntoDraft => {
+                self.center_mode = CenterMode::Project;
+                self.last_workspace_mode = CenterMode::Project;
+                self.project_tab = ProjectTab::Chat;
+                self.pending_thread_focus = true;
+            }
+            DraftPrefillPlan::StartFresh => {
+                if !self.begin_new_project_task(project_id, None, cx) {
+                    return;
+                }
+            }
+        }
+        if let Some(text) = prefill_text.as_deref() {
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.merge_composer_prefill(text, cx);
+            });
+        }
+        if let Some(msg) = notice {
+            self.action_notice = Some((msg, false));
+        }
+        cx.notify();
+    }
+
     fn build_sidebar_projects(&self) -> Vec<ProjectSidebarItem> {
         build_sidebar_project_items(&self.projects, self.active_draft_project_id().as_deref())
     }
@@ -6769,8 +6817,28 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
-            self.bots_pane
-                .update(cx, |pane, cx| pane.reset_room_delivery(cx));
+            self.bots_pane.update(cx, |pane, cx| {
+                pane.reset_room_delivery(cx);
+                pane.release_connection_requests(cx);
+            });
+            self.inbox_pane.update(cx, |pane, cx| {
+                pane.bot_action_busy = false;
+                cx.notify();
+            });
+            self.add_bot_modal.update(cx, |modal, cx| {
+                modal.state.submitting = false;
+                modal.state.import_state.committing = false;
+                cx.notify();
+            });
+            self.routine_modal.update(cx, |modal, cx| {
+                modal.state.submitting = false;
+                cx.notify();
+            });
+            self.workflow_modal.update(cx, |modal, cx| {
+                modal.state.submitting = false;
+                cx.notify();
+            });
+            self.pending_bot_composer_prefill = None;
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
             self.state_revision_guard
@@ -6914,6 +6982,11 @@ impl DeskApp {
             return;
         }
         match msg {
+            scoped @ BackendMsg::Scoped { .. } => {
+                if let Some(msg) = scoped.for_connection(generation) {
+                    self.handle_backend_msg(msg, session_slot, cx);
+                }
+            }
             BackendMsg::ServerReady {
                 generation: _,
                 auto_discovered,
@@ -9433,23 +9506,15 @@ impl DeskApp {
                                     let prefill_text = format_start_coding_new_branch_prefill(
                                         committed.prefill.as_ref(),
                                     );
-                                    if self.begin_new_project_task(project_id, None, cx) {
-                                        if let Some(text) = prefill_text.as_deref() {
-                                            self.thread_pane.update(cx, |pane, cx| {
-                                                pane.set_composer_prefill(text, cx);
-                                            });
-                                        }
-                                        if let Some(msg) = committed.message {
-                                            self.action_notice = Some((msg, false));
-                                        } else if let Some(branch) = branch_name {
-                                            self.action_notice = Some((
-                                                format!(
-                                                    "새 브랜치({branch}) 작업 초안을 입력창에 채웠습니다."
-                                                ),
-                                                false,
-                                            ));
-                                        }
-                                    }
+                                    let notice = committed
+                                        .message
+                                        .or_else(|| branch_name.map(new_branch_prefill_notice));
+                                    self.prefill_new_branch_task(
+                                        project_id,
+                                        prefill_text,
+                                        notice,
+                                        cx,
+                                    );
                                 }
                             }
                             Some("create_new_project") => {
@@ -17965,6 +18030,34 @@ fn resolve_new_task_target_project(
         .or_else(|| projects.first().map(|p| p.id.clone()))
 }
 
+const NEW_BRANCH_DRAFT_KEPT_NOTICE: &str = "작성 중인 초안이 있어 새 브랜치 초안을 채우지 않았습니다. 초안을 보내거나 비운 뒤 다시 선택해 주세요.";
+
+fn new_branch_prefill_notice(branch: String) -> String {
+    format!("새 브랜치({branch}) 작업 초안을 입력창에 채웠습니다.")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftPrefillPlan {
+    StartFresh,
+    MergeIntoDraft,
+    KeepDraft,
+}
+
+fn plan_new_branch_prefill(
+    in_new_task_draft: bool,
+    has_unsent_draft: bool,
+    draft_project_id: Option<&str>,
+    target_project_id: Option<&str>,
+) -> DraftPrefillPlan {
+    if !in_new_task_draft || !has_unsent_draft {
+        DraftPrefillPlan::StartFresh
+    } else if draft_project_id.is_some() && draft_project_id == target_project_id {
+        DraftPrefillPlan::MergeIntoDraft
+    } else {
+        DraftPrefillPlan::KeepDraft
+    }
+}
+
 fn build_af_attach_blocked_by_task(
     af: &desk_protocol::AfState,
     desk_projects: &[(String, String)],
@@ -22686,6 +22779,23 @@ mod tests {
             "idle",
             false,
         ));
+    }
+
+    #[test]
+    fn new_branch_fallback_never_replaces_an_unsent_project_draft() {
+        use DraftPrefillPlan::{KeepDraft, MergeIntoDraft, StartFresh};
+        let p1 = Some("proj-1");
+        let p2 = Some("proj-2");
+        assert_eq!(plan_new_branch_prefill(false, true, None, p1), StartFresh);
+        assert_eq!(plan_new_branch_prefill(true, false, p1, p2), StartFresh);
+        assert_eq!(plan_new_branch_prefill(true, true, p1, p1), MergeIntoDraft);
+        assert_eq!(plan_new_branch_prefill(true, true, p1, p2), KeepDraft);
+        assert_eq!(plan_new_branch_prefill(true, true, None, p1), KeepDraft);
+        assert_eq!(plan_new_branch_prefill(true, true, None, None), KeepDraft);
+        assert_eq!(
+            new_branch_prefill_notice("feat/x".to_string()),
+            "새 브랜치(feat/x) 작업 초안을 입력창에 채웠습니다."
+        );
     }
 
     #[test]

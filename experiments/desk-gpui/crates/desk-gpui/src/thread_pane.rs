@@ -3564,12 +3564,29 @@ impl ThreadPane {
         if trimmed.is_empty() {
             return;
         }
+        self.write_composer_text(trimmed, cx);
+    }
+
+    fn write_composer_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.search_focused = false;
         self.composer.clear();
-        self.composer.replace_text_in_range(None, trimmed);
+        self.composer.replace_text_in_range(None, text);
         self.composer_scroll_y = px(0.0);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
+    }
+
+    pub fn has_unsent_draft(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    pub fn merge_composer_prefill(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(merged) = crate::composer::merge_prefill_text(self.composer.text(), text) else {
+            return;
+        };
+        if merged != self.composer.text() {
+            self.write_composer_text(&merged, cx);
+        }
     }
 
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
