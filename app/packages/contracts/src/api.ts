@@ -30,6 +30,7 @@ import { FollowupsItem } from "./items";
 import { MaterialRef } from "./project-materials";
 import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
+import { ExcludeMemoryIds, QuoteRefs } from "./recall";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
 import { SetupStep } from "./workbench";
 import { ClientSubscribe, ClientToServerMessage, ServerToClientMessage } from "./ws";
@@ -322,6 +323,8 @@ export const StartSessionRequest = z.object({
   af_run: z.string().optional(),
   afScope: AfScope.optional(),
   materialRef: MaterialRef.optional(),
+  quoteRefs: QuoteRefs.optional(),
+  excludeMemoryIds: ExcludeMemoryIds.optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;

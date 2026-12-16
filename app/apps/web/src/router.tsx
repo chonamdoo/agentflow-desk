@@ -133,21 +133,28 @@ const searchRoute = createRoute({
   // `archived=false` leaves out archived sessions (they are included by default).
   validateSearch: (
     s: Record<string, unknown>,
-  ): { q?: string; project?: string; role?: TranscriptSearchRole; archived?: false } => {
+  ): {
+    q?: string;
+    project?: string;
+    role?: TranscriptSearchRole;
+    archived?: false;
+    speaker?: "owner";
+  } => {
     const role = TranscriptSearchRole.safeParse(s.role);
     return {
       ...(text(s.q) ? { q: text(s.q) } : {}),
       ...(text(s.project) ? { project: text(s.project) } : {}),
       ...(role.success ? { role: role.data } : {}),
       ...(s.archived === false || s.archived === "false" ? { archived: false as const } : {}),
+      ...(s.speaker === "owner" ? { speaker: "owner" as const } : {}),
     };
   },
   component: withPage(SearchPage, function Search() {
-    const { q, project, role, archived } = searchRoute.useSearch();
+    const { q, project, role, archived, speaker } = searchRoute.useSearch();
     return (
       <SearchPage
         q={q ?? ""}
-        filters={{ projectId: project, role, includeArchived: archived !== false }}
+        filters={{ projectId: project, role, includeArchived: archived !== false, speaker }}
       />
     );
   }),

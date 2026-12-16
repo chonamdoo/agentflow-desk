@@ -68,6 +68,7 @@ export * from "./provider-accounts";
 export * from "./provider-cli-update";
 export * from "./provider-history";
 export * from "./qa";
+export * from "./recall";
 export * from "./redact";
 export * from "./routing";
 export * from "./runner/browser";

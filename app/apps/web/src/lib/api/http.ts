@@ -12,6 +12,20 @@ export interface ApiRequestErrorDetails {
   readonly deferReason?: string;
   readonly botId?: string;
   readonly conflictBody?: unknown;
+  readonly capability?: string;
+  readonly capabilityReason?: string;
+}
+
+export function capabilityDetails(payload: unknown): ApiRequestErrorDetails | undefined {
+  if (!payload || typeof payload !== "object" || !("error" in payload)) return undefined;
+  const error = (payload as { error?: unknown }).error;
+  if (!error || typeof error !== "object") return undefined;
+  const { code, capability, reason } = error as Record<string, unknown>;
+  if (code !== "capability_unavailable" || typeof capability !== "string") return undefined;
+  return {
+    capability,
+    ...(typeof reason === "string" ? { capabilityReason: reason } : {}),
+  };
 }
 
 export class ApiRequestError extends Error {
@@ -24,6 +38,8 @@ export class ApiRequestError extends Error {
   readonly deferReason?: string;
   readonly botId?: string;
   readonly conflictBody?: unknown;
+  readonly capability?: string;
+  readonly capabilityReason?: string;
 
   constructor(
     readonly status: number,
@@ -50,6 +66,10 @@ export class ApiRequestError extends Error {
       }
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
+      }
+      if (details.capability !== undefined) {
+        this.capability = details.capability;
+        this.capabilityReason = details.capabilityReason;
       }
     }
   }
@@ -230,7 +250,13 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
       ) {
         onUnauthorized(errCode ?? "unauthorized");
       }
-      throw new ApiRequestError(res.status, errCode ?? fallbackCode, finalMessage, afDetails);
+      const capabilityInfo = capabilityDetails(payload);
+      throw new ApiRequestError(
+        res.status,
+        errCode ?? fallbackCode,
+        finalMessage,
+        capabilityInfo ? { ...afDetails, ...capabilityInfo } : afDetails,
+      );
     }
     return res;
   }

@@ -1,10 +1,15 @@
-import { searchTerms, type TranscriptSearchHit, type TranscriptSearchRole } from "@codeden/contracts";
+import {
+  searchTerms,
+  type TranscriptSearchHit,
+  type TranscriptSearchRole,
+} from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
+import { OwnerSearchResults } from "@/components/recall/recall-panels";
 import { SnippetText } from "@/components/search/snippet-text";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { FilterChip } from "@/components/ui/badge";
@@ -22,6 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useProject, useSession, useSnapshotData } from "@/lib/queries";
+import { getRecallCopy } from "@/lib/recall";
 import {
   hitKindLabel,
   hitLinkSearch,
@@ -231,6 +237,7 @@ function toSearch(q: string, f: TranscriptSearchFilters) {
     project: f.projectId,
     role: f.role,
     archived: f.includeArchived === false ? (false as const) : undefined,
+    speaker: f.speaker,
   };
 }
 
@@ -242,9 +249,21 @@ function Filters({
   onChange: (next: TranscriptSearchFilters) => void;
 }) {
   const projects = useSnapshotData((s) => s.projects, []);
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
+  const recallCopy = getRecallCopy(lang);
+  const ownerOnly = filters.speaker === "owner";
   return (
     <div className="mb-4 flex flex-wrap items-center gap-2">
+      <FilterChip
+        pressed={ownerOnly}
+        title={recallCopy.ownerOnlyHint}
+        data-testid="recall-owner-toggle"
+        onClick={() =>
+          onChange({ ...filters, speaker: ownerOnly ? undefined : "owner", role: undefined })
+        }
+      >
+        {recallCopy.ownerOnly}
+      </FilterChip>
       <Select
         value={filters.projectId ?? ALL}
         onValueChange={(v) => onChange({ ...filters, projectId: v === ALL ? undefined : v })}
@@ -262,6 +281,7 @@ function Filters({
         </SelectContent>
       </Select>
       <Select
+        disabled={ownerOnly}
         value={filters.role ?? ALL}
         onValueChange={(v) =>
           onChange({ ...filters, role: v === ALL ? undefined : (v as TranscriptSearchRole) })
@@ -339,7 +359,16 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
               navigate({ to: "/search", search: toSearch(q, next), replace: true })
             }
           />
-          {q === text.trim() && <Results q={q} filters={filters} />}
+          {q === text.trim() &&
+            (filters.speaker === "owner" && q.trim() ? (
+              <OwnerSearchResults
+                q={q}
+                filters={{ projectId: filters.projectId, includeArchived: filters.includeArchived }}
+                terms={searchTerms(q)}
+              />
+            ) : (
+              <Results q={q} filters={filters} />
+            ))}
         </div>
       </div>
     </>
