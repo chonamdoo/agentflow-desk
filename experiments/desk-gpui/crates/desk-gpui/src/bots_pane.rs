@@ -35,13 +35,13 @@ use desk_protocol::{
     BotDirectWriteScope, BotSummary, BotWriteScopeReason, EffectiveWriteScopeView,
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, AnyView, App, Bounds, ClipboardItem, Context, Corner,
-    CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    ExternalPaths, FocusHandle, Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    ScrollHandle, ScrollWheelEvent, SharedString, Styled, StyledText, TextAlign, UTF16Selection,
-    Window, WrappedLine, actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Corner, CursorStyle,
+    DispatchPhase, ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollHandle, ScrollWheelEvent,
+    SharedString, Styled, StyledText, TextAlign, UTF16Selection, Window, WrappedLine, actions,
+    anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::backend::BotChatSettings;
@@ -13841,8 +13841,7 @@ impl BotsPane {
                 .child(if show_room_stop {
                     let halt_room_id = room.room_id.clone();
                     render_composer_stop_button(
-                        layout,
-                        "room-submit-btn",
+                        layout.submit().id("room-submit-btn"),
                         palette,
                         cx.listener(move |this, _, _, _| {
                             this.dispatch_halt_room(halt_room_id.clone(), None);
@@ -13852,7 +13851,8 @@ impl BotsPane {
                     .tooltip(build_room_hint_tooltip("대화 멈추기", palette))
                 } else {
                     layout
-                        .submit("room-submit-btn")
+                        .submit()
+                        .id("room-submit-btn")
                         .bg(submit_style.bg)
                         .when_some(submit_style.border, |el, border_color| {
                             el.border_1().border_color(border_color)
@@ -14730,8 +14730,7 @@ impl BotsPane {
                                 ) {
                                     let stop_bot_id = bot.bot_id.clone();
                                     render_composer_stop_button(
-                                        layout,
-                                        "bots-run-submit-btn",
+                                        layout.submit().id("bots-run-submit-btn"),
                                         palette,
                                         cx.listener(move |this, _, _, cx| {
                                             this.stop_bot_working_turn(&stop_bot_id, cx);
@@ -14740,7 +14739,8 @@ impl BotsPane {
                                     .flex_shrink_0()
                                 } else {
                                     layout
-                                        .submit("bots-run-submit-btn")
+                                        .submit()
+                                        .id("bots-run-submit-btn")
                                         .bg(submit_bg)
                                         .hover(|s| s.shadow(palette.lift_2()))
                                         .active(|s| s.shadow(palette.lift_1()))
@@ -21667,41 +21667,7 @@ fn room_submit_button_style(
     }
 }
 
-struct RoomHintTooltip {
-    text: SharedString,
-    palette: &'static ThemePalette,
-}
-
-impl gpui::Render for RoomHintTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(space::legacy::PX9))
-            .py(px(space::legacy::PX5))
-            .rounded(px(radius::SM))
-            .bg(rgb(self.palette.surface_popover))
-            .border_1()
-            .border_color(rgba(self.palette.border_strong))
-            .shadow(self.palette.lift_2())
-            .text_size(px(type_scale::XS2))
-            .line_height(px(type_scale::LH_XS2))
-            .text_color(rgb(self.palette.fg))
-            .child(self.text.clone())
-    }
-}
-
-pub(crate) fn build_room_hint_tooltip(
-    text: impl Into<SharedString>,
-    palette: &'static ThemePalette,
-) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text: SharedString = text.into();
-    move |_, cx| {
-        cx.new(|_| RoomHintTooltip {
-            text: text.clone(),
-            palette,
-        })
-        .into()
-    }
-}
+pub(crate) use crate::ui_components::build_room_hint_tooltip;
 
 /// Formats bounded progress text for a group room (`pipeline` hops vs `standup` member turns).
 pub fn room_progress_label(room: &RoomSummary) -> String {

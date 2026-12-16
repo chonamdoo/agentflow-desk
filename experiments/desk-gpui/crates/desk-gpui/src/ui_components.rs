@@ -14,15 +14,14 @@ use desk_protocol::{
     BotApprovalCard, McpPreviewServer, McpPreviewStatus, ProjectRemoveBlocker, ProviderRegistry,
 };
 use gpui::{
-    AnyElement, App, Bounds, Corner, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled, Window,
-    anchored, deferred, div, prelude::*, px, rgb, rgba,
+    AnyElement, AnyView, App, Bounds, Context, Corner, Div, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString, Stateful, Styled,
+    Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
-use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, dim,
@@ -940,7 +939,7 @@ pub enum MentionSegment {
 }
 
 pub fn extract_at_mention_query(text: &str, cursor_byte: usize) -> Option<(Range<usize>, String)> {
-    let end = floor_char_boundary(text, cursor_byte);
+    let end = text.floor_char_boundary(cursor_byte);
     let before = &text[..end];
     for (idx, ch) in before.char_indices().rev() {
         if ch.is_whitespace() {
@@ -1011,8 +1010,8 @@ pub fn apply_at_mention(
     replace_range: Range<usize>,
     display_name: &str,
 ) -> (String, usize) {
-    let start = floor_char_boundary(text, replace_range.start);
-    let end = floor_char_boundary(text, replace_range.end).max(start);
+    let start = text.floor_char_boundary(replace_range.start);
+    let end = text.floor_char_boundary(replace_range.end).max(start);
     let replacement = format!("@{display_name} ");
     let mut out = String::with_capacity(text.len().saturating_sub(end - start) + replacement.len());
     out.push_str(&text[..start]);
@@ -2600,6 +2599,42 @@ pub fn render_approval_reason_callout(
                 .text_color(rgb(palette.fg))
                 .child(reason_text),
         )
+}
+
+struct RoomHintTooltip {
+    text: SharedString,
+    palette: &'static ThemePalette,
+}
+
+impl gpui::Render for RoomHintTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(space::legacy::PX9))
+            .py(px(space::legacy::PX5))
+            .rounded(px(radius::SM))
+            .bg(rgb(self.palette.surface_popover))
+            .border_1()
+            .border_color(rgba(self.palette.border_strong))
+            .shadow(self.palette.lift_2())
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .text_color(rgb(self.palette.fg))
+            .child(self.text.clone())
+    }
+}
+
+pub(crate) fn build_room_hint_tooltip(
+    text: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| {
+        cx.new(|_| RoomHintTooltip {
+            text: text.clone(),
+            palette,
+        })
+        .into()
+    }
 }
 
 #[cfg(test)]

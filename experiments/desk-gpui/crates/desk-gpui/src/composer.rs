@@ -1992,9 +1992,8 @@ impl ComposerLayout {
             .pt(px(space::S3U))
             .pb(px(space::S1U))
     }
-    pub fn submit(self, id: &'static str) -> Stateful<Div> {
+    pub fn submit(self) -> Div {
         div()
-            .id(id)
             .size(px(self.button()))
             .flex_shrink_0()
             .rounded(px(radius::LG))
@@ -2004,7 +2003,7 @@ impl ComposerLayout {
     }
     pub fn context(
         self,
-        display: &crate::thread_pane::SessionContextDisplayModel,
+        display: &SessionContextDisplayModel,
         expanded: bool,
         palette: &'static ThemePalette,
         toggle: ContextToggleBounds,
@@ -2072,7 +2071,7 @@ impl ComposerLayout {
             .text_color(rgb(palette.fg2))
             .hover(|s| s.bg(rgb(palette.s2)))
             .when(expanded, |d| d.bg(rgb(palette.s3)))
-            .tooltip(crate::bots_pane::build_room_hint_tooltip(
+            .tooltip(crate::ui_components::build_room_hint_tooltip(
                 if display.stale {
                     "갱신 실패 · 이전 사용량"
                 } else if can_configure {
@@ -2111,10 +2110,45 @@ pub(crate) fn context_toggle_hit(
 
 pub(crate) type ContextToggleBounds = std::sync::Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionContextDisplayModel {
+    pub model_label: Option<String>,
+    pub is_observed: bool,
+    pub stale: bool,
+    pub usage_summary: String,
+    pub used_percent_clamped: Option<f32>,
+    pub owner_label: &'static str,
+    pub source_label: &'static str,
+    pub policy_summary: String,
+    pub counts_summary: String,
+    pub can_release_override: bool,
+    pub is_provider_delegated: bool,
+}
+
+impl SessionContextDisplayModel {
+    pub(crate) fn meter_mark(&self) -> Option<&'static str> {
+        if self.stale {
+            Some("!")
+        } else if !self.is_observed {
+            Some("–")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
+        self.stale = stale;
+        if stale {
+            self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
+        }
+        self
+    }
+}
+
 pub(crate) fn context_card<T: 'static>(
     bounds: Bounds<Pixels>,
     toggle_bounds: ContextToggleBounds,
-    display: &crate::thread_pane::SessionContextDisplayModel,
+    display: &SessionContextDisplayModel,
     palette: &'static ThemePalette,
     window: &Window,
     cx: &mut Context<T>,
@@ -2395,7 +2429,9 @@ pub(crate) fn render_attach_button(
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(crate::bots_pane::build_room_hint_tooltip("추가", palette))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            "추가", palette,
+        ))
         .child(icon_svg(
             IconName::Plus,
             component_size::ICON_LG,
@@ -2423,7 +2459,10 @@ mod tests {
     fn prefill_merge_keeps_the_typed_draft_and_appends_new_text_once() {
         let merged = "draft\n\ntask";
         assert_eq!(merge_prefill_text("", "  task  "), Some("task".to_string()));
-        assert_eq!(merge_prefill_text("draft", "task"), Some(merged.to_string()));
+        assert_eq!(
+            merge_prefill_text("draft", "task"),
+            Some(merged.to_string())
+        );
         assert_eq!(merge_prefill_text(merged, "task"), Some(merged.to_string()));
         assert_eq!(merge_prefill_text("draft", "   "), None);
     }
