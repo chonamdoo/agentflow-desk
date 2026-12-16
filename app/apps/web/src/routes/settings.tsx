@@ -4,6 +4,7 @@ import {
   AppWindow,
   ArrowLeft,
   Bell,
+  BookmarkCheck,
   Bot,
   ChartColumnBig,
   Cpu,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
+import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import {
   AutonomySettings,
@@ -216,6 +218,15 @@ const SECTIONS: SettingsSectionDef[] = [
     keywords: "음성 받아쓰기 마이크 whisper voice dictation microphone",
     icon: Mic,
     render: () => <VoiceSettings />,
+  },
+  {
+    id: "memory",
+    group: "personal",
+    labelKey: "settings.nav.memory",
+    descKey: "settings.desc.memory",
+    keywords: "기억 회상 인용 이전 지시 철회 memory recall quote revoke instructions",
+    icon: BookmarkCheck,
+    render: () => <RecallMemorySettings />,
   },
   {
     id: "shortcuts",

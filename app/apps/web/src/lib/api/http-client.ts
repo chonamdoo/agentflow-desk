@@ -7,6 +7,8 @@ import {
   AfOperationResult,
   AfStartReceipt,
   type AfState,
+  ApproveRecallMemoryRequest,
+  ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   BotResultChecklistResponse,
   CloneProjectResponse,
@@ -28,6 +30,8 @@ import {
   HostResumeResponse,
   HostStatusResponse,
   InboxItem,
+  OwnerItemSource,
+  OwnerTranscriptSearchResponse,
   PatchBotResultChecklistItemRequest,
   Project,
   ProjectChecksResponse,
@@ -37,6 +41,7 @@ import {
   ProviderCliUpdateStatus,
   ProviderCliUpdateTriggerResponse,
   ProviderHistoryResponse,
+  RecallMemoryListResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
   RemoteImageGrant,
@@ -45,6 +50,7 @@ import {
   RestoreInboxResponse,
   RetryInboxResponse,
   ReviewSessionResponse,
+  RevokeRecallMemoryResponse,
   remoteImagePath,
   type SendMessageRequestInit,
   Session,
@@ -297,6 +303,38 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           ProjectMaterialPreviewResponse.parse(v),
         );
       },
+    },
+    recall: {
+      searchOwner: ({ q, projectId, role, includeArchived, cursor, limit }) => {
+        const params = new URLSearchParams({ q, speaker: "owner" });
+        if (projectId) params.set("projectId", projectId);
+        if (role) params.set("role", role);
+        if (includeArchived === false) params.set("includeArchived", "false");
+        if (cursor) params.set("cursor", cursor);
+        if (limit) params.set("limit", String(limit));
+        return get(`/search/transcripts?${params}`, (v) => OwnerTranscriptSearchResponse.parse(v));
+      },
+      source: (sessionId, itemId) =>
+        get(`/sessions/${enc(sessionId)}/items/${enc(itemId)}/source`, (v) =>
+          OwnerItemSource.parse(v),
+        ),
+      listMemories: (opts = {}) => {
+        const params = new URLSearchParams();
+        if (opts.projectId) params.set("projectId", opts.projectId);
+        if (opts.excludeMemoryIds?.length) {
+          params.set("excludeMemoryIds", opts.excludeMemoryIds.join(","));
+        }
+        const qs = params.size ? `?${params}` : "";
+        return get(`/recall/memories${qs}`, (v) => RecallMemoryListResponse.parse(v));
+      },
+      approveMemory: (body) =>
+        post("/recall/memories", ApproveRecallMemoryRequest.parse(body), (v) =>
+          ApproveRecallMemoryResponse.parse(v),
+        ),
+      revokeMemory: (memoryId) =>
+        post(`/recall/memories/${enc(memoryId)}/revoke`, {}, (v) =>
+          RevokeRecallMemoryResponse.parse(v),
+        ),
     },
     botResultChecklists: {
       get: (botId, blockId) =>

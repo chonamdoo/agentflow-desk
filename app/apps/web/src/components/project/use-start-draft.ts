@@ -27,6 +27,7 @@ import {
   LOCAL_CONFLICT_PREFIX,
   localConflict,
   type ResolvedDraft,
+  type StartRecall,
 } from "@/lib/new-session";
 import {
   getStarterCopy,
@@ -47,6 +48,7 @@ import {
   toWireMaterialRef,
 } from "@/lib/project-materials";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { isRecallSendError, recallErrorReason } from "@/lib/recall";
 import {
   captureNewSessionDraft,
   completeNewSessionDraft,
@@ -109,6 +111,7 @@ export function useStartDraft(
   resolved: ResolvedDraft,
   workKey: string,
   policy: { message: string | null; refresh: () => void },
+  recall: StartRecall = {},
 ) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -416,6 +419,7 @@ export function useStartDraft(
         workKey,
         verifiedIssue,
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
+        recall,
       );
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
@@ -470,6 +474,13 @@ export function useStartDraft(
     },
     onError: (error, { submitted, origin }) => {
       if (lockIfUnauthorized(error, submitted.epoch) || !isCurrent(origin)) return;
+      if (
+        (submitted.options.quoteRefs?.length || submitted.options.excludedMemoryIds?.length) &&
+        isRecallSendError(error)
+      ) {
+        useNewSessionStore.getState().setRecallBlocked(projectId, recallErrorReason(error));
+        return;
+      }
       const linkedMaterial = submitted.options.materialRef ?? null;
       const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
       if (linkedMaterial && materialReason) {
@@ -532,6 +543,8 @@ export function useStartDraft(
         resolved,
         record.request.workKey,
         verifiedIssue,
+        null,
+        recall,
       );
     }
     if (isClientDisconnected()) throw createOfflineApiError();

@@ -25,6 +25,7 @@ export interface TranscriptSearchFilters {
   role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
+  speaker?: "owner";
 }
 
 const subscribeOnline = (notify: () => void) => onlineManager.subscribe(notify);

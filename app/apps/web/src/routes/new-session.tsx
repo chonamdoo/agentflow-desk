@@ -11,6 +11,7 @@ import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
+import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
@@ -22,6 +23,14 @@ import {
   useSnapshot,
   useSnapshotData,
 } from "@/lib/queries";
+import {
+  MEMORY_CAPABILITY,
+  QUOTE_CAPABILITY,
+  sendableExcludes,
+  useQuoteChecks,
+  useRecallGate,
+  useRecallMemories,
+} from "@/lib/recall";
 import {
   draftActionAllowed,
   getDraft,
@@ -72,7 +81,19 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     draft.choice.provider ?? project?.defaultProvider ?? agent?.provider,
     !!project,
   );
-  const start = useStartDraft(projectId, resolved, draft.workKey, policy);
+  const quoteGate = useRecallGate(QUOTE_CAPABILITY);
+  const memoryGate = useRecallGate(MEMORY_CAPABILITY);
+  const quoteRefs = draft.quoteRefs ?? [];
+  const quoteChecks = useQuoteChecks(quoteRefs, quoteGate);
+  const quotesReady = quoteChecks.every((check) => check.state === "ok");
+  const memoryPlan = useRecallMemories(projectId, memoryGate.ok).data?.nextSession;
+  const excludeMemoryIds = memoryGate.ok
+    ? sendableExcludes(draft.excludedMemoryIds, memoryPlan?.memoryIds)
+    : [];
+  const start = useStartDraft(projectId, resolved, draft.workKey, policy, {
+    quoteRefs,
+    excludeMemoryIds,
+  });
   const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
   const mountedRef = useRef(false);
@@ -147,6 +168,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     if (blockKindRef.current !== null) return;
     if (!draftActionAllowed(draftEpoch)) return;
     if (!project || project.archivedAt !== null || project.killSwitch) return;
+    if (!quotesReady) return;
     const liveDraft = getDraft(useComposerStore.getState(), draftKey);
     if (!canSendDraft(liveDraft)) return;
     start.send(input);
@@ -269,6 +291,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             }}
             testIdPrefix="new-session-materials"
           />
+          <NextChatMemories
+            projectId={project.id}
+            excluded={draft.excludedMemoryIds ?? []}
+            busy={start.sending}
+          />
         </div>
       </div>
       {start.conflict && (
@@ -302,7 +329,9 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           start.issueBlocked ||
           draft.starterIssue ||
           start.materialBlocked ||
-          draft.materialRef ? (
+          draft.materialRef ||
+          quoteChecks.length > 0 ||
+          draft.recallBlocked ? (
             <div className="flex flex-col divide-y divide-[var(--line)]">
               {policy.message && (
                 <div
@@ -389,6 +418,12 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   </button>
                 </div>
               )}
+              <QuoteDraftBanner
+                projectId={projectId}
+                checks={quoteChecks}
+                blocked={draft.recallBlocked ?? null}
+                busy={start.sending}
+              />
               <MaterialDraftBanner
                 lang={lang}
                 material={draft.materialRef ?? null}
