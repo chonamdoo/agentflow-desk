@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { serverOrigin } from "@/lib/api";
+import type { ComposerAttachment } from "./composer";
 import { useConnectionStore } from "./connection";
 
 export interface BotDraftHandle {
@@ -13,7 +14,7 @@ export interface BotDraftEntry {
   readonly text: string;
   readonly caret: number;
   readonly wasFocused: boolean;
-  readonly attachments: readonly string[];
+  readonly attachments: readonly ComposerAttachment[];
   readonly generation: number;
 }
 
@@ -22,7 +23,7 @@ export interface BotDraftSubmitToken {
   readonly generation: number;
   readonly text: string;
   readonly caret: number;
-  readonly attachments: readonly string[];
+  readonly attachments: readonly ComposerAttachment[];
 }
 
 interface ComposingSlot {
@@ -31,7 +32,7 @@ interface ComposingSlot {
   readonly caret: number;
 }
 
-const EMPTY_ATTACHMENTS: readonly string[] = Object.freeze([]);
+const EMPTY_ATTACHMENTS: readonly ComposerAttachment[] = Object.freeze([]);
 
 let nextEditGen = 1;
 let composingSlot: ComposingSlot | null = null;
@@ -88,8 +89,12 @@ interface BotDraftStoreState {
     handle: BotDraftHandle | null,
     text: string,
     caret?: number,
-    attachments?: readonly string[],
+    attachments?: readonly ComposerAttachment[],
   ) => number;
+  writeAttachments: (
+    handle: BotDraftHandle | null,
+    attachments: readonly ComposerAttachment[],
+  ) => void;
   writeCaret: (handle: BotDraftHandle | null, caret: number) => void;
   writeFocus: (handle: BotDraftHandle | null, wasFocused: boolean) => void;
   clearDraftWithHandle: (handle: BotDraftHandle | null) => number;
@@ -166,6 +171,25 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       },
     }));
     return nextGeneration;
+  },
+  writeAttachments: (handle, attachments) => {
+    const key = resolveValidHandleKey(handle, get());
+    if (!key) return;
+    set(({ entries }) => {
+      const prev = entries[key];
+      return {
+        entries: {
+          ...entries,
+          [key]: {
+            text: prev?.text ?? "",
+            caret: prev?.caret ?? 0,
+            wasFocused: prev?.wasFocused ?? focusedHandle === handle,
+            generation: (prev?.generation ?? 0) + 1,
+            attachments,
+          },
+        },
+      };
+    });
   },
   writeCaret: (handle, caret) => {
     const state = get();

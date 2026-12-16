@@ -14,7 +14,6 @@ struct ComposerUsageSource: Sendable {
         case nil: return nil
         }
     }
-
 }
 
 private struct ComposerUsageKey: EnvironmentKey {
@@ -56,12 +55,16 @@ struct ComposerUsageButton: View {
                 } label: {
                     HStack(spacing: AgentFlowSpace.u1) {
                         ZStack {
-                            Circle().stroke(palette.line2, lineWidth: AgentFlowBorder.thick)
+                            Circle().stroke(reading.stale ? palette.needs : palette.line2, lineWidth: AgentFlowBorder.thick)
                             if let percent = usage.percent {
                                 Circle()
                                     .trim(from: 0, to: min(1, percent / 100))
-                                    .stroke(palette.ring, lineWidth: AgentFlowBorder.thick)
+                                    .stroke(reading.stale ? palette.fg2 : palette.ring, lineWidth: AgentFlowBorder.thick)
                                     .rotationEffect(.degrees(-90))
+                            } else {
+                                Capsule()
+                                    .fill(palette.fg2)
+                                    .frame(width: AgentFlowSpace.u2, height: AgentFlowBorder.thick)
                             }
                         }
                         .frame(width: AgentFlowComponentSize.iconLg, height: AgentFlowComponentSize.iconLg)
@@ -74,7 +77,7 @@ struct ComposerUsageButton: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("컨텍스트")
-                .accessibilityValue(label)
+                .accessibilityValue(reading.stale ? "이전 사용량 · \(label)" : label)
                 .accessibilityIdentifier("composer-usage")
                 .popover(isPresented: $expanded) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -93,7 +96,7 @@ struct ComposerUsageButton: View {
             }
         }
         .task(id: RefreshTrigger(scope: scope, busy: busy, refresh: refresh)) {
-            guard !busy || expanded else { return }
+            guard !busy || expanded || state.current(for: scope) == nil else { return }
             let request = state.begin(scope)
             let next = await request.load(using: repository)
             guard !Task.isCancelled else { return }

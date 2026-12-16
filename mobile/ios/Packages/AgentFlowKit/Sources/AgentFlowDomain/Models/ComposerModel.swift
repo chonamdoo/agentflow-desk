@@ -1,3 +1,5 @@
+import Foundation
+
 public struct ComposerModel: Decodable, Hashable, Sendable {
     public let accountId: String
     public let provider: String
@@ -93,6 +95,20 @@ public enum ComposerModelTarget: Equatable, Sendable {
     case session(String)
 }
 
+public struct ComposerUsageScope: Hashable, Sendable {
+    let hostID: String
+    let baseURL: URL
+    let environmentID: String?
+    public let sessionID: String
+
+    public init(profile: RemoteHostProfile, sessionID: String) {
+        hostID = profile.id
+        baseURL = profile.baseURL
+        environmentID = profile.environmentId
+        self.sessionID = sessionID
+    }
+}
+
 public struct ComposerUsage: Decodable, Sendable {
     public let usageStatus: String
     public let usedTokens: Int?
@@ -107,5 +123,5 @@ public struct ComposerUsage: Decodable, Sendable {
 }
 
 public protocol ComposerUsageRepository: Sendable {
-    func fetchContextUsage(sessionID: String) async throws -> ComposerUsage?
+    func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage?
 }

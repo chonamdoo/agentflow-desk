@@ -1019,10 +1019,16 @@ export async function fetchBotMessages(
   };
 }
 
+export interface BotUpload {
+  readonly attachments: readonly Attachment[];
+  readonly clientMessageId: string;
+}
+
 export async function postBotMessage(
   botId: string,
   payload: {
     readonly content: string;
+    readonly attachments?: readonly Attachment[];
     readonly conversationId?: string;
     readonly clientMessageId: string;
     readonly projectId?: string;
@@ -1041,12 +1047,14 @@ export async function postBotMessage(
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
+      ...(payload.attachments?.length ? { signal: AbortSignal.timeout(30_000) } : {}),
       credentials: "include",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         content: payload.content,
         prompt: payload.content,
         clientMessageId: payload.clientMessageId,
+        ...(payload.attachments?.length ? { attachments: payload.attachments } : {}),
         ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
         ...(payload.projectId ? { projectId: payload.projectId } : {}),
         ...(payload.materialRef ? { materialRef: payload.materialRef } : {}),

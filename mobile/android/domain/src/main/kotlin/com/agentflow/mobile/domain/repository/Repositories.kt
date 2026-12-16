@@ -198,7 +198,7 @@ interface AfActionRepository {
 }
 
 interface UsageRepository {
-    suspend fun sessionUsage(id: String): Result<ComposerUsage>
+    suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage>
     suspend fun load(): Result<UsageSnapshot>
 }
 

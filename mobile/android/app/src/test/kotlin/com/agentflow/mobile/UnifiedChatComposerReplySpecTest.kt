@@ -179,6 +179,34 @@ class UnifiedChatComposerReplySpecTest {
         composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
         source = first.copy(pairedAt = 2L, read = { Result.failure(IllegalStateException("offline")) })
         composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        source = first
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(baseUrl = "second-endpoint", read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+    }
+
+    @Test
+    fun compactContextUsageMarksUnknownAndShowsObservedZeroWithoutTheMark() {
+        var session by mutableStateOf("room:42")
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            Result.success(
+                if (id == "room:42") ComposerUsage(null, null, 200000, null)
+                else ComposerUsage(0, 200000, 200000, 0.0),
+            )
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, session, busy = true, wide = false)
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").performClick()
+        composeRule.onNodeWithText("사용한 토큰  —").assertIsDisplayed()
+        composeRule.onNodeWithText("남은 토큰  —").assertIsDisplayed()
+        session = "bot:42"
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test
@@ -209,7 +237,7 @@ class UnifiedChatComposerReplySpecTest {
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
             for (id in listOf("room:room-release-check", "bot:room-release-check")) {
                 localServer?.enqueue(MockResponse().setBody("""{"sessionId":"$id","contextUsage":{"usageStatus":"unknown"}}"""))
-                val result = runBlocking { api.getSessionUsage(id) }
+                val result = runBlocking { api.getSessionUsage(id, requireNotNull(registry.snapshot()).binding) }
                 assertEquals("/api/usage/sessions/$id", result.raw().request.url.encodedPath)
                 assertTrue(result.isSuccessful)
                 assertEquals(id, result.body()?.sessionId)

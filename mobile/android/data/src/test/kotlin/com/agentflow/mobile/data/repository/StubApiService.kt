@@ -166,7 +166,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun sendOrchestratorMessage(request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun sendHomeProjectRequest(request: HomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
     override suspend fun confirmHomeProjectRequest(bindingId: String, request: ConfirmHomeProjectRequestDto): Response<HomeProjectRequestResponseDto> = unused()
-    override suspend fun getSessionUsage(id: String): Response<SessionUsageDto> = unused()
+    override suspend fun getSessionUsage(id: String, binding: HostBinding): Response<SessionUsageDto> = unused()
     override suspend fun getUsageReport(from: String, to: String): Response<UsageReportDto> = unused()
     override suspend fun getUsageLimits(): Response<RateLimitsDto> = unused()
     override suspend fun getUsageBudgets(): Response<BudgetsDto> = unused()

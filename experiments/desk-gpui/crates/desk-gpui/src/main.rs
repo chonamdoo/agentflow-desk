@@ -2283,6 +2283,7 @@ pub struct DeskApp {
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
+    bots_last_usage_fetch: Option<(String, Instant)>,
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
@@ -5014,6 +5015,7 @@ impl DeskApp {
             ),
             status_bar_today_usage: None,
             status_bar_last_session_usage_fetch: None,
+            bots_last_usage_fetch: None,
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
@@ -6091,7 +6093,7 @@ impl DeskApp {
         };
         let now = Instant::now();
         if self
-            .status_bar_last_session_usage_fetch
+            .bots_last_usage_fetch
             .as_ref()
             .is_some_and(|(last, ts)| {
                 last == &sid && now.duration_since(*ts) < Duration::from_secs(3)
@@ -6099,7 +6101,7 @@ impl DeskApp {
         {
             return;
         }
-        self.status_bar_last_session_usage_fetch = Some((sid.clone(), now));
+        self.bots_last_usage_fetch = Some((sid.clone(), now));
         self.backend.refresh_status_bar_session_usage(sid);
     }
 
@@ -6777,6 +6779,7 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.status_bar_session_usage_cache.clear();
             self.status_bar_last_session_usage_fetch = None;
+            self.bots_last_usage_fetch = None;
             self.thread_pane.update(cx, |pane, cx| {
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
@@ -11974,6 +11977,7 @@ impl DeskApp {
                     if policy_changed {
                         self.status_bar_session_usage_cache.clear();
                         self.status_bar_last_session_usage_fetch = None;
+                        self.bots_last_usage_fetch = None;
                         self.sync_thread_context_tokens(cx);
                         self.sync_status_bar_usage(true);
                     }
@@ -21772,6 +21776,21 @@ mod tests {
         );
         assert!(usage_cache.is_stale(sid));
         assert!(usage_cache.get(sid).unwrap().context_usage.is_some());
+        usage_cache.insert(sid.to_owned(), full.clone());
+        usage_cache.failed(sid);
+        assert!(usage_cache.is_stale(sid));
+        assert_eq!(usage_cache.get(sid), Some(&full));
+        usage_cache.insert(sid.to_owned(), full.clone());
+        assert!(!usage_cache.is_stale(sid));
+        usage_cache.insert(
+            sid.to_owned(),
+            UsageSessionSummary {
+                session_id: "s-other".into(),
+                ..Default::default()
+            },
+        );
+        assert!(usage_cache.is_stale(sid));
+        assert_eq!(usage_cache.get(sid), Some(&full));
         usage_cache.insert(sid.to_owned(), full);
         assert!(!usage_cache.is_stale(sid));
         usage_cache.clear();

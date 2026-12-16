@@ -16,6 +16,13 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowTypeScale
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowLightColors
+import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
@@ -58,6 +65,46 @@ class AgentFlowDesignTokensTest {
                 wcagContrast(palette.userBubbleInk, palette.userBubble) >= 4.5,
             )
         }
+    }
+
+    @Test
+    fun composerDimensionsAndTypographyUseTheGeneratedScale() {
+        assertEquals(GeneratedAgentFlowComponentSize.composerMaxWidth, AgentFlowComponentSize.composerMaxWidth)
+        assertEquals(GeneratedAgentFlowComponentSize.composerMinHeight, AgentFlowComponentSize.composerMinHeight)
+        assertEquals(GeneratedAgentFlowComponentSize.composerRadius, AgentFlowComponentSize.composerRadius)
+        assertEquals(GeneratedAgentFlowComponentSize.composerButton, AgentFlowComponentSize.composerButton)
+        assertEquals(GeneratedAgentFlowComponentSize.composerCompactButton, AgentFlowComponentSize.composerCompactButton)
+        assertEquals(GeneratedAgentFlowComponentSize.composerPanel, AgentFlowComponentSize.composerPanel)
+        assertEquals(GeneratedAgentFlowTypeScale.heroSize, AgentFlowTypeScale.heroSize)
+        assertEquals(GeneratedAgentFlowTypeScale.heroLineHeight, AgentFlowTypeScale.heroLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.displaySize, AgentFlowTypeScale.displaySize)
+        assertEquals(GeneratedAgentFlowTypeScale.displayLineHeight, AgentFlowTypeScale.displayLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.h2Size, AgentFlowTypeScale.h2Size)
+        assertEquals(GeneratedAgentFlowTypeScale.h2LineHeight, AgentFlowTypeScale.h2LineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.titleSize, AgentFlowTypeScale.titleSize)
+        assertEquals(GeneratedAgentFlowTypeScale.titleLineHeight, AgentFlowTypeScale.titleLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.bodySize, AgentFlowTypeScale.bodySize)
+        assertEquals(GeneratedAgentFlowTypeScale.bodyLineHeight, AgentFlowTypeScale.bodyLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.uiSize, AgentFlowTypeScale.uiSize)
+        assertEquals(GeneratedAgentFlowTypeScale.uiLineHeight, AgentFlowTypeScale.uiLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.xs2Size, AgentFlowTypeScale.xs2Size)
+        assertEquals(GeneratedAgentFlowTypeScale.xs2LineHeight, AgentFlowTypeScale.xs2LineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.xs3Size, AgentFlowTypeScale.xs3Size)
+        assertEquals(GeneratedAgentFlowTypeScale.xs3LineHeight, AgentFlowTypeScale.xs3LineHeight)
+    }
+
+    @Test
+    fun agentHueSlotsUseTheirOwnPaletteInBothThemes() {
+        assertEquals(GeneratedAgentFlowDarkColors.agent3, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_3))
+        assertEquals(GeneratedAgentFlowDarkColors.agent4, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_4))
+        assertEquals(GeneratedAgentFlowDarkColors.agent5, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_5))
+        assertEquals(GeneratedAgentFlowDarkColors.agent6, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_6))
+        assertEquals(GeneratedAgentFlowDarkColors.agent7, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_7))
+        assertEquals(GeneratedAgentFlowLightColors.agent3, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_3))
+        assertEquals(GeneratedAgentFlowLightColors.agent4, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_4))
+        assertEquals(GeneratedAgentFlowLightColors.agent5, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_5))
+        assertEquals(GeneratedAgentFlowLightColors.agent6, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_6))
+        assertEquals(GeneratedAgentFlowLightColors.agent7, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_7))
     }
 
     @Test

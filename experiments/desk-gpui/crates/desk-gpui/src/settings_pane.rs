@@ -6038,7 +6038,7 @@ impl gpui::Element for SettingsTextInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(space::legacy::PX34).into();
+        style.size.height = px(component_size::CONTROL_MD).into();
         (window.request_layout(style, [], cx), ())
     }
 

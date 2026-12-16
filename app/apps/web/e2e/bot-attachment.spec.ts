@@ -1,0 +1,176 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { startE2eServer } from "./support/server";
+
+for (const theme of ["light", "dark"] as const) {
+  test(`direct bot upload · ${theme} · retain on failure and retry exactly once`, async ({
+    page,
+  }, info) => {
+    const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+    const bot = "upload-demo";
+    const name = "release-check.txt";
+    const bytes = Buffer.from("isolated-bot-upload-fixture");
+    const endpoint = `/api/bots/${bot}/messages`;
+    try {
+      const headers = { authorization: `Bearer ${server.token}` };
+      const setup = async (path: string, data: object, method = "POST") => {
+        const response = await page.request.fetch(`${server.url}/api/${path}`, {
+          method,
+          headers,
+          data,
+        });
+        expect(response.ok(), path).toBe(true);
+      };
+      await page.addInitScript((preference) => {
+        localStorage.setItem(
+          "codeden.theme",
+          JSON.stringify({ state: { preference }, version: 0 }),
+        );
+      }, theme);
+      await page.goto(server.launchUrl);
+      await setup("setup/complete", {});
+      await setup(
+        "settings",
+        {
+          appearance: { theme, language: "ko" },
+          providers: {
+            allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+          },
+        },
+        "PATCH",
+      );
+      await setup("bots", {
+        botId: bot,
+        slug: bot,
+        displayName: "릴리즈 리더",
+        role: "coordinator",
+        agentHarness: "claude",
+        model: discoveredModel,
+      });
+      const other = "upload-peer";
+      await setup("bots", {
+        botId: other,
+        slug: other,
+        displayName: "품질 점검",
+        role: "coding",
+        agentHarness: "claude",
+        model: discoveredModel,
+      });
+      await page.goto(`${server.url}/bots/${bot}`);
+      const add = page.getByTestId("bot-attach-btn");
+      const form = page.getByTestId("bot-run-form");
+      const input = page.getByTestId("bot-run-prompt-input");
+      const submit = page.getByTestId("bot-run-submit-btn");
+      await expect(add).toBeEnabled();
+      await expect
+        .poll(() => page.locator("html").evaluate((el) => el.classList.contains("dark")))
+        .toBe(theme === "dark");
+      for (const width of [1280, 360]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect(add).toBeVisible();
+        await expect(submit).toBeVisible();
+        await expect(add).toHaveCSS("width", width === 1280 ? "36px" : "40px");
+        const label = form.locator(".message-tools span[title]");
+        const meter = form.locator('[data-composer-picker="context"]');
+        await expect(meter).toBeVisible();
+        const boxes = await Promise.all([add, label, meter, submit].map((el) => el.boundingBox()));
+        let right = 0;
+        for (const box of boxes) {
+          if (!box) throw new Error("Missing composer control");
+          expect(box.x).toBeGreaterThanOrEqual(right - 0.5);
+          right = box.x + box.width;
+          expect(right).toBeLessThanOrEqual(width);
+        }
+        await page.screenshot({
+          path: info.outputPath(`${theme}-private-bot-${width}.png`),
+          animations: "disabled",
+        });
+      }
+      const chooser = page.waitForEvent("filechooser");
+      await add.click();
+      await (await chooser).setFiles({ name, mimeType: "text/plain", buffer: bytes });
+      await expect(form).toContainText(name);
+      await expect(submit).toBeEnabled();
+      const text = theme === "dark" ? "이 파일을 검토해 주세요." : "";
+      await input.fill("임시 초안");
+      await page.getByTestId("bot-run-clear-btn").click();
+      await expect(form).toContainText(name);
+      await expect(input).toHaveValue("");
+      if (text) await input.fill(text);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.locator(`a[href="/bots/${other}"]`).first().click();
+      await expect(page).toHaveURL(`${server.url}/bots/${other}`);
+      await expect(form).not.toContainText(name);
+      await expect(input).toHaveValue("");
+      await expect(submit).toBeDisabled();
+      await page.locator(`a[href="/bots/${bot}"]`).first().click();
+      await expect(form).toContainText(name);
+      await expect(input).toHaveValue(text);
+      const firstResponse = Promise.withResolvers<void>();
+      const ids: string[] = [];
+      let runs = 0;
+      page.on("request", (request) => {
+        if (request.method() !== "POST") return;
+        const path = new URL(request.url()).pathname;
+        if (path.endsWith(`/bots/${bot}/runs`)) runs++;
+        if (path === endpoint) ids.push(request.postDataJSON().clientMessageId);
+      });
+      await page.route(`**${endpoint}`, async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        if (ids.length === 1) {
+          await firstResponse.promise;
+          return route.fulfill({ status: 405, json: { error: { message: "unavailable" } } });
+        }
+        if (ids.length === 2) {
+          const accepted = await route.fetch();
+          expect(accepted.ok()).toBe(true);
+          return route.abort("failed");
+        }
+        return route.continue();
+      });
+      for (const attempt of [1, 2]) {
+        await submit.click();
+        await expect.poll(() => ids.length).toBe(attempt);
+        if (attempt === 1) {
+          try {
+            await expect(add).toBeDisabled();
+            await expect(page.getByTestId("bot-run-stop-btn")).toBeVisible();
+            await form.evaluate((el) => (el as HTMLFormElement).requestSubmit());
+          } finally {
+            firstResponse.resolve();
+          }
+        }
+        await expect(form).toContainText(name);
+        await expect(input).toHaveValue(text);
+        await expect(submit).toBeEnabled();
+      }
+      const retry = page.waitForResponse(
+        (r) => r.request().method() === "POST" && new URL(r.url()).pathname === endpoint,
+      );
+      await submit.click();
+      expect((await retry).ok()).toBe(true);
+      await expect(add).toBeEnabled();
+      await expect(form).not.toContainText(name);
+      await expect(input).toHaveValue("");
+      await expect.poll(() => ids.length).toBe(3);
+      expect(ids[0]).toBeTruthy();
+      expect(new Set(ids).size).toBe(1);
+      expect(runs).toBe(0);
+      const history = await page.request.get(server.url + endpoint, { headers });
+      const messages = (await history.json()).messages as { content: string }[];
+      expect(messages.filter((m) => m.content.includes(name))).toHaveLength(1);
+      const dir = join(server.home, "chat-attachments", "bots", bot);
+      const stored = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((f) =>
+        f.isFile(),
+      );
+      expect(stored).toHaveLength(1);
+      const [saved] = stored;
+      if (!saved) throw new Error("No attachment saved");
+      expect(readFileSync(join(saved.parentPath, saved.name)).equals(bytes)).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+}

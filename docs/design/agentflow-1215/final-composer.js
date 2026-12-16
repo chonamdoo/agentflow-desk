@@ -139,17 +139,18 @@ function mountFinalComposer() {
     const active = document.activeElement;
     const extras = [...root.querySelectorAll('.homeTop button,.dock .toPick,.fieldSet button,.type [data-k="mic"]')];
     const destination = extras.find(b=>b.matches(".toPick") && b.textContent.trim());
+    if (!field || !file || !send) return;
     if (destination) box.before(destination);
+    const overflow = extras.filter(b=>b!==destination);
     const add = document.createElement("button");
-    if (!extras.length) add.dataset.k=file.dataset.k;
+    if (!overflow.length) add.dataset.k=file.dataset.k;
     add.className="af-file";
     add.setAttribute("aria-label","추가");
     add.innerHTML = ic("Plus")+'<span role="tooltip">추가</span>';
-    if (extras.length) add.onclick = () => {
+    if (overflow.length) add.onclick = () => {
       open(add,'<div class="af-more"></div>');
       const menu = panel.querySelector(".af-more");
-      for (const command of [file,...extras]) {
-        if (command === destination) continue;
+      for (const command of [file,...overflow]) {
         const item = document.createElement("button");
         item.textContent=command.getAttribute("aria-label")||command.textContent.trim();
         item.onclick=()=>{panel.hidePopover();command.click()};
@@ -159,7 +160,7 @@ function mountFinalComposer() {
     };
     const more = document.createElement("div");
     more.hidden=true;
-    if (extras.length) more.append(file,...extras.filter(b=>b!==destination));
+    if (overflow.length) more.append(file,...overflow);
     else file.remove();
     root.querySelector(".homeTop")?.remove();
     box.classList.add("af-box");
@@ -195,7 +196,7 @@ function mountFinalComposer() {
     rule.className="af-rule";
     bar.append(add,model,rule,ring,send);
     box.append(field,bar,more);
-    box.querySelector(".type,.deskTools")?.remove();
+    box.querySelectorAll(".type,.deskTools").forEach(el => el.remove());
     root.querySelectorAll(".idea>svg:last-child").forEach((arrow,i)=>{
       const chevron=i===2&&!known(st());
       arrow.setAttribute("viewBox","0 0 20 20");

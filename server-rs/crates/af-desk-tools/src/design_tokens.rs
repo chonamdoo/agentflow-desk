@@ -2680,11 +2680,16 @@ fn check_android_type_scale(
         }
         return;
     };
+    let declarations = normalize_ws(block);
     for token in &bundle.primitives.typography {
         let k = token.symbols.kotlin.as_str();
         for suffix in ["Size", "LineHeight"] {
-            let expected = format!("val {k}{suffix} = GeneratedAgentFlowTypeScale.{k}{suffix}");
-            if !block.lines().any(|line| normalize_ws(line) == expected) {
+            let expected = format!("{k}{suffix} = GeneratedAgentFlowTypeScale.{k}{suffix}");
+            if !declarations
+                .split("val ")
+                .skip(1)
+                .any(|decl| decl.trim() == expected)
+            {
                 drift.push(android_drift(format!(
                     "AgentFlowTypeScale.{k}{suffix} must delegate to GeneratedAgentFlowTypeScale.{k}{suffix}"
                 )));
@@ -2720,8 +2725,12 @@ fn check_android_material_typography(
         };
         let args = extract_equals_arg_rhs(block, role)
             .map(str::trim)
-            .filter(|rhs| rhs.starts_with("TextStyle"))
-            .and_then(|rhs| extract_paren_block(rhs, "TextStyle"));
+            .and_then(|rhs| rhs.strip_prefix("TextStyle"))
+            .map(str::trim_start)
+            .and_then(|call| {
+                let args = extract_paren_block(call, "")?;
+                (call.len() == args.len() + 2).then_some(args)
+            });
         let arg_is = |args: &str, field: &str, expected: String| {
             extract_equals_arg_rhs(args, field).map(normalize_ws) == Some(expected)
         };

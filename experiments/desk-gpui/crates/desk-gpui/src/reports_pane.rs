@@ -1,4 +1,4 @@
-use crate::theme::{border, component_size, dim};
+use crate::theme::{border, dim};
 use crate::ui_components::{
     render_column_tight_clamped, render_mono_label_strong, render_sunk_chip_bar,
     render_sunk_compact_card, render_wrap_row, render_wrap_row_between_fit, render_wrap_row_tight,
@@ -1760,7 +1760,7 @@ fn render_breakdown_rows(
                         )
                         .child(
                             div()
-                                .w(px(component_size::CONTROL_MD))
+                                .w(px(space::legacy::PX34))
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))

@@ -15,6 +15,9 @@ impl SessionUsageReading {
         let previous = self.get(id).and_then(|s| s.context_usage.clone());
         self.summary = match response.filter(|s| s.session_id == id) {
             Some(mut current) => {
+                current.context_usage = current.context_usage.filter(|reading| {
+                    reading.usage_status != "observed" || reading.used_tokens.is_some()
+                });
                 self.stale = current.context_usage.is_none() && previous.is_some();
                 if self.stale {
                     current.context_usage = previous;
@@ -37,6 +40,7 @@ mod tests {
         UsageSessionSummary {
             session_id: id.to_owned(),
             context_usage: Some(desk_protocol::SessionContextUsageSummary {
+                usage_status: "observed".to_owned(),
                 used_tokens: Some(64000),
                 ..Default::default()
             }),
@@ -61,9 +65,27 @@ mod tests {
                 state.get(id).unwrap().context_usage,
                 sample(id).context_usage
             );
+            let mut missing = sample(id);
+            missing.context_usage.as_mut().unwrap().used_tokens = None;
+            state.refresh(id, Some(missing));
+            assert!(state.stale);
+            assert_eq!(
+                state.get(id).unwrap().context_usage,
+                sample(id).context_usage
+            );
             state.refresh(id, None);
             assert!(state.stale);
-            state.refresh(id, Some(sample(id)));
+            let mut zero = sample(id);
+            zero.context_usage.as_mut().unwrap().used_tokens = Some(0);
+            state.refresh(id, Some(zero.clone()));
+            assert_eq!(state.get(id), Some(&zero));
+            assert!(!state.stale);
+            let mut unknown = sample(id);
+            let context = unknown.context_usage.as_mut().unwrap();
+            context.used_tokens = None;
+            context.usage_status = "unknown".to_owned();
+            state.refresh(id, Some(unknown.clone()));
+            assert_eq!(state.get(id), Some(&unknown));
             assert!(!state.stale);
             state.refresh("s-43", Some(sample(id)));
             assert!(state.get("s-43").is_none());

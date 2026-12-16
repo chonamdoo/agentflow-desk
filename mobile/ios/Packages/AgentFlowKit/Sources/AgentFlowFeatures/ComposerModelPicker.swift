@@ -200,6 +200,31 @@ struct ComposerModelChipLabel: View {
     }
 }
 
+struct ComposerModelControlLabel: View {
+    let title: String
+    let compact: Bool
+    let isDisabled: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if compact {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
+                .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                .opacity(isDisabled ? 0.55 : 1)
+                .frame(
+                    width: AgentFlowComponentSize.composerCompactButton,
+                    height: AgentFlowComponentSize.composerCompactButton
+                )
+                .contentShape(Rectangle())
+                .accessibilityLabel(title)
+        } else {
+            ComposerModelChipLabel(title: title, isDisabled: isDisabled)
+                .contentShape(Capsule(style: .continuous))
+        }
+    }
+}
+
 struct ComposerModelPicker: View {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget
@@ -223,17 +248,7 @@ struct ComposerModelPicker: View {
                 error = nil
                 presented = true
             } label: {
-                if compact {
-                    Image(systemName: "slider.horizontal.3")
-                        .frame(
-                            width: AgentFlowComponentSize.composerCompactButton,
-                            height: AgentFlowComponentSize.composerCompactButton
-                        )
-                        .contentShape(Rectangle())
-                } else {
-                    ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
-                        .contentShape(Capsule(style: .continuous))
-                }
+                ComposerModelControlLabel(title: chipTitle, compact: compact, isDisabled: !isEnabled)
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("대화 모델")
