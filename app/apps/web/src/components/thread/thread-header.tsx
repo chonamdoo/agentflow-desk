@@ -83,8 +83,10 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
       to="/sessions/$sessionId"
       params={{ sessionId: origin.sessionId }}
       title={`${label.from} ${title}`}
+      data-testid="thread-header-fork-chip"
+      data-touch-target="true"
       className={cn(
-        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:border-[var(--line-2,var(--border))] hover:text-[var(--fg,var(--foreground))] [&_svg]:size-3",
+        "inline-flex h-6 max-w-44 items-center gap-1.5 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2.5 text-2xs text-[var(--fg3,var(--muted-foreground))] transition-colors hover:border-[var(--line-2,var(--border))] hover:text-[var(--fg,var(--foreground))] pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] [&_svg]:size-3",
         className,
       )}
     >
@@ -150,7 +152,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
           <Link
             to="/projects/$projectId"
             params={{ projectId: project.id }}
-            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11 @[48rem]:inline-flex"
+            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:min-w-[var(--sz-control-lg)] @[48rem]:inline-flex"
           >
             {project.name}
             <span className="text-muted-foreground/50">/</span>
