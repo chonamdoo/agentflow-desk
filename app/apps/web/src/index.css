@@ -3066,6 +3066,46 @@
   text-align: center;
 }
 
+.home-request-guide {
+  max-width: var(--sz-composer-max-width);
+}
+
+.home-request-guide .request-example {
+  padding-inline: var(--s4u);
+  border-radius: var(--r-lg);
+}
+
+.home-request-guide .request-example-icon {
+  width: var(--sz-avatar-md);
+  height: var(--sz-avatar-md);
+  background: var(--s2);
+  color: var(--fg2);
+}
+
+.request-example[data-kind="writing"] .request-example-icon {
+  background: var(--tile-bg);
+  color: var(--tile-fg);
+}
+
+.request-example[data-kind="todo"] .request-example-icon {
+  background: var(--home-mint-light);
+  color: var(--merged);
+}
+
+.dark .request-example[data-kind="todo"] .request-example-icon,
+[data-theme="dark"] .request-example[data-kind="todo"] .request-example-icon {
+  background: var(--home-mint-dark);
+}
+
+.home-request-guide .request-example-arrow {
+  width: var(--sz-icon-lg);
+  height: var(--sz-icon-lg);
+}
+
+.home-request-guide .request-example-title {
+  font-weight: 650;
+}
+
 .request-heading {
   display: flex;
   flex-direction: column;

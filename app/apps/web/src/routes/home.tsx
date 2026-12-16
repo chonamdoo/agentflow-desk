@@ -3,16 +3,16 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useRouter } from "@tanstack/react-router";
 import {
   ArrowRight,
-  FolderOpen,
+  FilePenLine,
+  Folder,
   FolderPlus,
   ListChecks,
   type LucideIcon,
-  PenLine,
   RotateCcw,
   Search,
   ShieldAlert,
 } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { type CSSProperties, useMemo, useRef, useState } from "react";
 import {
   prioritizeActionableItems,
   resolveSafeApprovalTarget,
@@ -24,7 +24,7 @@ import {
 } from "@/components/orchestration/home-project-request-controller";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
-import { RequestExample, RequestHeading } from "@/components/request-example";
+import { RequestExample, RequestHeading, type RequestKind } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import {
@@ -55,8 +55,10 @@ import { useSnapshot } from "@/lib/queries";
 import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useUiStore } from "@/stores/ui";
+import palette from "../../../../../design/tokens/preview.json";
 
 export interface SuggestionItem {
+  readonly kind?: RequestKind;
   readonly icon: LucideIcon | string;
   readonly text: string;
   readonly draft?: string;
@@ -235,6 +237,7 @@ export function SuggestionGrid({
           <RequestExample
             key={item.testId ?? item.text}
             icon={item.icon}
+            kind={item.kind}
             summary={item.summary}
             data-testid={item.testId}
             onClick={(event) => handleSelect(item, event.currentTarget)}
@@ -487,19 +490,22 @@ function OrchestratorEmpty({
 
   const suggestions: readonly SuggestionItem[] = [
     {
-      icon: PenLine,
+      kind: "writing",
+      icon: FilePenLine,
       text: t("home.starterWriting"),
       draft: t("home.starterWritingDraft"),
       testId: "home-starter-writing",
     },
     {
+      kind: "todo",
       icon: ListChecks,
       text: t("home.starterTodo"),
       draft: t("home.starterTodoDraft"),
       testId: "home-starter-todo",
     },
     {
-      icon: FolderOpen,
+      kind: "project",
+      icon: Folder,
       text: t("home.starterResumeProject"),
       testId: "home-starter-resume-project",
       onAction: (triggerEl) => {
@@ -517,7 +523,16 @@ function OrchestratorEmpty({
 
   return (
     <div className="my-auto w-full shrink-0 px-4 py-2 sm:p-6">
-      <div className="request-guide" data-testid="home-d-guide">
+      <div
+        className="request-guide home-request-guide"
+        data-testid="home-d-guide"
+        style={
+          {
+            "--home-mint-light": palette.light.mintSoft,
+            "--home-mint-dark": palette.dark.mintSoft,
+          } as CSSProperties
+        }
+      >
         <RequestHeading title={t("home.heading")} subtitle={t("home.subtitle")} />
         {isLoading ? (
           <div
