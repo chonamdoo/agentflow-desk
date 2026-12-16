@@ -160,6 +160,10 @@ export async function startLoopbackProxy(options: LoopbackProxyOptions): Promise
           .join(";"),
       );
     }
+    if (options.keepAlive === false) {
+      delete next["keep-alive"];
+      next.connection = "close";
+    }
     return next;
   };
 
@@ -218,6 +222,18 @@ export async function startLoopbackProxy(options: LoopbackProxyOptions): Promise
               },
             );
             upReq.on("error", reject);
+            if (!buffered) {
+              const abort = () => {
+                if (!clientRes.writableEnded && !upReq.destroyed) upReq.destroy();
+              };
+              const detach = () => clientRes.off("close", abort);
+              clientRes.on("close", abort);
+              upReq.on("error", detach);
+              upReq.on("response", (upRes) => {
+                upRes.on("end", detach);
+                upRes.on("error", detach);
+              });
+            }
             upReq.end(body);
           }),
       );
@@ -291,53 +307,57 @@ export async function startLoopbackProxy(options: LoopbackProxyOptions): Promise
   });
 
   server.on("upgrade", (req: IncomingMessage, clientSocket: Socket, head: Buffer) => {
+    let upSocket: Socket | null = null;
+    const teardown = () => {
+      if (upSocket && !upSocket.destroyed) upSocket.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    clientSocket.on("error", teardown);
     const upstream = targetUrl();
     const reqUrl = req.url ?? "/";
     const pathname = new URL(reqUrl, upstream.origin).pathname;
     const hook = options.onUpgrade
       ? Promise.resolve(options.onUpgrade({ url: reqUrl, pathname, headers: req.headers }))
       : Promise.resolve(undefined);
-    hook.then(
-      (refusal) => {
-        if (refusal) {
-          const reason = refusal.reason ?? statusText(refusal.status);
-          clientSocket.end(
-            `HTTP/1.1 ${refusal.status} ${statusText(refusal.status)}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(reason)}\r\n\r\n${reason}`,
-          );
-          return;
+    hook.then((refusal) => {
+      if (clientSocket.destroyed) return;
+      if (refusal) {
+        const reason = refusal.reason ?? statusText(refusal.status);
+        clientSocket.end(
+          `HTTP/1.1 ${refusal.status} ${statusText(refusal.status)}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(reason)}\r\n\r\n${reason}`,
+        );
+        return;
+      }
+      const socket = netConnect(Number(upstream.port), upstream.hostname, () => {
+        let raw = `${req.method} ${reqUrl} HTTP/${req.httpVersion}\r\n`;
+        for (const [key, value] of Object.entries(forwardHeaders(req.headers, upstream.host))) {
+          if (value === undefined) continue;
+          for (const item of Array.isArray(value) ? value : [value]) raw += `${key}: ${item}\r\n`;
         }
-        const upSocket = netConnect(Number(upstream.port), upstream.hostname, () => {
-          let raw = `${req.method} ${reqUrl} HTTP/${req.httpVersion}\r\n`;
-          for (const [key, value] of Object.entries(forwardHeaders(req.headers, upstream.host))) {
-            if (value === undefined) continue;
-            for (const item of Array.isArray(value) ? value : [value]) raw += `${key}: ${item}\r\n`;
-          }
-          upSocket.write(`${raw}\r\n`);
-          if (head.length > 0) upSocket.write(head);
-          upSocket.pipe(clientSocket);
-          clientSocket.pipe(upSocket);
-        });
-        serial += 1;
-        const pair = { serial, pathname, client: clientSocket, upstream: upSocket, closing: false };
-        pairs.add(pair);
-        sockets.add(upSocket);
-        const drop = () => pairs.delete(pair);
-        upSocket.on("close", () => {
-          sockets.delete(upSocket);
-          drop();
-          if (!pair.closing) clientSocket.destroy();
-        });
-        clientSocket.on("close", () => {
-          drop();
-          upSocket.destroy();
-        });
-        upSocket.on("error", () => {
-          if (!pair.closing) clientSocket.destroy();
-        });
-        clientSocket.on("error", () => upSocket.destroy());
-      },
-      () => clientSocket.destroy(),
-    );
+        socket.write(`${raw}\r\n`);
+        if (head.length > 0) socket.write(head);
+        socket.pipe(clientSocket);
+        clientSocket.pipe(socket);
+      });
+      upSocket = socket;
+      serial += 1;
+      const pair = { serial, pathname, client: clientSocket, upstream: socket, closing: false };
+      pairs.add(pair);
+      sockets.add(socket);
+      const drop = () => pairs.delete(pair);
+      socket.on("close", () => {
+        sockets.delete(socket);
+        drop();
+        if (!pair.closing && !clientSocket.destroyed) clientSocket.destroy();
+      });
+      clientSocket.on("close", () => {
+        drop();
+        teardown();
+      });
+      socket.on("error", () => {
+        if (!pair.closing && !clientSocket.destroyed) clientSocket.destroy();
+      });
+    }, teardown);
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
