@@ -644,7 +644,13 @@ fn sample_observed_merge(
         [project_id],
         |row| row.get(0),
     )?;
-    Ok(enabled.then(|| json!({ "reason": reason, "state": "pending", "sampledAt": at })))
+    Ok(enabled.then(|| {
+        let mut sample = json!({ "reason": reason, "state": "pending", "sampledAt": at });
+        if let Some(pr) = before.attached_pr() {
+            sample["pr"] = json!({ "number": pr.number, "url": pr.url });
+        }
+        sample
+    }))
 }
 
 #[derive(Debug, Clone)]

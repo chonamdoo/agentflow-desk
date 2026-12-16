@@ -170,6 +170,7 @@ fn build_spot_check_issue_body(item_id: &str, item_obj: &Value, note: &str) -> S
     )];
     if let Some(pr_num) = item_obj
         .get("pr")
+        .or_else(|| item_obj.get("spotCheck").and_then(|spot| spot.get("pr")))
         .and_then(|p| p.get("number"))
         .and_then(Value::as_u64)
     {
@@ -748,6 +749,16 @@ mod tests {
             map_port_error_status_and_code(PortError::ParseError("oops".into())).1,
             "github_cli_failed"
         );
+    }
+
+    #[test]
+    fn spot_check_issue_body_links_the_sampled_merge_pr() {
+        let body = build_spot_check_issue_body(
+            "item-1",
+            &json!({ "spotCheck": { "pr": { "number": 101, "url": "https://github.com/acme/demo/pull/101" } } }),
+            "retry fails",
+        );
+        assert!(body.contains("Source PR: #101"), "{body}");
     }
 
     #[test]

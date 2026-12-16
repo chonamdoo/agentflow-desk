@@ -302,7 +302,8 @@ function adaptRustSpotCheckEntry(raw: unknown): SpotCheckEntry | null {
   const check = SpotCheck.safeParse(raw.item.spotCheck);
   if (!check.success) return null;
   const work = adaptRustWorkItem(raw);
-  const rawPr = isRecord(raw.item.pr) ? raw.item.pr : null;
+  const sampledPr = isRecord(raw.item.spotCheck) ? raw.item.spotCheck.pr : null;
+  const rawPr = isRecord(raw.item.pr) ? raw.item.pr : isRecord(sampledPr) ? sampledPr : null;
   const pr = GitHubPrRef.safeParse(rawPr ? { ...rawPr, state: "merged" } : null);
   return {
     itemId: raw.id,

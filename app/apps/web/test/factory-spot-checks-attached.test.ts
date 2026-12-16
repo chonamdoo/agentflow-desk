@@ -69,11 +69,8 @@ describe("spot-checks on an attached real-server factory", () => {
       checkedAt: null,
       note: null,
       issue: null,
-    });
-    pendingRow.item = {
-      ...pendingRow.item,
       pr: { number: 7, url: "https://github.com/acme/demo/pull/7" },
-    } as typeof pendingRow.item;
+    });
     const problemRow = rustItem("i102", "merged", {
       reason: "sampled",
       state: "problem",

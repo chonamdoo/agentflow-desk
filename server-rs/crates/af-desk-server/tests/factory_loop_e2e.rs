@@ -2543,6 +2543,8 @@ async fn admitted_merge_spot_check_through_public_api() {
     assert_eq!(sample["state"], "pending");
     assert_eq!(sample["reason"], "untrusted_author");
     assert!(chrono::DateTime::parse_from_rfc3339(sample["sampledAt"].as_str().unwrap()).is_ok());
+    assert_eq!(sample["pr"]["number"], 101);
+    assert_eq!(sample["pr"]["url"], "https://github.com/acme/demo/pull/101");
 
     let check = format!("{detail}/spot-check");
     let (status, _) = http_req(
