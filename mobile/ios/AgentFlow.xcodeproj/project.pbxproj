@@ -15,6 +15,7 @@
 		8DA732CC5DE1FBFC424381C1 /* AgentFlowApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95A439A647FD4DC462744BE /* AgentFlowApp.swift */; };
 		9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */; };
 		CFE00F064FACD77BA8CA68B0 /* StateJourneyRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */; };
+		1486A0010000000000000001 /* ToolApprovalRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1486A0010000000000000002 /* ToolApprovalRealServerUITests.swift */; };
 		DC9B7B87D7298B9A9B26407D /* AgentFlowFeatures in Frameworks */ = {isa = PBXBuildFile; productRef = 8D6E1B311B572C2D67CF8493 /* AgentFlowFeatures */; };
 		F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D56FD297B09256535331A0AE /* Assets.xcassets */; };
 		FB513E898637A8A8EDF2604F /* AgentFlowDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 7CD3333153FEC45DEB219E0F /* AgentFlowDesignSystem */; };
@@ -40,6 +41,7 @@
 		7FA87B13A6F00394B6F9534A /* AgentFlow.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AgentFlow.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceRealServerUITests.swift; sourceTree = "<group>"; };
 		AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateJourneyRealServerUITests.swift; sourceTree = "<group>"; };
+		1486A0010000000000000002 /* ToolApprovalRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolApprovalRealServerUITests.swift; sourceTree = "<group>"; };
 		D56FD297B09256535331A0AE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F95A439A647FD4DC462744BE /* AgentFlowApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentFlowApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -66,6 +68,7 @@
 				4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */,
 				75BC3B35B75E7321B462ACA6 /* McpReadOnlyRealServerUITests.swift */,
 				AE142B91BE4620C9B13A3612 /* StateJourneyRealServerUITests.swift */,
+				1486A0010000000000000002 /* ToolApprovalRealServerUITests.swift */,
 				97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */,
 			);
 			path = UITests;
@@ -217,6 +220,7 @@
 				2C5EB402E83A2D8E57D7846C /* ApprovalRealServerUITests.swift in Sources */,
 				9705589282A33EC7C02B53F0 /* McpReadOnlyRealServerUITests.swift in Sources */,
 				CFE00F064FACD77BA8CA68B0 /* StateJourneyRealServerUITests.swift in Sources */,
+				1486A0010000000000000001 /* ToolApprovalRealServerUITests.swift in Sources */,
 				440FAE4C4FEB7B0447F6AB20 /* WorkspaceRealServerUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
