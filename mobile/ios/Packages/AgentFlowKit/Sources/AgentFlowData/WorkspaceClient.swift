@@ -194,10 +194,12 @@ package struct WorkspaceClient: Sendable {
         package let imageGeneration: ImageOptions?
         package let utilityModelAvailable: Bool
         package let utilityModel: UtilityOptions?
+        package let parallelReviewAvailable: Bool
 
         private enum Key: String, CodingKey {
             case settings, imageGeneration, utilityModel, capabilities, schema, items, state
             case utilityFlag = "settings.utility_model"
+            case parallelReviewFlag = "af.parallel_review"
         }
 
         package init(from decoder: Decoder) throws {
@@ -206,14 +208,23 @@ package struct WorkspaceClient: Sendable {
             imageGeneration = try settings.decodeIfPresent(ImageOptions.self, forKey: .imageGeneration)
             if let capabilities = try? snapshot.nestedContainer(keyedBy: Key.self, forKey: .capabilities),
                (try? capabilities.decode(Int.self, forKey: .schema)) == 1,
-               let items = try? capabilities.nestedContainer(keyedBy: Key.self, forKey: .items),
-               let flag = try? items.nestedContainer(keyedBy: Key.self, forKey: .utilityFlag),
-               (try? flag.decode(String.self, forKey: .state)) == "available" {
-                utilityModelAvailable = true
-                utilityModel = try settings.decodeIfPresent(UtilityOptions.self, forKey: .utilityModel)
+               let items = try? capabilities.nestedContainer(keyedBy: Key.self, forKey: .items) {
+                let utilityState = (try? items.nestedContainer(keyedBy: Key.self, forKey: .utilityFlag))
+                    .flatMap { try? $0.decode(String.self, forKey: .state) }
+                if utilityState == "available" {
+                    utilityModelAvailable = true
+                    utilityModel = try settings.decodeIfPresent(UtilityOptions.self, forKey: .utilityModel)
+                } else {
+                    utilityModelAvailable = false
+                    utilityModel = nil
+                }
+                let reviewState = (try? items.nestedContainer(keyedBy: Key.self, forKey: .parallelReviewFlag))
+                    .flatMap { try? $0.decode(String.self, forKey: .state) }
+                parallelReviewAvailable = reviewState == "available"
             } else {
                 utilityModelAvailable = false
                 utilityModel = nil
+                parallelReviewAvailable = false
             }
         }
     }

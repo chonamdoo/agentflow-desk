@@ -8,6 +8,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     case notifications = "알림과 음성"
     case shortcuts = "단축키"
     case accounts = "모델과 계정"
+    case codeReview = "코드 리뷰"
     case images = "이미지 생성"
     case permissions = "권한과 프로젝트"
     case bots = "봇 관리"
@@ -29,7 +30,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     var group: Group {
         switch self {
         case .general, .notifications, .shortcuts: .personal
-        case .accounts, .images, .permissions, .bots, .connectors, .flow: .workspace
+        case .accounts, .codeReview, .images, .permissions, .bots, .connectors, .flow: .workspace
         case .usage, .device, .diagnostics, .about: .system
         }
     }
@@ -40,6 +41,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
         case .accounts: "계정 추가 · 제공자 · 대체 계정"
+        case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
         case .images: "이미지 생성 엔진 · 일일 한도"
         case .permissions: "모바일 권한 · 프로젝트 기본값 · 확인 기준"
         case .bots: "봇 목록 · 이름과 색상 · 캐릭터"
@@ -56,10 +58,15 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         self == .images && utilityModelAvailable ? "이미지와 보조 모델" : rawValue
     }
 
-    static func matches(_ raw: String, utilityModelAvailable: Bool = false) -> [Self] {
+    static func matches(
+        _ raw: String,
+        utilityModelAvailable: Bool = false,
+        parallelReviewAvailable: Bool = false
+    ) -> [Self] {
         let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return allCases.filter {
-            query.isEmpty || "\($0.group.rawValue) \($0.title(utilityModelAvailable: utilityModelAvailable)) \($0.detail)".localizedStandardContains(query)
+        return allCases.filter { item in
+            if item == .codeReview && !parallelReviewAvailable { return false }
+            return query.isEmpty || "\(item.group.rawValue) \(item.title(utilityModelAvailable: utilityModelAvailable)) \(item.detail)".localizedStandardContains(query)
         }
     }
 }
@@ -97,11 +104,20 @@ struct SettingsHub: View {
             failure: loadedRequest == request ? failure : nil,
             retry: { retry += 1 }
         )
-        let matches = DeskPreference.matches(query, utilityModelAvailable: images.utilityModelAvailable)
+        let matches = DeskPreference.matches(
+            query,
+            utilityModelAvailable: images.utilityModelAvailable,
+            parallelReviewAvailable: images.parallelReviewAvailable
+        )
         let palette = AgentFlowPalette.resolved(for: scheme)
         Group {
             if let page {
-                settings.focused(on: page, router: router, images: images)
+                settings.focused(
+                    on: page,
+                    router: router,
+                    images: images,
+                    onSelectPage: { self.page = $0 }
+                )
                     .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
                         Button { self.page = nil } label: {
                             Label("설정 목록", systemImage: "chevron.left").frame(minHeight: 44)
@@ -169,6 +185,7 @@ struct PreferenceControls: View {
     let failover: AccountFailoverStore?
     let router: AppRouter
     let images: ImagePreferences
+    let onSelectPage: ((DeskPreference) -> Void)?
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
@@ -226,7 +243,7 @@ struct PreferenceControls: View {
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("settings-device-app-updates")
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
-        case .diagnostics, .usage, .connectors, .about:
+        case .diagnostics, .usage, .connectors, .about, .codeReview:
             EmptyView()
         }
     }
@@ -277,6 +294,7 @@ struct ImagePreferences: View {
     let retry: () -> Void
 
     var utilityModelAvailable: Bool { settings?.utilityModelAvailable == true }
+    var parallelReviewAvailable: Bool { settings?.parallelReviewAvailable == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
