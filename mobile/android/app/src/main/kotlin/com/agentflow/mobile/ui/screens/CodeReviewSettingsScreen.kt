@@ -16,6 +16,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -49,6 +50,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.ReviewConfigUiState
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
+import java.util.UUID
 
 private data class ReviewPicker(
     val title: String,
@@ -67,9 +69,10 @@ internal fun CodeReviewSettingsRoute(
     onBack: () -> Unit,
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    viewModel: ReviewConfigViewModel = hiltViewModel(),
 ) {
-    val viewModel: ReviewConfigViewModel = hiltViewModel()
-    LaunchedEffect(host, writable) { viewModel.bind(host, writable) }
+    val entry = rememberSaveable { UUID.randomUUID().toString() }
+    LaunchedEffect(host, writable, entry) { viewModel.bind(host, writable, entry) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier)
 }
@@ -151,6 +154,21 @@ internal fun CodeReviewSettingsScreen(
         }
         if (!state.writable) {
             item { NoticeBox("읽기 전용", "이 기기의 권한으로는 리뷰 정책을 바꿀 수 없습니다. 현재 저장된 값만 표시합니다.", Modifier.testTag("code-review-read-only"), icon = DsIcons.Lock, emphasized = false) }
+        }
+        if (state.serverMayHaveChanged) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    NoticeBox(
+                        "서버 정책이 바뀌었을 수 있습니다",
+                        "화면을 떠난 사이 다른 기기나 세션에서 정책이 바뀌었을 수 있습니다. 입력 중인 초안은 덮어쓰지 않았습니다. 저장하면 판이 다를 때 서버가 거절합니다.",
+                        Modifier.testTag("code-review-server-may-have-changed"),
+                        tone = NoticeTone.WARN,
+                    )
+                    if (!state.saving) {
+                        SecondaryActionButton("최신 정책 불러오기 (입력 중인 초안은 버립니다)", viewModel::reload, Modifier.fillMaxWidth().testTag("code-review-reload-after-return"))
+                    }
+                }
+            }
         }
         state.saveError?.let { error ->
             item {

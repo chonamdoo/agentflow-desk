@@ -38,6 +38,7 @@ data class ReviewConfigUiState(
     val saving: Boolean = false,
     val saveError: ReviewConfigError? = null,
     val savedRevision: String? = null,
+    val serverMayHaveChanged: Boolean = false,
 ) {
     val dirty: Boolean get() = draft != null && draft != baseline
     val accountBlockers: List<String>
@@ -65,16 +66,21 @@ class ReviewConfigViewModel @Inject constructor(
     private val _state = MutableStateFlow(ReviewConfigUiState())
     val state: StateFlow<ReviewConfigUiState> = _state.asStateFlow()
     private var host: HostProfile? = null
+    private var entry: String? = null
     private var job: Job? = null
 
     private fun sameHost(a: HostProfile?, b: HostProfile?): Boolean =
         a != null && b != null && a.id == b.id && a.baseUrl == b.baseUrl && a.scope == b.scope
 
-    fun bind(host: HostProfile?, writable: Boolean) {
+    fun bind(host: HostProfile?, writable: Boolean, entry: String? = null) {
+        val reentered = entry != this.entry
+        this.entry = entry
         if (sameHost(host, this.host) && _state.value.hostId != null) {
             this.host = host
             _state.update { it.copy(writable = writable) }
-            if (!_state.value.saving) reload()
+            if (!reentered) return
+            val current = _state.value
+            if (current.dirty || current.saving) _state.update { it.copy(serverMayHaveChanged = true) } else reload()
             return
         }
         this.host = host
@@ -87,7 +93,7 @@ class ReviewConfigViewModel @Inject constructor(
         _state.update { it.copy(loading = true, loadError = null) }
         job = viewModelScope.launch {
             repository.overview(host).onSuccess { overview ->
-                if (this@ReviewConfigViewModel.host !== host) return@onSuccess
+                if (!sameHost(this@ReviewConfigViewModel.host, host)) return@onSuccess
                 val selected = _state.value.selectedProjectId?.takeIf { id -> overview.projects.any { it.id == id } }
                     ?: overview.projects.firstOrNull()?.id
                 _state.update {
@@ -103,7 +109,7 @@ class ReviewConfigViewModel @Inject constructor(
                 if (overview.capabilityAvailable && selected != null) loadProject(host, selected, refresh)
                 else _state.update { it.copy(context = null, baseline = null, draft = null) }
             }.onFailure { error ->
-                if (this@ReviewConfigViewModel.host === host) {
+                if (sameHost(this@ReviewConfigViewModel.host, host)) {
                     _state.update {
                         it.copy(loading = false, capabilityAvailable = null, capabilityReason = null, loadError = error.message ?: "불러오지 못했습니다.")
                     }
@@ -115,11 +121,11 @@ class ReviewConfigViewModel @Inject constructor(
     private suspend fun loadProject(host: HostProfile, projectId: String, refresh: Boolean) {
         _state.update { it.copy(loading = true, loadError = null) }
         repository.load(host, projectId, refresh).onSuccess { context ->
-            if (this.host !== host || _state.value.selectedProjectId != projectId) return@onSuccess
+            if (!sameHost(this.host, host) || _state.value.selectedProjectId != projectId) return@onSuccess
             val draft = ReviewPolicyDrafts.fromStatus(context.status)
-            _state.update { it.copy(loading = false, context = context, baseline = draft, draft = draft, saveError = null) }
+            _state.update { it.copy(loading = false, context = context, baseline = draft, draft = draft, saveError = null, serverMayHaveChanged = false) }
         }.onFailure { error ->
-            if (this.host === host && _state.value.selectedProjectId == projectId) {
+            if (sameHost(this.host, host) && _state.value.selectedProjectId == projectId) {
                 _state.update { it.copy(loading = false, loadError = error.message ?: "불러오지 못했습니다.") }
             }
         }
@@ -137,7 +143,7 @@ class ReviewConfigViewModel @Inject constructor(
         val host = host ?: return
         if (_state.value.saving) return
         job?.cancel()
-        _state.update { it.copy(saveError = null, savedRevision = null) }
+        _state.update { it.copy(saveError = null, savedRevision = null, serverMayHaveChanged = false) }
         loadOverview(host, refresh = true)
     }
 
@@ -198,46 +204,55 @@ class ReviewConfigViewModel @Inject constructor(
         job?.cancel()
         _state.update { it.copy(saving = true, saveError = null, savedRevision = null) }
         job = viewModelScope.launch {
-            val gate = repository.overview(host)
-            if (this@ReviewConfigViewModel.host !== host || _state.value.selectedProjectId != projectId) return@launch
-            val overview = gate.getOrNull()
-            if (overview == null || !overview.capabilityAvailable) {
-                _state.update {
-                    it.copy(
-                        saving = false,
-                        capabilityAvailable = overview?.let { false },
-                        capabilityReason = overview?.capabilityReason,
-                        loadError = gate.exceptionOrNull()?.let { error -> error.message ?: "불러오지 못했습니다." },
-                    )
-                }
-                return@launch
+            try {
+                persist(host, projectId, draft)
+            } finally {
+                _state.update { if (it.saving) it.copy(saving = false) else it }
             }
-            val result = repository.save(host, projectId, draft)
-            if (this@ReviewConfigViewModel.host !== host || _state.value.selectedProjectId != projectId) return@launch
-            result.onSuccess { outcome ->
-                when (outcome) {
-                    is ReviewSaveOutcome.Saved -> if (outcome.status.policy?.slots.isNullOrEmpty() || outcome.status.parseIssues.isNotEmpty()) {
-                        _state.update {
-                            it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("saved_policy_unconfirmed", outcome.status.revision.orEmpty()))
-                        }
-                    } else {
-                        val baseline = ReviewPolicyDrafts.fromStatus(outcome.status)
-                        _state.update {
-                            it.copy(
-                                saving = false,
-                                context = it.context?.copy(status = outcome.status),
-                                baseline = baseline,
-                                draft = baseline,
-                                savedRevision = outcome.status.revision ?: "",
-                            )
-                        }
+        }
+    }
+
+    private suspend fun persist(host: HostProfile, projectId: String, draft: ReviewPolicyDraft) {
+        val gate = repository.overview(host)
+        if (!sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
+        val overview = gate.getOrNull()
+        if (overview == null || !overview.capabilityAvailable) {
+            _state.update {
+                it.copy(
+                    saving = false,
+                    capabilityAvailable = overview?.let { false },
+                    capabilityReason = overview?.capabilityReason,
+                    loadError = gate.exceptionOrNull()?.let { error -> error.message ?: "불러오지 못했습니다." },
+                )
+            }
+            return
+        }
+        val result = repository.save(host, projectId, draft)
+        if (!sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
+        result.onSuccess { outcome ->
+            when (outcome) {
+                is ReviewSaveOutcome.Saved -> if (outcome.status.policy?.slots.isNullOrEmpty() || outcome.status.parseIssues.isNotEmpty()) {
+                    _state.update {
+                        it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("saved_policy_unconfirmed", outcome.status.revision.orEmpty()))
                     }
-                    is ReviewSaveOutcome.Rejected -> _state.update { it.copy(saving = false, saveError = outcome.error) }
+                } else {
+                    val baseline = ReviewPolicyDrafts.fromStatus(outcome.status)
+                    _state.update {
+                        it.copy(
+                            saving = false,
+                            context = it.context?.copy(status = outcome.status),
+                            baseline = baseline,
+                            draft = baseline,
+                            savedRevision = outcome.status.revision ?: "",
+                            serverMayHaveChanged = false,
+                        )
+                    }
                 }
-            }.onFailure { error ->
-                _state.update {
-                    it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("request_failed", error.message ?: "요청을 처리하지 못했습니다."))
-                }
+                is ReviewSaveOutcome.Rejected -> _state.update { it.copy(saving = false, saveError = outcome.error) }
+            }
+        }.onFailure { error ->
+            _state.update {
+                it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("request_failed", error.message ?: "요청을 처리하지 못했습니다."))
             }
         }
     }
