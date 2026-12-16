@@ -179,6 +179,8 @@ fun BriefingScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val contentState = HomeContentState.from(home)
+    val approvalsAuthoritative = home.hasAuthoritativeApprovals()
+    val effectivePendingConfirmCount = if (approvalsAuthoritative) pendingConfirmCount else 0
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
     val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
@@ -202,23 +204,24 @@ fun BriefingScreen(
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         hostStatus = hostStatus,
         isOffline = hostOffline,
     )
     val heroStatusPill = HomeBriefingHelpers.resolveHeroStatusPill(
         contentState = contentState,
         estopActive = estopActive,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         pendingQaCount = pendingQaCount,
         hostStatus = hostStatus,
         isOffline = hostOffline,
     )
     val attentionSection = HomeBriefingHelpers.buildAttentionSection(
         contentState = contentState,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         pendingQaCount = pendingQaCount,
         nowMs = nowMs,
+        approvalsAuthoritative = approvalsAuthoritative,
     )
 
     var showQuickMenu by rememberSaveable { mutableStateOf(false) }
@@ -599,7 +602,7 @@ fun BriefingScreen(
 
     if (showQuickActions) {
         HomeQuickActionsSheet(
-            pendingConfirmCount = pendingConfirmCount,
+            pendingConfirmCount = effectivePendingConfirmCount,
             pendingQaCount = pendingQaCount,
             onDismiss = { showQuickActions = false },
             onTakePhoto = {

@@ -28,6 +28,8 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.BotApprovalDto
 import com.agentflow.mobile.core.network.dto.NeedsYouDescriptorDto
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.mvi.HomeReducer
+import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -294,5 +296,161 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.").assertIsDisplayed()
         composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
         composeRule.onAllNodesWithText("Unexpected JSON", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun approvalDetailShowsLoadingWhileRetryingAfterNetworkError() {
+        val inboxError = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.OFFLINE,
+            message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다.",
+        )
+        val homeState = mutableStateOf(
+            HomeReducer.reduce(
+                HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                HomeUiIntent.LoadFailed("Failed to connect to /127.0.0.1:19122"),
+            ).state,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = inboxError),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolveApprovalDetailReadState(inboxError, homeState.value),
+                        onRetry = {
+                            homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
+                        },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 요청을 불러오는 중입니다.").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("승인 요청을 불러오는 중입니다.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("다시 시도").assertCountEquals(0)
+    }
+
+    @Test
+    fun approvalDetailShowsLoadingWhileRetryingAfterFeedServerError() {
+        val feedError = ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.SERVER_ERROR,
+            message = "서버 오류로 승인 요청을 불러오지 못했습니다 (HTTP 500).",
+            httpStatus = 500,
+        )
+        val inboxError = ApprovalScreenReadState.Error(
+            kind = feedError.kind,
+            message = feedError.message,
+            httpStatus = feedError.httpStatus,
+        )
+        val homeState = mutableStateOf(
+            HomeReducer.reduce(
+                HomeUiState(activeHost = host()),
+                HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(approvalFeedState = feedError)),
+            ).state,
+        )
+        assertEquals(false, homeState.value.connectionLost)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = inboxError),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolveApprovalDetailReadState(inboxError, homeState.value),
+                        onRetry = {
+                            homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
+                        },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청을 불러오지 못했습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("승인 요청을 불러오는 중입니다.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 요청을 불러오지 못했습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("다시 시도").assertCountEquals(0)
+    }
+
+    @Test
+    fun boardScreenShowsLoadingWhileRetryingAfterForbiddenFeedError() {
+        val feedError = ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.FORBIDDEN,
+            message = "승인 요청을 볼 권한이 없습니다.",
+            httpStatus = 403,
+        )
+        val homeState = mutableStateOf(
+            HomeReducer.reduce(
+                HomeUiState(activeHost = host()),
+                HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(approvalFeedState = feedError)),
+            ).state,
+        )
+        assertEquals(false, homeState.value.connectionLost)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = homeState.value,
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = {
+                            homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
+                        },
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청 권한이 없습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("확인 목록을 불러오는 중입니다.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 요청 권한이 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("다시 시도").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+    }
+
+    @Test
+    fun approvalDetailTreatsSyntheticConnectionLostAsNonAuthoritative() {
+        val homeState = HomeUiState(
+            activeHost = host(),
+            snapshot = emptySnapshot(),
+            errorMessage = null,
+            isLoading = false,
+            connectionLost = true,
+        )
+        val resolved = resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, homeState)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = ApprovalScreenReadState.Authoritative),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 서버에 연결할 수 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed()
+        composeRule.onAllNodesWithText("이 확인 요청은 더 이상 대기 중이 아닙니다").assertCountEquals(0)
     }
 }

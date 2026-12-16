@@ -305,6 +305,10 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       const body = await api(`bots/${botId}/messages?limit=50`, undefined, "GET");
       return (body.messages as unknown[]).filter((m) => JSON.stringify(m).includes(marker)).length;
     };
+    const storedIds = async () => {
+      const body = await api(`bots/${botId}/messages?limit=50`, undefined, "GET");
+      return (body.messages as { messageId: string }[]).map((m) => m.messageId).sort();
+    };
 
     await api("setup/complete", {});
     await api(
@@ -353,7 +357,6 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     await expect(submit).toBeDisabled();
     await input.press("Enter");
     await expect(input).toHaveValue(offlineDraft);
-    await page.waitForLoadState("networkidle");
     expect(sendPosts).toEqual([]);
     expect(promptLines()).toEqual([]);
     expect(await storedWith("OFFLINE_C10")).toBe(0);
@@ -410,10 +413,13 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       await expect(devicePage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
       const deviceInput = devicePage.getByTestId("bot-run-prompt-input");
       const deviceSubmit = devicePage.getByTestId("bot-run-submit-btn");
-      await deviceInput.fill("REVOKED_C10 철회 뒤 전송 시도");
+      const revokedDraft = "REVOKED_C10 철회 뒤 전송 시도";
+      await deviceInput.fill(revokedDraft);
       await expect(deviceSubmit).toBeEnabled();
 
       const promptCountBeforeRevoke = promptLines().length;
+      const idsBeforeRevoke = await storedIds();
+      expect(idsBeforeRevoke.length).toBeGreaterThan(0);
       await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
 
       const denied = devicePage.waitForResponse(
@@ -422,14 +428,16 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
           new URL(res.url()).pathname === `/api/bots/${botId}/messages`,
       );
       await deviceSubmit.click();
-      expect((await denied).status()).toBe(401);
+      const deniedResponse = await denied;
+      expect(deniedResponse.status()).toBe(401);
+      expect(JSON.parse(deniedResponse.request().postData() ?? "{}").content).toBe(revokedDraft);
       await expect(devicePage.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
       await expect(devicePage.getByTestId("bot-run-prompt-input")).toHaveCount(0);
       await expect(devicePage.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
-      await expect.poll(() => devicePosts.length, { timeout: 2_000 }).toBe(1);
-      await expect(devicePage.getByTestId("unauthorized")).toBeVisible();
       expect(devicePosts).toHaveLength(1);
+      expect(JSON.parse(devicePosts[0] ?? "{}").content).toBe(revokedDraft);
       expect(devicePageErrors).toEqual([]);
+      expect(await storedIds()).toEqual(idsBeforeRevoke);
       expect(await storedWith("REVOKED_C10")).toBe(0);
       expect(promptLines()).toHaveLength(promptCountBeforeRevoke);
       expect(promptLines().filter((line) => line.includes("REVOKED_C10"))).toEqual([]);
