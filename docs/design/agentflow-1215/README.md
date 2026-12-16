@@ -37,4 +37,18 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - `node docs/design/agentflow-1215/check-wireframe-theme.mjs`로 화면 유형별 테마 전환과 로고를 확인합니다.
 - [홈 D안](../../../design/ui/agentflow/index.html?device=Mac&theme=light#d-start)을 직접 열 수 있습니다. `?embed&device=Web&theme=dark&screen=d-start`는 갤러리 바깥에 넣는 미리보기 주소입니다. `node docs/design/agentflow-1215/check-final-composer.mjs`로 입력창과 좁은 화면의 사용량 메뉴를 확인합니다.
 - `node docs/design/agentflow-1215/check-subscription-navigation.mjs`로 서비스별 구독과 좁은 사이드바의 더보기, 리포트 연결, 휴대폰 메뉴를 닫은 뒤 초안 복구를 확인합니다.
-- `node docs/design/agentflow-1215/check-all-views.mjs`로 전체 지원 조합의 본문과 배경, 테마, 가로 넘침, 갤러리의 화면 ID와 크기를 대조합니다.
+
+### 갤러리 전체 화면 검사
+
+저장소 루트에서 `node docs/design/agentflow-1215/check-all-views.mjs`를 실행합니다. 오프라인 Chromium에서 갤러리를 열고, 초기화 후 메뉴에 등록된 화면 ID와 정적 목록을 대조합니다. 각 기기가 지원하는 화면을 라이트와 다크로 한 번씩 확인합니다.
+
+| 구분 | 화면 ID 수 | 기기·테마 조합 수 |
+| --- | ---: | ---: |
+| 정적 시안 | 278 | 1,678 |
+| 첫 설정과 오류 복구 | 12 | 78 |
+| 프로젝트 대화·그룹 대화·전송 결과 확인 | 3 | 24 |
+| 합계 | 293 | 1,780 |
+
+기기, 화면 ID, 테마, 표시 내용, 배경색, 글자색, 포커스 색, 화면 크기와 가로 넘침을 검사합니다. 첫 설정은 `#af-first-run`의 Shadow DOM에서 단계별 요소가 보이는지 확인합니다. 설치·로그인·로그인 실패는 Mac 전용입니다. 다른 기기에서 Mac으로 전환되는 경우는 합계에 넣지 않습니다.
+
+화면을 추가하거나 지원 기기를 바꾸면 해당 화면의 검사 조건과 표의 수치를 함께 갱신합니다. 이 검사는 시안을 대상으로 합니다. 실제 제품은 플랫폼별 빌드에서 따로 확인합니다.
