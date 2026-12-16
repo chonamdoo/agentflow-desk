@@ -36,6 +36,8 @@ pub enum PortError {
     InvalidInput(String),
     #[error("port io error: {0}")]
     Io(String),
+    #[error("command could not start: {0}")]
+    SpawnFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

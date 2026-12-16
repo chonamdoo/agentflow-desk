@@ -107,6 +107,13 @@ fn spot_check_publication_conflict(
             },
             None => "A follow-up issue has already been filed for this spot-check".to_string(),
         }
+    } else if status == "failed" {
+        match existing.and_then(|row| row.last_error.as_deref()) {
+            Some(err) if !err.is_empty() => format!(
+                "The last follow-up issue filing attempt for this spot-check failed without creating an issue ({err}). Use File issue to try again."
+            ),
+            _ => "The last follow-up issue filing attempt for this spot-check failed without creating an issue. Use File issue to try again.".to_string(),
+        }
     } else {
         match existing {
             Some(row) => match row.last_error.as_deref() {
@@ -189,6 +196,80 @@ fn load_factory_item_for_spot_check_tx(
         })?;
     let item = Value::Object(serde_json::from_str(&raw)?);
     Ok((stage, item))
+}
+
+const SPOT_CHECK_SUMMARY_PENDING_MAX: usize = 20;
+const SPOT_CHECK_SUMMARY_RECENT_MAX: usize = 10;
+const SPOT_CHECK_SUMMARY_WINDOW_DAYS: i64 = 30;
+
+fn spot_check_summary_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Value, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, stage, work_key, item, created_at, updated_at FROM factory_items \
+         WHERE project_id = ?1 AND json_type(item, '$.spotCheck') = 'object'",
+    )?;
+    let rows = stmt
+        .query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let window_start = now - chrono::Duration::days(SPOT_CHECK_SUMMARY_WINDOW_DAYS);
+    let mut pending = Vec::new();
+    let mut recent = Vec::new();
+    let mut problems = 0usize;
+    for (id, stage, work_key, raw, created_at, updated_at) in rows {
+        let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        filter_closed_unmerged_merge_checks(&mut item);
+        let spot = &item["spotCheck"];
+        let sampled =
+            decidable_spot_check_sample(spot).and_then(|at| DateTime::parse_from_rfc3339(at).ok());
+        let checked = matches!(spot["state"].as_str(), Some("looks_good" | "problem"))
+            .then(|| spot["checkedAt"].as_str())
+            .flatten()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .filter(|at| *at >= window_start);
+        if sampled.is_none() && checked.is_none() {
+            continue;
+        }
+        let is_problem = spot["state"] == "problem";
+        let row = json!({
+            "id": id,
+            "stage": stage,
+            "workKey": work_key,
+            "item": item,
+            "createdAt": created_at,
+            "updatedAt": updated_at
+        });
+        if let Some(at) = sampled {
+            if !stage.eq_ignore_ascii_case("reverted") {
+                pending.push((at, row));
+            }
+        } else if let Some(at) = checked {
+            problems += usize::from(is_problem);
+            recent.push((at, row));
+        }
+    }
+    pending.sort_by(|a, b| b.0.cmp(&a.0));
+    recent.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(json!({
+        "outstanding": pending.len(),
+        "checked30d": recent.len(),
+        "problems30d": problems,
+        "pending": pending.into_iter().take(SPOT_CHECK_SUMMARY_PENDING_MAX).map(|(_, row)| row).collect::<Vec<_>>(),
+        "recent": recent.into_iter().take(SPOT_CHECK_SUMMARY_RECENT_MAX).map(|(_, row)| row).collect::<Vec<_>>()
+    }))
 }
 
 fn decidable_spot_check_sample(spot: &Value) -> Option<&str> {
@@ -1820,10 +1901,12 @@ impl DeskDb {
                 })
             });
             let worker = extract_worker_status(loop_val.as_ref().and_then(|v| v.get("loop")));
+            let spot_check_summary = spot_check_summary_on_conn(conn, &pid, Utc::now())?;
             Ok(json!({
                 "projectId": pid,
                 "loop": loop_val,
                 "items": items,
+                "spotCheckSummary": spot_check_summary,
                 "held": held,
                 "digests": digests,
                 "lessons": lessons,
@@ -2236,7 +2319,7 @@ impl DeskDb {
                 ) || spot
                     .get("sampledAt")
                     .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
+                    .is_none_or(|at| DateTime::parse_from_rfc3339(at).is_err())
                 {
                     return Err(DbError::Conflict {
                         code: "spot_check_not_problem",
@@ -5075,6 +5158,72 @@ mod tests {
     }
 
     #[test]
+    fn spot_check_summary_counts_every_item_beyond_the_listed_window() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "SpotSummary", "path": "/tmp/spot-summary" }))
+            .expect("create project");
+        let recent_at = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let old_at = (Utc::now() - chrono::Duration::days(40)).to_rfc3339();
+        for (id, stage, spot) in [
+            (
+                "problem-early",
+                "merged",
+                json!({ "state": "problem", "reason": "sampled", "sampledAt": "2026-12-01T00:00:00Z", "checkedAt": recent_at, "note": "bug", "issue": null }),
+            ),
+            (
+                "pending-live",
+                "merged",
+                json!({ "state": "pending", "reason": "large_change", "sampledAt": "2026-12-02T00:00:00Z" }),
+            ),
+            (
+                "pending-reverted",
+                "reverted",
+                json!({ "state": "pending", "reason": "sampled", "sampledAt": "2026-12-03T00:00:00Z" }),
+            ),
+            (
+                "pending-bad-time",
+                "merged",
+                json!({ "state": "pending", "reason": "sampled", "sampledAt": "invalid" }),
+            ),
+            (
+                "checked-old",
+                "merged",
+                json!({ "state": "looks_good", "reason": "sampled", "sampledAt": "2026-10-01T00:00:00Z", "checkedAt": old_at }),
+            ),
+        ] {
+            db.upsert_factory_item(
+                &proj.id,
+                Some(id),
+                stage,
+                &format!("issue:{id}"),
+                &json!({ "id": id, "title": id, "spotCheck": spot }),
+            )
+            .unwrap();
+        }
+        for n in 0..205 {
+            let id = format!("filler-{n}");
+            db.upsert_factory_item(
+                &proj.id,
+                Some(&id),
+                "merged",
+                &format!("issue:{id}"),
+                &json!({ "id": id }),
+            )
+            .unwrap();
+        }
+        let state = db.get_factory_project_state(&proj.id).unwrap();
+        assert_eq!(state["items"].as_array().unwrap().len(), 200);
+        let summary = &state["spotCheckSummary"];
+        assert_eq!(summary["outstanding"], 1);
+        assert_eq!(summary["checked30d"], 1);
+        assert_eq!(summary["problems30d"], 1);
+        assert_eq!(summary["pending"][0]["id"], "pending-live");
+        assert_eq!(summary["recent"][0]["id"], "problem-early");
+        assert_eq!(summary["recent"][0]["item"]["spotCheck"]["note"], "bug");
+    }
+
+    #[test]
     fn spot_check_db_rejects_bom_notes_and_persists_publication_state() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
         let (proj, _) = db
@@ -5157,6 +5306,10 @@ mod tests {
             (
                 "legacy-no-reason",
                 json!({ "state": "problem", "sampledAt": "2026-12-08T00:00:00Z", "note": "real problem" }),
+            ),
+            (
+                "legacy-bad-sample",
+                json!({ "state": "problem", "reason": "sampled", "sampledAt": "invalid", "note": "real problem" }),
             ),
             (
                 "legacy-empty-sample",

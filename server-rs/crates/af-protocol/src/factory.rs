@@ -106,9 +106,36 @@ enum SpotCheckRequestShape {
     },
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "serde_json::Map<String, serde_json::Value>")]
+#[derive(Debug)]
 pub struct FactorySpotCheckRequest(SpotCheckRequestShape);
+
+struct UniqueKeyObject;
+
+impl<'de> serde::de::Visitor<'de> for UniqueKeyObject {
+    type Value = serde_json::Map<String, serde_json::Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a spot-check object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut body = serde_json::Map::new();
+        while let Some((key, value)) = map.next_entry::<String, serde_json::Value>()? {
+            if body.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+            }
+            body.insert(key, value);
+        }
+        Ok(body)
+    }
+}
+
+impl<'de> Deserialize<'de> for FactorySpotCheckRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let body = deserializer.deserialize_map(UniqueKeyObject)?;
+        Self::try_from(body).map_err(serde::de::Error::custom)
+    }
+}
 
 impl TryFrom<serde_json::Map<String, serde_json::Value>> for FactorySpotCheckRequest {
     type Error = String;
@@ -207,6 +234,29 @@ mod tests {
                 "accepted {body}"
             );
         }
+    }
+
+    #[test]
+    fn repeated_keys_in_raw_json_are_rejected_instead_of_keeping_the_last_value() {
+        for raw in [
+            r#"{"verdict":"problem","verdict":"looks_good","note":"bug"}"#,
+            r#"{"verdict":"looks_good","verdict":"problem","note":"bug","fileIssue":true}"#,
+            r#"{"verdict":"problem","note":"first","note":"second"}"#,
+            r#"{"state":"problem","state":"looks_good","note":"bug"}"#,
+            r#"{"verdict":"problem","note":"bug","fileIssue":false,"fileIssue":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FactorySpotCheckRequest>(raw).is_err(),
+                "accepted {raw}"
+            );
+        }
+        let single: FactorySpotCheckRequest =
+            serde_json::from_str(r#"{"verdict":"problem","note":"bug","fileIssue":false}"#)
+                .unwrap();
+        assert_eq!(
+            single.decision(),
+            Ok((SpotCheckVerdict::Problem, Some("bug"), false))
+        );
     }
 
     #[test]

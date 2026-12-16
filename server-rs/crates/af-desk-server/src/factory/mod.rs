@@ -1373,6 +1373,7 @@ enum SpotCheckSubmitOutcome {
         reservation: SpotCheckFilingReservation,
     },
     RecordedWithoutRepo(Value),
+    RecordedWithIssueError(Value, String),
     Recorded(Value),
 }
 
@@ -1673,7 +1674,7 @@ async fn handle_factory_item_action(
             } else {
                 None
             };
-            let label_preflight = if file_issue {
+            let preflight = if file_issue {
                 let pid_repo = project_id.clone();
                 let iid_repo = item_id.clone();
                 let checked = run_db(ctx.db, move |db| {
@@ -1684,18 +1685,38 @@ async fn handle_factory_item_action(
                 })
                 .await;
                 match checked {
-                    Ok(Some(repo)) => follow_ups::preflight_spot_check_label(&repo).await,
-                    Ok(None) => Err(follow_ups::SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
+                    Ok(Some(repo)) => {
+                        let label = follow_ups::preflight_spot_check_label(&repo).await;
+                        Some((repo, label))
+                    }
+                    Ok(None) => None,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 }
             } else {
-                Ok(())
+                None
             };
             let note = note.map(str::to_owned);
             let res = run_db(ctx.db, move |db| {
                 if file_issue {
                     let project = db.get_project(&project_id)?;
                     if let Some(repo) = loop_task::resolve_project_repo(&project) {
+                        let issue_error = match preflight {
+                            Some((checked_repo, Ok(()))) if checked_repo == repo => None,
+                            Some((_, Err(err))) => Some(err),
+                            _ => Some(follow_ups::SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
+                        };
+                        if let Some(issue_error) = issue_error {
+                            let item = db.record_factory_spot_check(
+                                &project_id,
+                                &item_id,
+                                verdict,
+                                note.as_deref(),
+                            )?;
+                            return Ok(SpotCheckSubmitOutcome::RecordedWithIssueError(
+                                item,
+                                issue_error,
+                            ));
+                        }
                         let reservation = db.record_factory_spot_check_and_reserve_issue(
                             &project_id,
                             &item_id,
@@ -1733,11 +1754,14 @@ async fn handle_factory_item_action(
                         item_id,
                         repo,
                         reservation,
-                        label_preflight,
+                        true,
                         aliases,
                         ctx,
                     )
                     .await
+                }
+                Ok(SpotCheckSubmitOutcome::RecordedWithIssueError(item, issue_error)) => {
+                    follow_ups::spot_check_response(&item, Some(&issue_error), aliases, ctx)
                 }
                 Ok(SpotCheckSubmitOutcome::RecordedWithoutRepo(item)) => {
                     follow_ups::spot_check_response(

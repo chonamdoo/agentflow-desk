@@ -289,7 +289,7 @@ impl GhCli {
             if err.kind() == std::io::ErrorKind::NotFound {
                 PortError::GhNotFound
             } else {
-                PortError::Io(format!("failed to spawn {}: {err}", bin.display()))
+                PortError::SpawnFailed(format!("{}: {err}", bin.display()))
             }
         })?;
 

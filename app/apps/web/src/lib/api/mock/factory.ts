@@ -657,7 +657,8 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       return delay(item(id, itemId));
     },
     async spotCheck(id, itemId, req) {
-      const next = decideMockSpotCheck(world, status(id), itemId, req, 600 + spotIssues++);
+      const next = decideMockSpotCheck(world, status(id), itemId, req, 600 + spotIssues);
+      spotIssues++;
       world.factory.set(id, next);
       return delay(FactorySpotCheckResponse.parse({ item: item(id, itemId), issueError: null }));
     },

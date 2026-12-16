@@ -511,10 +511,20 @@ pub(super) async fn handle_spot_check_file_issue(
         Ok(fresh) => fresh,
         Err(err) => return db_error_response(err, &b1),
     };
-    let label_preflight = match repo.as_ref() {
-        Some(repo) if fresh => preflight_spot_check_label(repo).await,
-        _ => Err(SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
-    };
+    let mut label_checked = false;
+    if let (Some(repo), true) = (repo.as_ref(), fresh) {
+        if let Err(issue_error) = preflight_spot_check_label(repo).await {
+            let pid_item = project_id.clone();
+            let iid_item = item_id.clone();
+            return match run_db(ctx.db, move |db| db.get_factory_item(&pid_item, &iid_item)).await {
+                Ok(current) => {
+                    spot_check_response(&current["item"], Some(&issue_error), aliases, ctx)
+                }
+                Err(err) => db_error_response(err, &b1),
+            };
+        }
+        label_checked = true;
+    }
     let pid_load = project_id.clone();
     let iid_load = item_id.clone();
     let reservation = match run_db(ctx.db, move |db| {
@@ -538,7 +548,7 @@ pub(super) async fn handle_spot_check_file_issue(
         item_id,
         repo,
         reservation,
-        label_preflight,
+        label_checked,
         aliases,
         ctx,
     )
@@ -560,6 +570,7 @@ pub(super) async fn preflight_spot_check_label(repo: &RepoRef) -> Result<(), Str
 fn is_definite_non_creation_error(err: &PortError) -> bool {
     match err {
         PortError::GhNotFound
+        | PortError::SpawnFailed(_)
         | PortError::InvalidInput(_)
         | PortError::GhUnauthenticated(Some(4), _) => true,
         PortError::GhUnauthenticated(_, message)
@@ -596,7 +607,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     item_id: String,
     repo: RepoRef,
     reservation: SpotCheckFilingReservation,
-    label_preflight: Result<(), String>,
+    label_checked: bool,
     aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
@@ -642,9 +653,9 @@ pub(super) async fn publish_reserved_spot_check_issue(
             "{}\n\n<!-- afdesk-spot-check:{marker_id} -->",
             build_spot_check_issue_body(&item_id, &reservation.item, &reservation.note)
         );
-        let publication = match label_preflight {
-            Err(err) => Err((err, true)),
-            Ok(()) => gh
+        let publication = match label_checked {
+            false => Err((SPOT_CHECK_PREFLIGHT_SKIPPED.to_string(), true)),
+            true => gh
                 .create_issue(
                     &repo,
                     &title,
@@ -787,6 +798,9 @@ mod tests {
         )));
         assert!(!is_definite_non_creation_error(&PortError::ParseError(
             "missing url".to_string()
+        )));
+        assert!(is_definite_non_creation_error(&PortError::SpawnFailed(
+            "gh: permission denied".to_string()
         )));
         assert!(!is_definite_non_creation_error(&PortError::Io(
             "broken pipe".to_string()
