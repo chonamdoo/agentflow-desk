@@ -1246,3 +1246,98 @@ async fn desk_act_and_install_enforce_board_revalidation_human_surface_and_compu
 
     h.shutdown().await;
 }
+
+fn review_or_floor_af_calls(data_dir: &Path) -> Vec<Value> {
+    fs::read_to_string(data_dir.join("af-calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|call| {
+            let argv = &call["argv"];
+            argv[0] == "review" || (argv[0] == "project" && argv[1] == "set")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn pinned_kit_refuses_review_policy_writes_as_kit_too_old_without_af_review_set() {
+    let (h, id) = registered_project("pinned-review-policy").await;
+    let (af, _, _) = verified_af(&h.root);
+    run(&h, &af, &["install"], 0);
+    let kit: Value =
+        serde_json::from_slice(&fs::read(h.repo_dir.join(".git/agent-flow/kit/kit.json")).unwrap())
+            .unwrap();
+    assert_eq!(kit["kit"]["capabilities"], json!(PINNED_CAPABILITIES));
+    let refused_set = run(
+        &h,
+        &af,
+        &["review", "set", "--project", &id, "--policy-stdin"],
+        2,
+    );
+    assert!(
+        refused_set.contains("unknown or unsupported command: \"review set --policy-stdin\""),
+        "{refused_set}"
+    );
+    let refused_floor = run(
+        &h,
+        &af,
+        &["project", "set", &id, "--review-floor", "single"],
+        2,
+    );
+    assert!(
+        refused_floor.contains("unknown or unsupported command"),
+        "{refused_floor}"
+    );
+
+    let (status, review) = h
+        .request(
+            Method::GET,
+            &format!("/api/af/review/status?projectId={id}&refresh=1"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{review}");
+    assert_eq!(review["supportsReviewConfig"], false, "{review}");
+    assert_eq!(review["supportsPolicyConfig"], false, "{review}");
+    assert_eq!(review["degradedReason"], "kit_too_old", "{review}");
+
+    let policy = json!({
+        "projectId": id,
+        "revision": "rev-1",
+        "parallel": true,
+        "maxRounds": 2,
+        "slots": [{
+            "id": "slot-claude-a",
+            "primary": {"provider": "claude", "accountId": "acc-c1", "model": "claude-opus-5-5", "effort": "high"},
+            "backups": [{"provider": "codex", "accountId": "acc-x1", "model": "gpt-6-3-astra", "effort": "high"}]
+        }]
+    });
+    let legacy = json!({
+        "projectId": id,
+        "slots": [{"provider": "claude"}, {"provider": "codex"}],
+        "maxParallel": 2
+    });
+    let floor = json!({"projectId": id, "floor": "single", "confirm": true});
+    for (method, endpoint, body) in [
+        (Method::PUT, "/api/af/review/config", policy),
+        (Method::PUT, "/api/af/review/config", legacy),
+        (Method::POST, "/api/af/review/floor", floor),
+    ] {
+        let (status, response) = h.request(method, endpoint, Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{endpoint}: {response}");
+        assert_eq!(
+            response["error"]["code"], "kit_too_old",
+            "{endpoint}: {response}"
+        );
+    }
+    assert_eq!(review_or_floor_af_calls(&h.data_dir), Vec::<Value>::new());
+
+    let (status, snapshot) = h.request(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snapshot["capabilities"]["items"]["af.parallel_review"],
+        json!({"state":"unavailable","reason":"disabled"})
+    );
+    h.shutdown().await;
+}
