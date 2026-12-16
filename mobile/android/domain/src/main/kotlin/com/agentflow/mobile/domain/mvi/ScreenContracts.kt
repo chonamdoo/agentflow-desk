@@ -145,7 +145,7 @@ sealed interface HomeContentState {
             val snapshot = home.snapshot
             if (snapshot != null) return Loaded(snapshot)
             val error = home.errorMessage
-            if (!error.isNullOrBlank()) return Unreachable(error)
+            if (!error.isNullOrBlank()) return Unreachable(formatUserFacingNetworkError(error))
             return Loading
         }
     }
@@ -499,7 +499,7 @@ object BriefingReducer {
             isLoading = false,
             isAwaitingReply = false,
             pendingPrompt = null,
-            resultMessage = message,
+            resultMessage = formatUserFacingNetworkError(message),
             resultIsError = true,
             connectionLost = connectionLost,
         )

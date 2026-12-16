@@ -139,6 +139,7 @@ data class BotApprovalDto(
     val expiresAtMs: Long = 0L,
     val summary: ApprovalSummaryDto? = null,
     val sendPreview: OutboundSendPreviewDto? = null,
+    val botExplanation: String = "",
 )
 
 @Serializable
@@ -160,6 +161,7 @@ data class NeedsYouCardDto(
     val policyEpoch: Int = 1,
     val summary: ApprovalSummaryDto? = null,
     val sendPreview: OutboundSendPreviewDto? = null,
+    val botExplanation: String = "",
 )
 
 @Serializable
@@ -488,6 +490,12 @@ data class CapabilityEntryDto(
     val state: String = "",
     val reason: String? = null,
 )
+
+@Serializable
+data class ProjectMaterialKindsDto(val projectId: String, val items: List<ProjectMaterialKindDto>)
+
+@Serializable
+data class ProjectMaterialKindDto(val projectId: String, val kind: String)
 
 @Serializable
 data class CapabilitiesSnapshotDto(
