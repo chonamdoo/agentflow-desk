@@ -5,8 +5,8 @@ const root = resolve(import.meta.dirname, "..");
 const colors = JSON.parse(
   readFileSync(resolve(root, "../../../design/tokens/colors.json"), "utf8"),
 );
-const darkColor = (id, platform = "web") =>
-  colors.tokens.find((token) => token.id === id).dark[platform];
+const darkColor = (id) =>
+  colors.tokens.find((token) => token.id === id).dark.web;
 const background = darkColor("bg");
 const indexPath = resolve(root, "index.html");
 const manifestPath = resolve(root, "public/manifest.webmanifest");
@@ -34,13 +34,6 @@ for (const size of [192, 512]) {
     [`web/icon-${size}x${size}.png`, `public/icons/icon-${size}.png`],
     [`web/icon-maskable-${size}x${size}.png`, `public/icons/maskable-${size}.png`],
   );
-}
-
-if (process.argv.includes("--native")) {
-  outputs.push([
-    "ios/AppIcon.appiconset/AppIcon-ios-marketing-1024@1x.png",
-    "../../../mobile/ios/AgentFlowApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png",
-  ]);
 }
 
 for (const [asset, output] of outputs) {

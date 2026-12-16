@@ -10,6 +10,8 @@
 
 같은 역할에 같은 토큰 이름을 씁니다. 터치 영역 등 플랫폼별 차이도 원본에서 정합니다. 글자 크기에 여백 토큰을 쓰지 않습니다.
 
+모바일 앱 적용은 보류 중입니다. 갤러리는 확정 시안의 색을 유지합니다. 미리보기에서 웹 색상을 쓰는 항목은 `preview.json`의 `mobilePreviewWebColors`에 명시합니다. 앱별 실제 색상은 `colors.json`의 각 플랫폼 값과 생성기 검사를 기준으로 확인합니다.
+
 ## 구현 순서
 
 1. 기존 공통 컴포넌트를 먼저 확인합니다. Web은 [ui](../../../app/apps/web/src/components/ui), Mac은 [ui_components](../../../experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs), Android는 [components](../../../mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components), iOS는 [AgentFlowDesignSystem](../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem)을 사용합니다.

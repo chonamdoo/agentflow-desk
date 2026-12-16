@@ -1,4 +1,5 @@
 {
+  "mobilePreviewWebColors": ["bg", "sunk", "s1", "s2", "s3", "fg", "fg2", "fg3", "fg4", "line", "line2", "ember", "ember_ink", "action", "action_ink", "ring", "tile_bg", "tile_fg", "running", "needs", "done", "failed", "refusal", "merged", "agent_1", "agent_2", "agent_3", "agent_4", "agent_5", "agent_6", "agent_7"],
   "aliases": {
     "brand": "action",
     "brandInk": "action_ink",

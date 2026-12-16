@@ -2171,6 +2171,20 @@ pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static st
     }
 }
 
+fn header_icon_button(
+    button: gpui::Stateful<gpui::Div>,
+    label: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    button
+        .size(px(component_size::CONTROL_SM))
+        .p_0()
+        .justify_center()
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            label, palette,
+        ))
+}
+
 fn studios_think_entry_visible() -> bool {
     false
 }
@@ -14923,7 +14937,11 @@ impl DeskApp {
             ("●", "준비됨", StatusTone::Done)
         };
 
-        let sidebar_open = self.workspace_rail_width(viewport_width) > 0.;
+        let rail_width = self.workspace_rail_width(viewport_width);
+        let sidebar_open = rail_width > 0.;
+        let width = available_workspace_width(viewport_width, rail_width);
+        let compact = width < dim::legacy::D800;
+        let narrow = width < dim::legacy::D600;
         let is_cloud_target = self.is_cloud_target_selected();
         let switcher_open = self.show_target_switcher_menu;
         let target_label = self.current_target_pill_label();
@@ -14940,7 +14958,7 @@ impl DeskApp {
         let mut left = div()
             .flex()
             .items_center()
-            .gap(px(space::S2_5U))
+            .gap(px(if narrow { space::S1U } else { space::S2_5U }))
             .min_w_0()
             .flex_1()
             .overflow_hidden()
@@ -14980,7 +14998,15 @@ impl DeskApp {
                 div()
                     .id("header-target-switcher-btn")
                     .flex_shrink_0()
-                    .max_w(px(target_switcher::PILL_MAX_WIDTH_PX))
+                    .max_w(px(if compact {
+                        dim::legacy::D96
+                    } else {
+                        target_switcher::PILL_MAX_WIDTH_PX
+                    }))
+                    .tooltip(crate::ui_components::build_room_hint_tooltip(
+                        target_label.clone(),
+                        palette,
+                    ))
                     .pl(px(space::S2U))
                     .pr(px(space::S3U))
                     .py(px(space::legacy::PX4_5))
@@ -15016,39 +15042,53 @@ impl DeskApp {
                         target_switcher::HEADER_ICON_PX,
                         Hsla::from(target_fg),
                     ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_cloud_target {
-                                rgb(palette.text_primary)
-                            } else {
-                                rgb(palette.text_secondary)
-                            })
-                            .child(target_label),
-                    )
-                    .child(icon_svg(
-                        IconName::ChevronDown,
-                        target_switcher::CHEVRON_ICON_PX,
-                        Hsla::from(rgb(palette.text_tertiary)),
-                    )),
+                    .when(narrow, |button| {
+                        button
+                            .size(px(component_size::CONTROL_SM))
+                            .p_0()
+                            .justify_center()
+                    })
+                    .when(!narrow, |button| {
+                        button
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(type_scale::legacy::T11_5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_cloud_target {
+                                        rgb(palette.text_primary)
+                                    } else {
+                                        rgb(palette.text_secondary)
+                                    })
+                                    .child(target_label),
+                            )
+                            .child(icon_svg(
+                                IconName::ChevronDown,
+                                target_switcher::CHEVRON_ICON_PX,
+                                Hsla::from(rgb(palette.text_tertiary)),
+                            ))
+                    }),
             )
+            .when(!narrow, |left| {
+                left.child(
+                    div()
+                        .min_w(px(if compact { 0.0 } else { space::legacy::PX64 }))
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(type_scale::legacy::T14_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.text_primary))
+                        .child(context_label),
+                )
+            })
             .child(
-                div()
-                    .min_w(px(space::legacy::PX64))
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(type_scale::legacy::T14_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_primary))
-                    .child(context_label),
-            )
-            .child(status_pill(palette, status_glyph, status_label, status_tone).flex_shrink_0());
+                status_pill(palette, status_glyph, status_label, status_tone)
+                    .id("header-status-pill"),
+            );
 
-        if in_home {
+        if in_home && !compact {
             left = left.child(
                 div()
                     .min_w_0()
@@ -15058,7 +15098,10 @@ impl DeskApp {
                     .text_color(rgb(palette.text_disabled))
                     .child("프로젝트 진행 상황과 최근 실행 결과 물어보기"),
             );
-        } else if in_project && let Some(branch) = project_branch {
+        } else if in_project
+            && !compact
+            && let Some(branch) = project_branch
+        {
             left = left.child(
                 div()
                     .px(px(space::legacy::PX7))
@@ -15077,7 +15120,11 @@ impl DeskApp {
         let mut right = div()
             .flex()
             .items_center()
-            .gap(px(space::legacy::PX7))
+            .gap(px(if narrow {
+                space::S1U
+            } else {
+                space::legacy::PX7
+            }))
             .flex_shrink_0();
 
         if self.center_mode == CenterMode::Bots {
@@ -15194,8 +15241,16 @@ impl DeskApp {
                         this.toggle_diff_pane(window, cx);
                     }))
                     .child(icon_svg(IconName::PanelRight, 13.0, Hsla::from(diff_fg)))
-                    .child("Diff · PR")
-                    .when(diff_count > 0, |d| {
+                    .when(compact, |button| {
+                        let label = if diff_count == 0 {
+                            "Diff · PR".to_owned()
+                        } else {
+                            format!("Diff · PR · {diff_count}")
+                        };
+                        header_icon_button(button, label, palette)
+                    })
+                    .when(!compact, |button| button.child("Diff · PR"))
+                    .when(!compact && diff_count > 0, |d| {
                         d.child(
                             div()
                                 .px(px(space::legacy::PX5))
@@ -15281,7 +15336,16 @@ impl DeskApp {
                                 this.start_fresh_home_conversation(cx);
                             }))
                             .child(icon_svg(IconName::Refresh, 11.5, Hsla::from(fresh_icon_fg)))
-                            .child(home_start_fresh_button_label(starting_fresh)),
+                            .when(compact, |button| {
+                                header_icon_button(
+                                    button,
+                                    home_start_fresh_button_label(starting_fresh),
+                                    palette,
+                                )
+                            })
+                            .when(!compact, |button| {
+                                button.child(home_start_fresh_button_label(starting_fresh))
+                            }),
                     )
                     .child(
                         div()
@@ -15303,7 +15367,10 @@ impl DeskApp {
                                 this.begin_new_project_task(None, Some(window), cx);
                             }))
                             .child(icon_svg(IconName::Plus, 11.5, Hsla::from(action_fg)))
-                            .child("새 작업"),
+                            .when(narrow, |button| {
+                                header_icon_button(button, "새 작업", palette)
+                            })
+                            .when(!narrow, |button| button.child("새 작업")),
                     );
             }
         } else if self.center_mode == CenterMode::Confirm {
@@ -15396,14 +15463,23 @@ impl DeskApp {
                         12.5,
                         Hsla::from(rgb(palette.fg3)),
                     ))
-                    .child(
-                        div()
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child(crate::theme::SHORTCUT_SEARCH_HINT),
-                    ),
+                    .when(compact, |button| {
+                        header_icon_button(
+                            button,
+                            format!("검색 {}", crate::theme::SHORTCUT_SEARCH_HINT),
+                            palette,
+                        )
+                    })
+                    .when(!compact, |button| {
+                        button.child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child(crate::theme::SHORTCUT_SEARCH_HINT),
+                        )
+                    }),
             );
 
         let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {

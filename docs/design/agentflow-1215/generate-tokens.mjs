@@ -19,10 +19,15 @@ function measurements(value, unit = "") {
   return String(value) + unit;
 }
 
-function previewColor(palette, platform) {
+const mobilePreviewWebColors = new Set(preview.mobilePreviewWebColors);
+for (const id of mobilePreviewWebColors) {
+  if (!colors.tokens.some(color => color.id === id)) throw new Error("Unknown preview color " + id);
+}
+
+function previewColor(color, theme, platform) {
   const mobile = platform === "android" || platform === "ios";
-  const shared = palette.web === palette.gpui.replace(/^(#[a-f0-9]{6})ff$/i, "$1");
-  return mobile && shared ? palette.web : palette[platform];
+  const source = mobile && mobilePreviewWebColors.has(color.id) ? "web" : platform;
+  return color[theme][source];
 }
 
 function previewValues(token, platform) {
@@ -34,7 +39,7 @@ function previewValues(token, platform) {
 function themeTokens(platform, theme) {
   const tokens = Object.create(null);
   for (const color of colors.tokens) {
-    const value = previewColor(color[theme], platform);
+    const value = previewColor(color, theme, platform);
     if (!value) throw new Error(`Missing color ${platform}.${theme}.${color.id}`);
     tokens[color.id] = cssColor(value).toLowerCase();
   }

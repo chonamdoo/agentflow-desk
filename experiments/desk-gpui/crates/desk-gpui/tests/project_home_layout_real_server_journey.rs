@@ -348,6 +348,25 @@ async fn capture_product(
             let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
                 win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
                 let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
+                if matches!(stage, "home" | "project") {
+                    for id in [
+                        "header-status-pill",
+                        "header-target-switcher-btn",
+                        "header-toggle-diff-btn",
+                        "header-search-pill-btn",
+                    ] {
+                        let node = nodes.iter()
+                            .find(|node| node.id.as_deref() == Some(id))
+                            .unwrap_or_else(|| panic!("missing {id} in {stage} at {width}"));
+                        assert!(
+                            node.bounds.size.width > px(0.)
+                                && node.bounds.left() >= node.clip.left()
+                                && node.bounds.right() <= node.clip.right(),
+                            "{id} clipped in {stage} at {width}: {:?} in {:?}",
+                            node.bounds, node.clip,
+                        );
+                    }
+                }
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");
