@@ -260,6 +260,12 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.requiresRepair) { _, _ in
             stores.syncConnectionBoundary()
         }
+        .onChange(of: stores.halt.state.estop.active) { _, _ in
+            stores.cancelApprovalDecisionsIfBlocked()
+        }
+        .onChange(of: stores.hostMode.state.status?.mode) { _, _ in
+            stores.cancelApprovalDecisionsIfBlocked()
+        }
         .task(id: stores.connection.state.activeProfile?.id) {
             guard stores.connection.state.activeProfile != nil else { return }
             for await event in stores.roomRealtimeClient.streamAccountFailoverEvents() {

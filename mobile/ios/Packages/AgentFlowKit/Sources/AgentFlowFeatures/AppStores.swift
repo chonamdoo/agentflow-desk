@@ -63,6 +63,10 @@ private final class ApprovalAccess {
 
     func invalidate() {
         gate.invalidate()
+        cancelDecisions()
+    }
+
+    func cancelDecisions() {
         decisions.values.joined().forEach { $0.cancel() }
         decisions.removeAll()
     }
@@ -1080,6 +1084,7 @@ public final class AppStores {
         }
 
         self.notifications = NotificationsStore(initialState: NotificationsState(), reducer: NotificationsReducer()) { effect, dispatch in
+            let token = access.begin()
             Task {
                 switch effect {
                 case .restoreReadIds:
@@ -1087,6 +1092,9 @@ public final class AppStores {
                 case .fetchNotifications:
                     do {
                         dispatch(.loaded(try await notificationRepo.fetchNotifications()))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        access.revoke(token, error)
+                        dispatch(.loadFailed(error.localizedDescription))
                     } catch {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
@@ -1804,12 +1812,18 @@ extension AppStores {
         connection.state.shouldPollInForeground
     }
 
+    public func cancelApprovalDecisionsIfBlocked() {
+        if halt.state.estop.active || MobileBotActionGate.isHostBlocked(hostMode.state.status?.mode) {
+            approvalAccess.cancelDecisions()
+        }
+    }
+
     public func refreshData() {
         syncConnectionBoundary()
         guard !connection.state.requiresRepair else { return }
         syncSessionScope()
-        board.send(.load)
-        inbox.send(.load)
+        if !board.state.isLoading { board.send(.load) }
+        if !inbox.state.isLoading { inbox.send(.load) }
         bots.send(.load)
         projects.send(.load)
         orchestrator.send(.load)

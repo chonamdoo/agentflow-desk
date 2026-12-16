@@ -1935,7 +1935,10 @@ extension LiveRepositoryContractTests {
     func testToolApprovalBlocksRestrictedRisksAndChangedInputs() async throws {
         let (repo, _) = try await makeRepository()
         let uncertainInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""sequence":18446744073709551615"#)
-        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput] {
+        let collidingKeys = toolFixture().replacingOccurrences(
+            of: #""command":"pwd""#, with: #""files":{"\u00e9":"first","e\u0301":"second"}"#
+        )
+        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
             let item = try XCTUnwrap(items.first)

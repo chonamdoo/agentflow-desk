@@ -6,7 +6,25 @@ struct PendingToolApprovals: Decodable, Sendable {
     let approvals: [SessionToolRecord]
 }
 
+private func literalKeyCount(_ value: Any) -> Int {
+    if let object = value as? NSDictionary {
+        return object.count + object.allValues.reduce(0) { $0 + literalKeyCount($1) }
+    }
+    if let list = value as? NSArray {
+        return list.reduce(0) { $0 + literalKeyCount($1) }
+    }
+    return 0
+}
+
 private extension JsonValue {
+    var keyCount: Int {
+        switch self {
+        case .array(let values): return values.reduce(0) { $0 + $1.keyCount }
+        case .object(let values): return values.count + values.values.reduce(0) { $0 + $1.keyCount }
+        default: return 0
+        }
+    }
+
     var hasReliableToolPreview: Bool {
         switch self {
         case .double(let value): return abs(value) < 9_007_199_254_740_992
@@ -45,7 +63,7 @@ struct SessionToolRecord: Decodable, Sendable {
     let createdAt: FlexibleTimestamp
     let expiresAt: FlexibleTimestamp
 
-    func pending(for profile: RemoteHostProfile) throws -> ApprovalRequest {
+    func pending(for profile: RemoteHostProfile, inputIntact: Bool) throws -> ApprovalRequest {
         guard status == "pending", decision == nil,
               [sessionId, approvalId, turnId, provider, requestId, toolName].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               let created = createdAt.date, let expires = expiresAt.date, expires > created,
@@ -54,7 +72,7 @@ struct SessionToolRecord: Decodable, Sendable {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-        let reliable = toolInput != .null && toolInput.hasReliableToolPreview
+        let reliable = inputIntact && toolInput != .null && toolInput.hasReliableToolPreview
         let input = reliable ? String(decoding: try encoder.encode(toolInput), as: UTF8.self) : "입력 원문을 정확히 표시할 수 없습니다. 데스크톱에서 확인하세요."
         func displayable(_ value: String?) -> String? {
             guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -83,16 +101,33 @@ extension LiveAgentFlowRepository {
     func pendingTools(in context: HostRequestContext, sessionId: String? = nil) async throws -> [ApprovalRequest] {
         var query = [URLQueryItem(name: "status", value: "pending")]
         if let sessionId { query.append(URLQueryItem(name: "sessionId", value: sessionId)) }
-        let list: PendingToolApprovals = try await apiClient.get(
+        let (data, _) = try await apiClient.getData(
             baseURL: context.profile.baseURL, path: "/api/tool-approvals",
             queryItems: query,
-            bearerToken: context.token
+            bearerToken: context.token,
+            accept: "application/json"
         )
         try await profileStore.verifyContextActive(context)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let list: PendingToolApprovals
+        do {
+            list = try decoder.decode(PendingToolApprovals.self, from: data)
+        } catch {
+            throw DomainError.networkFailure("응답을 읽지 못했습니다: \(error.localizedDescription)")
+        }
         guard Set(list.approvals.map(\.approvalId)).count == list.approvals.count else {
             throw DomainError.invalidInput("도구 요청이 중복되었습니다. 목록을 다시 확인하세요.")
         }
-        return try list.approvals.map { try $0.pending(for: context.profile) }
+        let raw = ((try? JSONSerialization.jsonObject(with: data)) as? NSDictionary)?["approvals"] as? NSArray
+        var literalCounts: [String: Int] = [:]
+        for case let row as NSDictionary in raw ?? [] {
+            guard let id = row["approvalId"] as? String, let input = row["toolInput"] else { continue }
+            literalCounts[id] = literalKeyCount(input)
+        }
+        return try list.approvals.map {
+            try $0.pending(for: context.profile, inputIntact: literalCounts[$0.approvalId] == $0.toolInput.keyCount)
+        }
     }
 
     func submitToolDecision(
