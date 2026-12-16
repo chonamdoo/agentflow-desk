@@ -1886,6 +1886,62 @@ fn autonomy_tone(level: u8) -> StatusTone {
     BotApprovalMode::from_bot(None, level).tone()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InlineA2UiRoute {
+    Bot,
+    Room(String),
+}
+
+#[derive(Debug)]
+struct PendingInlineA2UiSubmit {
+    block_id: String,
+    route: InlineA2UiRoute,
+}
+
+#[derive(Debug, Default)]
+struct InlineA2UiSubmissions {
+    labels: HashMap<String, String>,
+    pending: Option<PendingInlineA2UiSubmit>,
+}
+
+impl InlineA2UiSubmissions {
+    fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn submit(&mut self, block_id: String, label: String, route: InlineA2UiRoute) -> bool {
+        if self.is_pending() {
+            return false;
+        }
+        self.labels.insert(block_id.clone(), label);
+        self.pending = Some(PendingInlineA2UiSubmit { block_id, route });
+        true
+    }
+
+    fn settle(&mut self, route: &InlineA2UiRoute, succeeded: bool) -> bool {
+        match self.pending.take() {
+            Some(pending) if &pending.route == route => {
+                if !succeeded {
+                    self.labels.remove(&pending.block_id);
+                }
+                true
+            }
+            unrelated => {
+                self.pending = unrelated;
+                false
+            }
+        }
+    }
+
+    fn release(&mut self) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        self.labels.remove(&pending.block_id);
+        true
+    }
+}
+
 fn format_exec_tier(exec_tier: u8) -> String {
     format!("tier-{exec_tier}")
 }
@@ -2678,9 +2734,8 @@ pub struct BotsPane {
     slash_skill_active_index: usize,
     slash_skill_dismissed_start: Option<usize>,
     expanded_bot_calls: HashSet<String>,
-    submitted_inline_a2ui_labels: HashMap<String, String>,
+    inline_a2ui_submissions: InlineA2UiSubmissions,
     inline_a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
-    last_inline_a2ui_submit: Option<String>,
     inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
@@ -2871,9 +2926,8 @@ impl BotsPane {
             slash_skill_active_index: 0,
             slash_skill_dismissed_start: None,
             expanded_bot_calls: HashSet::new(),
-            submitted_inline_a2ui_labels: HashMap::new(),
+            inline_a2ui_submissions: InlineA2UiSubmissions::default(),
             inline_a2ui_toggle_overrides: HashMap::new(),
-            last_inline_a2ui_submit: None,
             inline_a2ui_tx,
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
@@ -6054,11 +6108,30 @@ impl BotsPane {
         }
     }
 
-    pub fn rollback_failed_inline_a2ui(&mut self, cx: &mut Context<Self>) {
-        if let Some(block_id) = self.last_inline_a2ui_submit.take() {
-            self.submitted_inline_a2ui_labels.remove(&block_id);
+    pub fn settle_bot_inline_a2ui(&mut self, succeeded: bool, cx: &mut Context<Self>) {
+        if self
+            .inline_a2ui_submissions
+            .settle(&InlineA2UiRoute::Bot, succeeded)
+        {
             cx.notify();
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn submit_bot_inline_a2ui_for_test(&mut self, block_id: &str, label: &str) -> bool {
+        self.inline_a2ui_submissions.submit(
+            block_id.to_string(),
+            label.to_string(),
+            InlineA2UiRoute::Bot,
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn inline_a2ui_submitted_label(&self, block_id: &str) -> Option<&str> {
+        self.inline_a2ui_submissions
+            .labels
+            .get(block_id)
+            .map(String::as_str)
     }
 
     fn handle_inline_a2ui_action(&mut self, action: BotInlineA2UiAction, cx: &mut Context<Self>) {
@@ -6068,12 +6141,16 @@ impl BotsPane {
                 block_id,
                 label,
             } => {
-                if self.is_input_disabled() || label.trim().is_empty() {
+                if self.is_input_disabled()
+                    || label.trim().is_empty()
+                    || !self.inline_a2ui_submissions.submit(
+                        block_id,
+                        label.clone(),
+                        InlineA2UiRoute::Bot,
+                    )
+                {
                     return;
                 }
-                self.submitted_inline_a2ui_labels
-                    .insert(block_id.clone(), label.clone());
-                self.last_inline_a2ui_submit = Some(block_id);
                 let now = self.now_ms();
                 self.quiet_watchers
                     .entry(bot_id.clone())
@@ -6110,12 +6187,16 @@ impl BotsPane {
                 block_id,
                 label,
             } => {
-                if self.is_input_disabled() || label.trim().is_empty() {
+                if self.is_input_disabled()
+                    || label.trim().is_empty()
+                    || !self.inline_a2ui_submissions.submit(
+                        block_id,
+                        label.clone(),
+                        InlineA2UiRoute::Room(room_id.clone()),
+                    )
+                {
                     return;
                 }
-                self.submitted_inline_a2ui_labels
-                    .insert(block_id.clone(), label.clone());
-                self.last_inline_a2ui_submit = Some(block_id);
                 self.pending_scroll_to_bottom = true;
                 self.scroll_chat_to_bottom();
                 self.dispatch_room_message(
@@ -6142,16 +6223,23 @@ impl BotsPane {
                 fields,
                 values,
             } => {
-                if self.is_input_disabled() {
+                if self.is_input_disabled() || self.inline_a2ui_submissions.is_pending() {
                     return;
                 }
                 match crate::bot_genui_skills_view::format_bot_a2ui_form_reply(
                     &title, &fields, &values,
                 ) {
                     Ok((summary, reply_text)) => {
-                        self.submitted_inline_a2ui_labels
-                            .insert(block_id.clone(), format!("제출 완료 · {summary}"));
-                        self.last_inline_a2ui_submit = Some(block_id);
+                        let route = room_id
+                            .clone()
+                            .map_or(InlineA2UiRoute::Bot, InlineA2UiRoute::Room);
+                        if !self.inline_a2ui_submissions.submit(
+                            block_id,
+                            format!("제출 완료 · {summary}"),
+                            route,
+                        ) {
+                            return;
+                        }
                         self.pending_scroll_to_bottom = true;
                         if let Some(rid) = room_id {
                             self.scroll_chat_to_bottom();
@@ -6236,6 +6324,7 @@ impl BotsPane {
     }
 
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
+        self.inline_a2ui_submissions.release();
         self.busy = false;
         self.committing_room_card_ids.clear();
         self.optimistic_bot_models.clear();
@@ -6419,6 +6508,7 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         let active = self.selection.active_room_id() == Some(room_id.as_str());
+        let route = InlineA2UiRoute::Room(room_id.clone());
         let delivery = self.room_deliveries.entry(room_id).or_default();
         if let Some(prior) = delivery.session.as_ref() {
             if scope.generation < prior.generation {
@@ -6456,6 +6546,10 @@ impl BotsPane {
             }
         }
         let consumed = scope.saved;
+        if let Some(failure) = outcome.as_ref() {
+            self.inline_a2ui_submissions
+                .settle(&route, failure.is_none());
+        }
         delivery.session = Some(scope);
         delivery.sending = false;
         delivery.suspended = false;
@@ -10395,7 +10489,7 @@ impl BotsPane {
                                     pane.focus_handle.clone(),
                                     &pane.mention_candidates,
                                     &pane.expanded_bot_calls,
-                                    &pane.submitted_inline_a2ui_labels,
+                                    &pane.inline_a2ui_submissions.labels,
                                     &pane.inline_a2ui_toggle_overrides,
                                     &pane.inline_a2ui_tx,
                                     &pane.callbacks.on_open_image_preview,
@@ -11988,7 +12082,7 @@ impl BotsPane {
                 code_bg: rgb(palette.s2),
                 selection: self.text_selection.clone(),
                 focus_handle: self.focus_handle.clone(),
-                submitted_a2ui_labels: &self.submitted_inline_a2ui_labels,
+                submitted_a2ui_labels: &self.inline_a2ui_submissions.labels,
                 toggle_overrides: &self.inline_a2ui_toggle_overrides,
                 a2ui_tx: &self.inline_a2ui_tx,
                 streaming_md_cache: &self.streaming_md_cache,
@@ -21596,6 +21690,91 @@ fn resolved_binding_owner_only_chat(bound: Option<&BotChannelBinding>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_connection_reopens_unconfirmed_inline_submission_only() {
+        let mut submissions = InlineA2UiSubmissions::default();
+        submissions.submit("done".into(), "확정".into(), InlineA2UiRoute::Bot);
+        assert!(submissions.settle(&InlineA2UiRoute::Bot, true));
+        submissions.submit("form".into(), "제출 완료 · a".into(), InlineA2UiRoute::Bot);
+
+        assert!(submissions.release());
+
+        assert_eq!(
+            submissions.labels.get("done").map(String::as_str),
+            Some("확정")
+        );
+        assert!(!submissions.labels.contains_key("form"));
+        assert!(!submissions.release());
+        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
+        assert_eq!(
+            submissions.labels.get("done").map(String::as_str),
+            Some("확정")
+        );
+    }
+
+    #[test]
+    fn replaced_connection_reply_cannot_revert_new_inline_submission() {
+        let mut submissions = InlineA2UiSubmissions::default();
+        submissions.submit("old".into(), "이전".into(), InlineA2UiRoute::Bot);
+        submissions.release();
+        submissions.submit("new".into(), "새 선택".into(), InlineA2UiRoute::Bot);
+
+        assert!(!submissions.settle(&InlineA2UiRoute::Room("room-1".into()), false));
+        assert_eq!(
+            submissions.labels.get("new").map(String::as_str),
+            Some("새 선택")
+        );
+        assert!(submissions.settle(&InlineA2UiRoute::Bot, true));
+        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
+        assert_eq!(
+            submissions.labels.get("new").map(String::as_str),
+            Some("새 선택")
+        );
+        assert!(!submissions.labels.contains_key("old"));
+    }
+
+    #[test]
+    fn pending_inline_submission_cannot_be_replaced_until_settled() {
+        let mut submissions = InlineA2UiSubmissions::default();
+        assert!(submissions.submit("first".into(), "첫 선택".into(), InlineA2UiRoute::Bot));
+
+        assert!(!submissions.submit("second".into(), "둘째".into(), InlineA2UiRoute::Bot));
+        assert!(!submissions.submit(
+            "room-form".into(),
+            "제출 완료 · b".into(),
+            InlineA2UiRoute::Room("room-1".into()),
+        ));
+        assert!(!submissions.labels.contains_key("second"));
+        assert!(!submissions.labels.contains_key("room-form"));
+
+        assert!(submissions.settle(&InlineA2UiRoute::Bot, false));
+        assert!(!submissions.labels.contains_key("first"));
+        assert!(submissions.submit("second".into(), "둘째".into(), InlineA2UiRoute::Bot));
+        assert_eq!(
+            submissions.labels.get("second").map(String::as_str),
+            Some("둘째")
+        );
+    }
+
+    #[test]
+    fn inline_submission_settles_only_on_its_own_route() {
+        let mut submissions = InlineA2UiSubmissions::default();
+        submissions.submit(
+            "room-block".into(),
+            "방 선택".into(),
+            InlineA2UiRoute::Room("room-1".into()),
+        );
+
+        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
+        assert!(!submissions.settle(&InlineA2UiRoute::Room("room-2".into()), false));
+        assert_eq!(
+            submissions.labels.get("room-block").map(String::as_str),
+            Some("방 선택")
+        );
+        assert!(submissions.settle(&InlineA2UiRoute::Room("room-1".into()), false));
+        assert!(!submissions.labels.contains_key("room-block"));
+    }
 
     fn sample_bot(
         bot_id: &str,

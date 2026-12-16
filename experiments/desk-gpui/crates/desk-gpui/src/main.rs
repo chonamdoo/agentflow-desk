@@ -3856,7 +3856,7 @@ impl DeskApp {
                 cx,
                 BotsPaneCallbacks {
                     on_run_prompt: Arc::new(move |bot_id, prompt| {
-                        backend_for_bot_run.run_bot_prompt(bot_id, prompt);
+                        backend_for_bot_run.run_bot_inline_prompt(bot_id, prompt);
                     }),
                     on_toggle_state: Arc::new(move |bot_id, next_state| {
                         backend_for_bot_state.toggle_bot_state(bot_id, next_state);
@@ -6925,6 +6925,42 @@ impl DeskApp {
                 }),
             )
         })
+    }
+
+    fn apply_bots_action_result(
+        &mut self,
+        result: Result<(), String>,
+        settles_inline_prompt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let succeeded = result.is_ok();
+        let err_msg = result.err();
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.set_busy(false, cx);
+            if settles_inline_prompt {
+                pane.settle_bot_inline_a2ui(succeeded, cx);
+            }
+            pane.set_error(err_msg.clone(), cx);
+        });
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.bot_action_busy = false;
+            pane.bot_action_error = err_msg.clone();
+            cx.notify();
+        });
+        if !succeeded {
+            self.backend.refresh_bot_approvals();
+        }
+        if self.center_mode == CenterMode::Schedule {
+            if succeeded {
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.reload_current_range(cx);
+                });
+            } else if let Some(msg) = err_msg {
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.set_error(Some(msg), cx);
+                });
+            }
+        }
     }
 
     pub(crate) fn handle_backend_msg(
@@ -11332,34 +11368,10 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotsActionResult(result) => {
-                let succeeded = result.is_ok();
-                let err_msg = result.err();
-                self.bots_pane.update(cx, |pane, cx| {
-                    pane.set_busy(false, cx);
-                    if err_msg.is_some() {
-                        pane.rollback_failed_inline_a2ui(cx);
-                    }
-                    pane.set_error(err_msg.clone(), cx);
-                });
-                self.inbox_pane.update(cx, |pane, cx| {
-                    pane.bot_action_busy = false;
-                    pane.bot_action_error = err_msg.clone();
-                    cx.notify();
-                });
-                if !succeeded {
-                    self.backend.refresh_bot_approvals();
-                }
-                if self.center_mode == CenterMode::Schedule {
-                    if succeeded {
-                        self.schedule_pane.update(cx, |pane, cx| {
-                            pane.reload_current_range(cx);
-                        });
-                    } else if let Some(msg) = err_msg {
-                        self.schedule_pane.update(cx, |pane, cx| {
-                            pane.set_error(Some(msg), cx);
-                        });
-                    }
-                }
+                self.apply_bots_action_result(result, false, cx);
+            }
+            BackendMsg::BotPromptResult(result) => {
+                self.apply_bots_action_result(result, true, cx);
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
                 let bot_opts = self.bot_options.clone();

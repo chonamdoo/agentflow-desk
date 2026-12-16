@@ -1,3 +1,4 @@
+use crate::backend::BackendMsg;
 use crate::bots_pane;
 
 use std::collections::BTreeMap;
@@ -874,7 +875,90 @@ fn verify_connection_release(
                 pane.bot_model_badge(bot_id)
             ));
         }
+        pane.submit_bot_inline_a2ui_for_test("block-1532-done", "확정");
+        pane.settle_bot_inline_a2ui(true, cx);
+        pane.submit_bot_inline_a2ui_for_test("block-1532-pending", "대기");
+        if pane.submit_bot_inline_a2ui_for_test("block-1532-replaced", "교체") {
+            failures.push(
+                "connection_release: pending inline choice was replaced before settling"
+                    .to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending") != Some("대기") {
+            failures.push(
+                "connection_release: replacement attempt changed the pending inline choice"
+                    .to_string(),
+            );
+        }
+        pane.release_connection_requests(cx);
+        if pane.inline_a2ui_submitted_label("block-1532-replaced").is_some() {
+            failures.push(
+                "connection_release: refused inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending").is_some() {
+            failures.push(
+                "connection_release: unconfirmed inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-done") != Some("확정") {
+            failures.push(
+                "connection_release: confirmed inline choice was rolled back".to_string(),
+            );
+        }
+        verify_stale_inline_reply(pane, cx, failures);
     });
+}
+
+fn deliver_inline_reply(
+    pane: &mut BotsPane,
+    connection: u64,
+    current: u64,
+    result: Result<(), String>,
+    cx: &mut Context<BotsPane>,
+) {
+    let msg = BackendMsg::Scoped {
+        connection,
+        msg: Box::new(BackendMsg::BotPromptResult(result)),
+    };
+    if let Some(BackendMsg::BotPromptResult(result)) = msg.for_connection(current) {
+        pane.settle_bot_inline_a2ui(result.is_ok(), cx);
+    }
+}
+
+fn verify_stale_inline_reply(
+    pane: &mut BotsPane,
+    cx: &mut Context<BotsPane>,
+    failures: &mut Vec<String>,
+) {
+    let (old, current) = (1533, 1534);
+    if !pane.submit_bot_inline_a2ui_for_test("block-1533-new", "새 선택") {
+        failures.push("stale_inline_reply: new bot choice was not accepted".to_string());
+        return;
+    }
+    deliver_inline_reply(pane, old, current, Err("old connection".to_string()), cx);
+    if pane.inline_a2ui_submitted_label("block-1533-new") != Some("새 선택") {
+        failures.push(
+            "stale_inline_reply: old connection failure rolled back the new bot choice".to_string(),
+        );
+    }
+    if pane.submit_bot_inline_a2ui_for_test("block-1533-blocked", "대기 중") {
+        failures.push(
+            "stale_inline_reply: old connection failure settled the new pending choice".to_string(),
+        );
+    }
+    deliver_inline_reply(pane, current, current, Ok(()), cx);
+    if pane.inline_a2ui_submitted_label("block-1533-new") != Some("새 선택") {
+        failures.push(
+            "stale_inline_reply: current reply did not keep the confirmed choice".to_string(),
+        );
+    }
+    if !pane.submit_bot_inline_a2ui_for_test("block-1533-next", "다음") {
+        failures.push(
+            "stale_inline_reply: current reply did not settle the pending choice".to_string(),
+        );
+    }
+    pane.settle_bot_inline_a2ui(true, cx);
 }
 
 fn verify_thread_draft_helpers(
@@ -890,7 +974,10 @@ fn verify_thread_draft_helpers(
         }
         pane.set_composer_prefill("  draft-1482  ", cx);
         if !pane.has_unsent_draft() || pane.composer.text() != "draft-1482" {
-            failures.push(format!("thread_draft: prefill wrote {:?}", pane.composer.text()));
+            failures.push(format!(
+                "thread_draft: prefill wrote {:?}",
+                pane.composer.text()
+            ));
         }
         pane.merge_composer_prefill("task-1482", cx);
         pane.merge_composer_prefill("task-1482", cx);
@@ -1450,7 +1537,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 
 #[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
-    use crate::backend::{BackendController, BackendMsg};
+    use crate::backend::BackendController;
 
     let (root, data, home) = isolated_workspace();
     let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);

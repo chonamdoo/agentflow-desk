@@ -619,6 +619,7 @@ pub enum BackendMsg {
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
+    BotPromptResult(Result<(), String>),
     OpenMcpMarketplaceInstall {
         entry: Box<McpCatalogEntry>,
         existing: Option<Box<McpMarketplaceInstallView>>,
@@ -896,6 +897,7 @@ impl BackendMsg {
                 | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
+                | Self::BotPromptResult(_)
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
         )
@@ -5518,10 +5520,6 @@ impl BackendController {
         });
     }
 
-    pub fn run_bot_prompt(self: &Arc<Self>, bot_id: String, prompt: String) {
-        self.run_bot_prompt_with_options(bot_id, prompt, None);
-    }
-
     pub fn run_bot_prompt_with_options(
         self: &Arc<Self>,
         bot_id: String,
@@ -5556,6 +5554,17 @@ impl BackendController {
         );
     }
 
+    pub fn run_bot_inline_prompt(&self, bot_id: String, prompt: String) {
+        self.spawn_bot_prompt(
+            bot_id,
+            prompt,
+            None,
+            Vec::new(),
+            BotPromptRoute::Inline,
+            crate::composer::build_protocol_attachments,
+        );
+    }
+
     pub(crate) fn run_bot_prompt_inner(
         self: &Arc<Self>,
         bot_id: String,
@@ -5569,28 +5578,51 @@ impl BackendController {
         + Send
         + 'static,
     ) {
-        let request = ticket.as_ref().map(|ticket| ticket.request);
-        let client = match &ticket {
-            Some(ticket) => self
+        let route = match ticket {
+            Some(ticket) => BotPromptRoute::Ticket {
+                ticket,
+                backend: Arc::clone(self),
+            },
+            None => BotPromptRoute::Action,
+        };
+        self.spawn_bot_prompt(bot_id, prompt, deep_drill, attachments, route, prepare);
+    }
+
+    fn spawn_bot_prompt(
+        &self,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+        route: BotPromptRoute,
+        prepare: impl FnOnce(
+            &[crate::composer::ComposerAttachment],
+        ) -> Result<Vec<desk_protocol::MessageAttachment>, String>
+        + Send
+        + 'static,
+    ) {
+        let reply = route.reply();
+        let client = match &route {
+            BotPromptRoute::Ticket { ticket, .. } => self
                 .client_for_draft_scope(ticket)
                 .map(|client| (client, ticket.generation)),
-            None => self.tagged_client(),
+            BotPromptRoute::Action | BotPromptRoute::Inline => self.tagged_client(),
         };
         let Some((client, connection)) = client else {
             let err = "Not connected to Desk server".to_string();
             let tx = self.scoped_tx(self.connection_generation());
-            let _ = tx.try_send(bot_prompt_result(request, Err(err)));
+            let _ = tx.try_send(bot_prompt_result(reply, Err(err)));
             return;
         };
         let cycle = client.gate().connection_cycle();
-        let backend = Arc::clone(self);
-        if ticket.is_none() {
+        let owned = matches!(reply, BotPromptReply::Ticket(_));
+        if !owned {
             *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
         }
         let tx = self.scoped_tx(connection);
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            if ticket.is_none() {
+            if !owned {
                 let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             }
             let protocol_attachments = if attachments.is_empty() {
@@ -5599,13 +5631,13 @@ impl BackendController {
                 match tokio::task::spawn_blocking(move || prepare(&attachments)).await {
                     Ok(Ok(encoded)) => encoded,
                     Ok(Err(err)) => {
-                        finish_bot_prompt(&tx, request, Err(err)).await;
+                        finish_bot_prompt(&tx, reply, Err(err)).await;
                         return;
                     }
                     Err(err) => {
                         finish_bot_prompt(
                             &tx,
-                            request,
+                            reply,
                             Err(format!("첨부 파일 인코딩에 실패했습니다: {err}")),
                         )
                         .await;
@@ -5613,16 +5645,10 @@ impl BackendController {
                     }
                 }
             };
-            let expired = || {
-                ticket.as_ref().is_some_and(|ticket| {
-                    backend
-                        .client_for_draft_scope(ticket)
-                        .is_none_or(|active| active.gate().connection_cycle() != cycle)
-                })
-            };
+            let expired = || route.expired(cycle);
             let changed = || Err("연결이 바뀌어 보내지 않았어요. 다시 시도해 주세요.".to_string());
             if expired() {
-                finish_bot_prompt(&tx, request, changed()).await;
+                finish_bot_prompt(&tx, reply, changed()).await;
                 return;
             }
             let client_msg_id = format!(
@@ -5643,13 +5669,13 @@ impl BackendController {
                 )
                 .await
             {
-                Ok(_) if ticket.is_some() => Ok(()),
+                Ok(_) if owned => Ok(()),
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
                 }) => {
                     if expired() {
-                        finish_bot_prompt(&tx, request, changed()).await;
+                        finish_bot_prompt(&tx, reply, changed()).await;
                         return;
                     }
                     let fallback_prompt = if prompt.trim().is_empty() {
@@ -5658,7 +5684,7 @@ impl BackendController {
                         prompt.clone()
                     };
                     match client.create_bot_run(&bot_id, &fallback_prompt, None).await {
-                        Ok(_) if ticket.is_some() => Ok(()),
+                        Ok(_) if owned => Ok(()),
                         Ok(_) => {
                             fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                         }
@@ -5667,7 +5693,7 @@ impl BackendController {
                 }
                 Err(err) => Err(err.to_string()),
             };
-            finish_bot_prompt(&tx, request, result).await;
+            finish_bot_prompt(&tx, reply, result).await;
         });
     }
 
@@ -9102,14 +9128,50 @@ impl ConnectionFence {
     }
 }
 
-async fn finish_bot_prompt(tx: &ScopedTx, request: Option<u64>, result: Result<(), String>) {
-    let _ = tx.send(bot_prompt_result(request, result)).await;
+enum BotPromptRoute {
+    Action,
+    Inline,
+    Ticket {
+        ticket: crate::bots_pane::BotPromptTicket,
+        backend: Arc<BackendController>,
+    },
 }
 
-fn bot_prompt_result(request: Option<u64>, result: Result<(), String>) -> BackendMsg {
-    match request {
-        Some(request) => BackendMsg::BotPromptFinished { request, result },
-        None => BackendMsg::BotsActionResult(result),
+impl BotPromptRoute {
+    fn reply(&self) -> BotPromptReply {
+        match self {
+            Self::Action => BotPromptReply::Action,
+            Self::Inline => BotPromptReply::Inline,
+            Self::Ticket { ticket, .. } => BotPromptReply::Ticket(ticket.request),
+        }
+    }
+
+    fn expired(&self, cycle: u64) -> bool {
+        match self {
+            Self::Action | Self::Inline => false,
+            Self::Ticket { ticket, backend } => backend
+                .client_for_draft_scope(ticket)
+                .is_none_or(|active| active.gate().connection_cycle() != cycle),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotPromptReply {
+    Action,
+    Inline,
+    Ticket(u64),
+}
+
+async fn finish_bot_prompt(tx: &ScopedTx, reply: BotPromptReply, result: Result<(), String>) {
+    let _ = tx.send(bot_prompt_result(reply, result)).await;
+}
+
+fn bot_prompt_result(reply: BotPromptReply, result: Result<(), String>) -> BackendMsg {
+    match reply {
+        BotPromptReply::Ticket(request) => BackendMsg::BotPromptFinished { request, result },
+        BotPromptReply::Inline => BackendMsg::BotPromptResult(result),
+        BotPromptReply::Action => BackendMsg::BotsActionResult(result),
     }
 }
 
@@ -15599,6 +15661,7 @@ Idle: 2
             },
             BackendMsg::BotApprovalCardsLoaded(Vec::new()),
             BackendMsg::BotsActionResult(old_result()),
+            BackendMsg::BotPromptResult(old_result()),
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
         ]
@@ -15635,6 +15698,7 @@ Idle: 2
             "workflow-1".to_string(),
             PatchBotWorkflowRequest::default(),
         );
+        backend.run_bot_inline_prompt("bot-1".to_string(), "old choice".to_string());
         let producers = [
             "BotDeleted",
             "BotsActionResult",
@@ -15643,6 +15707,7 @@ Idle: 2
             "BotImportCommitted",
             "RoutineSaved",
             "WorkflowSaved",
+            "BotPromptResult",
         ];
 
         let client =
@@ -15728,7 +15793,10 @@ Idle: 2
 
         assert!(
             old_tx
-                .try_send(bot_prompt_result(Some(7), Err("changed".to_string())))
+                .try_send(bot_prompt_result(
+                    BotPromptReply::Ticket(7),
+                    Err("changed".to_string()),
+                ))
                 .is_ok()
         );
         assert!(matches!(
@@ -15766,6 +15834,7 @@ Idle: 2
             BackendMsg::BotImportCommitted(_) => "BotImportCommitted",
             BackendMsg::RoutineSaved(_) => "RoutineSaved",
             BackendMsg::WorkflowSaved(_) => "WorkflowSaved",
+            BackendMsg::BotPromptResult(_) => "BotPromptResult",
             _ => "other",
         }
     }
