@@ -71,8 +71,10 @@ public struct ApprovalDetailView: View {
             requestedId = approvalId
         }
         .onChange(of: actionable) { _, next in
-            if let shown = confirmation, !(next.map(shown.isIdentical) ?? false) { confirmation = nil }
             if denial != next { denial = nil }
+        }
+        .onChange(of: confirmation.map { shown in actionable.map(shown.isIdentical) ?? false } ?? true) { _, current in
+            if !current { confirmation = nil }
         }
         #if os(iOS)
         .fullScreenCover(item: $confirmation) { original in

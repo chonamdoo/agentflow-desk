@@ -94,7 +94,7 @@ struct SessionToolRecord: Decodable, Sendable {
         let binding = SessionToolBinding(
             host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
             mobileApprovable: mobileApprovable && reliable && project != nil && cwd != nil
-                && [sessionId, turnId, provider, requestId, toolName, riskLevel].allSatisfy(\.isSafeToDisplay)
+                && [approvalId, sessionId, turnId, provider, requestId, toolName, riskLevel].allSatisfy(\.isSafeToDisplay)
         )
         return ApprovalRequest(
             id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,

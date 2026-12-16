@@ -1944,9 +1944,10 @@ extension LiveRepositoryContractTests {
         let reorderedFolder = toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u202Efirst"#)
         let reorderedTool = toolFixture().replacingOccurrences(of: #""toolName":"Bash""#, with: #""toolName":"Bash\u202Ehsab""#)
         let reorderedProvider = toolFixture().replacingOccurrences(of: #""provider":"claude""#, with: #""provider":"claude\u2066x""#)
+        let reorderedApproval = toolFixture().replacingOccurrences(of: #""approvalId":"a1""#, with: #""approvalId":"a1\u200F""#)
         for row in [
             toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys,
-            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider
+            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider, reorderedApproval
         ] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
@@ -1969,6 +1970,14 @@ extension LiveRepositoryContractTests {
         let decomposed = try XCTUnwrap(decomposedItems.first)
         XCTAssertTrue(composed.isIdentical(to: composed))
         XCTAssertFalse(composed.isIdentical(to: decomposed))
+        serveTool(toolFixture().replacingOccurrences(of: #""turnId":"t1""#, with: #""turnId":"t\u00e9""#))
+        let composedTurnItems = try await repo.fetchPendingApprovals()
+        let composedTurn = try XCTUnwrap(composedTurnItems.first)
+        serveTool(toolFixture().replacingOccurrences(of: #""turnId":"t1""#, with: #""turnId":"te\u0301""#))
+        let decomposedTurnItems = try await repo.fetchPendingApprovals()
+        let decomposedTurn = try XCTUnwrap(decomposedTurnItems.first)
+        XCTAssertEqual(composedTurn, decomposedTurn)
+        XCTAssertFalse(composedTurn.isIdentical(to: decomposedTurn))
         do {
             _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
             XCTFail("A different folder spelling was accepted")

@@ -294,16 +294,19 @@ public actor ApprovalAlertService {
         self.defaults = defaults
     }
 
-    public func observe(_ approvals: [ApprovalRequest], now: Date = Date()) async {
+    public func observe(
+        _ approvals: [ApprovalRequest], now: Date = Date(), isCurrent: @escaping @Sendable @MainActor () -> Bool = { true }
+    ) async {
         let ids = Set(approvals.map(\.id))
         defer { seen = (seen ?? []).union(ids) }
         guard let previous = seen else { return }
         let fresh = approvals.filter { !previous.contains($0.id) }
         guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else { return }
-        guard await NotificationPermission.isAuthorized() else { return }
+        guard await NotificationPermission.isAuthorized(), await isCurrent() else { return }
         #if canImport(UserNotifications)
         let center = UNUserNotificationCenter.current()
         for approval in fresh {
+            guard await isCurrent() else { return }
             let content = UNMutableNotificationContent()
             let action = approval.source == .sessionTool ? approval.authorityTool : Self.kindLabel(approval.actionClass)
             content.body = "\(approval.botName): \(action) 승인 필요"

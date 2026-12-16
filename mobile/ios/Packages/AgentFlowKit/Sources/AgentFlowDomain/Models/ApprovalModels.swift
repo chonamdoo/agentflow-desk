@@ -278,7 +278,10 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
             \.id, \.botId, \.botName, \.runId, \.actionId, \.title,
             \.authorityTool, \.authorityTarget, \.botExplanation, \.payloadSha256
         ]
+        let bound = [sessionTool?.approvalId, sessionTool?.turnId].map { ($0 ?? "").utf8 }
+        let otherBound = [other.sessionTool?.approvalId, other.sessionTool?.turnId].map { ($0 ?? "").utf8 }
         return self == other && shown.allSatisfy { self[keyPath: $0].utf8.elementsEqual(other[keyPath: $0].utf8) }
+            && zip(bound, otherBound).allSatisfy { $0.elementsEqual($1) }
     }
 
     public static func sortNarrowFirst(_ items: [ApprovalRequest]) -> [ApprovalRequest] {

@@ -2,7 +2,7 @@ import Foundation
 
 public extension DomainError {
     static let approvalAccessCodes: Set<String> = [
-        "unauthorized", "sign_in_required", "forbidden", "mobile_scope_denied", "http_401", "http_403"
+        "unauthorized", "sign_in_required", "forbidden", "mobile_scope_denied", "mobile_readonly", "http_401", "http_403"
     ]
 
     var revokesApprovalAccess: Bool {

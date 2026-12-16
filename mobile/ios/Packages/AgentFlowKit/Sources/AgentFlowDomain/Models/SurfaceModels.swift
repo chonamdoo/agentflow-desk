@@ -120,6 +120,7 @@ public enum NotificationsIntent: Sendable, Equatable {
     case readIdsRestored(Set<String>)
     case loaded([NotificationItem])
     case loadFailed(String)
+    case loadDiscarded
     case select(NotificationFilter)
     case markRead(String)
     case markAllRead
@@ -163,6 +164,9 @@ public struct NotificationsReducer: MviReducer {
         case .loadFailed(let message):
             next.isLoading = false
             next.errorMessage = message
+            return ReduceResult(state: next)
+        case .loadDiscarded:
+            next.isLoading = false
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter

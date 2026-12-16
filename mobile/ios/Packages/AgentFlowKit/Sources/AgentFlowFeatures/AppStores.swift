@@ -290,7 +290,7 @@ public final class AppStores {
                     }
                 case .observeApprovals(let approvals):
                     guard access.isCurrent(token) else { return }
-                    await approvalAlerts.observe(approvals)
+                    await approvalAlerts.observe(approvals, isCurrent: { access.isCurrent(token) })
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
                 case .executeDecision(let approval, let decision, let reason):
@@ -311,7 +311,7 @@ public final class AppStores {
                     } catch {
                         guard access.isCurrent(token) else { return }
                         if approval.source == .sessionTool { dispatch(.load) }
-                        let message = error is CancellationError || Task.isCancelled ? Self.approvalStoppedMessage : error.localizedDescription
+                        let message = error is CancellationError || Task.isCancelled ? Self.approvalUnconfirmedMessage : error.localizedDescription
                         dispatch(.decisionFailed(approvalId: approval.id, message: message))
                     }
                 }
@@ -1113,14 +1113,14 @@ public final class AppStores {
                 case .fetchNotifications:
                     do {
                         let items = try await notificationRepo.fetchNotifications()
-                        guard access.isCurrent(token) else { return dispatch(.load) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
                         dispatch(.loaded(items))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        guard access.isCurrent(token) else { return dispatch(.load) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
                         access.revoke(token, error)
                         dispatch(.loadFailed(error.localizedDescription))
                     } catch {
-                        guard access.isCurrent(token) else { return dispatch(.load) }
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded) }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
                     }
@@ -1846,6 +1846,7 @@ extension AppStores {
     }
 
     static let approvalStoppedMessage = "정지 또는 호스트 대기 상태라 승인을 보내지 않았습니다. 상태를 확인한 뒤 다시 시도하세요."
+    static let approvalUnconfirmedMessage = "정지되어 승인 전송 결과를 확인하지 못했습니다. 목록에서 처리 상태를 확인하세요."
 
 
     public func refreshData() {

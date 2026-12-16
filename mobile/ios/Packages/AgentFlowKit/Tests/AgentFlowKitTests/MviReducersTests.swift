@@ -180,6 +180,21 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
     }
 
+    func testDiscardedNotificationsLoadStopsLoadingAndKeepsItems() {
+        let reducer = NotificationsReducer()
+        let loading = reducer.reduce(state: NotificationsState(), intent: .load).state
+        XCTAssertTrue(loading.isLoading)
+        let discarded = reducer.reduce(state: loading, intent: .loadDiscarded)
+        XCTAssertFalse(discarded.state.isLoading)
+        XCTAssertNil(discarded.state.errorMessage)
+        XCTAssertTrue(discarded.effects.isEmpty)
+    }
+
+    func testReadOnlyRefusalRevokesApprovalAccess() {
+        XCTAssertTrue(DomainError.serverRefused(code: "mobile_readonly", message: "").revokesApprovalAccess)
+        XCTAssertTrue(DomainError.approvalAccessCodes.contains("mobile_readonly"))
+    }
+
     func testApprovalGateRevokesOnlyFromTheCurrentEpoch() {
         var gate = ApprovalAccessGate()
         let older = gate.begin()
