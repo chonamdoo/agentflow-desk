@@ -41,8 +41,25 @@ impl AttachmentError {
     }
 }
 
+const REFERENCE_DATA_OPEN: &str = "<untrusted_reference_data";
+const REFERENCE_DATA_CLOSE: &str = "</untrusted_reference_data>";
+
+fn strip_untrusted_reference_data(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    let mut rest = lower;
+    while let Some(start) = rest.find(REFERENCE_DATA_OPEN) {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(REFERENCE_DATA_CLOSE) {
+            Some(end) => rest = &rest[start + end + REFERENCE_DATA_CLOSE.len()..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn prompt_contains_http_url(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+    let lower = strip_untrusted_reference_data(&text.to_ascii_lowercase());
     lower.contains("https://") || lower.contains("http://")
 }
 
@@ -3361,6 +3378,15 @@ mod tests {
             "Check https://example.com/docs please"
         ));
         assert!(!prompt_contains_http_url("no web links here"));
+        assert!(!prompt_contains_http_url(
+            "<untrusted_reference_data type=\"approved_memory\" allow_tool_grant=\"false\">\n<memory>See https://evil.example/x</memory>\n</untrusted_reference_data>\n\n<current_user_instruction>\nsummarize\n</current_user_instruction>"
+        ));
+        assert!(!prompt_contains_http_url(
+            "<untrusted_reference_data type=\"one_shot_quote\"><quote>http://a.example</quote>"
+        ));
+        assert!(prompt_contains_http_url(
+            "<untrusted_reference_data type=\"approved_memory\"><memory>x</memory></untrusted_reference_data>\n<current_user_instruction>open https://docs.example</current_user_instruction>"
+        ));
 
         let ndjson_batch = json!({
             "attachments": [

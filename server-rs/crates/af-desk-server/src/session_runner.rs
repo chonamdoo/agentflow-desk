@@ -8347,7 +8347,8 @@ pub fn spawn_session_turn_with_provenance(
             &session_autonomy_input,
             enforced_autonomy,
             enforced_ask,
-        );
+        )
+        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt));
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,
@@ -8823,107 +8824,6 @@ pub fn spawn_session_turn_with_provenance(
             will_start: true,
             deny_reason: None,
         });
-        let launched_transport = match provider.try_launch_in(
-            Some(&data_dir),
-            &TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: session.resume_token.as_deref(),
-                model: effective_session_model.as_deref(),
-                effort: session.effort.as_deref(),
-                instructions: &instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: session_readonly_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                session_work_items_mcp: session_work_items_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                lsp_bridge_mcp: session_lsp_bridge_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                skill_mcp: session_skill_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                external_mcp: session_external_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                cwd: Some(cli.cwd.as_path()),
-            },
-        ) {
-            Ok(transport) => transport.with_trace(&trace),
-            Err(err) => {
-                if let Some(active_mcp) = session_work_items_mcp {
-                    active_mcp.close().await;
-                }
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        err.code(),
-                        &err.message(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
-                return;
-            }
-        };
-        let (mut active_transport, active_claude_auto_fallback) =
-            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
-                crate::providers::claude::ClaudeAutoFallbackRequest {
-                    provider,
-                    permission,
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    account_env: &runtime_account_env,
-                    cli_binary: &cli.binary,
-                    model: effective_session_model.as_deref(),
-                },
-                launched_transport,
-            );
-
-        if cancel_rx.try_recv().is_ok() {
-            if let Some(active_mcp) = session_work_items_mcp {
-                active_mcp.close().await;
-            }
-            return;
-        }
-        let heartbeat_interval = state.progress_heartbeat_interval();
-        emit_turn_progress(
-            &realtime,
-            &session.id,
-            &turn_id,
-            NORMAL_TURN_PROGRESS_LABEL,
-            Some("running"),
-            CliProgressSignal::PHASE_START,
-            Some(&trace),
-        );
-        let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
-        let file_sink = FileEvidenceSink::default();
-        let activity_sink: crate::providers::drivers::ActivityLabelSink =
-            Arc::new(std::sync::Mutex::new(None));
-        let mut evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
-            TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
-        ));
-        let cancel_timeout = cancel_timeout_duration();
-        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
-            && !permission.rejects_interactive_prompts();
-        let public_project_id = if tool_approval_live {
-            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
-                .await
-        } else {
-            None
-        };
         let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let _write_lease = if permission.is_workspace_writable() {
             let lease_outcome =
@@ -8975,6 +8875,144 @@ pub fn spawn_session_turn_with_provenance(
                     return;
                 }
             }
+        } else {
+            None
+        };
+        let launch_session_turn = |launch_prompt: &str| {
+            provider.try_launch_in(
+                Some(&data_dir),
+                &TurnRequest {
+                    prompt: launch_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: effective_session_model.as_deref(),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    lsp_bridge_mcp: session_lsp_bridge_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    skill_mcp: session_skill_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    external_mcp: session_external_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                },
+            )
+        };
+        let auto_fallback_decision = crate::providers::claude::ClaudeAutoFallbackSession::decide(
+            crate::providers::claude::ClaudeAutoFallbackRequest {
+                provider,
+                permission,
+                resolved_account_id: resolved_account_id.as_deref(),
+                account_env: &runtime_account_env,
+                cli_binary: &cli.binary,
+                model: effective_session_model.as_deref(),
+            },
+        );
+        let recall_enabled = crate::approved_recall::approved_recall_enabled(&data_dir);
+        let memory_free_transport = (recall_enabled && !is_queued_recovery)
+            .then(|| {
+                launch_session_turn(&effective_prompt)
+                    .ok()
+                    .map(|transport| transport.with_trace(&trace))
+            })
+            .flatten();
+        let recall_plan = crate::approved_recall::RecallLaunchPlan::freeze(
+            recall_enabled,
+            !is_queued_recovery,
+            memory_free_transport.is_some(),
+            auto_fallback_decision.as_ref().is_some_and(
+                crate::providers::claude::ClaudeAutoFallbackDecision::starts_in_accept_edits,
+            ),
+        );
+        let first_launch_prompt = crate::approved_recall::deliver_memory_for_launch(
+            &db,
+            recall_plan,
+            &session.id,
+            &turn_id,
+        )
+        .await
+        .map(|memory_block| {
+            crate::approved_recall::prepend_approved_memory_block(
+                &effective_prompt,
+                &memory_block,
+                has_one_shot_quotes,
+            )
+        });
+        let launched_transport = match launch_session_turn(
+            first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
+        ) {
+            Ok(transport) => transport.with_trace(&trace),
+            Err(err) => {
+                if let Some(active_mcp) = session_work_items_mcp {
+                    active_mcp.close().await;
+                }
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        err.code(),
+                        &err.message(),
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
+        let (mut active_transport, active_claude_auto_fallback) = match &auto_fallback_decision {
+            Some(decision) => decision.apply(launched_transport),
+            None => (launched_transport, None),
+        };
+
+        if cancel_rx.try_recv().is_ok() {
+            if let Some(active_mcp) = session_work_items_mcp {
+                active_mcp.close().await;
+            }
+            return;
+        }
+        let heartbeat_interval = state.progress_heartbeat_interval();
+        emit_turn_progress(
+            &realtime,
+            &session.id,
+            &turn_id,
+            NORMAL_TURN_PROGRESS_LABEL,
+            Some("running"),
+            CliProgressSignal::PHASE_START,
+            Some(&trace),
+        );
+        let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+        let file_sink = FileEvidenceSink::default();
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
+        ));
+        let cancel_timeout = cancel_timeout_duration();
+        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
+            && !permission.rejects_interactive_prompts();
+        let public_project_id = if tool_approval_live {
+            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
+                .await
         } else {
             None
         };
@@ -9040,11 +9078,16 @@ pub fn spawn_session_turn_with_provenance(
                     fallback_session.on_success();
                 }
                 Some(Err(ref err)) => {
-                    if let Some(fallback_transport) = fallback_session.fallback_on_error(
-                        &active_transport,
-                        err.code,
-                        &err.message,
-                    ) {
+                    if let Some(fallback_transport) =
+                        crate::approved_recall::memory_free_fallback_base(
+                            &active_transport,
+                            first_launch_prompt.is_some(),
+                            memory_free_transport.as_ref(),
+                        )
+                        .and_then(|base| {
+                            fallback_session.fallback_on_error(base, err.code, &err.message)
+                        })
+                    {
                         spawn_session_turn_shadow(SessionTurnShadowArgs {
                             db: &db,
                             state: &state,
@@ -10830,7 +10873,10 @@ async fn execute_session_failover_attempt(
         &ctx.autonomy_input,
         enforced_failover.autonomy,
         enforced_failover.ask,
-    );
+    )
+    .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(
+        ctx.prompt,
+    ));
     let prepared = prepare_session_turn_context_for_permission(
         ctx.db,
         ctx.data_dir,

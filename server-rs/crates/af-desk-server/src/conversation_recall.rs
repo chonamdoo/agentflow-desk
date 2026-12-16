@@ -149,6 +149,10 @@ pub async fn handle_owner_transcript_search(
             ctx.skip_csp,
         );
     }
+    let scope = match ctx.recall_scope.clone() {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+    };
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
         let _ = run_db(ctx.db, move |db| {
@@ -176,14 +180,29 @@ pub async fn handle_owner_transcript_search(
         if let Some(id) = project_id.as_mut() {
             aliases.storage_id(id);
         }
-        let scope = OwnerTranscriptSearchScope {
+        if let Some(pid) = project_id.as_deref()
+            && !scope.allows(Some(pid), &aliases)
+        {
+            return Err(DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+                message: "This session is not permitted to search transcripts of this project."
+                    .to_string(),
+            });
+        }
+        let search_scope = OwnerTranscriptSearchScope {
             project_id: project_id.as_deref(),
             session_id: req.session_id.as_deref(),
             role: req.role.as_deref(),
             exclude_archived: req.exclude_archived,
         };
-        let mut resp =
-            db.search_owner_transcripts(req.query_text.trim(), scope, req.limit, req.cursor)?;
+        let mut resp = db.search_owner_transcripts(
+            req.query_text.trim(),
+            search_scope,
+            req.limit,
+            req.cursor,
+        )?;
+        resp.hits
+            .retain(|hit| scope.allows(hit.project_id.as_deref(), &aliases));
         for hit in &mut resp.hits {
             if let Some(id) = hit.project_id.as_mut() {
                 aliases.public_id(id);
@@ -207,6 +226,10 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             ctx.skip_csp,
         );
     }
+    let scope = match ctx.recall_scope.clone() {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+    };
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
         let _ = run_db(ctx.db, move |db| {
@@ -244,7 +267,12 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             }
         },
     };
-    let res = run_db(ctx.db, move |db| db.list_recall_audit(limit)).await;
+    let actor = ctx.actor.to_string();
+    let res = run_db(ctx.db, move |db| {
+        db.list_recall_audit(limit)
+            .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
+    })
+    .await;
     match res {
         Ok(items) => json_response_opts(
             StatusCode::OK,
@@ -269,19 +297,19 @@ pub async fn handle_get_item_source(
             ctx.skip_csp,
         );
     }
+    let scope = match ctx.recall_scope.clone() {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+    };
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
-        let sid = session_id.to_string();
-        let iid = item_id.to_string();
         let _ = run_db(ctx.db, move |db| {
-            let mut entry = RecallAuditEntry::new(
+            let entry = RecallAuditEntry::new(
                 actor,
                 "source_read",
                 "deny",
                 Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
             );
-            entry.source_session_id = Some(sid);
-            entry.source_item_id = Some(iid);
             record_audit_best_effort(db, &entry);
             Ok(())
         })
@@ -299,24 +327,23 @@ pub async fn handle_get_item_source(
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-        let outcome = db.get_owner_item_source(&sid, &iid).map(|mut source| {
+        let outcome = db.get_owner_item_source(&sid, &iid);
+        if let Ok(ref source) = outcome
+            && !scope.allows(source.project_id.as_deref(), &aliases)
+        {
+            return Err(DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+                message: "This session is not permitted to access sources of this project."
+                    .to_string(),
+            });
+        }
+        let outcome = outcome.map(|mut source| {
             if let Some(id) = source.project_id.as_mut() {
                 aliases.public_id(id);
             }
             source
         });
-        let mut entry = match &outcome {
-            Ok(_) => RecallAuditEntry::new(actor, "source_read", "allow", None),
-            Err(err) => RecallAuditEntry::new(
-                actor,
-                "source_read",
-                "deny",
-                Some(map_db_error_to_recall_code(err).to_string()),
-            ),
-        };
-        entry.source_session_id = Some(sid);
-        entry.source_item_id = Some(iid);
-        record_audit_best_effort(db, &entry);
+        record_audit_best_effort(db, &source_read_audit(actor, sid, iid, &outcome));
         outcome
     })
     .await;
@@ -326,7 +353,29 @@ pub async fn handle_get_item_source(
     }
 }
 
-fn map_db_error_to_recall_code(err: &DbError) -> &'static str {
+fn source_read_audit<T>(
+    actor: String,
+    session_id: String,
+    item_id: String,
+    outcome: &Result<T, DbError>,
+) -> RecallAuditEntry {
+    match outcome {
+        Ok(_) => {
+            let mut entry = RecallAuditEntry::new(actor, "source_read", "allow", None);
+            entry.source_session_id = Some(session_id);
+            entry.source_item_id = Some(item_id);
+            entry
+        }
+        Err(err) => RecallAuditEntry::new(
+            actor,
+            "source_read",
+            "deny",
+            Some(map_db_error_to_recall_code(err).to_string()),
+        ),
+    }
+}
+
+pub fn map_db_error_to_recall_code(err: &DbError) -> &'static str {
     match err {
         DbError::NotFound { code, .. }
         | DbError::Conflict { code, .. }
@@ -357,27 +406,23 @@ fn extract_incoming_message_text(body: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn first_raw_source_ids(raw_quote_refs: &Value) -> (Option<String>, Option<String>) {
-    let first = raw_quote_refs.as_array().and_then(|arr| arr.first());
-    let sid = first
-        .and_then(|v| v.get("sessionId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let iid = first
-        .and_then(|v| v.get("itemId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    (sid, iid)
-}
-
-fn body_requests_persistent_memory(body: &Value) -> Result<bool, RecallError> {
+fn body_requests_persistent_memory(
+    body: &Value,
+    approved_recall_enabled: bool,
+) -> Result<bool, RecallError> {
     for key in ["promoteToMemory", "approveMemory", "approveRecall"] {
         match body.get(key) {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) if approved_recall_enabled => {
+                return Err(RecallError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request",
+                    message: format!(
+                        "{key} is not accepted; approve memories through /api/recall/memories"
+                    ),
+                    capability: None,
+                });
+            }
             Some(Value::Bool(true)) => return Ok(true),
             Some(_) => {
                 return Err(RecallError {
@@ -389,17 +434,12 @@ fn body_requests_persistent_memory(body: &Value) -> Result<bool, RecallError> {
             }
         }
     }
-    match body.get("excludeMemoryIds") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Array(arr)) if arr.is_empty() => Ok(false),
-        Some(Value::Array(_)) => Ok(true),
-        Some(_) => Err(RecallError {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_request",
-            message: "excludeMemoryIds must be an array".to_string(),
-            capability: None,
-        }),
+    if approved_recall_enabled {
+        af_desk_db::approved_recall::parse_exclude_memory_ids(body.get("excludeMemoryIds"))
+            .map_err(map_db_error_to_recall)?;
+        return Ok(false);
     }
+    Ok(body.get("excludeMemoryIds").is_some())
 }
 
 pub fn record_idempotency_conflict_deny_on_db(
@@ -414,11 +454,6 @@ pub fn record_idempotency_conflict_deny_on_db(
         "deny",
         Some(ERR_IDEMPOTENCY_KEY_CONFLICT.to_string()),
     );
-    if let Some(raw) = body.get("quoteRefs") {
-        let (sid, iid) = first_raw_source_ids(raw);
-        entry.source_session_id = sid;
-        entry.source_item_id = iid;
-    }
     entry.target_session_id = Some(target_session_id.to_string());
     entry.client_message_id = extract_optional_client_message_id(body);
     record_audit_best_effort(db, &entry);
@@ -432,9 +467,31 @@ enum QuoteGateTarget<'a> {
     },
 }
 
+struct QuoteGates {
+    conversation_quote: State,
+    approved_recall_enabled: bool,
+}
+
+impl QuoteGates {
+    fn for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            conversation_quote: conversation_quote_state_for_data_dir(Some(data_dir)),
+            approved_recall_enabled: crate::approved_recall::approved_recall_enabled(data_dir),
+        }
+    }
+}
+
+fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value {
+    let mut payload = json!({ "quoteRefs": canonical_refs });
+    if let Some(excludes) = body.get("excludeMemoryIds") {
+        payload["excludeMemoryIds"] = excludes.clone();
+    }
+    payload
+}
+
 fn validate_and_prepare_quotes_inner(
     db: &DeskDb,
-    data_dir: &Path,
+    gates: QuoteGates,
     actor: &str,
     target: QuoteGateTarget<'_>,
     body: &mut Value,
@@ -448,16 +505,7 @@ fn validate_and_prepare_quotes_inner(
         QuoteGateTarget::NewSession { .. } => None,
     };
     let client_message_id = extract_optional_client_message_id(body);
-    if body_requests_persistent_memory(body)? {
-        let mut entry = RecallAuditEntry::new(
-            actor,
-            "one_shot_quote",
-            "deny",
-            Some(CAPABILITY_UNAVAILABLE_CODE.to_string()),
-        );
-        entry.target_session_id = target_session_id;
-        entry.client_message_id = client_message_id;
-        record_audit_best_effort(db, &entry);
+    if body_requests_persistent_memory(body, gates.approved_recall_enabled)? {
         return Err(RecallError::capability(
             Capability::SessionsApprovedRecall,
             Reason::Disabled,
@@ -475,17 +523,13 @@ fn validate_and_prepare_quotes_inner(
         Some(raw) => raw.clone(),
     };
 
-    let (raw_first_sid, raw_first_iid) = first_raw_source_ids(&raw_quote_refs);
-
-    if let State::Unavailable(reason) = conversation_quote_state_for_data_dir(Some(data_dir)) {
+    if let State::Unavailable(reason) = gates.conversation_quote {
         let mut entry = RecallAuditEntry::new(
             actor,
             "one_shot_quote",
             "deny",
             Some(CAPABILITY_UNAVAILABLE_CODE.to_string()),
         );
-        entry.source_session_id = raw_first_sid;
-        entry.source_item_id = raw_first_iid;
         entry.target_session_id = target_session_id;
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
@@ -502,8 +546,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
         );
-        entry.source_session_id = raw_first_sid;
-        entry.source_item_id = raw_first_iid;
         entry.target_session_id = target_session_id;
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
@@ -523,8 +565,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(recall_err.code.to_string()),
         );
-        entry.source_session_id = raw_first_sid.clone();
-        entry.source_item_id = raw_first_iid.clone();
         entry.target_session_id = target_session_id.clone();
         entry.client_message_id = client_message_id.clone();
         record_audit_best_effort(db, &entry);
@@ -544,8 +584,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some("invalid_request".to_string()),
         );
-        entry.source_session_id = parsed_refs.first().map(|r| r.session_id.clone());
-        entry.source_item_id = parsed_refs.first().map(|r| r.item_id.clone());
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
         return Err(RecallError {
@@ -556,9 +594,6 @@ fn validate_and_prepare_quotes_inner(
         });
     }
 
-    let first_source_sid = parsed_refs.first().map(|r| r.session_id.clone());
-    let first_source_iid = parsed_refs.first().map(|r| r.item_id.clone());
-
     if let QuoteGateTarget::ExistingSession(sid) = target
         && let Some(cmid) = client_message_id.as_deref()
         && let Some(existing_data_raw) = db
@@ -567,7 +602,7 @@ fn validate_and_prepare_quotes_inner(
     {
         let canonical_refs = canonicalize_quote_refs(parsed_refs);
         let incoming_text = extract_incoming_message_text(body);
-        let check_payload = json!({ "quoteRefs": canonical_refs });
+        let check_payload = idempotency_check_payload(&canonical_refs, body);
         match check_client_message_idempotency(&existing_data_raw, incoming_text, &check_payload) {
             Ok(_) => {
                 if let Some(obj) = body.as_object_mut() {
@@ -586,8 +621,6 @@ fn validate_and_prepare_quotes_inner(
                     "deny",
                     Some(recall_err.code.to_string()),
                 );
-                entry.source_session_id = first_source_sid;
-                entry.source_item_id = first_source_iid;
                 entry.target_session_id = Some(sid.to_string());
                 entry.client_message_id = Some(cmid.to_string());
                 record_audit_best_effort(db, &entry);
@@ -612,8 +645,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(recall_err.code.to_string()),
         );
-        entry.source_session_id = first_source_sid.clone();
-        entry.source_item_id = first_source_iid.clone();
         entry.target_session_id = target_session_id.clone();
         entry.client_message_id = client_message_id.clone();
         record_audit_best_effort(db, &entry);
@@ -654,7 +685,7 @@ pub fn validate_and_prepare_session_message_quotes_on_db(
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
     validate_and_prepare_quotes_inner(
         db,
-        data_dir,
+        QuoteGates::for_data_dir(data_dir),
         actor,
         QuoteGateTarget::ExistingSession(target_session_id),
         body,
@@ -671,7 +702,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
     validate_and_prepare_quotes_inner(
         db,
-        data_dir,
+        QuoteGates::for_data_dir(data_dir),
         actor,
         QuoteGateTarget::NewSession {
             project_id: target_project_id,
@@ -718,11 +749,6 @@ pub async fn maybe_reject_room_quote_promotion(
     );
     entry.target_session_id = Some(room_id.to_string());
     entry.client_message_id = extract_optional_client_message_id(body);
-    if let Some(raw) = body.get("quoteRefs") {
-        let (sid, iid) = first_raw_source_ids(raw);
-        entry.source_session_id = sid;
-        entry.source_item_id = iid;
-    }
     let _ = run_db(db, move |db| {
         record_audit_best_effort(db, &entry);
         Ok(())
@@ -938,5 +964,388 @@ mod tests {
         assert!(!actor_can_read_recall("anonymous"));
         assert!(!actor_can_read_recall("bot:pm_runtime"));
         assert!(!actor_can_quote_recall("bot:pm_runtime"));
+    }
+
+    #[test]
+    fn resend_with_quote_refs_and_exclude_memory_ids_is_duplicate_not_conflict() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "CR2 resend",
+                "slug": "cr2-resend",
+                "path": "/tmp/af-cr2-resend"
+            }))
+            .expect("project");
+        let new_session = |db: &DeskDb| {
+            db.create_session(&json!({
+                "projectId": project.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-cr2-resend"
+            }))
+            .expect("session")
+            .0
+            .id
+        };
+        let src = new_session(&db);
+        let target = new_session(&db);
+        let text = "Quoted owner rule.";
+        let turn = db
+            .append_session_turn_message(
+                &src,
+                "messages",
+                &json!({ "text": text }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("source");
+        let body = json!({
+            "input": { "text": "use it" },
+            "clientMessageId": "cmid-resend-1",
+            "quoteRefs": [{
+                "sessionId": src,
+                "itemId": turn["itemId"],
+                "contentRevision": 1,
+                "contentSha256": af_desk_db::conversation_recall::compute_content_sha256(text)
+            }],
+            "excludeMemoryIds": ["mem-b", "mem-a"]
+        });
+        let gates = || QuoteGates {
+            conversation_quote: State::Available,
+            approved_recall_enabled: true,
+        };
+        let mut first = body.clone();
+        let pending = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut first,
+        )
+        .expect("first send");
+        assert!(pending.is_some());
+        db.append_session_turn_message(
+            &target,
+            "messages",
+            &first,
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("store first");
+        let mut resend = body.clone();
+        let dup = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut resend,
+        );
+        assert!(dup.is_ok(), "{:?}", dup.err().map(|e| e.code));
+        let mut changed = body.clone();
+        changed["excludeMemoryIds"] = json!(["mem-c"]);
+        let conflict = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut changed,
+        )
+        .expect_err("changed exclusions conflict");
+        assert_eq!(conflict.code, ERR_IDEMPOTENCY_KEY_CONFLICT);
+        let mut malformed = json!({
+            "input": { "text": "hi" },
+            "quoteRefs": [{ "sessionId": "unresolved-sid", "itemId": "unresolved-item" }]
+        });
+        validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut malformed,
+        )
+        .expect_err("malformed quote");
+        let denies: Vec<_> = db
+            .list_recall_audit(50)
+            .expect("audit")
+            .into_iter()
+            .filter(|a| a.decision == "deny")
+            .collect();
+        assert!(denies.len() >= 2);
+        assert!(
+            denies
+                .iter()
+                .all(|a| a.source_session_id.is_none() && a.source_item_id.is_none())
+        );
+    }
+
+    #[test]
+    fn source_read_denies_never_record_unresolved_path_identifiers() {
+        let denied: Result<(), DbError> = Err(DbError::NotFound {
+            code: "source_item_not_found",
+            message: "missing".to_string(),
+        });
+        let entry = source_read_audit(
+            "desktop_owner:local-human".to_string(),
+            "unresolved-sid".to_string(),
+            "unresolved-item".to_string(),
+            &denied,
+        );
+        assert_eq!(entry.decision, "deny");
+        assert!(entry.source_session_id.is_none() && entry.source_item_id.is_none());
+        let allowed: Result<(), DbError> = Ok(());
+        let entry = source_read_audit(
+            "desktop_owner:local-human".to_string(),
+            "resolved-sid".to_string(),
+            "resolved-item".to_string(),
+            &allowed,
+        );
+        assert_eq!(entry.decision, "allow");
+        assert_eq!(entry.source_session_id.as_deref(), Some("resolved-sid"));
+        assert_eq!(entry.source_item_id.as_deref(), Some("resolved-item"));
+    }
+
+    #[test]
+    fn disabled_approved_recall_rejects_any_exclude_field_without_writing_audit() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        for excludes in [json!([]), json!(["mem-a"]), json!("bad"), Value::Null] {
+            let mut body = json!({ "input": { "text": "hi" }, "excludeMemoryIds": excludes });
+            let err = validate_and_prepare_quotes_inner(
+                &db,
+                QuoteGates {
+                    conversation_quote: State::Available,
+                    approved_recall_enabled: false,
+                },
+                "desktop_owner:local-human",
+                QuoteGateTarget::ExistingSession("s-any"),
+                &mut body,
+            )
+            .expect_err("disabled");
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{excludes}");
+        }
+        assert!(db.list_recall_audit(10).expect("audit").is_empty());
+    }
+
+    #[tokio::test]
+    async fn revalidation_failure_terminates_owner_search_audit_and_source_with_401_before_db_access()
+     {
+        use http_body_util::BodyExt;
+        let db = std::sync::Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let (proj_a, _) = db
+            .create_project(&json!({
+                "name": "B2 Search A",
+                "slug": "b2-search-a",
+                "path": "/tmp/af-b2-search-a"
+            }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({
+                "name": "B2 Search B",
+                "slug": "b2-search-b",
+                "path": "/tmp/af-b2-search-b"
+            }))
+            .expect("proj b");
+        let (sess_a, _) = db
+            .create_session(&json!({
+                "projectId": proj_a.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-b2-search-a"
+            }))
+            .expect("sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({
+                "projectId": proj_b.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-b2-search-b"
+            }))
+            .expect("sess b");
+        let text_a = "SYNTH_B2_SHARED_NEEDLE project A owner note";
+        let text_b = "SYNTH_B2_SHARED_NEEDLE project B secret note";
+        let turn_a = db
+            .append_session_turn_message(
+                &sess_a.id,
+                "messages",
+                &json!({ "text": text_a }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn a");
+        let turn_b = db
+            .append_session_turn_message(
+                &sess_b.id,
+                "messages",
+                &json!({ "text": text_b }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn b");
+        let item_b = turn_b["itemId"].as_str().expect("item b").to_string();
+        let _ = turn_a;
+
+        let mut unscoped_deny = RecallAuditEntry::new(
+            "desktop_owner:local-human",
+            "one_shot_quote",
+            "deny",
+            Some("invalid_request".to_string()),
+        );
+        unscoped_deny.client_message_id = Some("cmid-b2-r6-secret".to_string());
+        db.record_recall_audit(&unscoped_deny).expect("seed audit");
+        let audits_before = db.list_recall_audit(50).expect("audit").len();
+
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let settings = json!({ "sessions": { "conversationQuote": true } });
+        let b2_state = std::sync::Arc::new(crate::routes_batch2::Batch2State::default());
+
+        for (actor, bearer) in [
+            ("mobile:standard", None),
+            ("mobile:standard", Some("cds_revoked_r6")),
+            ("mobile:readonly", Some("cds_revoked_r6")),
+        ] {
+            let b2_ctx = crate::routes_batch2::Batch2Context {
+                db: &db,
+                state: &b2_state,
+                server_state: None,
+                tailscale_serve: None,
+                ssh_attach: None,
+                ingress_mode: &crate::auth::IngressMode::Local,
+                attach_session: None,
+                actor,
+                origin: None,
+                peer_ip: None,
+                bearer_token: bearer,
+                tailscale_ingress_host: None,
+                tailscale_authenticated: false,
+                data_dir: Path::new("."),
+                host_state: &host_state,
+                model_discovery: None,
+                install_token: "",
+                version: "test",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                raw_query: Some("limit=50"),
+                content_type: None,
+                body: &[],
+            };
+            let mut ctx = b2_ctx.as_batch1();
+            ctx.capability_probe = crate::capability::ProbeCtx::default().with_settings(&settings);
+            assert_eq!(
+                ctx.recall_scope
+                    .as_ref()
+                    .expect_err("revalidation failure must remain 401")
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+
+            let search_resp = handle_owner_transcript_search(
+                &ctx,
+                OwnerTranscriptSearchRequest {
+                    query_text: "SYNTH_B2_SHARED_NEEDLE".to_string(),
+                    project_id: None,
+                    session_id: None,
+                    role: None,
+                    exclude_archived: false,
+                    limit: 10,
+                    cursor: None,
+                },
+            )
+            .await;
+            assert_eq!(search_resp.status(), StatusCode::UNAUTHORIZED);
+            let search_bytes = search_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let search_body = String::from_utf8_lossy(&search_bytes);
+            assert!(search_body.contains("unauthorized"), "{search_body}");
+            assert!(
+                !search_body.contains("SYNTH_B2_SHARED_NEEDLE"),
+                "{search_body}"
+            );
+
+            let audit_resp = handle_list_recall_audit(&ctx).await;
+            assert_eq!(audit_resp.status(), StatusCode::UNAUTHORIZED);
+            let audit_bytes = audit_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let audit_body = String::from_utf8_lossy(&audit_bytes);
+            assert!(audit_body.contains("unauthorized"), "{audit_body}");
+            assert!(!audit_body.contains("cmid-b2-r6-secret"), "{audit_body}");
+
+            let source_resp = handle_get_item_source(&sess_b.id, &item_b, &ctx).await;
+            assert_eq!(source_resp.status(), StatusCode::UNAUTHORIZED);
+            let source_bytes = source_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let source_body = String::from_utf8_lossy(&source_bytes);
+            assert!(source_body.contains("unauthorized"), "{source_body}");
+            assert!(!source_body.contains(text_b), "{source_body}");
+        }
+
+        let scoped_ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "mobile:standard",
+            db: &db,
+            af_attach: None,
+            data_dir: Path::new("."),
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: None,
+            capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Projects(vec![
+                proj_a.id.clone(),
+            ])),
+        };
+        let scoped_search = handle_owner_transcript_search(
+            &scoped_ctx,
+            OwnerTranscriptSearchRequest {
+                query_text: "SYNTH_B2_SHARED_NEEDLE".to_string(),
+                project_id: None,
+                session_id: None,
+                role: None,
+                exclude_archived: false,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await;
+        assert_eq!(scoped_search.status(), StatusCode::OK);
+        let scoped_bytes = scoped_search
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let scoped_body = String::from_utf8_lossy(&scoped_bytes);
+        assert!(
+            scoped_body.contains("project A owner note"),
+            "{scoped_body}"
+        );
+        assert!(
+            !scoped_body.contains("project B secret note"),
+            "{scoped_body}"
+        );
+
+        let cross_source = handle_get_item_source(&sess_b.id, &item_b, &scoped_ctx).await;
+        assert_eq!(cross_source.status(), StatusCode::FORBIDDEN);
+
+        assert_eq!(
+            db.list_recall_audit(50).expect("audit").len(),
+            audits_before
+        );
     }
 }

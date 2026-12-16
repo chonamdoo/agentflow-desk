@@ -1174,6 +1174,11 @@ impl<'a> Batch2Context<'a> {
             host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
             capability_probe: ProbeCtx::default(),
+            recall_scope: crate::approved_recall::recall_scope_for_bearer(
+                self.actor,
+                self.bearer_token,
+                |token| self.state.verify_cds_token(token),
+            ),
         }
     }
 }

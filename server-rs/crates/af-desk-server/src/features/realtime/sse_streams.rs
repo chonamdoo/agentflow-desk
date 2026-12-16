@@ -430,6 +430,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 host_mode: HostMode::Normal,
                 raw_query: ctx.raw_query,
                 capability_probe: ProbeCtx::default(),
+                recall_scope: crate::approved_recall::recall_scope_unverified(),
             };
             return Batch4HttpOutcome::Buffered(db_error_response(err, &b1));
         }

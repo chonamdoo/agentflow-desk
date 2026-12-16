@@ -147,6 +147,45 @@ async fn http_req_with_token(
     (status, parsed, raw_text)
 }
 
+async fn http_get_with_raw_authorization(
+    port: u16,
+    authorization: Vec<u8>,
+    path: &str,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(
+            "authorization",
+            http::HeaderValue::from_bytes(&authorization).expect("header value"),
+        )
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 async fn http_req(
     port: u16,
     method: Method,
@@ -395,6 +434,63 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
         "sessions.approved_recall"
     );
     assert_eq!(provider_call_count(&count_file), 1);
+
+    let settings_path = root.join("data").join("settings.json");
+    let mut settings: Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
+            .expect("parse settings");
+    settings["sessions"]["approvedRecall"] = json!(true);
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&settings).expect("encode settings"),
+    )
+    .expect("write settings");
+    let (st, snap_cr2, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_cr2["capabilities"]["items"]["sessions.approved_recall"],
+        json!({ "state": "unavailable", "reason": "disabled" })
+    );
+    for (method, path) in [
+        (Method::GET, "/api/recall/memories".to_string()),
+        (Method::POST, "/api/recall/memories".to_string()),
+        (Method::GET, "/api/recall/memories/mem-001".to_string()),
+        (
+            Method::POST,
+            "/api/recall/memories/mem-001/revoke".to_string(),
+        ),
+    ] {
+        let (st, err, _) = http_req(port, method.clone(), &path, Some(json!({}))).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{method} {path} {err}");
+        assert_eq!(err["error"]["capability"], "sessions.approved_recall");
+    }
+    let (st, err_exclude_on, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": { "text": "Attempt excludeMemoryIds with setting on" },
+            "excludeMemoryIds": ["mem-001"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{err_exclude_on}");
+    assert_eq!(
+        err_exclude_on["error"]["capability"],
+        "sessions.approved_recall"
+    );
+    assert_eq!(provider_call_count(&count_file), 1);
+    let db_path = root.join("data").join("agentflow.db");
+    let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open db");
+    let cr2_rows: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM approved_recall_memories) + (SELECT COUNT(*) FROM approved_recall_injections)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count cr2 rows");
+    assert_eq!(cr2_rows, 0);
+    drop(conn);
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1158,6 +1254,97 @@ async fn cr1_repeat_retry_key_conflict_cross_scope_room_budget_and_delete_permis
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ro_src}");
+
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let mut hidden = af_desk_db::conversation_recall::RecallAuditEntry::new(
+            "session_runner",
+            "memory_recall_deliver",
+            "allow",
+            None,
+        );
+        hidden.memory_id = Some("mem-e2e-hidden-from-readonly".to_string());
+        hidden.target_session_id = Some(sid_a2.clone());
+        db.record_recall_audit(&hidden)
+            .expect("seed approved recall audit row");
+    }
+    let (st, ro_audit, ro_audit_raw) = http_req_with_token(
+        port,
+        &mobile_ro_token,
+        Method::GET,
+        "/api/recall/audit?limit=200",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_audit}");
+    assert!(!ro_audit_raw.contains("mem-e2e-hidden-from-readonly"));
+    assert!(
+        ro_audit["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|row| {
+                row["memoryId"].is_null()
+                    && !row["action"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("memory_")
+            })
+    );
+    let (st, _, owner_audit_raw) =
+        http_req(port, Method::GET, "/api/recall/audit?limit=200", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(owner_audit_raw.contains("mem-e2e-hidden-from-readonly"));
+    let mut mismatched_authorization = format!("Bearer {mobile_ro_token}").into_bytes();
+    mismatched_authorization.push(0xA0);
+    let (st, listed) =
+        http_get_with_raw_authorization(port, mismatched_authorization.clone(), "/api/sessions")
+            .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let audit_rows_before_unverified = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.list_recall_audit(1000).expect("audits").len()
+    };
+    let (st, unverified_audit) = http_get_with_raw_authorization(
+        port,
+        mismatched_authorization.clone(),
+        "/api/recall/audit?limit=200",
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{unverified_audit}");
+    assert_eq!(unverified_audit["error"]["code"], "unauthorized");
+    assert!(unverified_audit.get("items").is_none());
+    let (st, unverified_search) = http_get_with_raw_authorization(
+        port,
+        mismatched_authorization,
+        "/api/search/transcripts?speaker=owner&q=SYNTH_REPEAT_TOKEN&limit=10",
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{unverified_search}");
+    assert_eq!(unverified_search["error"]["code"], "unauthorized");
+    assert!(unverified_search.get("hits").is_none());
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        assert_eq!(
+            db.list_recall_audit(1000).expect("audits").len(),
+            audit_rows_before_unverified
+        );
+    }
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM conversation_recall_audit WHERE memory_id = ?1",
+                params!["mem-e2e-hidden-from-readonly"],
+            )?;
+            Ok(())
+        })
+        .expect("remove seeded approved recall audit row");
+    }
 
     let (st, ro_send, ro_raw) = http_req_with_token(
         port,

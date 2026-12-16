@@ -227,6 +227,7 @@ impl TurnLauncher for AgyAdapter {
             effort: clean_effort.map(str::to_string),
             tool_profile: perm.profile,
             permission_policy: perm.policy,
+            web_url: request.permission.grants_web_url(request.prompt),
             routing: request.routing.clone(),
             readonly_mcp: (matches!(request.isolation, IsolationScope::Bot)
                 || matches!(request.isolation, IsolationScope::Session)

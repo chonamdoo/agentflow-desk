@@ -1132,6 +1132,9 @@ pub async fn try_handle_batch3_with_headers(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if trimmed == "/recall/memories" || trimmed.starts_with("/recall/memories/") {
+        return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;
+    }
     if trimmed == "/schedules/calendar" {
         return crate::schedule::handle_calendar_route(method, ctx).await;
     }
