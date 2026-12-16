@@ -23,7 +23,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = REPO_ROOT / "server-rs" / "crates" / "af-desk-db" / "migrations"
 TEST_CLASS = "com.agentflow.mobile.e2e.ShellAndApprovalsRealServerE2eTest"
+TEST_METHOD = "verifiesFourTabShellDarkLightAndRealApprovalEmptyErrorRejectApproveFlows"
 TEST_RUNNER = "com.agentflow.mobile.test/androidx.test.runner.AndroidJUnitRunner"
+RESTORABLE_NIGHT_MODES = ("yes", "no", "auto")
+STATUS_START = 1
+STATUS_OK = 0
+INSTRUMENTATION_RESULT_OK = -1
 AUTH_SESSION_TEXT = "로그인 화면에서 세션이 풀리는 원인을 확인해 줘."
 READONLY_PROJECT_NAME = "agentflow-desk"
 PROJECT_COUNT = 24
@@ -85,6 +90,53 @@ class RunnerError(Exception):
     pass
 
 
+def parse_instrumentation(stdout):
+    statuses = []
+    fields = {}
+    last_key = None
+    result_codes = []
+    for line in stdout.splitlines():
+        status = re.match(r"^INSTRUMENTATION_STATUS: ([A-Za-z0-9_]+)=(.*)$", line)
+        status_code = re.match(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$", line)
+        result_code = re.match(r"^INSTRUMENTATION_CODE: (-?\d+)\s*$", line)
+        if status:
+            last_key = status.group(1)
+            fields[last_key] = status.group(2)
+        elif status_code:
+            statuses.append(
+                {"class": fields.get("class"), "test": fields.get("test"), "code": int(status_code.group(1))}
+            )
+            fields = {}
+            last_key = None
+        elif result_code:
+            result_codes.append(int(result_code.group(1)))
+            last_key = None
+        elif line.startswith("INSTRUMENTATION_"):
+            last_key = None
+        elif last_key is not None:
+            fields[last_key] += "\n" + line
+    return statuses, result_codes
+
+
+def evaluate_instrumentation(returncode, stdout):
+    if returncode != 0:
+        return False, f"adb shell exited with {returncode}"
+    for marker in ("FAILURES!!!", "INSTRUMENTATION_FAILED", "Process crashed"):
+        if marker in stdout:
+            return False, f"output contains {marker}"
+    statuses, result_codes = parse_instrumentation(stdout)
+    expected = [(TEST_CLASS, TEST_METHOD, STATUS_START), (TEST_CLASS, TEST_METHOD, STATUS_OK)]
+    actual = [(s["class"], s["test"], s["code"]) for s in statuses]
+    if actual != expected:
+        return False, f"test status sequence {actual!r} is not exactly start then OK for {TEST_METHOD}"
+    if result_codes != [INSTRUMENTATION_RESULT_OK]:
+        return False, f"INSTRUMENTATION_CODE {result_codes!r} is not exactly [{INSTRUMENTATION_RESULT_OK}]"
+    ok_lines = [line.strip() for line in stdout.splitlines() if line.strip().startswith("OK (")]
+    if ok_lines != ["OK (1 test)"]:
+        return False, f"summary {ok_lines!r} is not exactly OK (1 test)"
+    return True, "1 test started and finished with STATUS_CODE 0"
+
+
 def log(stage, detail=""):
     suffix = f" {detail}" if detail else ""
     print(f"[shell-approvals-v9] {stage}{suffix}", flush=True)
@@ -120,9 +172,13 @@ class Adb:
         self.run(["reverse", "--remove", f"tcp:{device_port}"], check=False)
 
     def night_mode(self):
-        out = self.run(["shell", "cmd", "uimode", "night"], check=False).strip().lower()
-        match = re.search(r"night mode:\s*(yes|no|auto)", out)
-        return match.group(1) if match else None
+        out = self.run(["shell", "cmd", "uimode", "night"]).strip().lower()
+        values = re.findall(r"^\s*night mode:\s*(\S+)\s*$", out, re.MULTILINE)
+        if len(values) != 1 or values[0] not in RESTORABLE_NIGHT_MODES:
+            raise RunnerError(
+                "device night mode is not reliably restorable; set it to yes, no or auto before running"
+            )
+        return values[0]
 
     def set_night_mode(self, value):
         self.run(["shell", "cmd", "uimode", "night", value])
@@ -310,9 +366,8 @@ class Fixture:
         self.secrets_to_redact = [self.token]
 
     def redact(self, text):
-        for value in self.secrets_to_redact:
-            if value:
-                text = text.replace(value, "<redacted>")
+        for value in sorted({v for v in self.secrets_to_redact if v}, key=len, reverse=True):
+            text = text.replace(value, "<redacted>")
         return text
 
     def api(self, method, path, body=None, expect=(200, 201)):
@@ -694,11 +749,15 @@ class Fixture:
             )
         except subprocess.TimeoutExpired:
             raise RunnerError(f"instrumentation exceeded {self.args.timeout}s") from None
-        output = self.redact(proc.stdout.decode("utf-8", "replace"))
+        stdout = proc.stdout.decode("utf-8", "replace")
+        stderr = proc.stderr.decode("utf-8", "replace")
+        output = self.redact(stdout)
         (self.artifacts / "instrumentation.txt").write_text(output)
+        (self.artifacts / "instrumentation.stderr.txt").write_text(self.redact(stderr))
         sys.stdout.write(output)
-        failure_markers = ("FAILURES!!!", "INSTRUMENTATION_FAILED", "INSTRUMENTATION_STATUS_CODE: -2")
-        return proc.returncode == 0 and "OK (1 test)" in output and not any(m in output for m in failure_markers)
+        passed, reason = evaluate_instrumentation(proc.returncode, stdout)
+        log("instrumentation_verdict", self.redact(reason))
+        return passed
 
     def device_cleanup(self, stage, action):
         try:
@@ -711,7 +770,7 @@ class Fixture:
             self.device_cleanup("server_reverse", lambda: self.adb.reverse_remove(self.server_port))
         for port in self.reverse_ports:
             self.device_cleanup("ctrl_reverse", lambda port=port: self.adb.reverse_remove(port))
-        if self.original_night in ("yes", "no", "auto"):
+        if self.original_night in RESTORABLE_NIGHT_MODES:
             self.device_cleanup("night_mode", lambda: self.adb.set_night_mode(self.original_night))
         if self.ctrl is not None:
             self.ctrl.shutdown()

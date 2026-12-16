@@ -482,6 +482,7 @@ class ApprovalEmptyErrorParityTest {
                 HomeUiIntent.LoadFailed("Failed to connect to /127.0.0.1:19122"),
             ).state,
         )
+        var retried = 0
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 Box(Modifier.width(360.dp).fillMaxSize()) {
@@ -496,6 +497,7 @@ class ApprovalEmptyErrorParityTest {
                         onOpenHalt = {},
                         onOpenCard = {},
                         onRetry = {
+                            retried += 1
                             homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.Refresh).state
                         },
                         onOpenPairing = {},
@@ -506,7 +508,10 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
         composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+        assertEquals(0, retried)
         composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, retried)
         homeState.value = HomeReducer.reduce(homeState.value, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
         composeRule.onNodeWithText("확인 0").assertIsDisplayed()
         composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
