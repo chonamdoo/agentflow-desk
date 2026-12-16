@@ -171,12 +171,21 @@ pub(crate) fn session_violates_agy_read_only(
 
 async fn dispatch_session_turn_action(
     ctx: &Batch3Context<'_>,
+    recall_scope: crate::approved_recall::RecallProjectScope,
     sid: String,
     action: String,
     raw_body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
-    dispatch_session_turn_action_inner(ctx, sid, action, raw_body, None, true, origin).await
+    dispatch_session_turn_action_inner(
+        ctx,
+        recall_scope,
+        sid,
+        action,
+        raw_body,
+        (None, true, origin),
+    )
+    .await
 }
 
 async fn dispatch_granted_role_turn(
@@ -186,14 +195,15 @@ async fn dispatch_granted_role_turn(
     body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
+    let recall_scope = crate::approved_recall::recall_scope_for_request(ctx)
+        .map_err(SessionTurnDispatchError::Recall)?;
     let mut val = dispatch_session_turn_action_inner(
         ctx,
+        recall_scope,
         sid,
         "messages".to_string(),
         body,
-        Some(grant),
-        false,
-        origin,
+        (Some(grant), false, origin),
     )
     .await?;
     if let Some(obj) = val.as_object_mut() {
@@ -204,12 +214,11 @@ async fn dispatch_granted_role_turn(
 
 async fn dispatch_session_turn_action_inner(
     ctx: &Batch3Context<'_>,
+    recall_scope: crate::approved_recall::RecallProjectScope,
     sid: String,
     action: String,
     raw_body: Value,
-    grant: Option<&WakeGrant>,
-    mint_user_grant: bool,
-    origin: TurnOrigin,
+    (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let sid_role_check = sid.clone();
@@ -282,7 +291,7 @@ async fn dispatch_session_turn_action_inner(
     };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
-    let env = TurnDispatchEnv::from_ctx(ctx);
+    let env = TurnDispatchEnv::with_scope(ctx, recall_scope);
     dispatch_session_turn_action_locked(
         &env,
         sid,
@@ -301,18 +310,21 @@ struct TurnDispatchEnv<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
-    recall_scope: crate::approved_recall::RecallScope,
+    recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
-    fn from_ctx(ctx: &Batch3Context<'a>) -> Self {
+    fn with_scope(
+        ctx: &Batch3Context<'a>,
+        recall_scope: crate::approved_recall::RecallProjectScope,
+    ) -> Self {
         Self {
             db: ctx.db,
             state: ctx.state,
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
-            recall_scope: crate::approved_recall::recall_scope_for_request(ctx),
+            recall_scope,
         }
     }
 }
@@ -356,7 +368,7 @@ pub(crate) async fn deliver_user_message_to_session(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
-        recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+        recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -424,10 +436,7 @@ async fn dispatch_session_turn_action_locked(
     mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
 ) -> Result<Value, SessionTurnDispatchError> {
-    let recall_scope_for_db = env
-        .recall_scope
-        .clone()
-        .map_err(SessionTurnDispatchError::Recall)?;
+    let recall_scope_for_db = env.recall_scope.clone();
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
@@ -999,7 +1008,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
-                recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+                recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -2612,6 +2621,10 @@ pub async fn handle(
                 "messages" | "steer" | "interrupt" | "compact" | "respond" | "stop"
             ) && *method == Method::POST
             {
+                let recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+                    Ok(scope) => scope,
+                    Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+                };
                 let body = match ctx.parse_json_or_empty() {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
@@ -2639,6 +2652,7 @@ pub async fn handle(
                 return Some(
                     match dispatch_session_turn_action(
                         ctx,
+                        recall_scope,
                         sid,
                         action.to_string(),
                         body,
@@ -3005,6 +3019,10 @@ async fn handle_session_switch_account(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
+    let switch_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+    };
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -3212,6 +3230,7 @@ async fn handle_session_switch_account(
     let turn = if let Some(prompt) = retry_prompt {
         match dispatch_session_turn_action(
             ctx,
+            switch_recall_scope,
             sid,
             "messages".to_string(),
             json!({ "text": prompt }),
@@ -3453,6 +3472,10 @@ async fn handle_queue(
     qrest: &str,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
+    let queue_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+        Ok(scope) => scope,
+        Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+    };
     let b1 = ctx.as_batch1();
     let sid_role_check = sid.clone();
     if let Err(err) = run_db(ctx.db, move |db| {
@@ -3649,7 +3672,7 @@ async fn handle_queue(
             }
         };
         let dispatched = match dispatch_session_turn_action_locked(
-            &TurnDispatchEnv::from_ctx(ctx),
+            &TurnDispatchEnv::with_scope(ctx, queue_recall_scope),
             sid.clone(),
             "steer".to_string(),
             ingested_body,
@@ -5091,7 +5114,7 @@ mod tests {
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
-            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
+            recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         };
         super::dispatch_session_turn_action_locked(
             &env,
@@ -5105,5 +5128,138 @@ mod tests {
         .await
         .expect("owner dispatch");
         assert_eq!(selected_cards(&db), 1, "owner text selects");
+    }
+
+    #[tokio::test]
+    async fn mobile_token_revalidation_failure_terminates_messages_and_send_now_with_401_before_db_access()
+     {
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+        use http::{Method, StatusCode};
+        use http_body_util::BodyExt;
+        use serde_json::Value;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-b2-r6-reval-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("db"),
+        );
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "B2 R6 Reval",
+                "slug": "b2-r6-reval",
+                "path": dir.display().to_string()
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": project.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("session");
+        let sessions_before = db
+            .list_sessions(None, None, None, true)
+            .expect("sessions")
+            .len();
+        let turns_before = db.list_turns(&session.id).expect("turns").len();
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+
+        let msg_body = serde_json::to_vec(&json!({
+            "input": { "text": "must return 401 before session lookup or material verify" },
+            "materialRefs": [{ "materialId": "mat-nonexistent" }]
+        }))
+        .expect("msg body");
+        let create_body = serde_json::to_vec(&json!({
+            "projectId": project.id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": dir.display().to_string(),
+            "input": { "text": "must return 401" }
+        }))
+        .expect("create body");
+
+        let existing_msg_path = format!("/sessions/{}/messages", session.id);
+        let switch_path = format!("/sessions/{}/switch-account", session.id);
+        for bearer in [None, Some("cds_revoked_r6_token")] {
+            let routes: [(&str, &[u8]); 5] = [
+                ("/sessions", &create_body),
+                ("/sessions/nonexistent-session-id/messages", &msg_body),
+                (
+                    "/sessions/nonexistent-session-id/queue/nonexistent-msg/send-now",
+                    &[],
+                ),
+                (existing_msg_path.as_str(), &msg_body),
+                (switch_path.as_str(), &[]),
+            ];
+            for (path, payload) in routes {
+                let ctx = Batch3Context {
+                    model_discovery: &model_discovery,
+                    db: &db,
+                    b2: &b2,
+                    state: &b3,
+                    realtime: &b4,
+                    data_dir: &dir,
+                    host_state: &host_state,
+                    ingress_mode: &ingress,
+                    actor: "mobile:standard",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: bearer,
+                    raw_query: None,
+                    body: payload,
+                };
+                let resp = super::handle(&Method::POST, path, &ctx)
+                    .await
+                    .expect("handled");
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "path={path} bearer={bearer:?}"
+                );
+                let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+                let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+                assert_eq!(
+                    parsed["error"]["code"], "unauthorized",
+                    "path={path} body={parsed}"
+                );
+            }
+        }
+
+        assert_eq!(
+            db.list_sessions(None, None, None, true)
+                .expect("sessions")
+                .len(),
+            sessions_before
+        );
+        assert_eq!(
+            db.list_turns(&session.id).expect("turns").len(),
+            turns_before
+        );
+        assert!(db.list_recall_audit(50).expect("audit").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

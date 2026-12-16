@@ -54,7 +54,7 @@ impl RecallProjectScope {
         }
     }
 
-    fn allows(&self, storage_project_id: Option<&str>, aliases: &Registry) -> bool {
+    pub(crate) fn allows(&self, storage_project_id: Option<&str>, aliases: &Registry) -> bool {
         match self {
             Self::Unrestricted => true,
             Self::Projects(allowed) => storage_project_id.is_some_and(|storage| {

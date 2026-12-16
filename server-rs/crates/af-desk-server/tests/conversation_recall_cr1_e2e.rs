@@ -1309,13 +1309,22 @@ async fn cr1_repeat_retry_key_conflict_cross_scope_room_budget_and_delete_permis
     };
     let (st, unverified_audit) = http_get_with_raw_authorization(
         port,
-        mismatched_authorization,
+        mismatched_authorization.clone(),
         "/api/recall/audit?limit=200",
     )
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{unverified_audit}");
     assert_eq!(unverified_audit["error"]["code"], "unauthorized");
     assert!(unverified_audit.get("items").is_none());
+    let (st, unverified_search) = http_get_with_raw_authorization(
+        port,
+        mismatched_authorization,
+        "/api/search/transcripts?speaker=owner&q=SYNTH_REPEAT_TOKEN&limit=10",
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{unverified_search}");
+    assert_eq!(unverified_search["error"]["code"], "unauthorized");
+    assert!(unverified_search.get("hits").is_none());
     {
         let db =
             DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
