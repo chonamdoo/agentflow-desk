@@ -641,37 +641,45 @@ impl LspConnection {
         if let Some(hit) = self.cached_diagnostics(&uri, version).await {
             return Ok(hit);
         }
-        if let Ok(pulled) = self
+        let pull_result = self
             .send_request(
                 "textDocument/diagnostic",
                 json!({ "textDocument": { "uri": uri } }),
                 remaining_from(deadline),
             )
-            .await
-            && let Some(items) = pulled.get("items").and_then(Value::as_array)
-        {
-            let rel_path = self
-                .worktree_root
-                .normalize_returned_uri(&uri)
-                .unwrap_or_default();
-            let gen_num = self.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            let normalized = normalize_diagnostic_items(
-                items,
-                &rel_path,
-                &text,
-                self.position_encoding,
-                gen_num,
-                Some(version),
-            );
-            self.diagnostics.lock().await.insert(
-                uri,
-                StoredDiagnostics {
-                    generation: gen_num,
-                    document_version: Some(version),
-                    items: normalized.clone(),
-                },
-            );
-            return Ok((gen_num, Some(version), normalized));
+            .await;
+        match pull_result {
+            Ok(pulled) => {
+                if let Some(items) = pulled.get("items").and_then(Value::as_array) {
+                    let rel_path = self
+                        .worktree_root
+                        .normalize_returned_uri(&uri)
+                        .unwrap_or_default();
+                    let gen_num = self.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    let normalized = normalize_diagnostic_items(
+                        items,
+                        &rel_path,
+                        &text,
+                        self.position_encoding,
+                        gen_num,
+                        Some(version),
+                    );
+                    self.diagnostics.lock().await.insert(
+                        uri,
+                        StoredDiagnostics {
+                            generation: gen_num,
+                            document_version: Some(version),
+                            items: normalized.clone(),
+                        },
+                    );
+                    return Ok((gen_num, Some(version), normalized));
+                }
+            }
+            Err(err) => {
+                if err.code == "lsp_connection_closed" || self.unhealthy.load(Ordering::Acquire) {
+                    return Err(err);
+                }
+            }
         }
         let wait_deadline =
             Instant::now() + remaining_from(deadline).min(self.push_diagnostics_wait);
@@ -681,6 +689,13 @@ impl LspConnection {
             notified.as_mut().enable();
             if let Some(hit) = self.cached_diagnostics(&uri, version).await {
                 return Ok(hit);
+            }
+            if self.unhealthy.load(Ordering::Acquire) {
+                return Err(LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "lsp_connection_closed",
+                    "LSP server exited unexpectedly",
+                ));
             }
             if tokio::time::timeout(remaining_from(wait_deadline), notified)
                 .await
@@ -1161,6 +1176,7 @@ fn spawn_reader_loop(stdout: ChildStdout, ctx: ReaderLoopContext) -> JoinHandle<
             handle_incoming_message(&ctx, msg).await;
         }
         ctx.unhealthy.store(true, Ordering::Release);
+        ctx.diagnostics_notify.notify_waiters();
         let mut pending_guard = ctx.pending.lock().await;
         for (_, tx) in pending_guard.drain() {
             let _ = tx.send(Err(LspError::new(

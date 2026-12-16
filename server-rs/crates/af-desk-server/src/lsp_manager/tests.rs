@@ -121,6 +121,8 @@ while True:
                 "method": "textDocument/publishDiagnostics",
                 "params": {"uri": uri, "version": ver, "diagnostics": delayed_items},
             },)).start()
+        if "CRASH_MID_WAIT" in text:
+            threading.Timer(0.1, os._exit, args=(1,)).start()
         if "EMIT_DIAG" in text:
             send({
                 "jsonrpc": "2.0",
@@ -327,6 +329,8 @@ while True:
                     },
                 })
         send({"jsonrpc": "2.0", "id": msg_id, "result": items})
+    elif method == "textDocument/diagnostic" and "CRASH_ON_PULL" in docs.get((params.get("textDocument") or {}).get("uri", ""), (1, ""))[1]:
+        os._exit(1)
     elif method == "textDocument/diagnostic" and pull_disabled:
         send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "Unhandled method textDocument/diagnostic"}})
     elif method == "textDocument/diagnostic":
@@ -3533,7 +3537,7 @@ async fn default_rss_limits_fit_multi_process_language_server_without_eviction()
     manager.enforce_rss_limits().await;
     let over = manager.status().await;
     assert_eq!(over.active_instances, 0);
-    assert!(over.memory_evictions >= 1);
+    assert_eq!(over.memory_evictions, 1);
 
     manager.shutdown().await;
 }
@@ -3663,4 +3667,53 @@ async fn silent_push_only_server_returns_empty_after_bounded_wait() {
     );
 
     manager.shutdown().await;
+}
+
+async fn assert_diagnostics_fail_fast_on_server_exit(label: &str, marker_text: &str) {
+    let tmp = TempTestDir::new(label);
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[("src/lib.rs", marker_text), ("src/warm.rs", "warm\n")],
+    );
+    let (manager, _tx) = start_push_only_manager(&tmp, None);
+    let _ = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::DocumentSymbols,
+            "src/warm.rs",
+            "warm\n",
+        ))
+        .await
+        .expect("warm spawn");
+
+    let started = Instant::now();
+    let result = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            marker_text,
+        ))
+        .await;
+    let elapsed = started.elapsed();
+
+    let err = result.expect_err("server exit must surface as an error, not empty diagnostics");
+    assert_eq!(err.code, "lsp_connection_closed");
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "server exit must wake the diagnostics wait before the 2s cap, took {elapsed:?}"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_only_server_exit_mid_wait_wakes_diagnostics_with_connection_closed() {
+    assert_diagnostics_fail_fast_on_server_exit("push-crash-mid-wait", "CRASH_MID_WAIT\n").await;
+}
+
+#[tokio::test]
+async fn server_exit_during_diagnostic_pull_returns_connection_closed_immediately() {
+    assert_diagnostics_fail_fast_on_server_exit("pull-crash", "CRASH_ON_PULL\n").await;
 }
