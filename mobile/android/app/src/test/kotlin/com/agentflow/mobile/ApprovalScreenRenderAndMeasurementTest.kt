@@ -210,6 +210,34 @@ class ApprovalScreenRenderAndMeasurementTest {
     }
 
     @Test
+    fun localWriteHeadingNamesTheVerifiedClassNotAFileForScopedAppClicks() {
+        val click = sampleApproval().copy(
+            descriptor = sampleApproval().descriptor.copy(
+                toolName = "computer.click",
+                actionClass = ActionClass.fromWire("write_scoped"),
+                target = "com.apple.Safari",
+            ),
+            sendPreview = null,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = click,
+                        inbox = InboxUiState(readState = ApprovalScreenReadState.Authoritative),
+                        nowMs = nowMs,
+                        dispatch = {},
+                        onBack = {},
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("로컬 쓰기 승인 대기").assertIsDisplayed()
+        composeRule.onAllNodesWithText("파일 변경", substring = true).assertCountEquals(0)
+    }
+
+    @Test
     fun approvalScreenSeparatesReadStatesAndMeasuresBoundsForDesignAudit() {
         var darkTheme by mutableStateOf(true)
         var currentItem by mutableStateOf<BotApprovalItem?>(sampleApproval())

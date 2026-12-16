@@ -157,11 +157,11 @@ class ApprovalEmptyErrorParityTest {
                         state = HomeUiState(
                             activeHost = host(),
                             snapshot = emptySnapshot().copy(
-                                boardCards = listOf(approval, task),
-                                approvalFeedState = if (phase.value == 2) ApprovalFeedState.Loaded(emptyList()) else feedError,
+                                boardCards = if (phase.value == 3) listOf(task) else listOf(approval, task),
+                                approvalFeedState = if (phase.value >= 2) ApprovalFeedState.Loaded(emptyList()) else feedError,
                             ),
                             errorMessage = if (phase.value == 0) "Failed to connect to /127.0.0.1:19122" else null,
-                            connectionLost = phase.value != 2,
+                            connectionLost = phase.value < 2,
                             isLoading = phase.value == 1,
                         ),
                         unreadCount = 0,
@@ -188,6 +188,9 @@ class ApprovalEmptyErrorParityTest {
         phase.value = 2
         composeRule.onNodeWithText("저장된 승인 요청").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("승인 요청은 최신 상태를 받은 뒤 다시 표시합니다.").assertCountEquals(0)
+        phase.value = 3
+        composeRule.onAllNodesWithText("저장된 승인 요청").assertCountEquals(0)
+        composeRule.onNodeWithText("저장된 작업").performScrollTo().assertIsDisplayed()
     }
 
     @Test

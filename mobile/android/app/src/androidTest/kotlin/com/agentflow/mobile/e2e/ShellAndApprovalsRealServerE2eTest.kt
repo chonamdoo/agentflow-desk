@@ -302,11 +302,11 @@ class ShellAndApprovalsRealServerE2eTest {
 
             scrollToAndClickSubstring("file.edit")
             val darkFileEditReady = waitForCondition(15_000L) {
-                hasAnyNodeWithText("파일 변경 승인 대기") &&
+                hasAnyNodeWithText("로컬 쓰기 승인 대기") &&
                     hasSubstringNode("README.md 한 파일을 수정합니다") &&
                     hasAnyNodeWithText("승인")
             }
-            val darkHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
+            val darkHasTitle = hasAnyNodeWithText("로컬 쓰기 승인 대기")
             val darkHasTarget = hasSubstringNode("README.md")
             val darkHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
             val darkHasApprove = hasAnyNodeWithText("승인")
@@ -340,11 +340,11 @@ class ShellAndApprovalsRealServerE2eTest {
 
             scrollToAndClickSubstring("file.edit")
             val lightFileEditReady = waitForCondition(15_000L) {
-                hasAnyNodeWithText("파일 변경 승인 대기") &&
+                hasAnyNodeWithText("로컬 쓰기 승인 대기") &&
                     hasSubstringNode("README.md 한 파일을 수정합니다") &&
                     hasAnyNodeWithText("승인")
             }
-            val lightHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
+            val lightHasTitle = hasAnyNodeWithText("로컬 쓰기 승인 대기")
             val lightHasTarget = hasSubstringNode("README.md")
             val lightHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
             val lightHasApprove = hasAnyNodeWithText("승인")

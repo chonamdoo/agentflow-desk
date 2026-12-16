@@ -429,14 +429,14 @@ fun ApprovalScreen(
             return@ScreenList
         }
         item {
-            val isLocalFileEdit = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
+            val isLocalWrite = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
             Column(
                 modifier = Modifier.testTag("approval-detail:${item.approvalId}"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 ScreenTitle(
-                    text = if (isLocalFileEdit) "파일 변경 승인 대기" else "확인 요청",
-                    subtitle = if (isLocalFileEdit) {
+                    text = if (isLocalWrite) "로컬 쓰기 승인 대기" else "확인 요청",
+                    subtitle = if (isLocalWrite) {
                         "${item.botDisplayName} · ${item.descriptor.target}"
                     } else {
                         "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"

@@ -31,6 +31,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
@@ -56,13 +58,17 @@ class ComposerFocusRingRealServerE2eTest {
         val density = context.resources.displayMetrics.density
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        composeRule.withRealServerMainActivity(launchIntent) { activity ->
+        composeRule.withRealServerMainActivity(launchIntent) { launched ->
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
             var isDarkTheme = false
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MainActivity>()
+                    .lastOrNull() ?: launched
                 val systemDark =
                     (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
                 isDarkTheme = when (activity.devicePrefs.state.value.displayMode) {
