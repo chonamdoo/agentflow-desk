@@ -9,6 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { delimiter, join } from "node:path";
 import { type Browser, expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -173,6 +174,42 @@ async function retryUntilVisible(target: Locator, attempt: () => Promise<void>) 
     await attempt();
     await target.waitFor({ state: "visible", timeout: 500 }).catch(() => undefined);
   }
+}
+
+async function freeLoopbackPort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === "object" ? addr.port : 0;
+      srv.close(() => (port ? resolve(port) : reject(new Error("no loopback port"))));
+    });
+  });
+}
+
+async function attachCookie(server: E2eServer, attachUrl: string) {
+  const issue = (await (
+    await fetch(`${server.url}/api/auth/device/issue`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ label: "LS6 remote viewer" }),
+    })
+  ).json()) as { code: string; instanceId: string };
+  const exchange = await fetch(`${attachUrl}/api/auth/device/exchange`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: attachUrl },
+    body: JSON.stringify({
+      code: issue.code,
+      deviceLabel: "LS6 remote viewer",
+      instanceId: issue.instanceId,
+    }),
+  });
+  expect(exchange.status).toBe(200);
+  const pair = (exchange.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+  const eq = pair.indexOf("=");
+  expect(eq).toBeGreaterThan(0);
+  return { name: pair.slice(0, eq), value: pair.slice(eq + 1) };
 }
 
 async function withRustSession(
@@ -401,6 +438,75 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
       await expect(card).toHaveCount(0);
       await shot(page, "ls6-installed.png");
       expect(installCalls).toEqual([]);
+      await ctx.close();
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("remote ssh-attach viewer gets a read-only notice and no code analysis actions", async ({
+    browser,
+  }) => {
+    test.setTimeout(120_000);
+    const attachPort = await freeLoopbackPort();
+    const attachUrl = `http://127.0.0.1:${attachPort}`;
+    const server = await startE2eServer({
+      useAfStub: true,
+      env: (base, env) => {
+        const hostModeFile = join(base, "host-mode");
+        writeFileSync(hostModeFile, "normal\n", "utf8");
+        return {
+          ...env,
+          AFDESK_HEADLESS_HOST: "1",
+          AFDESK_HOST_MODE_FILE: hostModeFile,
+          AFDESK_SSH_ATTACH_PORT: String(attachPort),
+        };
+      },
+    });
+    try {
+      const sessionId = await setupProject(server, {
+        "Cargo.toml": CARGO_TOML,
+        "src/main.rs": MAIN_RS,
+        "src/util.rs": UTIL_RS,
+      });
+      await enableLsp(server);
+      const cookie = await attachCookie(server, attachUrl);
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+      await ctx.addCookies([{ ...cookie, url: attachUrl }]);
+      const page = await ctx.newPage();
+      const lspResponses: { url: string; status: number }[] = [];
+      page.on("response", (res) => {
+        if (res.url().includes("/api/lsp/")) {
+          lspResponses.push({ url: res.url(), status: res.status() });
+        }
+      });
+      await page.goto(`${attachUrl}/sessions/${encodeURIComponent(sessionId)}`, {
+        waitUntil: "domcontentloaded",
+      });
+      await page.keyboard.press("Alt+2");
+      const filesTab = page.getByRole("tab", { name: "폴더", exact: true }).first();
+      await expect(filesTab).toBeVisible({ timeout: 15_000 });
+      await filesTab.click();
+      await stopFollowing(page);
+      await selectFile(page, "src/main.rs");
+      const toggle = page.getByRole("button", { name: "코드 분석", exact: true });
+      await expect(toggle).toBeVisible({ timeout: 15_000 });
+      await toggle.focus();
+      await page.keyboard.press("Enter");
+      const region = page.getByRole("region", { name: "코드 분석" });
+      await expect(region.getByText(/원격 연결에서는 코드 분석을 쓸 수 없습니다/)).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(region.getByRole("button", { name: "진단 실행" })).toHaveCount(0);
+      await expect(region.getByRole("button", { name: "다시 확인" })).toHaveCount(0);
+      expect(lspResponses.length).toBeGreaterThan(0);
+      expect(lspResponses.every((r) => r.url.endsWith("/api/lsp/status") && r.status === 404)).toBe(
+        true,
+      );
+      await expect(
+        page.getByText("pub fn helper").or(page.getByText("mod util;")).first(),
+      ).toBeVisible();
+      await shot(page, "ls6-remote-attach.png");
       await ctx.close();
     } finally {
       await server.stop();

@@ -144,7 +144,7 @@ function clientWithLsp(state: CapabilityState | null) {
 
 function renderPanel(
   over: Partial<Parameters<typeof CodeIntelPanel>[0]> = {},
-  client = createMockClient(),
+  client = clientWithLsp({ state: "available" }),
 ) {
   const onNavigate = vi.fn();
   const view = renderWithClient(
@@ -153,6 +153,7 @@ function renderPanel(
       worktreeRoot="/w"
       path="src/main.rs"
       content={CONTENT}
+      contentState="ready"
       onNavigate={onNavigate}
       {...over}
     />,
@@ -165,26 +166,39 @@ async function openPanel() {
   fireEvent.click(screen.getByRole("button", { name: "코드 분석" }));
 }
 
-function SwitchFileHarness() {
-  const [file, setFile] = useState({ path: "src/main.rs", content: CONTENT });
+const NEXT_FILES: Readonly<Record<string, string>> = {
+  "src/lib.rs": "pub fn helper() {}\n",
+  "README.md": "# demo\n",
+};
+
+function SwitchFileHarness({ initialPath = "src/main.rs" }: { initialPath?: string }) {
+  const [file, setFile] = useState({ path: initialPath, content: CONTENT });
   return (
     <>
+      {Object.entries(NEXT_FILES).map(([path, content]) => (
+        <button key={path} type="button" onClick={() => setFile({ path, content })}>
+          {`switch to ${path}`}
+        </button>
+      ))}
       <button
         type="button"
-        onClick={() => setFile({ path: "src/lib.rs", content: "pub fn helper() {}\n" })}
+        onClick={() => setFile({ path: "src/app.ts", content: "let a = 1;\n" })}
       >
-        switch file
+        switch to src/app.ts
       </button>
       <CodeIntelPanel
-        sessionId="s1"
+        sessionId="harness"
         worktreeRoot="/w"
         path={file.path}
         content={file.content}
+        contentState="ready"
         onNavigate={() => {}}
       />
     </>
   );
 }
+
+const LSP_AVAILABLE = () => clientWithLsp({ state: "available" });
 
 beforeEach(() => {
   calls = [];
@@ -222,6 +236,19 @@ describe("lsp query request validation", () => {
     expect(result).toMatchObject({ kind: "error", code: "invalid_lsp_request" });
     expect(calls).toHaveLength(0);
   });
+
+  it("refuses a body over the server's 1 MiB API limit without calling the server", async () => {
+    stubFetch(() => json({}));
+    const result = await queryLsp({
+      language: "rust",
+      worktreeRoot: "/w",
+      operation: "diagnostics",
+      path: "src/main.rs",
+      bufferText: "가".repeat(400_000),
+    });
+    expect(result).toMatchObject({ kind: "error", code: "lsp_request_too_large" });
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe("lsp failure classification", () => {
@@ -248,6 +275,24 @@ describe("lsp failure classification", () => {
     expect(
       classifyLspFailure(504, { code: "lsp_request_timeout", message: "", fallback: null }).kind,
     ).toBe("error");
+  });
+
+  it("classifies by error code before status", () => {
+    expect(
+      classifyLspFailure(404, { code: "document_not_found", message: "", fallback: null }),
+    ).toMatchObject({ kind: "error", code: "document_not_found" });
+    expect(
+      classifyLspFailure(403, { code: "invalid_worktree_root", message: "", fallback: null }),
+    ).toMatchObject({ kind: "error", code: "invalid_worktree_root" });
+    expect(
+      classifyLspFailure(403, { code: "readonly_forbidden", message: "", fallback: null }).kind,
+    ).toBe("remote_read_only");
+    expect(
+      classifyLspFailure(404, { code: "unknown_error", message: "", fallback: null }),
+    ).toMatchObject({ kind: "remote_read_only", code: "route_denied" });
+    expect(
+      classifyLspFailure(413, { code: "payload_too_large", message: "", fallback: null }),
+    ).toMatchObject({ kind: "error", code: "lsp_request_too_large" });
   });
 });
 
@@ -290,14 +335,23 @@ describe("CodeIntelPanel", () => {
     expect(within(region).queryByRole("button", { name: "다시 확인" })).toBeNull();
   });
 
-  it("tells an older Desk server without code analysis routes apart from errors", async () => {
-    stubFetch(() => json({ error: { code: "not_found", message: "no route" } }, 404));
+  it("reads an uncoded 404 from a server that advertises lsp.manager as an ingress denial", async () => {
+    stubFetch(() => new Response("Not found", { status: 404 }));
     renderPanel();
+    await openPanel();
+    expect(await screen.findByText(/원격 연결에서는 코드 분석을 쓸 수 없습니다/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
+  });
+
+  it("fails closed when the snapshot carries no capabilities", async () => {
+    stubFetch(() => json(status([server()])));
+    renderPanel({}, clientWithLsp(null));
     await openPanel();
     expect(
       await screen.findByText(/이 Desk 서버 버전은 코드 분석을 지원하지 않습니다/),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
+    expect(calls.filter((c) => c.url.includes("/api/lsp/"))).toEqual([]);
   });
 
   it("explains the fallback when the server has code analysis switched off", async () => {
@@ -556,11 +610,171 @@ describe("CodeIntelPanel", () => {
         }),
       );
     });
-    renderWithClient(<SwitchFileHarness />);
+    renderWithClient(<SwitchFileHarness />, LSP_AVAILABLE());
     await openPanel();
     fireEvent.click(await screen.findByRole("button", { name: "진단 실행" }));
     expect(await screen.findByText(/unused variable/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "switch file" }));
+    fireEvent.click(screen.getByRole("button", { name: "switch to src/lib.rs" }));
     await waitFor(() => expect(screen.queryByText(/unused variable/)).toBeNull());
+  });
+
+  it("drops a late answer from the previous file after switching files", async () => {
+    let resolveQuery: ((r: Response) => void) | null = null;
+    let aborted = false;
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return new Promise<Response>((resolve) => {
+        resolveQuery = resolve;
+      });
+    });
+    renderWithClient(<SwitchFileHarness />, LSP_AVAILABLE());
+    await openPanel();
+    fireEvent.click(await screen.findByRole("tab", { name: "이동" }));
+    fireEvent.click(screen.getByRole("button", { name: "정의로 이동" }));
+    await screen.findByRole("button", { name: "취소" });
+    fireEvent.click(screen.getByRole("button", { name: "switch to src/lib.rs" }));
+    expect(aborted).toBe(true);
+    await act(async () =>
+      resolveQuery?.(
+        json(
+          readReply({
+            operation: "definition",
+            locations: [{ path: "src/stale.rs", range: RANGE(0, 0, 1) }],
+          }),
+        ),
+      ),
+    );
+    expect(screen.queryByText(/src\/stale\.rs/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "취소" })).toBeNull();
+  });
+
+  it("sends one rediscover for repeated clicks and drops it after choosing later", async () => {
+    let rediscovered = 0;
+    let rediscoverAborted = false;
+    stubFetch((url, init) => {
+      if (url.endsWith("/api/lsp/rediscover")) {
+        rediscovered += 1;
+        init?.signal?.addEventListener("abort", () => {
+          rediscoverAborted = true;
+        });
+        return new Promise<Response>(() => {});
+      }
+      return json(
+        status([
+          server({
+            installed: false,
+            compatibility: "not_installed",
+            installState: "not_installed",
+          }),
+        ]),
+      );
+    });
+    renderPanel();
+    await openPanel();
+    const card = await screen.findByRole("group", { name: "rust-analyzer 설치 안내" });
+    fireEvent.click(within(card).getByRole("button", { name: "다시 확인" }));
+    fireEvent.click(within(card).getByRole("button", { name: /다시 확인|확인 중/ }));
+    fireEvent.click(within(card).getByRole("button", { name: /다시 확인|확인 중/ }));
+    expect(rediscovered).toBe(1);
+    fireEvent.click(within(card).getByRole("button", { name: "나중에" }));
+    expect(rediscoverAborted).toBe(true);
+  });
+
+  it("remembers continuing without a language server per language", async () => {
+    stubFetch(() =>
+      json(
+        status([
+          server({ compatibility: "incompatible", detectedVersion: "0.2.0" }),
+          server({
+            language: "type_script",
+            serverName: "typescript-language-server",
+            compatibility: "incompatible",
+            detectedVersion: "0.1.0",
+          }),
+        ]),
+      ),
+    );
+    renderWithClient(<SwitchFileHarness />, LSP_AVAILABLE());
+    await openPanel();
+    const card = await screen.findByRole("group", { name: "rust-analyzer 설치 안내" });
+    fireEvent.click(within(card).getByRole("button", { name: "설치 없이 계속" }));
+    expect(await screen.findByText(/코드 분석 없이 계속합니다/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "switch to src/app.ts" }));
+    expect(
+      await screen.findByRole("group", { name: "typescript-language-server 설치 안내" }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/코드 분석 없이 계속합니다/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "switch to src/lib.rs" }));
+    expect(await screen.findByText(/코드 분석 없이 계속합니다/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "설치 안내 다시 보기" }));
+  });
+
+  it("blocks position queries and preview with a reason when only part of the file was read", async () => {
+    stubFetch((url) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      return json(
+        readReply({
+          diagnostics: [
+            {
+              path: "src/main.rs",
+              severity: 1,
+              code: null,
+              source: null,
+              message: "big file issue",
+              range: RANGE(1, 18, 22),
+              generation: 1,
+              documentVersion: null,
+            },
+          ],
+        }),
+      );
+    });
+    renderPanel({ content: null, contentState: "truncated" });
+    await openPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "진단 실행" }));
+    expect(
+      await screen.findByRole("button", { name: /^2행 · 오류 · big file issue/ }),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "이동" }));
+    expect(screen.getByText(/파일이 커서 일부만 읽었습니다/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "정의로 이동" }).hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "참조 찾기" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("tab", { name: "변경 미리보기" }));
+    expect(screen.getByText(/파일이 커서 일부만 읽었습니다/)).toBeTruthy();
+    expect(screen.queryByLabelText("미리보기 내용")).toBeNull();
+    expect(bodies("/api/lsp/query")).toHaveLength(1);
+  });
+
+  it("blocks an oversized, stale or unsupported preview", async () => {
+    let supported = true;
+    stubFetch((url) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      return json(readReply({ supported, diagnostics: [] }));
+    });
+    renderPanel();
+    await openPanel();
+    fireEvent.click(await screen.findByRole("tab", { name: "변경 미리보기" }));
+    const box = screen.getByLabelText("미리보기 내용");
+    fireEvent.change(box, { target: { value: "가".repeat(400_000) } });
+    expect(screen.getByRole("alert").textContent).toContain("1 MiB");
+    expect(screen.getByRole("button", { name: "미리보기 분석" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    const draft = CONTENT.replace("helper", "helper2");
+    fireEvent.change(box, { target: { value: draft } });
+    fireEvent.click(screen.getByRole("button", { name: "미리보기 분석" }));
+    expect(await screen.findByTestId("virtual-diff")).toBeTruthy();
+    fireEvent.change(box, { target: { value: `${draft}// more\n` } });
+    expect(screen.getByText(/분석한 뒤 내용이 바뀌었습니다/)).toBeTruthy();
+    expect(screen.queryByTestId("virtual-diff")).toBeNull();
+    expect(screen.queryByText("문제 없음")).toBeNull();
+    supported = false;
+    fireEvent.click(screen.getByRole("button", { name: "미리보기 분석" }));
+    expect(await screen.findByText(/미리보기 결과를 보여 줄 수 없습니다/)).toBeTruthy();
+    expect(screen.queryByText("문제 없음")).toBeNull();
+    expect(screen.queryByTestId("virtual-diff")).toBeNull();
   });
 });

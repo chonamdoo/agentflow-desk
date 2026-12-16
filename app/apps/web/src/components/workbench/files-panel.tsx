@@ -17,7 +17,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { filesToAttachments } from "@/components/composer/attachments";
-import { CodeIntelPanel } from "@/components/lsp/code-intel-panel";
+import { CodeIntelPanel, type ContentState } from "@/components/lsp/code-intel-panel";
 import { Markdown } from "@/components/thread/markdown";
 import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -533,7 +533,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     setFocus({ path, line });
   };
   const focusedLine = focus && focus.path === selected ? focus.line : null;
-  const worktreeRoot = session?.worktreePath ?? session?.cwd ?? null;
+  const worktreeRoot = list.data?.root ?? null;
+  const codeIntelContentState: ContentState = preview
+    ? preview.truncated
+      ? "truncated"
+      : "ready"
+    : file.isPending
+      ? "loading"
+      : "unreadable";
 
   const repoLabel =
     project?.name ??
@@ -794,6 +801,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             worktreeRoot={worktreeRoot}
             path={selected}
             content={preview && !preview.truncated ? preview.content : null}
+            contentState={codeIntelContentState}
             onNavigate={navigateTo}
           />
         )}

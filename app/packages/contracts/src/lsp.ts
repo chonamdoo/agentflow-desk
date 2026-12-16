@@ -180,6 +180,8 @@ export type LspManagerStatus = z.infer<typeof LspManagerStatusSchema>;
 const trimmed = (value: unknown): string | null =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 
+export const LSP_QUERY_BODY_LIMIT_BYTES = 1024 * 1024;
+
 export const LspErrorBodySchema = z.unknown().transform((raw) => {
   const body = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const nested =

@@ -1,6 +1,7 @@
 import {
   type Capabilities,
   capabilityState,
+  LSP_QUERY_BODY_LIMIT_BYTES,
   type LspDiagnostic,
   type LspLocation,
   type LspReadQueryKind,
@@ -19,10 +20,26 @@ import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useResolvedTheme } from "@/stores/theme";
 import { LspInstallCard, needsInstallCard } from "./install-card";
-import { fetchLspStatus, type LspFailure, queryLsp, rediscoverLsp } from "./lsp-api";
+import {
+  fetchLspStatus,
+  type LspFailure,
+  lspQueryBodyBytes,
+  queryLsp,
+  rediscoverLsp,
+} from "./lsp-api";
 import { codePointColumnToUtf8, lineTextAt, utf8ColumnToCodePoint } from "./position";
 
 type Tab = "diagnostics" | "navigate" | "preview";
+
+export type ContentState = "ready" | "loading" | "truncated" | "unreadable";
+
+const CONTENT_NOTE: Readonly<Record<Exclude<ContentState, "ready">, string>> = {
+  loading: "파일 내용을 읽는 중입니다. 위치 지정과 변경 미리보기는 내용을 읽은 뒤 쓸 수 있습니다.",
+  truncated:
+    "파일이 커서 일부만 읽었습니다. 위치 지정과 변경 미리보기는 전체 내용이 있어야 해서 쓸 수 없습니다. 진단은 서버가 파일을 직접 읽어 실행합니다.",
+  unreadable:
+    "파일 내용을 읽지 못해 위치 지정과 변경 미리보기를 쓸 수 없습니다. 진단은 서버가 파일을 직접 읽어 실행합니다.",
+};
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "diagnostics", label: "진단" },
@@ -41,7 +58,7 @@ type DocResults = {
   failure: LspFailure | null;
   diagnostics: { supported: boolean; items: LspDiagnostic[] } | null;
   symbols: LspSymbol[] | null;
-  preview: { base: string; text: string; items: LspDiagnostic[] } | null;
+  preview: { base: string; text: string; supported: boolean; items: LspDiagnostic[] } | null;
   draft: string | null;
 };
 
@@ -51,7 +68,13 @@ function emptyDoc(key: string): DocResults {
 
 const LSP_STATUS_KEY = ["lsp-status"] as const;
 
-type LocationList = { title: string; items: LspLocation[]; supported: boolean };
+type LocationList = {
+  title: string;
+  items: LspLocation[];
+  supported: boolean;
+  sourcePath: string;
+  sourceText: string | null;
+};
 
 function keyed<T>(items: readonly T[], keyOf: (item: T) => string): { key: string; item: T }[] {
   const seen = new Map<string, number>();
@@ -67,12 +90,17 @@ function rangeKey(path: string, range: LspLocation["range"]): string {
   return `${path}:${range.startLine}:${range.startCharacter}:${range.endLine}:${range.endCharacter}`;
 }
 
-function displayColumn(content: string, line: number, byteColumn: number): number {
+function displayColumn(content: string | null, line: number, byteColumn: number): number | null {
+  if (content === null) return null;
   return utf8ColumnToCodePoint(lineTextAt(content, line), byteColumn) + 1;
 }
 
+function lineColumnText(line: number, column: number | null): string {
+  return column === null ? `${line}행` : `${line}행 ${column}열`;
+}
+
 function capabilityFailure(capabilities: Capabilities | undefined): LspFailure | null {
-  if (!capabilities) return null;
+  if (!capabilities) return { kind: "unsupported_server" };
   const state = capabilityState(capabilities, "lsp.manager");
   if (state.state === "available") return null;
   if (state.reason === "not_built") return { kind: "unsupported_server" };
@@ -86,6 +114,8 @@ const ERROR_TEXT: Readonly<Record<string, string>> = {
   lsp_concurrency_limit_reached:
     "동시에 실행할 수 있는 언어 서버 수를 넘었습니다. 잠시 뒤 다시 시도하세요.",
   lsp_request_timeout: "언어 서버 응답이 늦어 요청을 멈췄습니다. 다시 시도하세요.",
+  lsp_request_too_large: "보낼 내용이 1 MiB를 넘어 분석할 수 없습니다. 내용을 줄이세요.",
+  invalid_worktree_root: "이 세션의 작업 폴더를 분석할 수 없습니다.",
   lsp_connection_closed: "언어 서버 연결이 끊겼습니다. 다시 시도하면 새로 시작합니다.",
   estop_active: "긴급 정지 중이라 코드 분석을 쓸 수 없습니다.",
   document_not_found: "이 파일을 작업 폴더에서 찾을 수 없습니다.",
@@ -123,7 +153,7 @@ function DiagnosticList({
   onSelect,
 }: {
   items: LspDiagnostic[];
-  content: string;
+  content: string | null;
   onSelect?: (line: number) => void;
 }) {
   if (items.length === 0) {
@@ -134,11 +164,11 @@ function DiagnosticList({
       {keyed(items, (d) => `${rangeKey(d.path, d.range)}:${d.message}`).map(({ key, item: d }) => {
         const line = d.range.startLine + 1;
         const column = displayColumn(content, d.range.startLine, d.range.startCharacter);
-        const label = `${line}행 ${column}열 · ${SEVERITY[d.severity] ?? "알림"} · ${d.message}`;
+        const label = `${lineColumnText(line, column)} · ${SEVERITY[d.severity] ?? "알림"} · ${d.message}`;
         const body = (
           <>
             <span className="shrink-0 font-mono text-[var(--fg3,var(--muted-foreground))]">
-              {line}행 {column}열
+              {lineColumnText(line, column)}
             </span>
             <span
               className={cn(
@@ -180,15 +210,19 @@ export function CodeIntelPanel({
   worktreeRoot,
   path,
   content,
+  contentState,
   onNavigate,
 }: {
   sessionId: string;
   worktreeRoot: string;
   path: string;
   content: string | null;
+  contentState: ContentState;
   onNavigate: (path: string, line: number) => void;
 }) {
   const text = content ?? "";
+  const hasContent = content !== null && contentState === "ready";
+  const contentNote = contentState === "ready" ? null : CONTENT_NOTE[contentState];
   const language = lspLanguageForPath(path);
   const regionId = useId();
   const lineId = useId();
@@ -200,15 +234,22 @@ export function CodeIntelPanel({
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("diagnostics");
   const [checking, setChecking] = useState(false);
-  const [continued, setContinued] = useState(() =>
-    language ? continuedWithout.has(`${sessionId}:${language}`) : false,
-  );
+  const [, setContinuedVersion] = useState(0);
+  const continuedKey = language ? `${sessionId}:${language}` : null;
+  const continued = continuedKey !== null && continuedWithout.has(continuedKey);
+  const setContinued = (value: boolean) => {
+    if (continuedKey === null) return;
+    if (value) continuedWithout.add(continuedKey);
+    else continuedWithout.delete(continuedKey);
+    setContinuedVersion((v) => v + 1);
+  };
   const [pendingState, setPendingState] = useState<Pending | null>(null);
   const [doc, setDoc] = useState<DocResults>(() => emptyDoc(""));
   const [locations, setLocations] = useState<LocationList | null>(null);
   const [lineInput, setLineInput] = useState("1");
   const [columnInput, setColumnInput] = useState("1");
   const pendingRef = useRef<Pending | null>(null);
+  const recheckRef = useRef<AbortController | null>(null);
 
   const statusQuery = useQuery({
     queryKey: LSP_STATUS_KEY,
@@ -219,7 +260,14 @@ export function CodeIntelPanel({
   });
   const status = statusQuery.data ?? null;
 
-  const docKey = `${path}\u0000${text}`;
+  const docKey = `${path}\u0000${hasContent ? text : `\u0001${contentState}`}`;
+  const [seenDocKey, setSeenDocKey] = useState(docKey);
+  if (seenDocKey !== docKey) {
+    setSeenDocKey(docKey);
+    pendingRef.current?.controller.abort();
+    pendingRef.current = null;
+    setPendingState(null);
+  }
   const current = doc.key === docKey ? doc : emptyDoc(docKey);
   const { failure, diagnostics, symbols, preview } = current;
   const draft = current.draft ?? text;
@@ -230,11 +278,23 @@ export function CodeIntelPanel({
   if (!language) return null;
 
   const recheck = async () => {
+    if (recheckRef.current) return;
+    const controller = new AbortController();
+    recheckRef.current = controller;
     setChecking(true);
     patchDoc({ failure: null });
-    const result = await rediscoverLsp();
+    const result = await rediscoverLsp(controller.signal);
+    if (recheckRef.current !== controller) return;
+    recheckRef.current = null;
     setChecking(false);
+    if (controller.signal.aborted || result.kind === "cancelled") return;
     queryClient.setQueryData(LSP_STATUS_KEY, result);
+  };
+
+  const stopRecheck = () => {
+    recheckRef.current?.abort();
+    recheckRef.current = null;
+    setChecking(false);
   };
 
   const server =
@@ -290,13 +350,27 @@ export function CodeIntelPanel({
     return { line, character: codePointColumnToUtf8(lineTextAt(text, line), column) };
   };
 
-  const locationLabel = (loc: LspLocation) => {
+  const locationLabel = (list: LocationList, loc: LspLocation) => {
     const line = loc.range.startLine + 1;
-    if (loc.path !== path) return `${loc.path}:${line}행`;
-    return `${loc.path}:${line}행 ${displayColumn(text, loc.range.startLine, loc.range.startCharacter)}열`;
+    if (loc.path !== list.sourcePath) return `${loc.path}:${line}행`;
+    const column = displayColumn(list.sourceText, loc.range.startLine, loc.range.startCharacter);
+    return `${loc.path}:${lineColumnText(line, column)}`;
   };
 
   const busy = pending !== null;
+  const previewRequest: LspReadRequest = {
+    language,
+    worktreeRoot,
+    operation: "diagnostics",
+    path,
+    bufferText: draft,
+  };
+  const previewTooLarge =
+    tab === "preview" &&
+    hasContent &&
+    lspQueryBodyBytes(previewRequest) > LSP_QUERY_BODY_LIMIT_BYTES;
+  const previewStale = preview !== null && preview.text !== draft;
+  const sourceText = hasContent ? text : null;
 
   return (
     <section
@@ -330,15 +404,7 @@ export function CodeIntelPanel({
           ) : continued ? (
             <p role="status" className="flex flex-wrap items-center gap-[var(--s2u)]">
               <span>코드 분석 없이 계속합니다. 파일 보기와 검색은 그대로 쓸 수 있습니다.</span>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  if (language) continuedWithout.delete(`${sessionId}:${language}`);
-                  setContinued(false);
-                }}
-              >
+              <Button type="button" size="xs" variant="ghost" onClick={() => setContinued(false)}>
                 설치 안내 다시 보기
               </Button>
             </p>
@@ -348,9 +414,12 @@ export function CodeIntelPanel({
               worktreeRoot={worktreeRoot}
               checking={checking}
               onRecheck={() => void recheck()}
-              onLater={() => setOpen(false)}
+              onLater={() => {
+                stopRecheck();
+                setOpen(false);
+              }}
               onContinueWithout={() => {
-                continuedWithout.add(`${sessionId}:${language}`);
+                stopRecheck();
                 setContinued(true);
               }}
             />
@@ -361,7 +430,7 @@ export function CodeIntelPanel({
                 aria-label="코드 분석 보기"
                 className="flex flex-wrap gap-[var(--s1u)]"
               >
-                {TABS.filter((t) => t.id !== "preview" || content !== null).map((t) => (
+                {TABS.map((t) => (
                   <button
                     key={t.id}
                     type="button"
@@ -419,7 +488,7 @@ export function CodeIntelPanel({
                     (diagnostics.supported ? (
                       <DiagnosticList
                         items={diagnostics.items}
-                        content={text}
+                        content={sourceText}
                         onSelect={(line) => onNavigate(path, line)}
                       />
                     ) : (
@@ -430,6 +499,11 @@ export function CodeIntelPanel({
 
               {tab === "navigate" && (
                 <div className="space-y-[var(--s2u)]">
+                  {contentNote && (
+                    <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
+                      {contentNote}
+                    </p>
+                  )}
                   <div className="flex flex-wrap items-end gap-[var(--s2u)]">
                     <div className="flex flex-col gap-[var(--s0_5u,2px)]">
                       <label htmlFor={lineId} className="text-[var(--fg3,var(--muted-foreground))]">
@@ -441,6 +515,7 @@ export function CodeIntelPanel({
                         min={1}
                         inputMode="numeric"
                         value={lineInput}
+                        disabled={!hasContent}
                         onChange={(e) => setLineInput(e.target.value)}
                         className="h-7 w-20"
                       />
@@ -458,6 +533,7 @@ export function CodeIntelPanel({
                         min={1}
                         inputMode="numeric"
                         value={columnInput}
+                        disabled={!hasContent}
                         onChange={(e) => setColumnInput(e.target.value)}
                         className="h-7 w-20"
                       />
@@ -465,13 +541,15 @@ export function CodeIntelPanel({
                     <Button
                       type="button"
                       size="xs"
-                      disabled={busy}
+                      disabled={busy || !hasContent}
                       onClick={() =>
                         run("definition", "정의 찾기", position(), (data) =>
                           setLocations({
                             title: "정의",
                             items: data.locations,
                             supported: data.supported,
+                            sourcePath: path,
+                            sourceText,
                           }),
                         )
                       }
@@ -482,7 +560,7 @@ export function CodeIntelPanel({
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={busy}
+                      disabled={busy || !hasContent}
                       onClick={() =>
                         run(
                           "references",
@@ -493,6 +571,8 @@ export function CodeIntelPanel({
                               title: "참조",
                               items: data.locations,
                               supported: data.supported,
+                              sourcePath: path,
+                              sourceText,
                             }),
                         )
                       }
@@ -532,7 +612,7 @@ export function CodeIntelPanel({
                                   onClick={() => onNavigate(loc.path, loc.range.startLine + 1)}
                                   className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left font-mono hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
                                 >
-                                  {locationLabel(loc)}
+                                  {locationLabel(locations, loc)}
                                 </button>
                               </li>
                             ),
@@ -550,7 +630,7 @@ export function CodeIntelPanel({
                         ({ key, item: s }) => {
                           const line = s.range.startLine + 1;
                           const column = displayColumn(
-                            text,
+                            sourceText,
                             s.range.startLine,
                             s.range.startCharacter,
                           );
@@ -560,14 +640,14 @@ export function CodeIntelPanel({
                                 type="button"
                                 onClick={() => {
                                   setLineInput(String(line));
-                                  setColumnInput(String(column));
+                                  if (column !== null) setColumnInput(String(column));
                                   onNavigate(path, line);
                                 }}
                                 className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
                               >
                                 {s.name}
                                 <span className="ml-[var(--s2u)] font-mono text-[var(--fg3,var(--muted-foreground))]">
-                                  {line}행 {column}열
+                                  {lineColumnText(line, column)}
                                 </span>
                               </button>
                             </li>
@@ -579,7 +659,12 @@ export function CodeIntelPanel({
                 </div>
               )}
 
-              {tab === "preview" && content !== null && (
+              {tab === "preview" && !hasContent && contentNote && (
+                <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
+                  {contentNote}
+                </p>
+              )}
+              {tab === "preview" && hasContent && (
                 <div className="space-y-[var(--s2u)]">
                   <p className="text-[var(--fg3,var(--muted-foreground))]">
                     고친 내용을 서버에서 분석만 합니다. 파일에 쓰지 않습니다.
@@ -591,16 +676,27 @@ export function CodeIntelPanel({
                     spellCheck={false}
                     className="block h-40 w-full resize-y rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--background))] p-[var(--s2u)] font-mono text-2xs"
                   />
+                  {previewTooLarge && (
+                    <p role="alert" className="text-[var(--fg2,var(--foreground))]">
+                      {ERROR_TEXT.lsp_request_too_large}
+                    </p>
+                  )}
                   <div className="flex flex-wrap gap-[var(--s1u)]">
                     <Button
                       type="button"
                       size="xs"
-                      disabled={busy}
+                      disabled={busy || previewTooLarge}
                       onClick={() => {
                         const next = draft;
+                        const base = text;
                         void run("diagnostics", "미리보기 분석", { bufferText: next }, (data) =>
                           patchDoc({
-                            preview: { base: text, text: next, items: data.diagnostics },
+                            preview: {
+                              base,
+                              text: next,
+                              supported: data.supported,
+                              items: data.diagnostics,
+                            },
                           }),
                         );
                       }}
@@ -619,7 +715,15 @@ export function CodeIntelPanel({
                       되돌리기
                     </Button>
                   </div>
-                  {preview && (
+                  {preview && previewStale && (
+                    <p role="status" className="text-[var(--fg2,var(--foreground))]">
+                      분석한 뒤 내용이 바뀌었습니다. 미리보기 분석을 다시 실행하세요.
+                    </p>
+                  )}
+                  {preview && !previewStale && !preview.supported && (
+                    <p>이 언어 서버는 진단을 지원하지 않아 미리보기 결과를 보여 줄 수 없습니다.</p>
+                  )}
+                  {preview && !previewStale && preview.supported && (
                     <div className="space-y-[var(--s2u)]">
                       <DiagnosticList items={preview.items} content={preview.text} />
                       {preview.text !== preview.base && (

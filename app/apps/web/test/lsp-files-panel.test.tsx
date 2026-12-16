@@ -35,8 +35,8 @@ const SESSION = makeSession({
   provider: "claude",
   purpose: "lsp",
   workKey: "lsp",
-  cwd: "/repo/wt/lsp",
-  worktreePath: "/repo/wt/lsp",
+  cwd: "/repo/stale-cwd",
+  worktreePath: "/repo/wt/deleted",
   branch: "feat/lsp",
   baseBranch: "main",
   rootThreadId: "t-lsp",
@@ -61,7 +61,17 @@ function makeClient(sessions: Session[]): CodeDenClient {
     ...base,
     getSnapshot: async () => {
       const snap = await base.getSnapshot();
-      return { ...snap, sessions: [...snap.sessions, ...sessions] };
+      return {
+        ...snap,
+        sessions: [...snap.sessions, ...sessions],
+        capabilities: {
+          schema: 1,
+          items: {
+            ...snap.capabilities?.items,
+            "lsp.manager": { state: "available" as const },
+          },
+        },
+      };
     },
     listFiles: async () => ({ root: "/repo/wt/lsp", entries: ENTRIES, truncated: false }),
     readFile: async (_id, path) => {

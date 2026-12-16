@@ -1,4 +1,5 @@
 import {
+  LSP_QUERY_BODY_LIMIT_BYTES,
   type LspErrorBody,
   LspErrorBodySchema,
   type LspManagerStatus,
@@ -34,25 +35,29 @@ const DISABLED_CODES = new Set([
   "shutting_down",
   "capability_unavailable",
 ]);
-const NON_REMOTE_FORBIDDEN = new Set([
-  "estop_active",
-  "lsp_write_forbidden",
-  "path_traversal_blocked",
-  "protected_path_blocked",
-  "symlink_escape_blocked",
-  "path_escape_blocked",
-]);
+const REMOTE_CODES = new Set(["lsp_owner_required", "forbidden", "readonly_forbidden"]);
+const UNCODED = "unknown_error";
 
 export function classifyLspFailure(status: number, body: LspErrorBody): LspFailure {
-  if (status === 404 || status === 405) return { kind: "unsupported_server" };
-  if (status === 403 && !NON_REMOTE_FORBIDDEN.has(body.code)) {
-    return { kind: "remote_read_only", code: body.code };
-  }
+  if (REMOTE_CODES.has(body.code)) return { kind: "remote_read_only", code: body.code };
   if (DISABLED_CODES.has(body.code)) {
     return { kind: "disabled", code: body.code, fallback: body.fallback };
   }
   if (body.code === "lsp_not_installed") {
     return { kind: "not_installed", code: body.code, message: body.message };
+  }
+  if (body.code === UNCODED && status === 404) {
+    return { kind: "remote_read_only", code: "route_denied" };
+  }
+  if (body.code === UNCODED && status === 405) return { kind: "unsupported_server" };
+  if (status === 413) {
+    return {
+      kind: "error",
+      status,
+      code: "lsp_request_too_large",
+      message: body.message,
+      fallback: body.fallback,
+    };
   }
   return {
     kind: "error",
@@ -61,6 +66,10 @@ export function classifyLspFailure(status: number, body: LspErrorBody): LspFailu
     message: body.message,
     fallback: body.fallback,
   };
+}
+
+export function lspQueryBodyBytes(request: LspReadRequest): number {
+  return new TextEncoder().encode(JSON.stringify(request)).length;
 }
 
 async function call<T>(
@@ -113,12 +122,22 @@ export function queryLsp(
       fallback: null,
     });
   }
+  const payload = JSON.stringify(body.data);
+  if (new TextEncoder().encode(payload).length > LSP_QUERY_BODY_LIMIT_BYTES) {
+    return Promise.resolve({
+      kind: "error",
+      status: 0,
+      code: "lsp_request_too_large",
+      message: "",
+      fallback: null,
+    });
+  }
   return call(
     "/api/lsp/query",
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body.data),
+      body: payload,
     },
     LspReadResponseSchema,
     signal,
