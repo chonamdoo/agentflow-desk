@@ -3153,6 +3153,25 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
+fn reset_file_evidence_sink(sink: &FileEvidenceSink) {
+    *sink.lock().unwrap_or_else(|e| e.into_inner()) = FileEvidence::default();
+}
+
+fn reset_retry_sinks(
+    evidence_sink: &TurnExecutionEvidenceSink,
+    usage_sink: &UsageSnapshotSink,
+    file_sink: &FileEvidenceSink,
+    activity_sink: &crate::providers::drivers::ActivityLabelSink,
+) {
+    {
+        let mut evidence = evidence_sink.lock().unwrap_or_else(|e| e.into_inner());
+        *evidence = TurnExecutionEvidence::for_turn(evidence.resume_requested);
+    }
+    *usage_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *activity_sink.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    reset_file_evidence_sink(file_sink);
+}
+
 pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
     pub(crate) machine_fallback: bool,
@@ -9081,64 +9100,74 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         if let Some(ref fallback_session) = active_claude_auto_fallback {
-            match maybe_outcome {
+            let fallback_base = crate::approved_recall::memory_free_fallback_base(
+                &active_transport,
+                first_launch_prompt.is_some(),
+                memory_free_transport.as_ref(),
+            );
+            let retry_transport = match &maybe_outcome {
                 Some(Ok(_)) => {
-                    fallback_session.on_success();
-                }
-                Some(Err(ref err)) => {
-                    if let Some(fallback_transport) =
-                        crate::approved_recall::memory_free_fallback_base(
-                            &active_transport,
-                            first_launch_prompt.is_some(),
-                            memory_free_transport.as_ref(),
-                        )
-                        .and_then(|base| {
-                            fallback_session.fallback_on_error(base, err.code, &err.message)
-                        })
-                    {
-                        spawn_session_turn_shadow(SessionTurnShadowArgs {
-                            db: &db,
-                            state: &state,
-                            data_dir: &data_dir,
-                            site: "session_turn_claude_auto_fallback",
-                            session: &session,
-                            autonomy_input: session_autonomy_input,
-                            enforced_autonomy,
-                            enforced_ask,
-                            permission,
-                            requested_provider: provider.id(),
-                            requested_model: effective_session_model.as_deref(),
-                            requested_account: resolved_account_id.as_deref(),
-                            account_ready: true,
-                            backup_accounts: Vec::new(),
-                            actual_provider: provider.id(),
-                            actual_model: model_executed.as_deref(),
-                            actual_account: resolved_account_id.as_deref(),
-                            cwd: Some(cli.cwd.as_path()),
-                            will_start: true,
-                            deny_reason: None,
-                        });
-                        let (fallback_fut_cli, fallback_fut_transport) =
-                            role_extras.exec_target(&cli, &fallback_transport);
-                        maybe_outcome = match run_gated_session_turn_attempt(
-                            &attempt_ctx,
-                            &fallback_fut_cli,
-                            &fallback_fut_transport,
-                            &evidence_sink,
-                            &mut cancel_rx,
-                        )
-                        .await
-                        {
-                            GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                            GatedSessionAttemptOutcome::Cancelled => None,
-                            GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                                policy_stop_reason = Some(reason);
-                                None
-                            }
-                        };
+                    let observation = evidence_sink
+                        .lock()
+                        .map(|ev| ev.claude_permission.clone())
+                        .unwrap_or_default();
+                    match fallback_session.on_completed(&active_transport, &observation) {
+                        crate::providers::claude::ClaudeAutoCompletion::RetryInAcceptEdits => {
+                            fallback_base.and_then(
+                                crate::providers::claude::transport_with_claude_accept_edits_fallback,
+                            )
+                        }
+                        crate::providers::claude::ClaudeAutoCompletion::Completed
+                        | crate::providers::claude::ClaudeAutoCompletion::DowngradeRecorded => None,
                     }
                 }
-                None => {}
+                Some(Err(err)) => fallback_base.and_then(|base| {
+                    fallback_session.fallback_on_error(base, err.code, &err.message)
+                }),
+                None => None,
+            };
+            if let Some(fallback_transport) = retry_transport {
+                spawn_session_turn_shadow(SessionTurnShadowArgs {
+                    db: &db,
+                    state: &state,
+                    data_dir: &data_dir,
+                    site: "session_turn_claude_auto_fallback",
+                    session: &session,
+                    autonomy_input: session_autonomy_input,
+                    enforced_autonomy,
+                    enforced_ask,
+                    permission,
+                    requested_provider: provider.id(),
+                    requested_model: effective_session_model.as_deref(),
+                    requested_account: resolved_account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    actual_provider: provider.id(),
+                    actual_model: model_executed.as_deref(),
+                    actual_account: resolved_account_id.as_deref(),
+                    cwd: Some(cli.cwd.as_path()),
+                    will_start: true,
+                    deny_reason: None,
+                });
+                reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+                let (fallback_fut_cli, fallback_fut_transport) =
+                    role_extras.exec_target(&cli, &fallback_transport);
+                maybe_outcome = match run_gated_session_turn_attempt(
+                    &attempt_ctx,
+                    &fallback_fut_cli,
+                    &fallback_fut_transport,
+                    &evidence_sink,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                    GatedSessionAttemptOutcome::Cancelled => None,
+                    GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                        policy_stop_reason = Some(reason);
+                        None
+                    }
+                };
             }
         }
         let mut stale_resume_cleared = false;
@@ -16564,6 +16593,269 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    struct ClaudeDowngradeHarness {
+        dir: std::path::PathBuf,
+        calls_log: std::path::PathBuf,
+        db: std::sync::Arc<af_desk_db::DeskDb>,
+        state: std::sync::Arc<crate::routes_batch3::Batch3State>,
+        realtime: std::sync::Arc<crate::event_hub::Batch4State>,
+        session_id: String,
+    }
+
+    #[cfg(unix)]
+    impl ClaudeDowngradeHarness {
+        fn new(label: &str, accept_edits_body: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = std::env::temp_dir().join(format!(
+                "af-claude-downgrade-{label}-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let calls_log = dir.join("calls.log");
+            let claude_mock = dir.join("fake-claude.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 mode=\"\"\n\
+                 prev=\"\"\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$prev\" = \"--permission-mode\" ]; then mode=\"$arg\"; fi\n\
+                   prev=\"$arg\"\n\
+                 done\n\
+                 echo \"MODE=$mode\" >> \"{log}\"\n\
+                 if [ \"$mode\" = \"auto\" ]; then\n\
+                   printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-downgrade-1\",\"permissionMode\":\"auto\"}}'\n\
+                   printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"status\",\"status\":null,\"permissionMode\":\"default\"}}'\n\
+                   printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"attempt-1-write\",\"name\":\"Write\",\"input\":{{\"file_path\":\"{target}\",\"content\":\"x\"}}}}]}}}}'\n\
+                   printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"permission_denied\",\"tool_name\":\"Write\",\"message\":\"Claude requested permissions to write to c882.txt\"}}'\n\
+                   printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"attempt-1-write\",\"is_error\":true,\"content\":\"Claude requested permissions to write to c882.txt\"}}]}}}}'\n\
+                   printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"cli-downgrade-1\",\"result\":\"denied\",\"usage\":{{\"input_tokens\":{auto_in},\"output_tokens\":{auto_out}}},\"permission_denials\":[{{\"tool_name\":\"Write\",\"tool_use_id\":\"attempt-1-write\"}}]}}'\n\
+                   exit 0\n\
+                 fi\n\
+                 {accept_edits_body}",
+                log = calls_log.display(),
+                target = dir.join("c882.txt").display(),
+                auto_in = 777,
+                auto_out = 88,
+            );
+            std::fs::write(&claude_mock, script).expect("write shim");
+            std::fs::set_permissions(&claude_mock, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod shim");
+
+            let migrations = af_desk_db::test_support::migrations_dir();
+            let db = std::sync::Arc::new(
+                af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"),
+            );
+            let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+            *state.test_provider_bin.lock().expect("lock") = Some(claude_mock);
+            let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+            let (proj, _) = db
+                .create_project(&json!({
+                    "name": format!("Downgrade-{label}"),
+                    "path": dir.display().to_string(),
+                }))
+                .expect("project");
+            let (sess, _) = db
+                .create_session(
+                    &json!({
+                        "projectId": proj.id,
+                        "provider": "claude",
+                        "role": "worker",
+                        "cwd": dir.display().to_string(),
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("session");
+            Self {
+                dir,
+                calls_log,
+                db,
+                state,
+                realtime,
+                session_id: sess.id,
+            }
+        }
+
+        async fn run_turn(&self, text: &str) -> af_desk_db::TurnRecord {
+            let current = self.db.get_session(&self.session_id).expect("get session");
+            let turn_val = self
+                .db
+                .append_session_turn_message(
+                    &self.session_id,
+                    "messages",
+                    &json!({ "text": text }),
+                    TurnOrigin::Host,
+                )
+                .expect("append turn");
+            let turn_id = turn_val["turnId"].as_str().expect("trid").to_string();
+            super::spawn_session_turn(super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&self.db),
+                state: std::sync::Arc::clone(&self.state),
+                realtime: std::sync::Arc::clone(&self.realtime),
+                data_dir: self.dir.clone(),
+                session: current,
+                thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
+                turn_id: turn_id.clone(),
+                prompt: text.to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: false,
+                turn_wake: None,
+            });
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let turn = self
+                    .db
+                    .list_turns(&self.session_id)
+                    .expect("list turns")
+                    .into_iter()
+                    .find(|t| t.id == turn_id)
+                    .expect("turn row");
+                if turn.completed_at.is_some() {
+                    return turn;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{text} did not finish"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+
+        fn modes(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.calls_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.strip_prefix("MODE="))
+                .map(ToString::to_string)
+                .collect()
+        }
+
+        fn ledger_tokens(&self, turn_id: &str) -> Vec<(i64, i64)> {
+            let turn_id = turn_id.to_string();
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT input_tokens, output_tokens FROM usage_ledger WHERE turn_id = ?1 ORDER BY rowid ASC",
+                    )?;
+                    let mut out = Vec::new();
+                    let mut iter = stmt.query([turn_id.as_str()])?;
+                    while let Some(row) = iter.next()? {
+                        out.push((row.get(0)?, row.get(1)?));
+                    }
+                    Ok(out)
+                })
+                .expect("query ledger")
+        }
+
+        fn file_evidence(&self, turn_id: &str) -> Vec<serde_json::Value> {
+            self.db
+                .list_items(&self.session_id)
+                .expect("list items")
+                .into_iter()
+                .filter(|item| item.turn_id == turn_id)
+                .filter_map(|item| item.item.get("fileEvidence").cloned())
+                .collect()
+        }
+
+        fn finish(self) {
+            super::instruction_receipts::invalidate_session_turn_context(&self.session_id);
+            drop(self.db);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_silent_downgrade_retries_in_accept_edits_and_caches_for_next_turn() {
+        let accept_edits_body = format!(
+            "if [ \"$mode\" = \"acceptEdits\" ]; then\n\
+               printf x > \"{target}\"\n\
+               printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cli-downgrade-1\",\"permissionMode\":\"acceptEdits\"}}'\n\
+               printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"attempt-2-write\",\"name\":\"Write\",\"input\":{{\"file_path\":\"{target}\",\"content\":\"x\"}}}}]}}}}'\n\
+               printf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"attempt-2-write\",\"is_error\":false,\"content\":\"File created\"}}]}}}}'\n\
+               printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"cli-downgrade-1\",\"result\":\"wrote c882.txt\",\"usage\":{{\"input_tokens\":42,\"output_tokens\":5}},\"permission_denials\":[]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            target = "$PWD/c882.txt",
+        );
+        let harness = ClaudeDowngradeHarness::new("retry-ok", &accept_edits_body);
+        let target = harness.dir.join("c882.txt");
+
+        let turn1 = harness.run_turn("turn 1").await;
+        assert_eq!(turn1.status, "completed", "turn 1: {:?}", turn1.error);
+        assert_eq!(harness.modes(), vec!["auto", "acceptEdits"]);
+        assert!(target.exists(), "acceptEdits retry must create c882.txt");
+
+        let evidence = harness.file_evidence(&turn1.id);
+        assert_eq!(evidence.len(), 1, "fileEvidence: {evidence:?}");
+        let files = evidence[0]["files"].as_array().expect("files");
+        assert_eq!(files.len(), 1, "only the retry write survives: {files:?}");
+        assert_eq!(files[0]["state"], "applied");
+        assert!(
+            files[0]["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("c882.txt")),
+            "unexpected path: {files:?}"
+        );
+        assert!(
+            files.iter().all(|f| f["state"] != "failed"),
+            "attempt 1 denied write must not leak: {files:?}"
+        );
+
+        let ledger = harness.ledger_tokens(&turn1.id);
+        assert_eq!(ledger.len(), 1, "ledger: {ledger:?}");
+        assert_eq!(ledger[0].0, 42, "usage must come from attempt 2");
+
+        std::fs::remove_file(&target).expect("remove c882");
+        let turn2 = harness.run_turn("turn 2").await;
+        assert_eq!(turn2.status, "completed", "turn 2: {:?}", turn2.error);
+        assert_eq!(
+            harness.modes(),
+            vec!["auto", "acceptEdits", "acceptEdits"],
+            "turn 2 must start directly in acceptEdits from the downgrade cache"
+        );
+        assert!(target.exists());
+        harness.finish();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_silent_downgrade_retry_failure_drops_attempt_one_usage_and_files() {
+        let accept_edits_body = "echo 'fatal: acceptEdits attempt crashed' >&2\nexit 1\n";
+        let harness = ClaudeDowngradeHarness::new("retry-fail", accept_edits_body);
+
+        let turn1 = harness.run_turn("turn 1").await;
+        assert_ne!(turn1.status, "completed");
+        assert!(turn1.error.is_some(), "turn must surface attempt 2 error");
+        assert_eq!(
+            harness.modes(),
+            vec!["auto", "acceptEdits"],
+            "retry must stop after exactly one acceptEdits attempt"
+        );
+        assert!(!harness.dir.join("c882.txt").exists());
+        assert_eq!(
+            harness.ledger_tokens(&turn1.id),
+            Vec::<(i64, i64)>::new(),
+            "attempt 1 usage 777/88 must not leak into the failed retry"
+        );
+        let leaked: Vec<serde_json::Value> = harness
+            .file_evidence(&turn1.id)
+            .into_iter()
+            .filter(|ev| {
+                ev["files"]
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty())
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "attempt 1 fileEvidence leaked: {leaked:?}"
+        );
+        harness.finish();
+    }
+
     #[test]
     fn classify_cli_turn_error_detects_codex_unsupported_model() {
         let stderr =
@@ -18649,6 +18941,90 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_retry_sinks_clears_attempt_one_evidence_usage_activity_and_files() {
+        let evidence_sink: crate::providers::TurnExecutionEvidenceSink = std::sync::Arc::new(
+            std::sync::Mutex::new(crate::providers::TurnExecutionEvidence::for_turn(true)),
+        );
+        let usage_sink: super::UsageSnapshotSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(super::CliUsageSnapshot {
+                input_tokens: 777,
+                output_tokens: 88,
+                ..Default::default()
+            })));
+        let activity_sink: crate::providers::drivers::ActivityLabelSink =
+            std::sync::Arc::new(std::sync::Mutex::new(Some("Writing c882.txt".to_string())));
+        let file_sink = super::FileEvidenceSink::default();
+        {
+            let mut evidence = evidence_sink.lock().expect("evidence");
+            evidence.tool_use_count = 1;
+            evidence.output_text_bytes = 12;
+            evidence.prompt_dispatched = true;
+            evidence.claude_permission.permission_mode = Some("default".to_string());
+            evidence.claude_permission.permission_denied = true;
+        }
+        file_sink
+            .lock()
+            .expect("file sink")
+            .cli_message(&serde_json::json!({
+                "type": "tool_use",
+                "name": "Write",
+                "id": "attempt-1-write",
+                "path": "c882.txt"
+            }));
+        let held_evidence = std::sync::Arc::clone(&evidence_sink);
+
+        super::reset_retry_sinks(&evidence_sink, &usage_sink, &file_sink, &activity_sink);
+
+        let evidence = held_evidence.lock().expect("evidence").clone();
+        assert_eq!(
+            evidence,
+            crate::providers::TurnExecutionEvidence::for_turn(true)
+        );
+        assert_eq!(evidence.tool_use_count, 0);
+        assert_eq!(evidence.output_text_bytes, 0);
+        assert_eq!(
+            evidence.claude_permission,
+            crate::providers::claude::ClaudePermissionObservation::default()
+        );
+        assert!(usage_sink.lock().expect("usage").is_none());
+        assert!(activity_sink.lock().expect("activity").is_none());
+        assert!(!file_sink.lock().expect("file sink").has_records());
+    }
+
+    #[test]
+    fn reset_file_evidence_sink_drops_stale_attempt_records() {
+        let sink = super::FileEvidenceSink::default();
+        {
+            let mut evidence = sink.lock().expect("file sink");
+            evidence.cli_message(&serde_json::json!({
+                "type": "tool_use",
+                "name": "Edit",
+                "id": "attempt-1-edit",
+                "path": "attempt-1-stale.txt"
+            }));
+            evidence.mark_truncated();
+            assert!(evidence.has_records());
+        }
+        super::reset_file_evidence_sink(&sink);
+        assert!(!sink.lock().expect("file sink").has_records());
+        sink.lock()
+            .expect("file sink")
+            .cli_message(&serde_json::json!({
+                "type": "tool_use",
+                "name": "Write",
+                "id": "attempt-2-add",
+                "path": "c882.txt"
+            }));
+        let files = std::mem::take(&mut *sink.lock().expect("file sink"))
+            .finish(false)
+            .expect("retry evidence");
+        let entries = files["files"].as_array().expect("files");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(files["truncated"], false);
+        assert_eq!(entries[0]["path"], "c882.txt");
     }
 
     #[tokio::test]
