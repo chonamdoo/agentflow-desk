@@ -40,6 +40,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 #[cfg(unix)]
+use af_qa_node::executor::{ReapOutcome, reap_verified_process_group_async};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -3909,4 +3911,433 @@ async fn live_report_non_terminal_4xx_counts_toward_recovery_retry_cap() {
 
     srv.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+struct PgidDropGuard(u32);
+
+#[cfg(unix)]
+impl Drop for PgidDropGuard {
+    fn drop(&mut self) {
+        if is_safe_child_pgid(self.0) {
+            let target = format!("-{}", self.0);
+            let _ = StdCommand::new("/bin/kill")
+                .args(["-KILL", "--", target.as_str()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_and_wait_pgid_gone(pgid: u32) {
+    let target = format!("-{pgid}");
+    let _ = StdCommand::new("/bin/kill")
+        .args(["-KILL", "--", target.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while is_process_group_alive(pgid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !is_process_group_alive(pgid),
+        "process group {pgid} must be gone after SIGKILL"
+    );
+}
+
+#[cfg(unix)]
+fn spawn_orphaned_member_process_group() -> (ProcessIdentity, PgidDropGuard) {
+    let mut cmd = StdCommand::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "/bin/sleep 30 </dev/null >/dev/null 2>&1 & printf r; IFS= read -r _",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .process_group(0);
+    let mut child = cmd.spawn().expect("spawn orphaned-member leader");
+    let pgid = child.id();
+    let guard = PgidDropGuard(pgid);
+    let mut ready = [0u8; 1];
+    std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut ready)
+        .expect("read ready byte");
+    assert_eq!(ready[0], b'r');
+    let identity = capture_process_identity(pgid).expect("capture leader identity");
+    drop(child.stdin.take());
+    let _ = child.wait();
+    assert!(
+        capture_process_identity(pgid).is_none(),
+        "leader pid must be gone after exit and wait"
+    );
+    assert!(
+        is_process_group_alive(pgid),
+        "orphaned member must keep process group alive"
+    );
+    (identity, guard)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn started_recovery_withholds_interrupted_report_while_process_group_is_still_alive() {
+    let root = temp_dir("reap-fail-started");
+    let secret_token = "cds_reap_fail_started_token_1509";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    state
+        .lock()
+        .expect("lock")
+        .claimed_jobs
+        .push_back(make_claimed_job("req-next-android", "lease-next-android"));
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let (identity, _guard) = spawn_orphaned_member_process_group();
+    let pgid = identity.pgid;
+
+    let cfg_path = root.join("config.json");
+    let mut opts = RunOptions::from_config_path(&cfg_path);
+    opts.once = true;
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let entry = JournalEntry {
+        request_id: "req-unreaped-started".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-unreaped-started-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Started {
+            lease_id: "lease-unreaped-started".to_string(),
+            process: Some(identity),
+        },
+    };
+    journal
+        .reserve_exclusive(&entry)
+        .expect("seed started journal");
+
+    let mut cfg = make_config(&base_url, secret_token);
+    cfg.platforms = vec!["android".to_string()];
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    let recovered_first = runner
+        .recover_stale_journals()
+        .await
+        .expect("first recovery pass");
+    assert_eq!(
+        recovered_first, 0,
+        "must not recover Started entry while process group is still alive"
+    );
+    assert!(
+        matches!(
+            journal_state_of(&journal, "req-unreaped-started"),
+            JournalState::Started { .. }
+        ),
+        "journal must remain Started while process group is still alive"
+    );
+    assert!(
+        !state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.path.ends_with("/report")),
+        "must never send interrupted report before process group is reaped"
+    );
+
+    let run_outcome = runner
+        .run_once()
+        .await
+        .expect("run_once with unreaped platform");
+    assert_eq!(run_outcome, RunOnceOutcome::Idle);
+    assert!(
+        !state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.path == "/api/qa-node/claim" || r.path.ends_with("/report")),
+        "must not claim a new job or report while platform process group is still alive"
+    );
+
+    kill_and_wait_pgid_gone(pgid);
+
+    let recovered_second = runner
+        .recover_stale_journals()
+        .await
+        .expect("second recovery pass after process group gone");
+    assert_eq!(recovered_second, 1);
+    assert_eq!(
+        journal_state_of(&journal, "req-unreaped-started"),
+        JournalState::Completed {
+            lease_id: "lease-unreaped-started".to_string(),
+            outcome: "reported".to_string(),
+        }
+    );
+    let report = state
+        .lock()
+        .expect("lock")
+        .requests
+        .iter()
+        .find(|r| r.path == "/api/qa-node/jobs/req-unreaped-started/android/1/report")
+        .cloned()
+        .expect("interrupted report must be sent once process group is gone");
+    assert_eq!(report.json()["verdict"], "BLOCKED");
+    assert_eq!(report.json()["code"], "interrupted");
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gated_recovery_withholds_lease_actions_while_process_group_is_still_alive() {
+    let root = temp_dir("reap-fail-gated");
+    let secret_token = "cds_reap_fail_gated_token_1509";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    state.lock().expect("lock").heartbeat_mode = HeartbeatMode::StaleLease409;
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let (identity, _guard) = spawn_orphaned_member_process_group();
+    let pgid = identity.pgid;
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let entry = JournalEntry {
+        request_id: "req-unreaped-gated".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-unreaped-gated-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Gated {
+            lease_id: "lease-unreaped-gated".to_string(),
+            process: Some(identity),
+        },
+    };
+    journal
+        .reserve_exclusive(&entry)
+        .expect("seed gated journal");
+
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    assert_eq!(
+        runner
+            .recover_stale_journals()
+            .await
+            .expect("first gated recovery pass"),
+        0
+    );
+    assert!(
+        matches!(
+            journal_state_of(&journal, "req-unreaped-gated"),
+            JournalState::Gated { .. }
+        ),
+        "journal must remain Gated while process group is still alive"
+    );
+    assert!(
+        state.lock().expect("lock").requests.is_empty(),
+        "must not check lease, report, or cancel-ack before process group is reaped"
+    );
+
+    kill_and_wait_pgid_gone(pgid);
+
+    assert_eq!(
+        runner
+            .recover_stale_journals()
+            .await
+            .expect("second gated recovery pass"),
+        1
+    );
+    assert_eq!(
+        journal_state_of(&journal, "req-unreaped-gated"),
+        JournalState::Completed {
+            lease_id: "lease-unreaped-gated".to_string(),
+            outcome: "lease_lost".to_string(),
+        }
+    );
+    assert!(
+        !state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .any(|r| r.path.ends_with("/report") || r.path.ends_with("/cancel-ack")),
+        "lease_lost gated recovery must not send report or cancel-ack"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn started_recovery_escalates_sigkill_when_leader_exits_on_term_and_grandchild_traps_term() {
+    let root = temp_dir("reap-grandchild-kill");
+    let secret_token = "cds_reap_grandchild_token_1509";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let mut cmd = StdCommand::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "trap 'exit 0' TERM; /bin/sh -c 'trap \"\" TERM; printf r; exec >/dev/null; exec /bin/sleep 30' </dev/null & wait",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .expect("spawn leader with term-ignoring grandchild");
+    let pgid = child.id();
+    let _guard = PgidDropGuard(pgid);
+    let mut ready = [0u8; 1];
+    std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut ready)
+        .expect("read grandchild ready byte");
+    assert_eq!(ready[0], b'r');
+    let identity = capture_process_identity(pgid).expect("capture leader identity");
+    let reaper = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let entry = JournalEntry {
+        request_id: "req-grandchild-term".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-grandchild-term-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Started {
+            lease_id: "lease-grandchild-term".to_string(),
+            process: Some(identity),
+        },
+    };
+    journal
+        .reserve_exclusive(&entry)
+        .expect("seed grandchild journal");
+
+    state.lock().expect("lock").watch_pgid_on_report = Some(pgid);
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        Arc::new(CountingExecutor {
+            calls: Arc::new(AtomicUsize::new(0)),
+            output: blocked_output(),
+        }),
+        opts,
+    )
+    .expect("create runner");
+
+    let recovered = runner
+        .recover_stale_journals()
+        .await
+        .expect("recover grandchild pgrp");
+    let _ = reaper.join();
+    assert_eq!(recovered, 1);
+    assert!(
+        !is_process_group_alive(pgid),
+        "SIGKILL must reap term-ignoring grandchild even after leader exits on SIGTERM"
+    );
+    assert_eq!(
+        state.lock().expect("lock").observed_pgid_alive_on_report,
+        Some((pgid, false)),
+        "process group must be dead before interrupted report is sent"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reap_verified_process_group_async_distinguishes_unreaped_boot_mismatch_and_reaped() {
+    let mut boot_cmd = StdCommand::new("/bin/sleep");
+    boot_cmd
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut boot_child = boot_cmd.spawn().expect("spawn boot mismatch child");
+    let boot_pgid = boot_child.id();
+    let _boot_guard = PgidDropGuard(boot_pgid);
+    let mut wrong_boot = capture_process_identity(boot_pgid).expect("capture boot child");
+    wrong_boot.boot_id = "different-boot-id-1509".to_string();
+    assert_eq!(
+        reap_verified_process_group_async(&wrong_boot, Duration::from_millis(50)).await,
+        ReapOutcome::AlreadyGone
+    );
+    assert!(
+        is_process_group_alive(boot_pgid),
+        "different boot_id must not signal live process"
+    );
+    let _ = boot_child.kill();
+    let _ = boot_child.wait();
+
+    let mut zombie_cmd = StdCommand::new("/bin/sleep");
+    zombie_cmd
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut zombie_child = zombie_cmd.spawn().expect("spawn unwaited child");
+    let zombie_pgid = zombie_child.id();
+    let _zombie_guard = PgidDropGuard(zombie_pgid);
+    let zombie_ident = capture_process_identity(zombie_pgid).expect("capture unwaited child");
+    assert_eq!(
+        reap_verified_process_group_async(&zombie_ident, Duration::from_millis(50)).await,
+        ReapOutcome::StillAlive,
+        "unreaped child still in process table must report StillAlive"
+    );
+    let _ = zombie_child.wait();
+    assert_eq!(
+        reap_verified_process_group_async(&zombie_ident, Duration::from_millis(50)).await,
+        ReapOutcome::AlreadyGone,
+        "reaped child must report AlreadyGone"
+    );
+
+    let mut live_cmd = StdCommand::new("/bin/sleep");
+    live_cmd
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut live_child = live_cmd.spawn().expect("spawn live child");
+    let live_pgid = live_child.id();
+    let _live_guard = PgidDropGuard(live_pgid);
+    let live_ident = capture_process_identity(live_pgid).expect("capture live child");
+    let reaper = std::thread::spawn(move || {
+        let _ = live_child.wait();
+    });
+    assert_eq!(
+        reap_verified_process_group_async(&live_ident, Duration::from_millis(200)).await,
+        ReapOutcome::Reaped
+    );
+    let _ = reaper.join();
+    assert!(!is_process_group_alive(live_pgid));
 }

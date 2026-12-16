@@ -1011,10 +1011,31 @@ fn signal_process_group(pgid: u32, signal: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReapOutcome {
+    Reaped,
+    AlreadyGone,
+    StillAlive,
+}
+
+impl ReapOutcome {
+    pub fn is_gone(self) -> bool {
+        matches!(self, Self::Reaped | Self::AlreadyGone)
+    }
+}
+
 #[cfg(unix)]
-pub fn is_process_group_alive(pgid: u32) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessGroupProbe {
+    Alive,
+    Gone,
+    Unknown,
+}
+
+#[cfg(unix)]
+fn probe_process_group(pgid: u32) -> ProcessGroupProbe {
     if !is_safe_child_pgid(pgid) {
-        return false;
+        return ProcessGroupProbe::Unknown;
     }
     let target = format!("-{pgid}");
     for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
@@ -1027,20 +1048,31 @@ pub fn is_process_group_alive(pgid: u32) -> bool {
         {
             Ok(out) => {
                 if out.status.success() {
-                    return true;
+                    return ProcessGroupProbe::Alive;
                 }
                 let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-                return stderr.contains("operation not permitted") || stderr.contains("eperm");
+                if stderr.contains("operation not permitted") || stderr.contains("eperm") {
+                    return ProcessGroupProbe::Alive;
+                }
+                if stderr.contains("no such process") || stderr.contains("esrch") {
+                    return ProcessGroupProbe::Gone;
+                }
+                return ProcessGroupProbe::Unknown;
             }
             Err(err) => {
                 if err.kind() == ErrorKind::NotFound {
                     continue;
                 }
-                return false;
+                return ProcessGroupProbe::Unknown;
             }
         }
     }
-    false
+    ProcessGroupProbe::Unknown
+}
+
+#[cfg(unix)]
+pub fn is_process_group_alive(pgid: u32) -> bool {
+    matches!(probe_process_group(pgid), ProcessGroupProbe::Alive)
 }
 
 #[cfg(not(unix))]
@@ -1049,39 +1081,78 @@ pub fn is_process_group_alive(_pgid: u32) -> bool {
 }
 
 #[cfg(unix)]
+fn is_process_group_gone_or_reused(identity: &ProcessIdentity) -> bool {
+    if matches!(probe_process_group(identity.pgid), ProcessGroupProbe::Gone) {
+        return true;
+    }
+    matches!(
+        capture_process_identity(identity.pgid),
+        Some(live) if live != *identity
+    )
+}
+
+#[cfg(unix)]
 pub async fn reap_verified_process_group_async(
     identity: &ProcessIdentity,
     grace: Duration,
-) -> bool {
+) -> ReapOutcome {
+    if identity.pgid == std::process::id() {
+        return ReapOutcome::AlreadyGone;
+    }
+    if !is_safe_child_pgid(identity.pgid) {
+        return ReapOutcome::StillAlive;
+    }
+    if let Some(ref boot_id) = current_boot_id()
+        && boot_id != &identity.boot_id
+    {
+        return ReapOutcome::AlreadyGone;
+    }
+    if is_process_group_gone_or_reused(identity) {
+        return ReapOutcome::AlreadyGone;
+    }
     if !verify_process_identity(identity) {
-        return false;
+        return ReapOutcome::StillAlive;
     }
     let pgid = identity.pgid;
     let _ = signal_process_group(pgid, "TERM");
     let deadline = tokio::time::Instant::now() + grace;
-    while is_process_group_alive(pgid) {
+    loop {
+        if is_process_group_gone_or_reused(identity) {
+            return ReapOutcome::Reaped;
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            if verify_process_identity(identity) {
-                let _ = signal_process_group(pgid, "KILL");
-            }
-            let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-            while is_process_group_alive(pgid) && tokio::time::Instant::now() < kill_deadline {
-                tokio::time::sleep(PGID_POLL_INTERVAL).await;
-            }
-            return true;
+            break;
         }
         tokio::time::sleep(PGID_POLL_INTERVAL.min(deadline - now)).await;
     }
-    true
+    let reused_by_other = matches!(
+        capture_process_identity(pgid),
+        Some(live) if live != *identity
+    );
+    if reused_by_other {
+        return ReapOutcome::Reaped;
+    }
+    let _ = signal_process_group(pgid, "KILL");
+    let kill_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        if is_process_group_gone_or_reused(identity) {
+            return ReapOutcome::Reaped;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= kill_deadline {
+            return ReapOutcome::StillAlive;
+        }
+        tokio::time::sleep(PGID_POLL_INTERVAL.min(kill_deadline - now)).await;
+    }
 }
 
 #[cfg(not(unix))]
 pub async fn reap_verified_process_group_async(
     _identity: &ProcessIdentity,
     _grace: Duration,
-) -> bool {
-    false
+) -> ReapOutcome {
+    ReapOutcome::StillAlive
 }
 
 #[derive(Debug, Clone)]
