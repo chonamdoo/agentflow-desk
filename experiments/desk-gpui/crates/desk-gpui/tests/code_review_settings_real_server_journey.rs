@@ -1,0 +1,782 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
+    UpdateAfReviewPolicyRequest,
+};
+use gpui::{
+    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
+    WindowBounds, WindowOptions, canvas, point, px, size,
+};
+use serde_json::{Value, json};
+
+use crate::backend::{BackendController, BackendMsg};
+use crate::settings_code_review::CandidatePatch;
+use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsTab};
+use crate::ui_components::factory_stop::FactoryStopControl;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write executable");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    path
+}
+
+fn resolve_desk_server_bin() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(bin);
+        assert!(
+            path.is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            path.display()
+        );
+        return path;
+    }
+    crate::test_server_bin::af_desk_server_bin()
+}
+
+fn start_isolated_desk_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_host_home: &Path,
+    bin_dir: &Path,
+    token: &str,
+) -> (String, ChildGuard) {
+    let bin = resolve_desk_server_bin();
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&lock_dir).expect("create lock_dir");
+    let migrations_dir = crate::test_server_bin::migrations_dir();
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let child = Command::new(bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_dir.to_str().expect("lock_dir utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data_dir utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations_dir utf8"),
+        ])
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("HOME", fake_host_home)
+        .env("PATH", path_env)
+        .env_remove("AGY_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut guard = ChildGuard(Some(child));
+    let stdout = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .expect("capture af-desk-server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read af-desk-server ready line");
+    assert!(
+        n > 0,
+        "af-desk-server exited before emitting ready JSON line"
+    );
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON line");
+    assert_eq!(ready["ready"], true, "unexpected ready JSON: {ready}");
+    let url = ready["url"]
+        .as_str()
+        .expect("ready url missing")
+        .to_string();
+    (url, guard)
+}
+
+fn write_kit_json(repo_dir: &Path, capabilities: &[&str], pinned: &[&str]) {
+    let kit_dir = repo_dir.join(".git").join("agent-flow").join("kit");
+    fs::create_dir_all(&kit_dir).expect("create kit dir");
+    fs::write(
+        kit_dir.join("kit.json"),
+        json!({
+            "version": "2.9.0",
+            "capabilities": capabilities,
+            "pinned_providers": pinned,
+        })
+        .to_string(),
+    )
+    .expect("write kit.json");
+}
+
+fn build_stateful_af_script(
+    log_path: &Path,
+    state_root: &Path,
+    show_path: &Path,
+    rev_path: &Path,
+) -> String {
+    format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+cmd="$1"
+if [ "$cmd" = "--version" ]; then
+  echo 'af 2.9.0'
+  exit 0
+fi
+if [ "$cmd" = "state-root" ]; then
+  echo '{{"resolved":"{state_root}"}}'
+  exit 0
+fi
+if [ "$cmd" = "host" ] && [ "$2" = "id" ]; then
+  echo '0190a1b2-c3d4-7e5f-8a9b-000000000961'
+  exit 0
+fi
+if [ "$cmd" = "review" ] && [ "$2" = "show" ]; then
+  cat '{show_file}'
+  exit 0
+fi
+if [ "$cmd" = "review" ] && [ "$2" = "set" ]; then
+  python3 -c '
+import json, sys
+show_path, rev_path = sys.argv[1], sys.argv[2]
+incoming = json.loads(sys.stdin.read())
+with open(show_path, "r", encoding="utf-8") as f:
+    show = json.load(f)
+with open(rev_path, "r", encoding="utf-8") as f:
+    current_rev = f.read().strip()
+req_rev = incoming.get("revision")
+if req_rev and req_rev != current_rev:
+    print(f"af: review_revision_conflict: expected {{req_rev}}, current {{current_rev}}", file=sys.stderr)
+    sys.exit(2)
+rev_num = int(current_rev.split("-")[-1]) + 1
+next_rev = f"rev-{{rev_num}}"
+incoming["revision"] = next_rev
+show["revision"] = next_rev
+show["policy"] = incoming
+with open(rev_path, "w", encoding="utf-8") as f:
+    f.write(next_rev)
+with open(show_path, "w", encoding="utf-8") as f:
+    json.dump(show, f)
+print(json.dumps({{"ok": True, "revision": next_rev}}))
+' '{show_file}' '{rev_file}'
+  exit $?
+fi
+if [ "$cmd" = "project" ] && [ "$2" = "set" ]; then
+  floor_val=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--review-floor" ]; then
+      floor_val="$arg"
+    fi
+    prev="$arg"
+  done
+  python3 -c '
+import json, sys
+show_path, floor_val = sys.argv[1], sys.argv[2]
+with open(show_path, "r", encoding="utf-8") as f:
+    show = json.load(f)
+show["floor"] = floor_val
+show["required"] = 1 if floor_val == "single" else 2
+with open(show_path, "w", encoding="utf-8") as f:
+    json.dump(show, f)
+print(json.dumps({{"ok": True, "floor": floor_val}}))
+' '{show_file}' "$floor_val"
+  exit $?
+fi
+echo '{{}}'
+"#,
+        log = log_path.display(),
+        state_root = state_root.display(),
+        show_file = show_path.display(),
+        rev_file = rev_path.display(),
+    )
+}
+
+fn post_json_sync(base_url: &str, path: &str, token: &str, body: &Value) -> Result<Value, String> {
+    let addr = base_url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let payload = serde_json::to_string(body).map_err(|e| format!("encode body: {e}"))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write http request: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read http response: {e}"))?;
+    let (head, body_part) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed http response: {raw}"))?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") && !status_line.contains(" 201 ") {
+        return Err(format!(
+            "POST {path} failed: {status_line} body={body_part}"
+        ));
+    }
+    serde_json::from_str(body_part.trim()).map_err(|e| format!("parse json response: {e}"))
+}
+
+fn wait_for_backend_msg<F, R>(
+    rx: &async_channel::Receiver<BackendMsg>,
+    timeout: Duration,
+    mut accept: F,
+) -> Result<R, String>
+where
+    F: FnMut(BackendMsg) -> Option<R>,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(msg) => {
+                if let Some(found) = accept(msg) {
+                    return Ok(found);
+                }
+            }
+            Err(async_channel::TryRecvError::Empty) => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(async_channel::TryRecvError::Closed) => {
+                return Err("backend channel closed before expected message".to_string());
+            }
+        }
+    }
+    Err("timed out waiting for expected BackendMsg".to_string())
+}
+
+fn verify_code_review_settings_real_server_journey(
+    _window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = TempDirGuard(
+        std::env::temp_dir().join(format!("af-gpui-cr-961-{}-{nonce}", std::process::id())),
+    );
+    let root = temp.0.clone();
+    let data_dir = root.join("data");
+    let fake_home = root.join("home");
+    let bin_dir = root.join("bin");
+    let repo_dir = root.join("repo");
+    let state_root = root.join("state-root");
+    fs::create_dir_all(&data_dir).map_err(|e| format!("data_dir: {e}"))?;
+    fs::create_dir_all(&fake_home).map_err(|e| format!("fake_home: {e}"))?;
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("bin_dir: {e}"))?;
+    fs::create_dir_all(&repo_dir).map_err(|e| format!("repo_dir: {e}"))?;
+    fs::create_dir_all(&state_root).map_err(|e| format!("state_root: {e}"))?;
+
+    let af_log_path = root.join("af-invocations.log");
+    let af_show_path = root.join("af-review-show.json");
+    let af_rev_path = root.join("af-review.rev");
+    fs::write(&af_rev_path, "rev-1").map_err(|e| format!("write rev: {e}"))?;
+
+    write_executable(
+        &bin_dir,
+        "claude",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"reviewer@example.com\"}'\n",
+    );
+    write_executable(
+        &bin_dir,
+        "codex",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\necho 'Logged in using ChatGPT'\n",
+    );
+    let af_bin = write_executable(
+        &bin_dir,
+        "af",
+        &build_stateful_af_script(&af_log_path, &state_root, &af_show_path, &af_rev_path),
+    );
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
+    )
+    .map_err(|e| format!("write tools.lock.json: {e}"))?;
+
+    write_kit_json(
+        &repo_dir,
+        &["afdesk/1", "afdesk/6", "afdesk/9"],
+        &["claude", "codex"],
+    );
+    fs::write(
+        &af_show_path,
+        json!({
+            "units": [
+                {
+                    "provider": "claude",
+                    "pinned": true,
+                    "version": "2.1.300",
+                    "launcher": "/usr/local/bin/claude",
+                    "credential": "seeded_login",
+                    "accounts": [
+                        { "id": "acc-c1", "label": "Claude Work" },
+                        { "id": "acc-c2", "label": "Claude Personal" }
+                    ],
+                    "models": [
+                        { "id": "claude-opus-5-5", "efforts": ["low", "medium", "high"] }
+                    ]
+                },
+                {
+                    "provider": "codex",
+                    "pinned": true,
+                    "version": "0.160.0",
+                    "launcher": "/usr/local/bin/codex",
+                    "credential": "seeded_login",
+                    "accounts": [
+                        { "id": "acc-x1", "label": "Codex Main" }
+                    ],
+                    "models": [
+                        { "id": "gpt-6-3-astra", "efforts": ["medium", "high"] }
+                    ]
+                }
+            ],
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "profile": "default",
+            "revision": "rev-1",
+            "policy": {
+                "revision": "rev-1",
+                "parallel": false,
+                "max_rounds": 3,
+                "slots": [
+                    {
+                        "id": "slot-1",
+                        "primary": {
+                            "provider": "claude",
+                            "account_id": "acc-c1",
+                            "model": "claude-opus-5-5",
+                            "effort": "high"
+                        },
+                        "backups": []
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .map_err(|e| format!("write show json: {e}"))?;
+
+    let token = "gpui-issue-961-real-server-token-0123456789abcdef0123456789";
+    let (url1, mut server1) =
+        start_isolated_desk_server(&root, &data_dir, &fake_home, &bin_dir, token);
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?,
+    );
+    let client1 =
+        DeskClient::new(DeskConfig::new(&url1, token).map_err(|e| format!("DeskConfig 1: {e}"))?)
+            .map_err(|e| format!("DeskClient 1: {e}"))?;
+
+    let created_body = post_json_sync(
+        &url1,
+        "/api/projects",
+        token,
+        &json!({
+            "path": repo_dir.display().to_string(),
+            "name": "Review961"
+        }),
+    )?;
+    let project_id = created_body["project"]["id"]
+        .as_str()
+        .map(ToString::to_string)
+        .ok_or_else(|| format!("missing project id in {created_body}"))?;
+
+    let live_snapshot = rt
+        .block_on(client1.get_snapshot())
+        .map_err(|e| format!("get_snapshot: {e}"))?;
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&rt), ui_tx));
+    let conn_gen = backend.connection_generation();
+    *backend.client_slot.lock().expect("client slot") = Some(client1.clone());
+
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let b_load = Arc::clone(&backend);
+    let b_save = Arc::clone(&backend);
+    let b_floor = Arc::clone(&backend);
+    let pane = cx.new(|cx| {
+        SettingsPane::new(
+            cx,
+            factory_stop,
+            SettingsPaneCallbacks {
+                on_load_code_review_status: Arc::new(move |caps, pid, refresh| {
+                    let _ =
+                        b_load.load_af_review_status_gated(caps.as_ref(), conn_gen, pid, refresh);
+                }),
+                on_save_code_review_policy: Arc::new(move |caps, req| {
+                    let _ = b_save.update_af_review_policy(caps.as_ref(), conn_gen, req);
+                }),
+                on_set_code_review_floor: Arc::new(move |caps, req| {
+                    let _ = b_floor.set_af_review_floor_gated(caps.as_ref(), conn_gen, req);
+                }),
+                ..SettingsPaneCallbacks::default()
+            },
+        )
+    });
+
+    pane.update(cx, |p, cx| {
+        p.set_capabilities(live_snapshot.capabilities.clone(), cx);
+        p.sync_from_snapshot(
+            &live_snapshot.settings,
+            &live_snapshot.runner.providers,
+            &live_snapshot.projects,
+            live_snapshot.af.as_ref(),
+            &live_snapshot.server_version,
+            cx,
+        );
+        p.active_tab = SettingsTab::CodeReview;
+        p.refresh_active_tab_data(cx);
+    });
+    if ui_rx.try_recv().is_ok() {
+        return Err(
+            "af.parallel_review disabled by live server must not dispatch any review HTTP load"
+                .to_string(),
+        );
+    }
+
+    let enabled_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([(
+            CapabilityId::AfParallelReview.id().to_string(),
+            CapabilityState::Available,
+        )]),
+    };
+    pane.update(cx, |p, cx| {
+        p.set_capabilities(Some(enabled_caps.clone()), cx);
+    });
+
+    let loaded_status = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewStatusLoaded {
+            project_id: pid,
+            result,
+            ..
+        } if pid == project_id => Some(result),
+        _ => None,
+    })?
+    .map_err(|err| format!("initial review status load failed: {err}"))?;
+
+    if !loaded_status.supports_policy_config || loaded_status.revision.as_deref() != Some("rev-1") {
+        return Err(format!(
+            "unexpected initial afdesk/9 status: supports_policy={}, rev={:?}",
+            loaded_status.supports_policy_config, loaded_status.revision
+        ));
+    }
+
+    let save_req = pane.update(cx, |p, cx| {
+        p.apply_code_review_status_result(&project_id, Ok(*loaded_status), cx);
+        assert!(p.code_review.set_parallel(true));
+        assert!(p.code_review.set_max_rounds(2));
+        assert!(p.code_review.add_slot());
+        assert!(p.code_review.add_backup(0));
+        assert!(p.code_review.update_backup(
+            0,
+            0,
+            CandidatePatch {
+                provider: Some("codex".to_string()),
+                account_id: Some("acc-x1".to_string()),
+                model: Some(Some("gpt-6-3-astra".to_string())),
+                effort: Some(Some("high".to_string())),
+            },
+        ));
+        p.code_review.begin_save_policy()
+    });
+    let save_req = save_req.ok_or_else(|| "expected save policy request".to_string())?;
+    if !backend.update_af_review_policy(Some(&enabled_caps), conn_gen, save_req) {
+        return Err("update_af_review_policy unexpectedly blocked when Available".to_string());
+    }
+
+    let saved_res = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewPolicySaved {
+            project_id: pid,
+            result,
+            ..
+        } if pid == project_id => Some(result),
+        _ => None,
+    })?
+    .map_err(|err| format!("save policy failed: {:?}", err))?;
+
+    if saved_res.status.revision.as_deref() != Some("rev-2") {
+        return Err(format!(
+            "expected rev-2 after save, got {:?}",
+            saved_res.status.revision
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_code_review_policy_saved(&project_id, Ok(*saved_res), cx);
+    });
+
+    server1.shutdown();
+    let (url2, mut server2) =
+        start_isolated_desk_server(&root, &data_dir, &fake_home, &bin_dir, token);
+    let client2 =
+        DeskClient::new(DeskConfig::new(&url2, token).map_err(|e| format!("DeskConfig 2: {e}"))?)
+            .map_err(|e| format!("DeskClient 2: {e}"))?;
+
+    let remote_device_status = rt
+        .block_on(client2.get_af_review_status(&project_id, true))
+        .map_err(|e| format!("second client status after restart: {e}"))?;
+    let persisted_policy = remote_device_status
+        .policy
+        .as_ref()
+        .ok_or_else(|| "missing persisted policy after server restart".to_string())?;
+    if !persisted_policy.parallel
+        || persisted_policy.max_rounds != 2
+        || persisted_policy.slots.len() != 2
+        || persisted_policy.slots[0].backups.len() != 1
+        || remote_device_status.revision.as_deref() != Some("rev-2")
+    {
+        return Err(format!(
+            "persisted policy mismatch after restart: {:?}",
+            persisted_policy
+        ));
+    }
+
+    let af_log = fs::read_to_string(&af_log_path).unwrap_or_default();
+    if !af_log.contains("--policy-stdin") {
+        return Err(format!(
+            "af invocation log missing --policy-stdin: {af_log}"
+        ));
+    }
+
+    *backend.client_slot.lock().expect("client slot 2") = Some(client2.clone());
+    fs::write(&af_rev_path, "rev-3").map_err(|e| format!("bump rev-3: {e}"))?;
+    let mut show_val: Value =
+        serde_json::from_str(&fs::read_to_string(&af_show_path).expect("read show"))
+            .expect("parse show");
+    show_val["revision"] = json!("rev-3");
+    show_val["policy"]["revision"] = json!("rev-3");
+    fs::write(&af_show_path, show_val.to_string()).expect("write rev-3 show");
+
+    let conflict_req = pane
+        .update(cx, |p, _| {
+            assert!(p.code_review.set_max_rounds(1));
+            p.code_review.begin_save_policy()
+        })
+        .ok_or_else(|| "expected conflict save request".to_string())?;
+    backend.update_af_review_policy(Some(&enabled_caps), conn_gen, conflict_req);
+    let conflict_err = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewPolicySaved {
+            project_id: pid,
+            result: Err(err),
+            ..
+        } if pid == project_id => Some(err),
+        _ => None,
+    })?;
+    if conflict_err.code_str() != "review_revision_conflict" {
+        return Err(format!(
+            "expected review_revision_conflict, got {:?}",
+            conflict_err
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.apply_code_review_policy_saved(&project_id, Err(conflict_err), cx);
+        let kept = p
+            .code_review
+            .active_draft()
+            .expect("draft preserved on conflict");
+        assert_eq!(kept.max_rounds, 1);
+        let (pid, refresh) = p
+            .code_review
+            .begin_refresh(false)
+            .expect("conflict keep-draft reload");
+        backend.load_af_review_status_gated(Some(&enabled_caps), conn_gen, pid, refresh);
+    });
+    let reloaded = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewStatusLoaded {
+            project_id: pid,
+            result: Ok(st),
+            ..
+        } if pid == project_id => Some(*st),
+        _ => None,
+    })?;
+    let retry_req = pane
+        .update(cx, |p, cx| {
+            p.apply_code_review_status_result(&project_id, Ok(reloaded), cx);
+            let kept = p
+                .code_review
+                .active_draft()
+                .expect("draft still kept after reload");
+            assert_eq!(kept.max_rounds, 1);
+            assert_eq!(kept.revision.as_deref(), Some("rev-3"));
+            p.code_review.begin_save_policy()
+        })
+        .ok_or_else(|| "expected retry save request after conflict reload".to_string())?;
+    backend.update_af_review_policy(Some(&enabled_caps), conn_gen, retry_req);
+    let retry_saved = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewPolicySaved {
+            project_id: pid,
+            result: Ok(res),
+            ..
+        } if pid == project_id => Some(*res),
+        _ => None,
+    })?;
+    if retry_saved.status.revision.as_deref() != Some("rev-4") {
+        return Err(format!(
+            "expected rev-4 after conflict retry save, got {:?}",
+            retry_saved.status.revision
+        ));
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_code_review_policy_saved(&project_id, Ok(retry_saved), cx);
+    });
+
+    let floor_req = pane
+        .update(cx, |p, _| {
+            assert!(p.code_review.begin_confirm_floor().is_none());
+            assert!(p.code_review.request_floor_toggle());
+            p.code_review.begin_confirm_floor()
+        })
+        .ok_or_else(|| "expected confirmed floor request".to_string())?;
+    backend.set_af_review_floor_gated(Some(&enabled_caps), conn_gen, floor_req);
+    let floor_res = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+        BackendMsg::AfReviewFloorSaved {
+            project_id: pid,
+            result: Ok(res),
+            ..
+        } if pid == project_id => Some(*res),
+        _ => None,
+    })?;
+    if floor_res.status.floor != "single" {
+        return Err(format!(
+            "expected floor single after confirm, got {}",
+            floor_res.status.floor
+        ));
+    }
+
+    write_kit_json(&repo_dir, &["afdesk/1", "afdesk/6"], &["claude", "codex"]);
+    let old_kit_status = rt
+        .block_on(client2.get_af_review_status(&project_id, true))
+        .map_err(|e| format!("old kit status: {e}"))?;
+    if old_kit_status.supports_policy_config {
+        return Err(
+            "old kit without afdesk/9 must report supports_policy_config=false".to_string(),
+        );
+    }
+    pane.update(cx, |p, cx| {
+        p.apply_code_review_status_result(&project_id, Ok(old_kit_status), cx);
+        assert!(!p.code_review.can_edit_policy());
+        assert!(!p.code_review.can_save());
+        assert!(p.code_review.begin_save_policy().is_none());
+    });
+    let old_kit_direct = rt.block_on(client2.update_af_review_policy(
+        &UpdateAfReviewPolicyRequest {
+            project_id: project_id.clone(),
+            revision: Some("rev-4".to_string()),
+            policy: persisted_policy.clone(),
+        },
+    ));
+    match old_kit_direct {
+        Err(err) => {
+            let api_err = desk_protocol::AfReviewApiError::from_desk_error(&err);
+            if api_err.code_str() != "kit_too_old" {
+                return Err(format!(
+                    "expected kit_too_old from old kit, got {api_err:?}"
+                ));
+            }
+        }
+        Ok(_) => {
+            return Err("old kit without afdesk/9 must refuse extended policy save".to_string());
+        }
+    }
+
+    server2.shutdown();
+    println!(
+        "code_review_settings_real_server_journey: PASSED (capability gate, real save->restart->second device read, conflict keep-draft reload, floor confirm, old-kit refusal)"
+    );
+    Ok(())
+}
+
+struct JourneyRoot;
+
+impl Render for JourneyRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let ran = Mutex::new(false);
+        canvas(
+            move |_, window, cx| {
+                let mut ran = ran.lock().expect("ran");
+                if *ran {
+                    return;
+                }
+                *ran = true;
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    verify_code_review_settings_real_server_journey(window, cx)
+                }));
+                match outcome {
+                    Ok(Ok(())) => std::process::exit(0),
+                    Ok(Err(err)) => {
+                        eprintln!("FAIL: {err}");
+                        std::process::exit(1);
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "FAIL: unexpected panic during code_review_settings_real_server_journey"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
+    }
+}
+
+pub fn run() {
+    Application::new().run(move |cx: &mut App| {
+        let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+        if let Err(err) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(win_bounds)),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            |_, cx| cx.new(|_| JourneyRoot),
+        ) {
+            eprintln!("FAIL: failed to open hidden journey window: {err}");
+            std::process::exit(1);
+        }
+    });
+}

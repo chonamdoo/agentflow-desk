@@ -67,6 +67,7 @@ pub mod scenarios;
 pub(crate) mod schedule_pane;
 pub(crate) mod selectable_text;
 pub(crate) mod server_host;
+pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
 pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
@@ -353,6 +354,12 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
         title: "모델과 계정",
         detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "코드 리뷰",
+        detail: "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드",
+        page: SettingsPage::Native(SettingsTab::CodeReview),
     },
     SettingsLink {
         group: "작업 공간",
@@ -6731,8 +6738,15 @@ impl DeskApp {
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
+        let parallel_review_ok = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfParallelReview,
+        );
         let entries = SETTINGS_LINKS
             .iter()
+            .filter(|link| {
+                parallel_review_ok || link.page != SettingsPage::Native(SettingsTab::CodeReview)
+            })
             .map(|link| DirectoryEntry {
                 id: link.title.into(),
                 title: link.title.into(),
@@ -6812,6 +6826,10 @@ impl DeskApp {
         let b_net_dev_revoke = backend.clone();
         let b_net_dev_revoke_all = backend.clone();
         let b_wf = backend.ui_tx.clone();
+        let b_cr_load = backend.clone();
+        let b_cr_save = backend.clone();
+        let b_cr_floor = backend.clone();
+        let b_cr_accounts = backend.ui_tx.clone();
         cx.new(|cx| {
             let mut pane = SettingsPane::new(
                 cx,
@@ -6892,6 +6910,24 @@ impl DeskApp {
                             project_id,
                             select_id: None,
                         });
+                    }),
+                    on_load_code_review_status: Arc::new(move |caps, project_id, refresh| {
+                        let _ = b_cr_load.load_af_review_status_gated(
+                            caps.as_ref(),
+                            connection,
+                            project_id,
+                            refresh,
+                        );
+                    }),
+                    on_save_code_review_policy: Arc::new(move |caps, req| {
+                        let _ = b_cr_save.update_af_review_policy(caps.as_ref(), connection, req);
+                    }),
+                    on_set_code_review_floor: Arc::new(move |caps, req| {
+                        let _ =
+                            b_cr_floor.set_af_review_floor_gated(caps.as_ref(), connection, req);
+                    }),
+                    on_open_provider_accounts: Arc::new(move || {
+                        let _ = b_cr_accounts.try_send(BackendMsg::NavigateSettingsModels);
                     }),
                 },
             );
@@ -8298,6 +8334,9 @@ impl DeskApp {
             }
             BackendMsg::NavigateSettingsGeneral => {
                 self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
+            }
+            BackendMsg::NavigateSettingsModels => {
+                self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::Models), cx);
             }
             BackendMsg::NavigateSettingsUpdates => {
                 self.navigate_to_settings(
@@ -10886,6 +10925,13 @@ impl DeskApp {
             BackendMsg::AfReviewStatusLoaded {
                 project_id, result, ..
             } => {
+                let settings_result = match &result {
+                    Ok(status) => Ok((**status).clone()),
+                    Err(err) => Err(desk_protocol::AfReviewApiError::from_error_str(err)),
+                };
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_code_review_status_result(&project_id, settings_result, cx);
+                });
                 if let Ok(status) = &result {
                     let st = (**status).clone();
                     self.af_start_modal.update(cx, |modal, cx| {
@@ -10903,12 +10949,62 @@ impl DeskApp {
                 });
                 cx.notify();
             }
-            BackendMsg::AfReviewConfigSaved {
-                project_id, result, ..
-            }
-            | BackendMsg::AfReviewFloorSaved {
+            BackendMsg::AfReviewPolicySaved {
                 project_id, result, ..
             } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st.clone());
+                            cx.notify();
+                        }
+                    });
+                    self.af_workflow_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review.apply_status_result(Ok(st));
+                            cx.notify();
+                        }
+                    });
+                }
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_code_review_policy_saved(&project_id, result.map(|b| *b), cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewConfigSaved {
+                project_id, result, ..
+            } => {
+                if let Ok(mut_res) = &result {
+                    let st = mut_res.status.clone();
+                    self.af_start_modal.update(cx, |modal, cx| {
+                        if modal.state.project_id == project_id {
+                            modal.state.review_status = Some(st.clone());
+                            cx.notify();
+                        }
+                    });
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.apply_code_review_status_result(&project_id, Ok(st), cx);
+                    });
+                }
+                self.af_workflow_modal.update(cx, |modal, cx| {
+                    if modal.state.project_id == project_id {
+                        modal.state.review.apply_mutation_result(result.map(|b| *b));
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }
+            BackendMsg::AfReviewFloorSaved {
+                project_id, result, ..
+            } => {
+                let settings_result = match &result {
+                    Ok(mut_res) => Ok((**mut_res).clone()),
+                    Err(err) => Err(desk_protocol::AfReviewApiError::from_error_str(err)),
+                };
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.apply_code_review_floor_saved(&project_id, settings_result, cx);
+                });
                 if let Ok(mut_res) = &result {
                     let st = mut_res.status.clone();
                     self.af_start_modal.update(cx, |modal, cx| {
@@ -11544,6 +11640,9 @@ impl DeskApp {
                     self.new_session_modal.update(cx, |modal, _| {
                         modal.state.sync_accounts(list.accounts.clone());
                     });
+                    self.settings_pane.update(cx, |pane, cx| {
+                        pane.sync_code_review_accounts(list.accounts.clone(), cx);
+                    });
                     self.add_bot_modal.update(cx, |modal, _| {
                         modal.state.sync_accounts(list.accounts);
                     });
@@ -11556,8 +11655,11 @@ impl DeskApp {
                 }
             },
             BackendMsg::UsageLimitsLoaded(_, _, res) => {
-                self.provider_accounts_state.windows =
-                    res.map(|limits| limits.windows).unwrap_or_default();
+                let windows = res.map(|limits| limits.windows).unwrap_or_default();
+                self.provider_accounts_state.windows = windows.clone();
+                self.settings_pane.update(cx, |pane, cx| {
+                    pane.sync_code_review_rate_limits(windows, cx);
+                });
                 cx.notify();
             }
             BackendMsg::UsageRefreshFinished(_, _, result) => {
@@ -17740,8 +17842,18 @@ impl DeskApp {
             .flex_col()
             .gap(px(space::S1U))
             .p(px(space::S3U));
+        let parallel_review_ok = desk_protocol::is_capability_available(
+            self.capabilities.as_ref(),
+            desk_protocol::CapabilityId::AfParallelReview,
+        );
         let mut group = "";
         for link in SETTINGS_LINKS {
+            if !parallel_review_ok
+                && link.page == SettingsPage::Native(SettingsTab::CodeReview)
+                && page != link.page
+            {
+                continue;
+            }
             if group != link.group {
                 group = link.group;
                 nav = nav.child(

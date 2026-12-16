@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use af_protocol::review_policy::{
+    MAX_REVIEW_ROUNDS, MIN_REVIEW_ROUNDS, ReviewPolicy, StackReviewPolicySnapshot,
+};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -969,6 +972,8 @@ pub struct AfReviewUnit {
     pub account_count: usize,
     #[serde(default)]
     pub account_labels: Vec<String>,
+    #[serde(default)]
+    pub account_ids: Option<Vec<String>>,
 }
 
 /// Response returned by `GET /api/af/review/status?projectId=<id>`.
@@ -978,6 +983,8 @@ pub struct AfReviewStatusResponse {
     pub project_id: String,
     #[serde(default)]
     pub supports_review_config: bool,
+    #[serde(default)]
+    pub supports_policy_config: bool,
     #[serde(default)]
     pub degraded_reason: Option<String>,
     #[serde(default)]
@@ -993,11 +1000,35 @@ pub struct AfReviewStatusResponse {
     #[serde(default)]
     pub usable_count: usize,
     #[serde(default)]
+    pub legacy_max_slot_cap: Option<usize>,
+    #[serde(default)]
+    pub runner_max_parallel_cap: Option<usize>,
+    #[serde(default)]
     pub max_parallel_cap: usize,
     #[serde(default)]
     pub recommended_max_parallel: u64,
     #[serde(default)]
+    pub effective_max_parallel: Option<usize>,
+    #[serde(default)]
+    pub independent_provider_count: Option<usize>,
+    #[serde(default)]
+    pub min_rounds_cap: Option<u8>,
+    #[serde(default)]
+    pub max_rounds_cap: Option<u8>,
+    #[serde(default)]
     pub drift: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub policy: Option<ReviewPolicy>,
+    #[serde(default)]
+    pub has_extended_policy: bool,
+    #[serde(default)]
+    pub policy_parse_error: Option<String>,
+    #[serde(default)]
+    pub stack_policies: Vec<StackReviewPolicySnapshot>,
+    #[serde(default)]
+    pub stack_conflict: bool,
     #[serde(default)]
     pub declared: AfReviewDeclaredConfig,
     #[serde(default)]
@@ -1010,12 +1041,53 @@ pub struct AfReviewStatusResponse {
     pub checked_at: String,
 }
 
+impl AfReviewStatusResponse {
+    pub fn resolved_effective_max_parallel(&self) -> usize {
+        self.effective_max_parallel
+            .unwrap_or_else(|| (self.declared.max_parallel as usize).max(1))
+            .max(1)
+    }
+
+    pub fn resolved_runner_max_parallel_cap(&self) -> usize {
+        self.runner_max_parallel_cap
+            .unwrap_or(self.max_parallel_cap)
+            .max(1)
+    }
+
+    pub fn resolved_independent_provider_count(&self) -> usize {
+        self.independent_provider_count.unwrap_or(0)
+    }
+
+    pub fn resolved_min_rounds(&self) -> u8 {
+        self.min_rounds_cap.unwrap_or(MIN_REVIEW_ROUNDS)
+    }
+
+    pub fn resolved_max_rounds(&self) -> u8 {
+        self.max_rounds_cap
+            .unwrap_or(MAX_REVIEW_ROUNDS)
+            .max(self.resolved_min_rounds())
+    }
+
+    pub fn usable_account_total(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| unit.usable)
+            .map(|unit| match &unit.account_ids {
+                Some(ids) => ids.len(),
+                None => unit.account_count.max(1),
+            })
+            .sum()
+    }
+}
+
 /// Preflight summary attached to `POST /api/af/start` responses when `afdesk/6` is present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AfReviewPreflightSummary {
     #[serde(default)]
     pub supports_review_config: bool,
+    #[serde(default)]
+    pub supports_policy_config: bool,
     #[serde(default)]
     pub floor: String,
     #[serde(default)]
@@ -1025,7 +1097,17 @@ pub struct AfReviewPreflightSummary {
     #[serde(default)]
     pub recommended_max_parallel: u64,
     #[serde(default)]
+    pub effective_max_parallel: Option<usize>,
+    #[serde(default)]
+    pub independent_provider_count: Option<usize>,
+    #[serde(default)]
     pub drift: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub policy: Option<ReviewPolicy>,
+    #[serde(default)]
+    pub stack_conflict: bool,
     #[serde(default)]
     pub declared: AfReviewDeclaredConfig,
     #[serde(default)]
@@ -1041,6 +1123,91 @@ pub struct UpdateAfReviewConfigRequest {
     pub project_id: String,
     pub slots: Vec<AfReviewDeclaredSlot>,
     pub max_parallel: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAfReviewPolicyRequest {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub policy: ReviewPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfReviewApiError {
+    pub code: Option<String>,
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl AfReviewApiError {
+    pub fn from_desk_error(err: &DeskError) -> Self {
+        match err {
+            DeskError::HttpStatus { status, message } => {
+                let (code, parsed_msg) = parse_review_error_body(message);
+                Self {
+                    code,
+                    status: Some(*status),
+                    message: parsed_msg,
+                }
+            }
+            other => Self {
+                code: None,
+                status: None,
+                message: other.to_string(),
+            },
+        }
+    }
+
+    pub fn from_error_str(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("http error ")
+            && let Some((status_part, body)) = rest.split_once(':')
+            && let Ok(status) = status_part.trim().parse::<u16>()
+        {
+            let (code, parsed_msg) = parse_review_error_body(body.trim());
+            return Self {
+                code,
+                status: Some(status),
+                message: parsed_msg,
+            };
+        }
+        let (code, parsed_msg) = parse_review_error_body(trimmed);
+        Self {
+            code,
+            status: None,
+            message: parsed_msg,
+        }
+    }
+
+    pub fn code_str(&self) -> &str {
+        self.code.as_deref().unwrap_or("unknown_error")
+    }
+}
+
+fn parse_review_error_body(body: &str) -> (Option<String>, String) {
+    let trimmed = body.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let err_obj = val.get("error").unwrap_or(&val);
+        let code = err_obj
+            .get("code")
+            .or_else(|| val.get("code"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let message = err_obj
+            .get("message")
+            .or_else(|| val.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| trimmed.to_string());
+        return (code, message);
+    }
+    (None, trimmed.to_string())
 }
 
 /// Request payload for `POST /api/af/review/floor`.
@@ -2267,6 +2434,22 @@ impl DeskClient {
     pub async fn update_af_review_config(
         &self,
         request: &UpdateAfReviewConfigRequest,
+    ) -> Result<AfReviewMutationResponse, DeskError> {
+        let _ = validate_project_id(&request.project_id)?;
+        let endpoint = self.config().http_url("api/af/review/config")?;
+        let response = self
+            .authorized_request(Method::PUT, endpoint)?
+            .json(request)
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn update_af_review_policy(
+        &self,
+        request: &UpdateAfReviewPolicyRequest,
     ) -> Result<AfReviewMutationResponse, DeskError> {
         let _ = validate_project_id(&request.project_id)?;
         let endpoint = self.config().http_url("api/af/review/config")?;
@@ -3552,5 +3735,161 @@ mod tests {
         assert_eq!(rev.slots[0].reviewer, "claude");
         assert_eq!(rev.slots[0].verdict.as_deref(), Some("approve"));
         assert_eq!(rev.slots[1].verdict.as_deref(), Some("unavailable"));
+    }
+
+    #[test]
+    fn af_review_status_v9_policy_and_api_error_roundtrip() {
+        let policy_json = serde_json::json!({
+            "revision": "rev-42",
+            "parallel": true,
+            "max_rounds": 2,
+            "slots": [
+                {
+                    "id": "slot-1",
+                    "primary": {
+                        "provider": "claude",
+                        "account_id": "acc-c1",
+                        "model": "claude-opus-5-5",
+                        "effort": "high"
+                    },
+                    "backups": [
+                        {
+                            "provider": "codex",
+                            "account_id": "acc-x1",
+                            "model": "gpt-6-3-astra",
+                            "effort": "medium"
+                        }
+                    ]
+                }
+            ]
+        });
+        let stack_policies_json = serde_json::json!([
+            {
+                "stack": "rust",
+                "profile": "default",
+                "policy": {
+                    "revision": "rev-42",
+                    "parallel": true,
+                    "max_rounds": 2,
+                    "slots": [
+                        {
+                            "id": "slot-1",
+                            "primary": { "provider": "claude", "account_id": "acc-c1" },
+                            "backups": []
+                        }
+                    ]
+                }
+            }
+        ]);
+        let units_json = serde_json::json!([
+            {
+                "provider": "claude",
+                "pinned": true,
+                "credential": "oauth",
+                "loggedIn": true,
+                "disabled": false,
+                "usable": true,
+                "reason": null,
+                "supportsEffort": true,
+                "accountCount": 2,
+                "accountLabels": ["Work", "Personal"],
+                "accountIds": ["acc-c1", "acc-c2"]
+            },
+            {
+                "provider": "codex",
+                "pinned": true,
+                "credential": "oauth",
+                "loggedIn": false,
+                "disabled": false,
+                "usable": false,
+                "reason": "logged_out",
+                "supportsEffort": true,
+                "accountCount": 0,
+                "accountLabels": [],
+                "accountIds": []
+            }
+        ]);
+        let status_json = serde_json::json!({
+            "projectId": "proj-961",
+            "supportsReviewConfig": true,
+            "supportsPolicyConfig": true,
+            "degradedReason": null,
+            "kitCapabilities": ["afdesk/6", "afdesk/9"],
+            "profile": "default",
+            "backend": "sandbox",
+            "floor": "cross_provider",
+            "required": 2,
+            "usableCount": 2,
+            "legacyMaxSlotCap": 2,
+            "runnerMaxParallelCap": 3,
+            "maxParallelCap": 3,
+            "recommendedMaxParallel": 2,
+            "effectiveMaxParallel": 2,
+            "independentProviderCount": 2,
+            "minRoundsCap": 1,
+            "maxRoundsCap": 3,
+            "drift": "none",
+            "revision": "rev-42",
+            "policy": policy_json,
+            "hasExtendedPolicy": true,
+            "policyParseError": null,
+            "stackPolicies": stack_policies_json,
+            "stackConflict": false,
+            "declared": { "slots": [], "maxParallel": 1 },
+            "units": units_json,
+            "availableModels": {},
+            "supportsEffort": { "claude": true, "codex": true },
+            "checkedAt": "2026-12-16T00:00:00Z"
+        });
+        let status: AfReviewStatusResponse =
+            serde_json::from_value(status_json).expect("decode afdesk/9 status");
+        assert!(status.supports_policy_config);
+        assert_eq!(status.revision.as_deref(), Some("rev-42"));
+        assert_eq!(status.resolved_effective_max_parallel(), 2);
+        assert_eq!(status.resolved_runner_max_parallel_cap(), 3);
+        assert_eq!(status.resolved_independent_provider_count(), 2);
+        assert_eq!(status.resolved_min_rounds(), 1);
+        assert_eq!(status.resolved_max_rounds(), 3);
+        assert_eq!(status.usable_account_total(), 2);
+        assert_eq!(
+            status.units[0].account_ids.as_deref(),
+            Some(&["acc-c1".to_string(), "acc-c2".to_string()][..])
+        );
+        assert_eq!(status.units[1].account_ids.as_deref(), Some(&[][..]));
+        assert_eq!(status.units[1].reason.as_deref(), Some("logged_out"));
+        assert_eq!(status.stack_policies.len(), 1);
+
+        let policy = status.policy.clone().expect("policy present");
+        let req = UpdateAfReviewPolicyRequest {
+            project_id: "proj-961".to_string(),
+            revision: status.revision.clone(),
+            policy,
+        };
+        let encoded = serde_json::to_value(&req).expect("encode policy request");
+        assert_eq!(encoded["projectId"], "proj-961");
+        assert_eq!(encoded["revision"], "rev-42");
+        assert_eq!(encoded["policy"]["max_rounds"], 2);
+        assert_eq!(
+            encoded["policy"]["slots"][0]["primary"]["account_id"],
+            "acc-c1"
+        );
+
+        let http_err = DeskError::HttpStatus {
+            status: 409,
+            message: serde_json::json!({
+                "error": {
+                    "code": "review_revision_conflict",
+                    "message": "expected rev-42, found rev-43"
+                }
+            })
+            .to_string(),
+        };
+        let parsed_err = AfReviewApiError::from_desk_error(&http_err);
+        assert_eq!(parsed_err.code_str(), "review_revision_conflict");
+        assert_eq!(parsed_err.status, Some(409));
+        assert_eq!(parsed_err.message, "expected rev-42, found rev-43");
+
+        let from_str = AfReviewApiError::from_error_str(&http_err.to_string());
+        assert_eq!(from_str, parsed_err);
     }
 }

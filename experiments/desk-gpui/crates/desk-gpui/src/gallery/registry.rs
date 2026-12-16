@@ -599,6 +599,7 @@ navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
 navigation_table!(SettingsTab, SETTINGS_TABS, settings_tab_screens, {
     General => [SettingsGeneral],
     Models => [],
+    CodeReview => [SettingsGeneral],
     Environment => [],
     Media => [],
     UpdatesNetwork => [SettingsUpdates],
