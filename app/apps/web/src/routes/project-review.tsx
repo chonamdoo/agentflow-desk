@@ -31,6 +31,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useSnapshotData } from "@/lib/queries";
+import { actionPalette } from "@/lib/shell-metrics";
 import { cn } from "@/lib/utils";
 import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
@@ -285,7 +286,10 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
   };
   const refresh = () => void query.refetch();
   return (
-    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-s1 text-body text-fg">
+    <div
+      style={actionPalette}
+      className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-s1 text-body text-fg"
+    >
       <div className="flex min-h-0 flex-1 flex-col @4xl:flex-row">
         <ReviewNavigation
           projectId={projectId}
@@ -328,7 +332,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
                 <Button
                   key="editor"
                   size="lg"
-                  className="rounded-[var(--s2_5u)] px-4"
+                  className="rounded-[var(--s2_5u)] px-4 tracking-tight hover:bg-[var(--shell-brand-hover)] @2xl/review:h-[calc(var(--sz-control-lg)_-_var(--s0_5u))]"
                   onClick={() => change("editor")}
                 >
                   <Layers aria-hidden className="size-[var(--lh-ui)]" />

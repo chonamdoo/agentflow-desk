@@ -30,7 +30,7 @@ export function PendingAction({ children }: { children: string }) {
       <Button
         variant="outline"
         size="lg"
-        className="min-w-20 rounded-[var(--s2_5u)] px-3 disabled:border-transparent disabled:bg-sunk disabled:text-fg3 disabled:opacity-100"
+        className="min-w-20 rounded-[var(--s2_5u)] px-3 disabled:border-transparent disabled:bg-[var(--shell-disabled-fill)] disabled:text-[color:var(--shell-disabled-ink)] disabled:shadow-none disabled:opacity-100 @2xl/review:h-[calc(var(--sz-control-lg)_-_var(--s1u))]"
         disabled
       >
         {children}
@@ -70,7 +70,7 @@ export function ReviewStats({ data }: { data: ProjectReviewOutcomes }) {
           key={title}
           className="flex min-w-0 flex-col justify-between border border-line px-2.5 py-[var(--s3_5u)] @2xl/review:px-5 @2xl/review:pt-[var(--lh-ui)] @2xl/review:pb-4"
         >
-          <dt className="flex items-center gap-2 text-ui font-semibold text-fg2 @md:text-body">
+          <dt className="flex items-center gap-2 text-ui leading-normal font-semibold text-fg2 @md:text-body @md:leading-normal">
             <Icon aria-hidden className={cn("hidden size-4 shrink-0 @md:block", color)} />
             {title}
           </dt>
