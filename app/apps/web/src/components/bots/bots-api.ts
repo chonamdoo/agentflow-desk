@@ -1290,7 +1290,9 @@ export async function patchBotResultChecklistItem(
 export async function postBotRun(
   botId: string,
   payload: { readonly prompt: string; readonly projectId?: string },
-): Promise<{ ok: true; run: BotRunSummaryRow } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; run: BotRunSummaryRow } | { ok: false; error: string; readonly statusCode?: number }
+> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/runs`, {
       method: "POST",
@@ -1302,7 +1304,11 @@ export async function postBotRun(
       }),
     });
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Run bot failed") };
+      return {
+        ok: false,
+        error: await readApiErrorMessage(res, "Run bot failed"),
+        statusCode: res.status,
+      };
     }
     const body = (await res.json()) as { run?: BotRunSummaryRow };
     if (!body.run) {

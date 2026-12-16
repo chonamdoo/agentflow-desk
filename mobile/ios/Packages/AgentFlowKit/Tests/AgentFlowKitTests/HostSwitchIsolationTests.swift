@@ -81,16 +81,20 @@ private final class HostSwitchURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
 
-        loadTask = Task {
+        let owner: HostSwitchURLProtocol = self
+        let work: @Sendable () async -> Void = { [owner, active, currentRequest] in
             do {
                 let (response, data) = try await active(currentRequest)
-                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                self.client?.urlProtocol(self, didLoad: data)
-                self.client?.urlProtocolDidFinishLoading(self)
+                guard !Task.isCancelled else { return }
+                owner.client?.urlProtocol(owner, didReceive: response, cacheStoragePolicy: .notAllowed)
+                owner.client?.urlProtocol(owner, didLoad: data)
+                owner.client?.urlProtocolDidFinishLoading(owner)
             } catch {
-                self.client?.urlProtocol(self, didFailWithError: error)
+                guard !Task.isCancelled else { return }
+                owner.client?.urlProtocol(owner, didFailWithError: error)
             }
         }
+        loadTask = Task(operation: work)
     }
 
     override func stopLoading() {

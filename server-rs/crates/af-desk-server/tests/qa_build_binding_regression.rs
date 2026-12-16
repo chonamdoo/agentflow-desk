@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -210,6 +213,7 @@ async fn claim_and_start_job(
     .await;
     assert_eq!(st, StatusCode::OK, "start failed: {started}");
     assert_eq!(started["state"], "running");
+    qa_evidence::upload_qa_evidence(port, TEST_TOKEN, &rid, platform, attempt).await;
     (job, rid, lease_id, attempt)
 }
 

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -537,6 +540,7 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
         "report_target_mismatch"
     );
 
+    qa_evidence::upload_qa_evidence(port, TEST_TOKEN, "req-e2e-lease-1", "android", 3).await;
     let (st, valid_pass) = http_req_with_token(
         port,
         Method::POST,

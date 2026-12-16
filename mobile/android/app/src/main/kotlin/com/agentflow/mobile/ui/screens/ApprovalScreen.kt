@@ -299,14 +299,26 @@ internal fun HomeUiState.approvalReadState(): ApprovalScreenReadState {
             kind = ApprovalReadFailureKind.OFFLINE,
             message = currentError,
         )
-        currentSnapshot == null || (isLoading && connectionLost) -> ApprovalScreenReadState.Loading
+        connectionLost -> if (isLoading) {
+            ApprovalScreenReadState.Loading
+        } else {
+            ApprovalScreenReadState.Error(
+                kind = ApprovalReadFailureKind.OFFLINE,
+                message = formatUserFacingNetworkError(""),
+            )
+        }
+        currentSnapshot == null -> ApprovalScreenReadState.Loading
         else -> when (val feed = currentSnapshot.approvalFeedState) {
             is ApprovalFeedState.Loaded -> ApprovalScreenReadState.Authoritative
-            is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
-                kind = feed.kind,
-                message = feed.message,
-                httpStatus = feed.httpStatus,
-            )
+            is ApprovalFeedState.Error -> if (isLoading) {
+                ApprovalScreenReadState.Loading
+            } else {
+                ApprovalScreenReadState.Error(
+                    kind = feed.kind,
+                    message = feed.message,
+                    httpStatus = feed.httpStatus,
+                )
+            }
         }
     }
 }
@@ -315,12 +327,18 @@ internal fun resolveApprovalDetailReadState(
     inboxReadState: ApprovalScreenReadState,
     homeState: HomeUiState,
 ): ApprovalScreenReadState = when {
-    inboxReadState is ApprovalScreenReadState.Error -> inboxReadState
-    inboxReadState == ApprovalScreenReadState.Disconnected -> inboxReadState
-    inboxReadState == ApprovalScreenReadState.AuthExpired -> inboxReadState
-    homeState.authExpired -> ApprovalScreenReadState.AuthExpired
-    homeState.activeHost == null -> ApprovalScreenReadState.Disconnected
+    inboxReadState == ApprovalScreenReadState.AuthExpired || homeState.authExpired ->
+        ApprovalScreenReadState.AuthExpired
+    inboxReadState == ApprovalScreenReadState.Disconnected || homeState.activeHost == null ->
+        ApprovalScreenReadState.Disconnected
+    inboxReadState is ApprovalScreenReadState.Error ->
+        if (homeState.isLoading && homeState.errorMessage == null) {
+            ApprovalScreenReadState.Loading
+        } else {
+            inboxReadState
+        }
     homeState.errorMessage != null || homeState.connectionLost -> homeState.approvalReadState()
+    homeState.snapshot?.approvalFeedState is ApprovalFeedState.Error -> homeState.approvalReadState()
     inboxReadState == ApprovalScreenReadState.Loading && homeState.snapshot != null -> homeState.approvalReadState()
     else -> inboxReadState
 }
