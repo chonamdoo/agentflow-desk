@@ -245,8 +245,21 @@ object AndroidStateJourneyRealServerRunner {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun sha256String(raw: String): String =
-        MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    private fun sha256RunnerClassBytes(): String {
+        val stream = requireNotNull(
+            AndroidStateJourneyRealServerRunner::class.java.getResourceAsStream("AndroidStateJourneyRealServerRunner.class"),
+        ) { "Unable to read AndroidStateJourneyRealServerRunner.class bytes" }
+        val md = MessageDigest.getInstance("SHA-256")
+        stream.use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     private fun rawCall(
         http: OkHttpClient,
@@ -898,7 +911,7 @@ object AndroidStateJourneyRealServerRunner {
                         commitSha = commitSha,
                         buildId = "real-srv-${server.serverBinSha256.take(12)}",
                         serverBinSha256 = server.serverBinSha256,
-                        runnerBinSha256 = sha256String("android-893-real-server-runner:$commitSha"),
+                        runnerBinSha256 = sha256RunnerClassBytes(),
                         signingKey = signingKey,
                     )
                     val verdict = AndroidJourneyReplayJudge.judge(

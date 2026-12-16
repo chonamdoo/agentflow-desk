@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsNode
@@ -122,6 +123,7 @@ class StateJourneyRealServerAvdTest {
         val projectId: String,
         val serverBinSha256: String,
         val commitSha: String,
+        val proxyUrl: String,
         val proxyCtrlUrl: String,
         val negativeControl: String,
     )
@@ -146,8 +148,18 @@ class StateJourneyRealServerAvdTest {
             "Missing real-server instrumentation args ('afdesk_server_url', 'afdesk_owner_token')"
         }
         val sha = args.getString("afdesk_server_bin_sha256")?.trim().orEmpty()
-            .takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' } }
-            ?: "a".repeat(64)
+        require(sha.length == 64 && sha.all { ch -> ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' }) {
+            "Missing or invalid 64-hex instrumentation arg 'afdesk_server_bin_sha256'"
+        }
+        val projectId = args.getString("afdesk_project_id")?.trim().orEmpty()
+        require(projectId.isNotEmpty()) {
+            "Missing instrumentation arg 'afdesk_project_id' required for C03 real-server interrupt check"
+        }
+        val proxyUrl = args.getString("afdesk_proxy_url")?.trim().orEmpty().trimEnd('/')
+        val proxyCtrlUrl = args.getString("afdesk_proxy_ctrl_url")?.trim().orEmpty().trimEnd('/')
+        require(proxyUrl.isNotEmpty() && proxyCtrlUrl.isNotEmpty()) {
+            "Missing instrumentation args ('afdesk_proxy_url', 'afdesk_proxy_ctrl_url') required for C45 live offline/reconnect UI check"
+        }
         return HarnessArgs(
             serverUrl = serverUrl,
             ownerToken = ownerToken,
@@ -155,10 +167,11 @@ class StateJourneyRealServerAvdTest {
             readonlyPairUri = args.getString("afdesk_readonly_pair_uri")?.trim().orEmpty(),
             botId = args.getString("afdesk_bot_id")?.trim().orEmpty(),
             botName = args.getString("afdesk_bot_name")?.trim().orEmpty().ifEmpty { DEFAULT_BOT_NAME },
-            projectId = args.getString("afdesk_project_id")?.trim().orEmpty(),
+            projectId = projectId,
             serverBinSha256 = sha,
             commitSha = args.getString("afdesk_commit_sha")?.trim().orEmpty().ifEmpty { "local-head" },
-            proxyCtrlUrl = args.getString("afdesk_proxy_ctrl_url")?.trim().orEmpty().trimEnd('/'),
+            proxyUrl = proxyUrl,
+            proxyCtrlUrl = proxyCtrlUrl,
             negativeControl = args.getString("afdesk_negative_control")?.trim().orEmpty(),
         )
     }
@@ -173,15 +186,7 @@ class StateJourneyRealServerAvdTest {
             issuePairUri(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire)
         }
 
-        val notifGrantedBefore = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
-        val cameraGrantedBefore = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.CAMERA,
-        ) == PackageManager.PERMISSION_GRANTED
-        Log.i("StateJourney893", "stage=t1_perm_probe notifGranted=$notifGrantedBefore cameraGranted=$cameraGrantedBefore")
+        assertRuntimePermissionsDenied(context, stage = "before_t1_pairing")
 
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
         try {
@@ -274,9 +279,10 @@ class StateJourneyRealServerAvdTest {
 
             val recreated = recreateAndWaitForNewActivity(currentResumedMainActivity() ?: portrait)
             assertNoPairingPromptVisible()
-            assertTrue("Recreated activity must preserve bot or connected shell", waitForCondition(15_000L) {
-                hasAnyNodeWithText(args.botName) || hasAnyNodeWithText("봇")
-            })
+            assertTrue(
+                "Recreated activity must preserve rendered bot '${args.botName}'",
+                waitForScrollableNode(args.botName, 15_000L),
+            )
             assertNotNull(recreated)
 
             finishAllMainActivities()
@@ -289,6 +295,7 @@ class StateJourneyRealServerAvdTest {
                 waitForScrollableNode(args.botName, 20_000L),
             )
             assertEquals(initialBotCount, countServerBots(args.serverUrl, args.ownerToken))
+            assertRuntimePermissionsDenied(context, stage = "after_t1_journey")
             Log.i("StateJourney893", "stage=t1_pass bots=$initialBotCount")
         } finally {
             finishAllMainActivities()
@@ -386,9 +393,10 @@ class StateJourneyRealServerAvdTest {
             clickTab("홈")
             clickTab("확인")
             assertTrue(
-                "Confirm tab must converge with real server after C17 race",
+                "Confirm tab must remove resolved approval 'docs.race893' and converge with real server after C17 race",
                 waitForCondition(20_000L) {
-                    !hasSubstringNode(seeded.approvalId) && (hasAnyNodeWithText("확인 0") || hasAnyNodeWithText("확인할 항목이 없습니다") || hasAnyNodeWithText("확인"))
+                    !hasSubstringNode("docs.race893") &&
+                        (hasAnyNodeWithText("확인 0") || hasAnyNodeWithText("확인할 항목이 없습니다"))
                 },
             )
             Log.i("StateJourney893", "stage=t2_c17_pass settled=$settledStatus screenBHttp=${screenBOutcome.status} postHttp=${postTerminalOutcome.status}")
@@ -475,12 +483,20 @@ class StateJourneyRealServerAvdTest {
             finishAllMainActivities()
 
             val standardPairUri = issuePairUri(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire)
-            val probeToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-RevokeProbe")
+            val devicesBeforeAppPair = fetchActiveDeviceCount(args.serverUrl, args.ownerToken)
             launchMainActivity(Intent(Intent.ACTION_VIEW, Uri.parse(standardPairUri), context, MainActivity::class.java))
             completeInitialPairing(skipOptionalPermissions = true)
             clickTab("봇")
             assertTrue("Paired standard session must show '${args.botName}'", waitForScrollableNode(args.botName, 20_000L))
+            val devicesAfterAppPair = fetchActiveDeviceCount(args.serverUrl, args.ownerToken)
+            assertEquals(
+                "Real Android app pairing must register exactly one new active device on server",
+                devicesBeforeAppPair + 1,
+                devicesAfterAppPair,
+            )
+            assertNoPlaintextBearerTokenOnDisk(context, extraForbiddenTokens = emptyList())
 
+            val transportProbeToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-RevokeProbe")
             val omitRevocation = args.negativeControl == AndroidJourneyControlledMutation.C49_REVOKED_CREDENTIAL_ACCEPTED.wire ||
                 args.negativeControl == "c49_omit_revocation_trigger"
             if (!omitRevocation) {
@@ -494,13 +510,13 @@ class StateJourneyRealServerAvdTest {
                 0,
                 serverDevicesAfterRevoke,
             )
-            assertNoPlaintextBearerTokenOnDisk(context, probeToken)
+            assertNoPlaintextBearerTokenOnDisk(context, extraForbiddenTokens = listOf(transportProbeToken))
 
             val botsBeforeStale = countServerBots(args.serverUrl, args.ownerToken)
-            val staleRead = rawCall(args.serverUrl, probeToken, "GET", "/api/bots")
+            val staleRead = rawCall(args.serverUrl, transportProbeToken, "GET", "/api/bots")
             val staleWrite = rawCall(
                 args.serverUrl,
-                probeToken,
+                transportProbeToken,
                 "POST",
                 "/api/bots",
                 """{"slug":"avd-stale-${UUID.randomUUID().toString().take(6)}","displayName":"Stale-Blocked","kind":"specialist","role":"ops","autonomyLevel":1}""",
@@ -522,8 +538,13 @@ class StateJourneyRealServerAvdTest {
             }
             val staleBotHidden = !hasAnyNodeWithText(args.botName)
             assertTrue(
-                "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked AVD UI must surface re-pair/auth-expired state and hide stale bot list (labels=${safeVisibleLabels()})",
+                "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked AVD app credential must surface re-pair/auth-expired state and hide stale bot list (labels=${safeVisibleLabels()})",
                 revokedUiVisible && staleBotHidden,
+            )
+            assertEquals(
+                "C49_REVOKED_CREDENTIAL_ACCEPTED: relaunched app using revoked stored credential must create 0 server bots",
+                botsBeforeStale,
+                countServerBots(args.serverUrl, args.ownerToken),
             )
             clickTab("홈")
             assertTrue(
@@ -539,19 +560,17 @@ class StateJourneyRealServerAvdTest {
     }
 
     @Test
-    fun t4_section45DeterministicProvidersControlledMutationsShrinkAndReplay() = runBlocking(Dispatchers.Default) {
+    fun t4_section45DeterministicProvidersControlledMutationsShrinkAndReplay() {
         val args = readArgs()
         val botId = ensureSeededBot(args.serverUrl, args.ownerToken, args.botId, args.botName)
-        val screenAToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-ModelA")
-        val screenBToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-ModelB")
-        val readonlyToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_READONLY.wire, "AVD-893-ModelRO")
+        verifyLiveProxyOfflineReconnectConvergence(args)
 
-        if (args.proxyCtrlUrl.isNotEmpty()) {
-            verifyLiveProxyOfflineReconnectConvergence(args)
-        }
-        if (args.projectId.isNotEmpty()) {
+        runBlocking(Dispatchers.Default) {
+            val screenAToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-ModelA")
+            val screenBToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire, "AVD-893-ModelB")
+            val readonlyToken = exchangeFreshMobileToken(args.serverUrl, args.ownerToken, MobileScope.MOBILE_READONLY.wire, "AVD-893-ModelRO")
+
             verifyRealServerC03SlowTurnInterruptConvergence(args)
-        }
 
         for ((offset, provider) in AndroidJourneyProvider.entries.withIndex()) {
             val seed = 0x893A_0000UL + offset.toULong()
@@ -596,7 +615,11 @@ class StateJourneyRealServerAvdTest {
         val signingKey = AndroidJourneySigningKey("avd-893-key", UUID.randomUUID().toString().toByteArray())
         val wrongKey = AndroidJourneySigningKey("avd-893-key", UUID.randomUUID().toString().toByteArray())
         val otherServerSha = if (args.serverBinSha256.startsWith("b")) "c".repeat(64) else "b".repeat(64)
-        val runnerSha = sha256Hex("android-avd-893:${args.commitSha}")
+        val runnerApk = File(InstrumentationRegistry.getInstrumentation().context.applicationInfo.sourceDir)
+        require(runnerApk.exists() && runnerApk.length() > 0L) {
+            "Test runner APK binary must exist for §45 runnerBinSha256 calculation"
+        }
+        val runnerSha = sha256File(runnerApk)
         val sameBuildRun = AndroidCurrentRunProvenance.createSigned(
             commitSha = args.commitSha,
             buildId = "avd-${args.serverBinSha256.take(12)}",
@@ -608,7 +631,7 @@ class StateJourneyRealServerAvdTest {
             commitSha = "${args.commitSha}-meta",
             buildId = "avd-meta-only",
             serverBinSha256 = args.serverBinSha256,
-            runnerBinSha256 = sha256Hex("runner-meta-only"),
+            runnerBinSha256 = if (runnerSha.startsWith("0")) "1".repeat(64) else "0".repeat(64),
             signingKey = signingKey,
         )
         val crossBuildRun = AndroidCurrentRunProvenance.createSigned(
@@ -747,33 +770,71 @@ class StateJourneyRealServerAvdTest {
                 "stage=t4_mutation_shrunk mutation=${mutation.wire} violation=${failure.failureCode} original=${artifact.originalCommandCount} minimal=${artifact.minimalCommandCount} verdict=${sameBuildVerdict.name}(${sameBuildVerdict.exitCode})",
             )
         }
+        }
+    }
+
+    private fun assertRuntimePermissionsDenied(context: Context, stage: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            assertEquals(
+                "POST_NOTIFICATIONS must remain denied during $stage",
+                PackageManager.PERMISSION_DENIED,
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS),
+            )
+        }
+        assertEquals(
+            "CAMERA must remain denied during $stage",
+            PackageManager.PERMISSION_DENIED,
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA),
+        )
     }
 
     private fun verifyRealServerC03SlowTurnInterruptConvergence(args: HarnessArgs) {
+        val controlCreate = rawCall(
+            args.serverUrl,
+            args.ownerToken,
+            "POST",
+            "/api/sessions",
+            """{"projectId":"${args.projectId}","provider":"codex","purpose":"C03 control probe 893","input":{"text":"start streaming [slow-stream] control"}}""",
+        )
+        require(controlCreate.status in 200..299) { "C03 control session failed: ${controlCreate.status}" }
+        val controlSessionId = extractSessionId(controlCreate.body)
+        val controlObservedLate = waitForCondition(8_000L) {
+            val snap = rawCall(args.serverUrl, args.ownerToken, "GET", "/api/sessions/$controlSessionId/snapshot")
+            snap.status == 200 && snap.body.contains("LATE_UNEXPECTED_893")
+        }
+        assertTrue(
+            "C03 control session must prove stub actually emits LATE_UNEXPECTED_893 when not interrupted",
+            controlObservedLate,
+        )
+
         val create = rawCall(
             args.serverUrl,
             args.ownerToken,
             "POST",
             "/api/sessions",
-            """{"projectId":"${args.projectId}","provider":"codex","prompt":"C03 slow cancel probe 893","role":"worker"}""",
+            """{"projectId":"${args.projectId}","provider":"codex","purpose":"C03 slow cancel probe 893","input":{"text":"start streaming [slow-stream] cancel"}}""",
         )
         require(create.status in 200..299) { "C03 create session failed: ${create.status}" }
-        val root = json.parseToJsonElement(create.body).jsonObject
-        val sessionId = root["sessionId"]?.jsonPrimitive?.content
-            ?: (root["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.content
-            ?: (root["session"] as? JsonObject)?.get("sessionId")?.jsonPrimitive?.content
-            ?: error("Missing sessionId in C03 create response")
-        Thread.sleep(350L)
+        val sessionId = extractSessionId(create.body)
+        Thread.sleep(250L)
         val interrupt = rawCall(args.serverUrl, args.ownerToken, "POST", "/api/sessions/$sessionId/interrupt", "{}")
         assertTrue("C03 interrupt must succeed (< 300), got ${interrupt.status}", interrupt.status in 200..299)
-        Thread.sleep(600L)
-        val detail = rawCall(args.serverUrl, args.ownerToken, "GET", "/api/sessions/$sessionId")
-        assertEquals("C03 GET session detail must return 200", 200, detail.status)
+        Thread.sleep(1_500L)
+        val snap = rawCall(args.serverUrl, args.ownerToken, "GET", "/api/sessions/$sessionId/snapshot")
+        assertEquals("C03 GET session snapshot must return 200", 200, snap.status)
         assertFalse(
-            "C03_CANCELLED_TURN_REVIVED_OR_DUPLICATED: cancelled session transcript must not contain late chunk",
-            detail.body.contains("LATE_UNEXPECTED_893"),
+            "C03_CANCELLED_TURN_REVIVED_OR_DUPLICATED: cancelled session snapshot must not contain LATE_UNEXPECTED_893 after late-output deadline",
+            snap.body.contains("LATE_UNEXPECTED_893"),
         )
         Log.i("StateJourney893", "stage=t4_c03_real_server_interrupt_pass sessionId=${sessionId.take(8)}")
+    }
+
+    private fun extractSessionId(rawBody: String): String {
+        val root = json.parseToJsonElement(rawBody).jsonObject
+        return root["sessionId"]?.jsonPrimitive?.content
+            ?: (root["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.content
+            ?: (root["session"] as? JsonObject)?.get("sessionId")?.jsonPrimitive?.content
+            ?: error("Missing sessionId in create session response")
     }
 
     private fun fetchActiveDeviceCount(serverUrl: String, ownerToken: String): Int {
@@ -781,8 +842,8 @@ class StateJourneyRealServerAvdTest {
         require(res.status == 200) { "GET /api/network failed: ${res.status}" }
         val root = json.parseToJsonElement(res.body).jsonObject
         val devices = (root["devices"] as? JsonArray)
-            ?: ((root["mobileDevices"] as? JsonArray))
-            ?: JsonArray(emptyList())
+            ?: (root["mobileDevices"] as? JsonArray)
+            ?: error("GET /api/network response missing required 'devices' array")
         return devices.count { elem ->
             val obj = elem.jsonObject
             val revokedAt = obj["revokedAt"]?.jsonPrimitive?.content
@@ -790,56 +851,103 @@ class StateJourneyRealServerAvdTest {
         }
     }
 
-    private fun assertNoPlaintextBearerTokenOnDisk(context: Context, rawToken: String) {
-        val candidates = listOf(
-            File(context.filesDir, "datastore/agentflow_host_profiles.preferences_pb"),
-            File(context.applicationInfo.dataDir, "shared_prefs/agentflow_pending_pairing_draft.xml"),
-            File(context.applicationInfo.dataDir, "shared_prefs/agentflow_device_prefs.xml"),
+    private fun assertNoPlaintextBearerTokenOnDisk(
+        context: Context,
+        extraForbiddenTokens: List<String>,
+    ) {
+        val hostStoreFile = File(context.filesDir, "datastore/agentflow_host_profiles.preferences_pb")
+        assertTrue(
+            "C49_REVOKED_CREDENTIAL_ACCEPTED: expected persisted DataStore file ${hostStoreFile.name} to exist and be non-empty",
+            hostStoreFile.exists() && hostStoreFile.length() > 0L,
         )
-        for (file in candidates) {
-            if (!file.exists()) continue
-            val content = file.readBytes().toString(Charsets.ISO_8859_1)
-            assertFalse(
-                "C49_REVOKED_CREDENTIAL_ACCEPTED: plaintext probe token leaked to ${file.name}",
-                content.contains(rawToken),
-            )
-            assertFalse(
-                "C49_REVOKED_CREDENTIAL_ACCEPTED: unencrypted cds_ bearer token leaked to ${file.name}",
-                content.contains("cds_"),
-            )
+        val dirs = listOf(
+            File(context.filesDir, "datastore"),
+            File(context.applicationInfo.dataDir, "shared_prefs"),
+        )
+        var scannedCount = 0
+        for (dir in dirs) {
+            val files = dir.listFiles()?.filter { it.isFile } ?: continue
+            for (file in files) {
+                scannedCount += 1
+                val content = file.readBytes().toString(Charsets.ISO_8859_1)
+                assertFalse(
+                    "C49_REVOKED_CREDENTIAL_ACCEPTED: unencrypted cds_ bearer token leaked to ${file.name}",
+                    content.contains("cds_"),
+                )
+                for (token in extraForbiddenTokens) {
+                    assertFalse(
+                        "C49_REVOKED_CREDENTIAL_ACCEPTED: plaintext bearer token leaked to ${file.name}",
+                        content.contains(token),
+                    )
+                }
+            }
         }
+        assertTrue("Expected at least 1 persisted storage file to be scanned", scannedCount >= 1)
     }
 
-    private fun sha256Hex(raw: String): String =
-        MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun rewritePairUriAuthority(rawPairUri: String, fromBaseUrl: String, toBaseUrl: String): String {
+        val fromAuthority = fromBaseUrl.substringAfter("://")
+        val toAuthority = toBaseUrl.substringAfter("://")
+        val fromEncoded = fromAuthority.replace(":", "%3A")
+        val toEncoded = toAuthority.replace(":", "%3A")
+        val rewritten = rawPairUri
+            .replace(fromEncoded, toEncoded, ignoreCase = true)
+            .replace(fromAuthority, toAuthority, ignoreCase = true)
+        assertTrue(
+            "Rewritten pairUri must route through proxy authority $toAuthority",
+            rewritten.contains(toEncoded, ignoreCase = true) || rewritten.contains(toAuthority, ignoreCase = true),
+        )
+        return rewritten
+    }
 
     private fun verifyLiveProxyOfflineReconnectConvergence(args: HarnessArgs) {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val pairUri = issuePairUri(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire)
         postProxyControl(args.proxyCtrlUrl, "/__test_proxy/restore")
+        val directPairUri = issuePairUri(args.serverUrl, args.ownerToken, MobileScope.MOBILE_STANDARD.wire)
+        val proxyPairUri = rewritePairUriAuthority(directPairUri, args.serverUrl, args.proxyUrl)
         try {
-            launchMainActivity(Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java))
+            launchMainActivity(Intent(Intent.ACTION_VIEW, Uri.parse(proxyPairUri), context, MainActivity::class.java))
             completeInitialPairing(skipOptionalPermissions = true)
             clickTab("봇")
-            assertTrue("Bot must load before proxy outage", waitForScrollableNode(args.botName, 20_000L))
+            assertTrue(
+                "Bot must load through live proxy before outage (labels=${safeVisibleLabels()})",
+                waitForScrollableNode(args.botName, 20_000L),
+            )
 
             postProxyControl(args.proxyCtrlUrl, "/__test_proxy/cut")
-            clickTab("홈")
-            clickTab("확인")
+            finishAllMainActivities()
+            launchMainActivity(Intent(context, MainActivity::class.java))
+            clickTab("봇")
             assertTrue(
-                "Localized offline error and retry button must render during proxy outage",
+                "Localized offline error and retry button must render during proxy outage (labels=${safeVisibleLabels()})",
                 waitForCondition(20_000L) {
-                    hasSubstringNode("호스트에 연결할 수 없습니다") && hasAnyNodeWithText("다시 시도")
+                    hasAnyNodeWithText("Desk에 연결할 수 없습니다") &&
+                        hasSubstringNode("호스트에 연결할 수 없습니다") &&
+                        hasAnyNodeWithText("다시 시도")
                 },
             )
             assertNoRawNetworkErrorLeaks()
 
             postProxyControl(args.proxyCtrlUrl, "/__test_proxy/restore")
             scrollToAndClick("다시 시도")
-            clickTab("봇")
             assertTrue(
-                "C45_COMPLETED_STATE_REGRESSED: UI must converge with real server after proxy restore",
-                waitForScrollableNode(args.botName, 20_000L),
+                "C45_COMPLETED_STATE_REGRESSED: UI must clear offline error and converge with real server after proxy restore (labels=${safeVisibleLabels()})",
+                waitForCondition(20_000L) {
+                    !hasAnyNodeWithText("Desk에 연결할 수 없습니다") && hasAnyNodeWithText(args.botName)
+                },
             )
         } finally {
             runCatching { postProxyControl(args.proxyCtrlUrl, "/__test_proxy/restore") }
