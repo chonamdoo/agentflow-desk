@@ -3153,6 +3153,10 @@ pub(crate) fn pgid_reap_grace_duration() -> Duration {
 pub(crate) type UsageSnapshotSink = Arc<std::sync::Mutex<Option<CliUsageSnapshot>>>;
 pub(crate) type FileEvidenceSink = Arc<std::sync::Mutex<FileEvidence>>;
 
+fn reset_file_evidence_sink(sink: &FileEvidenceSink) {
+    *sink.lock().unwrap_or_else(|e| e.into_inner()) = FileEvidence::default();
+}
+
 pub(crate) struct ProviderCliOutput {
     pub(crate) parsed: ParsedCliOutput,
     pub(crate) machine_fallback: bool,
@@ -9081,64 +9085,74 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         if let Some(ref fallback_session) = active_claude_auto_fallback {
-            match maybe_outcome {
+            let fallback_base = crate::approved_recall::memory_free_fallback_base(
+                &active_transport,
+                first_launch_prompt.is_some(),
+                memory_free_transport.as_ref(),
+            );
+            let retry_transport = match &maybe_outcome {
                 Some(Ok(_)) => {
-                    fallback_session.on_success();
-                }
-                Some(Err(ref err)) => {
-                    if let Some(fallback_transport) =
-                        crate::approved_recall::memory_free_fallback_base(
-                            &active_transport,
-                            first_launch_prompt.is_some(),
-                            memory_free_transport.as_ref(),
-                        )
-                        .and_then(|base| {
-                            fallback_session.fallback_on_error(base, err.code, &err.message)
-                        })
-                    {
-                        spawn_session_turn_shadow(SessionTurnShadowArgs {
-                            db: &db,
-                            state: &state,
-                            data_dir: &data_dir,
-                            site: "session_turn_claude_auto_fallback",
-                            session: &session,
-                            autonomy_input: session_autonomy_input,
-                            enforced_autonomy,
-                            enforced_ask,
-                            permission,
-                            requested_provider: provider.id(),
-                            requested_model: effective_session_model.as_deref(),
-                            requested_account: resolved_account_id.as_deref(),
-                            account_ready: true,
-                            backup_accounts: Vec::new(),
-                            actual_provider: provider.id(),
-                            actual_model: model_executed.as_deref(),
-                            actual_account: resolved_account_id.as_deref(),
-                            cwd: Some(cli.cwd.as_path()),
-                            will_start: true,
-                            deny_reason: None,
-                        });
-                        let (fallback_fut_cli, fallback_fut_transport) =
-                            role_extras.exec_target(&cli, &fallback_transport);
-                        maybe_outcome = match run_gated_session_turn_attempt(
-                            &attempt_ctx,
-                            &fallback_fut_cli,
-                            &fallback_fut_transport,
-                            &evidence_sink,
-                            &mut cancel_rx,
-                        )
-                        .await
-                        {
-                            GatedSessionAttemptOutcome::Finished(result) => Some(*result),
-                            GatedSessionAttemptOutcome::Cancelled => None,
-                            GatedSessionAttemptOutcome::PolicyDenied(reason) => {
-                                policy_stop_reason = Some(reason);
-                                None
-                            }
-                        };
+                    let observation = evidence_sink
+                        .lock()
+                        .map(|ev| ev.claude_permission.clone())
+                        .unwrap_or_default();
+                    match fallback_session.on_completed(&active_transport, &observation) {
+                        crate::providers::claude::ClaudeAutoCompletion::RetryInAcceptEdits => {
+                            fallback_base.and_then(
+                                crate::providers::claude::transport_with_claude_accept_edits_fallback,
+                            )
+                        }
+                        crate::providers::claude::ClaudeAutoCompletion::Completed
+                        | crate::providers::claude::ClaudeAutoCompletion::DowngradeRecorded => None,
                     }
                 }
-                None => {}
+                Some(Err(err)) => fallback_base.and_then(|base| {
+                    fallback_session.fallback_on_error(base, err.code, &err.message)
+                }),
+                None => None,
+            };
+            if let Some(fallback_transport) = retry_transport {
+                spawn_session_turn_shadow(SessionTurnShadowArgs {
+                    db: &db,
+                    state: &state,
+                    data_dir: &data_dir,
+                    site: "session_turn_claude_auto_fallback",
+                    session: &session,
+                    autonomy_input: session_autonomy_input,
+                    enforced_autonomy,
+                    enforced_ask,
+                    permission,
+                    requested_provider: provider.id(),
+                    requested_model: effective_session_model.as_deref(),
+                    requested_account: resolved_account_id.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    actual_provider: provider.id(),
+                    actual_model: model_executed.as_deref(),
+                    actual_account: resolved_account_id.as_deref(),
+                    cwd: Some(cli.cwd.as_path()),
+                    will_start: true,
+                    deny_reason: None,
+                });
+                reset_file_evidence_sink(&file_sink);
+                let (fallback_fut_cli, fallback_fut_transport) =
+                    role_extras.exec_target(&cli, &fallback_transport);
+                maybe_outcome = match run_gated_session_turn_attempt(
+                    &attempt_ctx,
+                    &fallback_fut_cli,
+                    &fallback_fut_transport,
+                    &evidence_sink,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    GatedSessionAttemptOutcome::Finished(result) => Some(*result),
+                    GatedSessionAttemptOutcome::Cancelled => None,
+                    GatedSessionAttemptOutcome::PolicyDenied(reason) => {
+                        policy_stop_reason = Some(reason);
+                        None
+                    }
+                };
             }
         }
         let mut stale_resume_cleared = false;
@@ -18649,6 +18663,39 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_file_evidence_sink_drops_stale_attempt_records() {
+        let sink = super::FileEvidenceSink::default();
+        {
+            let mut evidence = sink.lock().expect("file sink");
+            evidence.cli_message(&serde_json::json!({
+                "type": "tool_use",
+                "name": "Edit",
+                "id": "attempt-1-edit",
+                "path": "attempt-1-stale.txt"
+            }));
+            evidence.mark_truncated();
+            assert!(evidence.has_records());
+        }
+        super::reset_file_evidence_sink(&sink);
+        assert!(!sink.lock().expect("file sink").has_records());
+        sink.lock()
+            .expect("file sink")
+            .cli_message(&serde_json::json!({
+                "type": "tool_use",
+                "name": "Write",
+                "id": "attempt-2-add",
+                "path": "c882.txt"
+            }));
+        let files = std::mem::take(&mut *sink.lock().expect("file sink"))
+            .finish(false)
+            .expect("retry evidence");
+        let entries = files["files"].as_array().expect("files");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(files["truncated"], false);
+        assert_eq!(entries[0]["path"], "c882.txt");
     }
 
     #[tokio::test]

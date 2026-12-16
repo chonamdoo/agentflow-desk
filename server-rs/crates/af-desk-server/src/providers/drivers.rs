@@ -1193,6 +1193,7 @@ fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEviden
     let Some(obj) = val.as_object() else {
         return;
     };
+    evidence.claude_permission.observe(val);
     if obj.get("type").and_then(Value::as_str) == Some("stream_event") {
         if let Some(inner) = obj.get("event") {
             observe_claude_stream_event_evidence(inner, evidence);

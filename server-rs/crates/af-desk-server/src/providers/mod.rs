@@ -628,6 +628,7 @@ pub struct TurnExecutionEvidence {
     pub output_text_bytes: u64,
     pub usage: CliUsageSnapshot,
     pub readonly_mcp_calls: Vec<crate::readonly_brief_mcp::ReadOnlyMcpCallRecord>,
+    pub claude_permission: crate::providers::claude::ClaudePermissionObservation,
 }
 
 impl TurnExecutionEvidence {

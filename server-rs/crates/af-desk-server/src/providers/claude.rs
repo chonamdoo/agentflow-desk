@@ -661,6 +661,57 @@ mod auto_mode_fallback {
         used_cached_fallback: bool,
     }
 
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ClaudePermissionObservation {
+        pub permission_mode: Option<String>,
+        pub permission_denied: bool,
+    }
+
+    impl ClaudePermissionObservation {
+        pub fn observe(&mut self, val: &Value) {
+            let Some(obj) = val.as_object() else {
+                return;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("system") => match obj.get("subtype").and_then(Value::as_str) {
+                    Some("init" | "status") => {
+                        if let Some(mode) = obj
+                            .get("permissionMode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|mode| !mode.is_empty())
+                        {
+                            self.permission_mode = Some(mode.to_string());
+                        }
+                    }
+                    Some("permission_denied") => self.permission_denied = true,
+                    Some(_) | None => {}
+                },
+                Some("result") => {
+                    if obj
+                        .get("permission_denials")
+                        .and_then(Value::as_array)
+                        .is_some_and(|denials| !denials.is_empty())
+                    {
+                        self.permission_denied = true;
+                    }
+                }
+                Some(_) | None => {}
+            }
+        }
+
+        pub fn silently_downgraded(&self) -> bool {
+            self.permission_mode.as_deref() == Some("default")
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ClaudeAutoCompletion {
+        Completed,
+        DowngradeRecorded,
+        RetryInAcceptEdits,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ClaudeAutoFallbackDecision {
         account_id: Option<String>,
@@ -772,6 +823,30 @@ mod auto_mode_fallback {
             }
         }
 
+        pub fn on_completed(
+            &self,
+            attempted: &TurnTransport,
+            observation: &ClaudePermissionObservation,
+        ) -> ClaudeAutoCompletion {
+            let requested_auto = !self.used_cached_fallback
+                && transport_with_claude_accept_edits_fallback(attempted).is_some();
+            if !requested_auto || !observation.silently_downgraded() {
+                self.on_success();
+                return ClaudeAutoCompletion::Completed;
+            }
+            record_claude_auto_mode_rejection_with_class_b_off(
+                self.account_id.as_deref(),
+                &self.cli_version,
+                self.model.as_deref(),
+                false,
+            );
+            if observation.permission_denied {
+                ClaudeAutoCompletion::RetryInAcceptEdits
+            } else {
+                ClaudeAutoCompletion::DowngradeRecorded
+            }
+        }
+
         /// Evaluates a failed attempt and returns an `acceptEdits` retry transport when `--permission-mode auto` was explicitly rejected.
         pub fn fallback_on_error(
             &self,
@@ -797,12 +872,22 @@ mod auto_mode_fallback {
     pub(super) fn test_class_b_off_from(value: Option<&str>) -> bool {
         class_b_off_from(value)
     }
+
+    #[cfg(test)]
+    pub(super) fn test_record_claude_auto_mode_rejection_class_b_on(
+        account_id: Option<&str>,
+        cli_version: &str,
+        model: Option<&str>,
+    ) {
+        record_claude_auto_mode_rejection_with_class_b_off(account_id, cli_version, model, false);
+    }
 }
 
 pub use auto_mode_fallback::{
-    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoFallbackDecision, ClaudeAutoFallbackRequest,
-    ClaudeAutoFallbackSession, ClaudeAutoModeRejectionCache, apply_cached_claude_auto_fallback,
-    claude_cli_version_key, claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
+    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoCompletion, ClaudeAutoFallbackDecision,
+    ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession, ClaudeAutoModeRejectionCache,
+    ClaudePermissionObservation, apply_cached_claude_auto_fallback, claude_cli_version_key,
+    claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
     is_claude_auto_mode_rejected, maybe_fallback_after_claude_auto_rejection,
     record_claude_auto_mode_rejection, record_claude_cli_version,
     transport_with_claude_accept_edits_fallback,
@@ -2938,5 +3023,313 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn workspace_auto_request<'a>(
+        account: &'a str,
+        cli: &'a std::path::Path,
+        model: &'a str,
+        env: &'a crate::providers::AccountRuntimeEnv,
+    ) -> super::ClaudeAutoFallbackRequest<'a> {
+        super::ClaudeAutoFallbackRequest {
+            provider: crate::providers::SupportedProvider::Claude,
+            permission: crate::providers::ResolvedPermission::from_parts(
+                crate::session_runner::ToolProfile::WriteWorker,
+                crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            resolved_account_id: Some(account),
+            account_env: env,
+            cli_binary: cli,
+            model: Some(model),
+        }
+    }
+
+    struct DowngradeFixture {
+        account: String,
+        cli: std::path::PathBuf,
+        model: &'static str,
+        env: crate::providers::AccountRuntimeEnv,
+    }
+
+    impl DowngradeFixture {
+        fn new(label: &str) -> Self {
+            let fixture = Self {
+                account: format!("acc-1439-{label}-{}", uuid::Uuid::new_v4()),
+                cli: std::path::PathBuf::from(format!("/nonexistent/af-1439-{label}-claude")),
+                model: "claude-haiku-4-5",
+                env: crate::providers::AccountRuntimeEnv::default(),
+            };
+            fixture.clear();
+            fixture
+        }
+
+        fn decide(&self) -> super::ClaudeAutoFallbackDecision {
+            super::ClaudeAutoFallbackSession::decide_with_class_b_off(
+                workspace_auto_request(&self.account, &self.cli, self.model, &self.env),
+                false,
+            )
+            .expect("claude workspace auto decision")
+        }
+
+        fn start(&self) -> (TurnTransport, super::ClaudeAutoFallbackSession) {
+            let (transport, session) = self.decide().apply(sample_claude_auto_transport());
+            (transport, session.expect("fallback session"))
+        }
+
+        fn cached(&self) -> bool {
+            self.decide().starts_in_accept_edits()
+        }
+
+        fn clear(&self) {
+            clear_claude_auto_mode_rejection(
+                Some(&self.account),
+                &claude_cli_version_key(&self.cli),
+                Some(self.model),
+            );
+        }
+    }
+
+    fn observe_stream(events: &[serde_json::Value]) -> super::ClaudePermissionObservation {
+        let mut evidence = crate::providers::TurnExecutionEvidence::for_turn(false);
+        for event in events {
+            crate::providers::drivers::observe_stream_value_evidence(
+                StreamDialect::ClaudeStreamJson,
+                event,
+                &mut evidence,
+            );
+        }
+        evidence.claude_permission
+    }
+
+    fn denied_write_events() -> Vec<serde_json::Value> {
+        vec![
+            json!({"type": "system", "subtype": "permission_denied", "tool_name": "Write", "message": "Claude requested permissions to write to c882.txt, but you haven't granted it yet."}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "is_error": true, "content": "Claude requested permissions to write to c882.txt"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "done", "permission_denials": [{"tool_name": "Write", "tool_use_id": "t1"}]}),
+        ]
+    }
+
+    fn transport_permission_mode(transport: &TurnTransport) -> Option<String> {
+        transport
+            .spawn_spec()
+            .args
+            .windows(2)
+            .find(|w| w[0] == "--permission-mode")
+            .map(|w| w[1].clone())
+    }
+
+    #[test]
+    fn permission_observation_tracks_status_then_init_downgrade_ordering() {
+        let mut events = vec![
+            json!({"type": "system", "subtype": "status", "permissionMode": "default"}),
+            json!({"type": "system", "subtype": "init", "permissionMode": "default", "session_id": "s1"}),
+        ];
+        let clean = observe_stream(&events);
+        assert_eq!(clean.permission_mode.as_deref(), Some("default"));
+        assert!(clean.silently_downgraded());
+        assert!(!clean.permission_denied);
+
+        events.extend(denied_write_events());
+        let denied = observe_stream(&events);
+        assert!(denied.silently_downgraded());
+        assert!(denied.permission_denied);
+    }
+
+    #[test]
+    fn permission_observation_tracks_init_auto_then_status_default_ordering() {
+        let mut events = vec![
+            json!({"type": "system", "subtype": "init", "permissionMode": "auto", "session_id": "s1"}),
+            json!({"type": "system", "subtype": "status", "status": null, "permissionMode": "default"}),
+        ];
+        let clean = observe_stream(&events);
+        assert_eq!(clean.permission_mode.as_deref(), Some("default"));
+        assert!(clean.silently_downgraded());
+        assert!(!clean.permission_denied);
+
+        events.extend(denied_write_events());
+        let denied = observe_stream(&events);
+        assert!(denied.silently_downgraded());
+        assert!(denied.permission_denied);
+    }
+
+    #[test]
+    fn permission_observation_detects_each_denial_signal_and_ignores_blank_modes() {
+        let mut only_system = super::ClaudePermissionObservation::default();
+        only_system.observe(
+            &json!({"type": "system", "subtype": "permission_denied", "tool_name": "Write"}),
+        );
+        assert!(only_system.permission_denied);
+        assert_eq!(only_system.permission_mode, None);
+
+        let mut only_result = super::ClaudePermissionObservation::default();
+        only_result.observe(&json!({"type": "result", "subtype": "success", "permission_denials": [{"tool_name": "Write"}]}));
+        assert!(only_result.permission_denied);
+
+        let mut empty = super::ClaudePermissionObservation::default();
+        empty.observe(&json!({"type": "system", "subtype": "init", "permissionMode": "auto"}));
+        empty.observe(&json!({"type": "system", "subtype": "status", "permissionMode": "  "}));
+        empty.observe(&json!({"type": "system", "subtype": "status", "status": null}));
+        empty.observe(&json!({"type": "assistant", "permissionMode": "default"}));
+        empty.observe(&json!({"type": "result", "subtype": "success", "permission_denials": []}));
+        assert_eq!(empty.permission_mode.as_deref(), Some("auto"));
+        assert!(!empty.silently_downgraded());
+        assert!(!empty.permission_denied);
+    }
+
+    #[test]
+    fn silent_downgrade_with_denial_caches_fallback_and_retries_once_in_accept_edits() {
+        let fixture = DowngradeFixture::new("retry");
+        let (attempted, session) = fixture.start();
+        assert_eq!(
+            transport_permission_mode(&attempted).as_deref(),
+            Some("auto")
+        );
+        let mut events = vec![
+            json!({"type": "system", "subtype": "init", "permissionMode": "auto"}),
+            json!({"type": "system", "subtype": "status", "permissionMode": "default"}),
+        ];
+        events.extend(denied_write_events());
+
+        assert_eq!(
+            session.on_completed(&attempted, &observe_stream(&events)),
+            super::ClaudeAutoCompletion::RetryInAcceptEdits
+        );
+        assert!(fixture.cached());
+        let retry = super::transport_with_claude_accept_edits_fallback(&attempted)
+            .expect("acceptEdits retry transport");
+        assert_eq!(
+            transport_permission_mode(&retry).as_deref(),
+            Some("acceptEdits")
+        );
+
+        let (next, next_session) = fixture.start();
+        assert_eq!(
+            transport_permission_mode(&next).as_deref(),
+            Some("acceptEdits")
+        );
+        let retry_ok = observe_stream(&[
+            json!({"type": "system", "subtype": "init", "permissionMode": "acceptEdits"}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "wrote c882.txt", "permission_denials": []}),
+        ]);
+        assert_eq!(
+            next_session.on_completed(&next, &retry_ok),
+            super::ClaudeAutoCompletion::Completed
+        );
+        assert!(
+            fixture.cached(),
+            "acceptEdits success must not clear the cached downgrade"
+        );
+        fixture.clear();
+    }
+
+    #[test]
+    fn silent_downgrade_without_denial_records_fallback_without_retry_or_clearing() {
+        let fixture = DowngradeFixture::new("record");
+        let (attempted, session) = fixture.start();
+        let read_only = observe_stream(&[
+            json!({"type": "system", "subtype": "status", "permissionMode": "default"}),
+            json!({"type": "system", "subtype": "init", "permissionMode": "default"}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "listed files", "permission_denials": []}),
+        ]);
+
+        assert_eq!(
+            session.on_completed(&attempted, &read_only),
+            super::ClaudeAutoCompletion::DowngradeRecorded
+        );
+        assert!(
+            fixture.cached(),
+            "downgrade must be cached for the next turn"
+        );
+        let (next, _) = fixture.start();
+        assert_eq!(
+            transport_permission_mode(&next).as_deref(),
+            Some("acceptEdits")
+        );
+        fixture.clear();
+    }
+
+    #[test]
+    fn active_auto_mode_denials_never_fall_back_to_accept_edits() {
+        let fixture = DowngradeFixture::new("active-auto");
+        let (attempted, session) = fixture.start();
+        record_claude_auto_mode_rejection_for_test(&fixture);
+        let mut events =
+            vec![json!({"type": "system", "subtype": "init", "permissionMode": "auto"})];
+        events.extend(denied_write_events());
+        let observation = observe_stream(&events);
+        assert!(observation.permission_denied);
+        assert!(!observation.silently_downgraded());
+
+        assert_eq!(
+            session.on_completed(&attempted, &observation),
+            super::ClaudeAutoCompletion::Completed
+        );
+        assert!(
+            !fixture.cached(),
+            "honored auto mode must clear any stale downgrade"
+        );
+
+        for mode in [None, Some("acceptEdits"), Some("bypassPermissions")] {
+            let (attempted, session) = fixture.start();
+            let observation = super::ClaudePermissionObservation {
+                permission_mode: mode.map(ToOwned::to_owned),
+                permission_denied: true,
+            };
+            assert_eq!(
+                session.on_completed(&attempted, &observation),
+                super::ClaudeAutoCompletion::Completed,
+                "{mode:?}"
+            );
+            assert!(!fixture.cached(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn accept_edits_attempt_never_re_retries_after_downgrade_signals() {
+        let fixture = DowngradeFixture::new("no-loop");
+        record_claude_auto_mode_rejection_for_test(&fixture);
+        let (cached_transport, cached_session) = fixture.start();
+        assert_eq!(
+            transport_permission_mode(&cached_transport).as_deref(),
+            Some("acceptEdits")
+        );
+        let downgraded_denied = super::ClaudePermissionObservation {
+            permission_mode: Some("default".to_string()),
+            permission_denied: true,
+        };
+        assert_eq!(
+            cached_session.on_completed(&cached_transport, &downgraded_denied),
+            super::ClaudeAutoCompletion::Completed
+        );
+        assert!(
+            cached_session
+                .fallback_on_error(
+                    &cached_transport,
+                    "cli_exit_nonzero",
+                    "Error: Cannot use auto mode with Haiku."
+                )
+                .is_none()
+        );
+        assert!(fixture.cached());
+
+        fixture.clear();
+        let (auto_transport, fresh_session) = fixture.start();
+        let accept_edits = super::transport_with_claude_accept_edits_fallback(&auto_transport)
+            .expect("acceptEdits transport");
+        assert!(super::transport_with_claude_accept_edits_fallback(&accept_edits).is_none());
+        assert_eq!(
+            fresh_session.on_completed(&accept_edits, &downgraded_denied),
+            super::ClaudeAutoCompletion::Completed
+        );
+        assert!(!fixture.cached());
+    }
+
+    fn record_claude_auto_mode_rejection_for_test(fixture: &DowngradeFixture) {
+        super::auto_mode_fallback::test_record_claude_auto_mode_rejection_class_b_on(
+            Some(&fixture.account),
+            &claude_cli_version_key(&fixture.cli),
+            Some(fixture.model),
+        );
     }
 }
