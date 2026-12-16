@@ -244,6 +244,7 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 ### 커버리지 기록 (`session_failover_model`, `coverage.tsv`)
 
 - 기준 베이스라인(`b60594095`)의 `settings.rs`, `write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `sessions_inbox_orch.rs`를 `design/model/coverage.tsv`에 등록해 `s26-7-server-b` 병합 시 `check_model_drift`가 변경분을 감지하고 동기화 갱신하도록 연결했다.
+- #1439(`23aa2fa50`)은 모델 전이를 바꾸지 않는다. `spawn_session_turn_with_provenance`의 Claude `auto` 대체 재시도는 이제 오류뿐 아니라 조용한 `auto`→`default` 강등(`ClaudeAutoCompletion::RetryInAcceptEdits`)에서도 한 번 돈다. 재시도는 같은 계정(`resolved_account_id`), 같은 `--resume` 인자, 같은 정책 관문(`run_gated_session_turn_attempt`)을 쓰고 `--permission-mode`만 `acceptEdits`로 바꾼다. 기억 주입 턴은 기존처럼 기억 없는 전송(`memory_free_fallback_base`)을 바탕으로 쓴다. `reset_retry_sinks`는 1차 시도의 증거·사용량·활동·파일 기록을 비우고 `resume_requested`는 보존한다. 재시도 결과는 1차 결과를 대체한 뒤 기존 `session_not_found` 재시드와 계정 페일오버 경로로 들어가므로, 모델의 `PH_RUN` 결과(`CliSuccess`·`CliSuccessLiveProgressPersistFailed`·`CliRateLimit`·`CliAuthError`) 안에 들어간다. `swarm_board_model`과 `policy_model`도 같은 이유로 `sync_commit`만 올렸다.
 - `a11e6de46` Neon R1 대비 발견된 모델 반례 4종은 각각 `mut_f2_manual_untargeted_ignores_opt_in`·`mut_f2_manual_untargeted_ignores_class_b_off`(무지정 `switch-account` opt-in/`AFDESK_B_OFF=1` 우회, 지금 코드 `account_failover.rs` `apply_manual_session_switch_on_db_with_class_b`), `mut_f3_manual_switch_ignores_allowlist`(`backupAccountIds` 허용 목록 우회, 지금 코드 `account_failover.rs` `validate_manual_backup_account_ids`), `mut_f7_stale_anchor_floor_on_failover`(`anchor_floor_position=0` 중복 재주입, 지금 코드 `session_runner.rs` `spawn_session_turn_with_provenance`), `mut_f7_unconditional_reseed_clear`(동시 전환 시 identity 미확인 재시드 표지 삭제, 지금 코드 `session_runner.rs` `complete_turn_and_notify`), `mut_f4_db_error_emits_false_all_limited`(DB 오류 시 거짓 `allBackupsLimited=true` 발행, 지금 코드 `session_runner.rs` `run_session_account_failover`) 변이로 고정했다. 당시 줄 번호는 코드가 바뀌어 맞지 않으므로 함수 이름으로 적는다.
 
 ## 1:1 봇 재시드 모델 (`src/bin/resume_reseed_model.rs`)
@@ -412,7 +413,7 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
-로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `11cfa78b0` 기준 요약이다.
+로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `220d27386` 기준 요약이다.
 
 | 모델 | `sync_commit` | 상태 |
 |---|---|---|
@@ -425,10 +426,10 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `failover_model` | `a497676cb` | 동기화됨 |
 | `resume_reseed_model` | `11cfa78b0` | 동기화됨(#1612 `a70bb7bc8` 시험 전용 변경 확인) |
 | `stream_fanout_model` | `a497676cb` | 동기화됨(#801 역할 필터 재전송 `F3`·`F5` 반영, 인지된 드리프트 해제) |
-| `session_failover_model` | `a497676cb` | 동기화됨 |
+| `session_failover_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 같은 계정 `acceptEdits` 재시도 확인, 전이 변경 없음) |
 | `delegation_model` | `a497676cb` | 동기화됨 |
-| `swarm_board_model` | `a497676cb` | 동기화됨 |
-| `policy_model` | `a497676cb` | 동기화됨 |
+| `swarm_board_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 확인, 전이 변경 없음) |
+| `policy_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 확인, 전이 변경 없음) |
 | `project_materials_model` | `a497676cb` | 동기화됨 |
 
 ## Rust 모델(pstack) 작성·유지 절차
