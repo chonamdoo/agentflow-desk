@@ -85,6 +85,11 @@ pub mod search_reports_layout;
 pub mod settings_pane_layout;
 #[path = "../setup_onboarding_layout.rs"]
 pub mod setup_onboarding_layout;
+#[path = "../support/state_journey_contract.rs"]
+pub mod state_journey_contract;
+#[cfg(unix)]
+#[path = "../state_journey_real_server.rs"]
+pub mod state_journey_real_server;
 #[path = "../ui_layout_audit.rs"]
 pub mod ui_layout_audit;
 #[path = "../ux_reliability_layout.rs"]
