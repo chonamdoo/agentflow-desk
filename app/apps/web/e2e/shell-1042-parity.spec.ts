@@ -42,7 +42,7 @@ fi
 `,
         { mode: 0o755 },
       );
-      return { ...env, AFDESK_TEST_PROVIDER_BIN: bin };
+      return { ...env, AFDESK_TEST_PROVIDER_BIN: bin, AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1" };
     },
   });
 
@@ -140,21 +140,13 @@ fi
     await expect(projectTitleLink).toHaveAttribute("href", `/projects/${projectId}`);
     await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
 
-    const snap = await fetchJson<{
-      runner: {
-        providers: Array<{ id: string; models: Array<{ id: string }> }>;
-      };
-    }>(server, "GET", "/snapshot");
-    const codex = snap.json.runner.providers.find((p) => p.id === "codex");
-    const targetModel = codex?.models[0]?.id;
-    expect(targetModel).toBeTruthy();
-    if (targetModel) {
-      await fetchJson(server, "PATCH", "/settings", {
-        providers: {
-          allowlist: [{ provider: "codex", model: targetModel, account: "default" }],
-        },
-      });
-    }
+    const targetModel = "gpt-5.4";
+    const configured = await fetchJson(server, "PATCH", "/settings", {
+      providers: {
+        allowlist: [{ provider: "codex", model: targetModel, account: "default" }],
+      },
+    });
+    expect(configured.status).toBe(200);
 
     const usageRefetchPromise = page.waitForResponse(
       (res) =>
@@ -172,7 +164,7 @@ fi
     expect(createdSession.status).toBeLessThan(300);
     await usageRefetchPromise;
     await expect(todayLink).toHaveAttribute("data-state", "ready");
-    await expect(todayLink).not.toContainText("오늘 —");
+    await expect(todayLink).toContainText("오늘 1 ·");
   } finally {
     await ctx.close();
     await server.stop();
