@@ -521,19 +521,29 @@ public struct SendSessionMessageRequestDTO: Encodable, Sendable {
 
     let modelSelection: ComposerSelectionDTO?
     public let materialRef: MaterialRef?
+    public let quoteRefs: [QuoteRef]?
+    public let excludeMemoryIds: [String]?
+    public let clientMessageId: String?
 
     public init(
         text: String,
         whenBusy: String = "queue",
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = [],
-        materialRef: MaterialRef? = nil
+        materialRef: MaterialRef? = nil,
+        quoteRefs: [QuoteRef]? = nil,
+        excludeMemoryIds: [String]? = nil,
+        clientMessageId: String? = nil
     ) {
         self.modelSelection = model.map(ComposerSelectionDTO.init)
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         self.input = InputDTO(text: text, attachments: encodedAttachments)
         self.whenBusy = whenBusy
         self.materialRef = materialRef
+        self.quoteRefs = quoteRefs?.isEmpty == false ? quoteRefs : nil
+        self.excludeMemoryIds = excludeMemoryIds?.isEmpty == false ? excludeMemoryIds : nil
+        let trimmedClientMessageId = clientMessageId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.clientMessageId = trimmedClientMessageId?.isEmpty == false ? trimmedClientMessageId : nil
     }
 }
 
@@ -574,6 +584,8 @@ public struct SendSessionMessageResponseDTO: Decodable, Sendable {
     public let ok: Bool?
     public let status: String?
     public let turnId: String?
+    public let plannedMemoryIds: [String]?
+    public let duplicate: Bool?
 }
 
 struct ComposerCatalogDTO: Decodable {

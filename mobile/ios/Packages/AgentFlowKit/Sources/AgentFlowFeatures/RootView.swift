@@ -363,16 +363,23 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 hostId: stores.connection.state.activeProfile?.id,
+                projectId: cached?.projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
-                workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
+                workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
+                projectsStore: stores.projects,
+                connectionStore: stores.connection,
+                recallClient: stores.connection.state.workspace?.conversationRecallClient()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
                 projectId: projectId,
                 projectName: projectName,
                 connection: stores.connection,
+                projectsStore: stores.projects,
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
                     if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
@@ -661,6 +668,7 @@ public struct RootView: View {
             let settings = SettingsView(
                 connection: stores.connection,
                 bots: stores.bots,
+                projects: stores.projects,
                 accountFailover: stores.accountFailover,
                 onOpenQa: { router.push(.qaList) },
                 onOpenHealthStudio: { router.push(.healthStudio) },

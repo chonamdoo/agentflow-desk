@@ -17,8 +17,12 @@ public struct ProjectSessionView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let hostId: String?
+    private let projectId: String?
     private let workItemsAuthContextKey: String?
     private let workItemsRepository: (any SessionWorkItemsRepository)?
+    private let projectsStore: ProjectsStore?
+    private let connectionStore: ConnectionStore?
+    private let recallClient: (any ConversationRecallClientProtocol)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -33,8 +37,12 @@ public struct ProjectSessionView: View {
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         hostId: String? = nil,
+        projectId: String? = nil,
         workItemsAuthContextKey: String? = nil,
-        workItemsRepository: (any SessionWorkItemsRepository)? = nil
+        workItemsRepository: (any SessionWorkItemsRepository)? = nil,
+        projectsStore: ProjectsStore? = nil,
+        connectionStore: ConnectionStore? = nil,
+        recallClient: (any ConversationRecallClientProtocol)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -47,13 +55,19 @@ public struct ProjectSessionView: View {
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.hostId = hostId
+        self.projectId = projectId
         self.workItemsAuthContextKey = workItemsAuthContextKey
         self.workItemsRepository = workItemsRepository
+        self.projectsStore = projectsStore
+        self.connectionStore = connectionStore
+        self.recallClient = recallClient
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
     @State private var workItemsRefreshToken: UInt64 = 0
+    @State private var showRecallSearch = false
+    @State private var isVerifyingQuotes = false
 
     private var canCompose: Bool {
         sessionScope != .readonly
@@ -212,6 +226,29 @@ public struct ProjectSessionView: View {
         .onChange(of: scenePhase) { oldPhase, newPhase in
             Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
                 workItemsRefreshToken &+= 1
+            }
+        }
+        .onChange(of: hostId) { _, _ in
+            showRecallSearch = false
+            isVerifyingQuotes = false
+        }
+        .sheet(isPresented: $showRecallSearch) {
+            if let projectsStore, let connectionStore {
+                let resolvedProjectId = projectId ?? (store.state.session ?? cachedSession)?.projectId
+                TranscriptSearch(
+                    store: projectsStore,
+                    connection: connectionStore,
+                    initialProjectId: resolvedProjectId,
+                    initialOwnerOnly: true,
+                    recallClientOverride: recallClient,
+                    onQuoteOnce: { source in
+                        guard let currentHostId = hostId ?? connectionStore.state.activeProfile?.id else { return }
+                        store.send(.attachQuote(AttachedQuoteDraft(source: source, hostId: currentHostId)))
+                    },
+                    open: { _, _ in
+                        showRecallSearch = false
+                    }
+                )
             }
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
@@ -409,18 +446,36 @@ public struct ProjectSessionView: View {
                     )
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                if !state.attachedQuotes.isEmpty || state.recallSendRefusal != nil {
+                    AttachedQuotesBannerView(
+                        quotes: state.attachedQuotes,
+                        refusal: state.recallSendRefusal,
+                        isVerifying: isVerifyingQuotes,
+                        onRemoveQuote: { sid, iid in
+                            store.send(.removeQuote(sessionId: sid, itemId: iid))
+                        },
+                        onDismissRefusal: {
+                            store.send(.dismissRecallRefusal)
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+                let canOpenRecallSearch = projectsStore != nil
+                    && connectionStore != nil
+                    && (recallClient != nil || connectionStore?.state.workspace != nil)
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
                         set: { store.send(.updateComposer($0)) }
                     ),
                     placeholder: "프로젝트 대화에 메시지 보내기",
-                    isSending: state.isSending,
-                    canSend: canSend,
+                    isSending: state.isSending || isVerifyingQuotes,
+                    canSend: canSend && !isVerifyingQuotes,
                     isRunning: isTurnInFlight,
                     isStopping: state.isInterrupting,
                     onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
                     isFocused: $composerFocused,
+                    onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { store.state.attachments },
                         set: { store.send(.updateAttachments($0)) }
@@ -435,15 +490,53 @@ public struct ProjectSessionView: View {
                                 get: { store.state.selectedModel },
                                 set: { store.send(.selectModel($0)) }
                             ),
-                            isDisabled: state.isSending
+                            isDisabled: state.isSending || isVerifyingQuotes
                         )
                     },
                     textFieldIdentifier: "project-composer-field",
                     sendButtonIdentifier: "project-composer-send",
                     onSubmit: {
-                        guard canSend else { return }
-                        store.send(.sendMessage)
+                        guard canSend, !isVerifyingQuotes else { return }
                         composerFocused = false
+                        if state.attachedQuotes.isEmpty {
+                            store.send(.sendMessage)
+                            return
+                        }
+                        let activeClient = recallClient ?? connectionStore?.state.workspace?.conversationRecallClient()
+                        let resolvedProjectId = projectId ?? (state.session ?? cachedSession)?.projectId
+                        let isConnected = (hostId != nil) && (connectionStore?.state.requiresRepair != true)
+                        let requiresRepair = connectionStore?.state.requiresRepair ?? false
+                        let quotesToVerify = state.attachedQuotes
+                        let startSessionId = state.sessionId
+                        let startHostId = hostId
+                        let startPairedGeneration = connectionStore?.state.pairedGeneration
+                        isVerifyingQuotes = true
+                        Task {
+                            defer { isVerifyingQuotes = false }
+                            let verification = await NewSessionRecallController.verifySessionQuotesBeforeSend(
+                                quotes: quotesToVerify,
+                                targetProjectId: resolvedProjectId,
+                                hostId: startHostId,
+                                isConnected: isConnected,
+                                requiresRepair: requiresRepair,
+                                scope: sessionScope,
+                                client: activeClient,
+                                onUnauthorized: { connectionStore?.send(.sessionUnauthorized) }
+                            )
+                            let currentHostId = connectionStore?.state.activeProfile?.id ?? hostId
+                            guard store.state.sessionId == startSessionId,
+                                  hostId == startHostId,
+                                  currentHostId == startHostId,
+                                  connectionStore?.state.pairedGeneration == startPairedGeneration else {
+                                return
+                            }
+                            switch verification {
+                            case .success(let verifiedRefs):
+                                store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
+                            case .failure(let reason):
+                                store.send(.reportRecallSendBlocked(reason))
+                            }
+                        }
                     }
                 )
             }

@@ -147,6 +147,10 @@ public enum UserFacingCopy {
             return MaterialSendRefusalKind.parse(code: code)?.userFacingMessageKo ?? fallback
         case "invalid_checklist_input", "checklist_conversation_mismatch", "checklist_approval_block_conflict":
             return BotResultChecklistRefusalKind.parse(code: code)?.userFacingMessageKo ?? fallback
+        case "source_revision_mismatch", "source_item_not_found", "approval_revoked",
+             "idempotency_key_conflict", "cross_scope_recall_forbidden",
+             "recall_budget_exceeded", "recall_permission_denied", "recall_memory_not_found":
+            return ConversationRecallPolicy.classifyCode(code, fallbackMessage: fallback).userFacingMessageKo
         case "capability_unavailable":
             let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "현재 서버에서 이 기능을 지원하지 않습니다." : trimmed

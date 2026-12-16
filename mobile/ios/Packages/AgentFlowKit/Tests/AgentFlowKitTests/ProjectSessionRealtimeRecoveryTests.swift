@@ -970,7 +970,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                     )
                 }
             case .postMessage(let sid, let text, let token, _, _),
-                 .postMessageWithMaterial(let sid, let text, let token, _, _, _):
+                 .postMessageWithMaterial(let sid, let text, let token, _, _, _),
+                 .postMessageWithRecall(let sid, let text, let token, _, _, _, _, _):
                 dispatch(.messageSent(sessionId: sid, sentText: text, sendToken: token))
             case .postInterruptSession(let sid):
                 dispatch(.sessionInterrupted(sessionId: sid))
