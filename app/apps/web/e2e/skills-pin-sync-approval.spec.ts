@@ -2,9 +2,18 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import {
+  type LoopbackProxy,
+  type ProxyHttpHook,
+  startLoopbackProxy,
+} from "./support/loopback-proxy";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
 
 let server: E2eServer;
+let ownerProxy: LoopbackProxy | undefined;
+let approvalProxy: LoopbackProxy | undefined;
+let ownerHook: ProxyHttpHook | undefined;
+let approvalHook: ProxyHttpHook | undefined;
 
 const auth = () => ({ authorization: `Bearer ${server.token}` });
 
@@ -65,8 +74,8 @@ function buildStoredZip(
   return Buffer.concat([...localChunks, ...centralChunks, eocd]);
 }
 
-async function authenticatePage(page: Page) {
-  await page.goto(server.launchUrl);
+async function authenticatePage(page: Page, proxy?: LoopbackProxy) {
+  await page.goto(proxy ? proxy.rewriteUrl(server.launchUrl) : server.launchUrl);
   const res = await page.request.fetch(`${server.url}/api/setup/complete`, {
     method: "POST",
     headers: auth(),
@@ -267,9 +276,21 @@ async function mcpCall(
 
 test.beforeAll(async () => {
   server = await startE2eServer();
+  ownerProxy = await startLoopbackProxy({
+    target: () => server.url,
+    onRequest: (ctx) => ownerHook?.(ctx),
+  });
+  approvalProxy = await startLoopbackProxy({
+    target: () => server.url,
+    onRequest: (ctx) => approvalHook?.(ctx),
+  });
 });
 
 test.afterAll(async () => {
+  ownerHook = undefined;
+  approvalHook = undefined;
+  await ownerProxy?.close();
+  await approvalProxy?.close();
   await server?.stop();
 });
 
@@ -400,7 +421,10 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
   browser,
   page: pageOwner,
 }) => {
-  await authenticatePage(pageOwner);
+  if (!ownerProxy || !approvalProxy) throw new Error("loopback proxies not started");
+  const ownerOrigin = ownerProxy.url;
+  const approvalOrigin = approvalProxy.url;
+  await authenticatePage(pageOwner, ownerProxy);
   const botA = await createBot(pageOwner, "Alpha Skill Bot", "alpha-skill-bot");
   const botB = await createBot(pageOwner, "Beta Skill Bot", "beta-skill-bot");
 
@@ -410,21 +434,21 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
   const standardAuth = { authorization: `Bearer ${standardDevice.sessionToken}` };
 
   let injectSkills500 = true;
-  await pageOwner.route(`**/api/bots/${botA}/skills`, async (route) => {
-    if (injectSkills500 && route.request().method() === "GET") {
-      await route.fulfill({
-        status: 500,
-        contentType: "application/json",
-        body: JSON.stringify({
-          error: { code: "skills_db_unavailable", message: "forced 500 for counterexample 1" },
-        }),
-      });
-      return;
+  let injectedSkills500 = 0;
+  ownerHook = (ctx) => {
+    if (!injectSkills500 || ctx.method !== "GET" || ctx.pathname !== `/api/bots/${botA}/skills`) {
+      return undefined;
     }
-    await route.continue();
-  });
+    injectedSkills500 += 1;
+    return {
+      status: 500,
+      json: {
+        error: { code: "skills_db_unavailable", message: "forced 500 for counterexample 1" },
+      },
+    };
+  };
 
-  await pageOwner.goto(`${server.url}/bots/${botA}`);
+  await pageOwner.goto(`${ownerOrigin}/bots/${botA}`);
   await ensurePinnedSkillsOpen(pageOwner);
   await expect(pageOwner.getByTestId("bot-pinned-skills-error")).toContainText("HTTP 500");
   await expect(pageOwner.getByTestId("bot-pinned-skills-error")).toContainText(
@@ -432,6 +456,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
   );
   await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toHaveCount(0);
 
+  expect(injectedSkills500).toBeGreaterThan(0);
   injectSkills500 = false;
   await pageOwner.getByTestId("bot-skills-refresh-btn").click();
   await expect(pageOwner.getByTestId("bot-pinned-skills-empty")).toBeVisible();
@@ -502,7 +527,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
     );
 
     await authenticatePage(pageApproval1);
-    await authenticatePage(pageApproval2);
+    await authenticatePage(pageApproval2, approvalProxy);
 
     const aprV1 = await createPendingApproval(pageOwner, botA, "run-c32-v1", "step-v1");
     await pageApproval1.goto(`${server.url}/bots/${botA}`);
@@ -591,7 +616,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
 
     const aprV4 = await createPendingApproval(pageOwner, botA, "run-c32-v4", "step-v4");
     await pageApproval1.goto(`${server.url}/bots/${botA}`);
-    await pageApproval2.goto(`${server.url}/bots/${botA}`);
+    await pageApproval2.goto(`${approvalOrigin}/bots/${botA}`);
     const cardV4Tab1 = pageApproval1.getByTestId(`bot-card-apr:${aprV4.approvalId}`);
     const cardV4Tab2 = pageApproval2.getByTestId(`bot-card-apr:${aprV4.approvalId}`);
     await expect(cardV4Tab1).toBeVisible();
@@ -612,14 +637,16 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
       releaseTab2Execute = resolve;
     });
 
-    await pageApproval2.route(
-      `**/api/bots/${botA}/approvals/${aprV4.approvalId}/execute`,
-      async (route) => {
-        notifyTab2Captured();
-        await tab2ExecuteBarrier;
-        await route.continue();
-      },
-    );
+    let tab2ExecuteHeld = 0;
+    approvalHook = async (ctx) => {
+      if (ctx.pathname !== `/api/bots/${botA}/approvals/${aprV4.approvalId}/execute`) {
+        return undefined;
+      }
+      tab2ExecuteHeld += 1;
+      notifyTab2Captured();
+      await tab2ExecuteBarrier;
+      return undefined;
+    };
 
     const tab2ExecuteRespPromise = pageApproval2.waitForResponse(
       (res) =>
@@ -644,6 +671,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
 
     releaseTab2Execute?.();
     const tab2ExecResp = await tab2ExecuteRespPromise;
+    expect(tab2ExecuteHeld).toBe(1);
     expect(tab2ExecResp.status()).toBe(409);
     await expect(pageApproval2.getByTestId("bots-dispatch-error")).toBeVisible();
     await expect(cardV4Tab2).toHaveCount(0);
@@ -654,7 +682,7 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
 
     const aprV5 = await createPendingApproval(pageOwner, botA, "run-c32-v5", "step-v5");
     await pageApproval1.goto(`${server.url}/bots/${botA}`);
-    await pageApproval2.goto(`${server.url}/bots/${botA}`);
+    await pageApproval2.goto(`${approvalOrigin}/bots/${botA}`);
     const cardV5Tab1 = pageApproval1.getByTestId(`bot-card-apr:${aprV5.approvalId}`);
     const cardV5Tab2 = pageApproval2.getByTestId(`bot-card-apr:${aprV5.approvalId}`);
     await expect(cardV5Tab1).toBeVisible();
@@ -721,6 +749,8 @@ test("C32-2: 500 vs empty inspector, pin/sync/SPA switch, version invalidation, 
     expect(((await ownerSkillsAfterRevoke.json()) as { skills: unknown[] }).skills).toHaveLength(0);
   } finally {
     releaseTab2Execute?.();
+    ownerHook = undefined;
+    approvalHook = undefined;
     await device2Context.close();
     await approvalContext1.close();
     await approvalContext2.close();

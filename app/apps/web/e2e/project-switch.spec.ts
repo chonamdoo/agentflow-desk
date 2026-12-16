@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { makeTempRepo, startE2eServer } from "./support/server";
 
 for (const lateAt of ["B", "A again"]) {
@@ -28,7 +29,30 @@ fi
       },
     });
     const release = Promise.withResolvers<void>();
+    const starts: unknown[] = [];
+    const accepted = Promise.withResolvers<string>();
+    let proxy: LoopbackProxy | undefined;
     try {
+      proxy = await startLoopbackProxy({
+        target: server.url,
+        onRequest: async (ctx) => {
+          if (ctx.method !== "POST" || ctx.pathname !== "/api/sessions") return undefined;
+          const body = await ctx.readJson<{
+            projectId: string;
+            provider: string;
+            model: string;
+            input: { text: string };
+          }>();
+          starts.push([body.projectId, body.provider, body.model, body.input.text]);
+          const response = await ctx.forward();
+          if (starts.length === 1) {
+            accepted.resolve(response.json<{ sessionId: string }>().sessionId);
+            await release.promise;
+          }
+          return undefined;
+        },
+      });
+      const origin = proxy.url;
       const api = async (method: string, path: string, data?: unknown) => {
         const response = await page.request.fetch(`${server.url}/api${path}`, {
           method,
@@ -38,7 +62,7 @@ fi
         expect(response.ok(), `${method} ${path} ${response.status()}`).toBe(true);
         return response.json();
       };
-      await page.goto(server.launchUrl);
+      await page.goto(proxy.rewriteUrl(server.launchUrl));
       await api("POST", "/setup/complete", {});
       const dir = join(server.home, "second");
       mkdirSync(dir);
@@ -61,7 +85,7 @@ fi
       const draft = page.getByTestId("new-session");
       const input = draft.locator("textarea").first();
       const check = async (p: typeof a) => {
-        await expect(page).toHaveURL(`${server.url}/projects/${p.id}/new`);
+        await expect(page).toHaveURL(`${origin}/projects/${p.id}/new`);
         await expect(draft.locator('[data-preflight="model"]')).toContainText(p.model);
         await expect(draft.getByTestId("draft-policy")).toBeHidden();
       };
@@ -70,23 +94,8 @@ fi
         await page.getByTestId(`sidebar-project-new-task-${p.id}`).click();
         await check(p);
       };
-      const starts: unknown[] = [];
-      const accepted = Promise.withResolvers<string>();
-      const sessions = `${server.url}/api/sessions`;
-      await page.route(sessions, async (route) => {
-        const req = route.request();
-        if (req.method() !== "POST") return route.continue();
-        const body = req.postDataJSON();
-        starts.push([body.projectId, body.provider, body.model, body.input.text]);
-        const response = await route.fetch();
-        if (starts.length === 1) {
-          const result = await response.json();
-          accepted.resolve(result.sessionId);
-          await release.promise;
-        }
-        await route.fulfill({ response });
-      });
-      await page.goto(`${server.url}/projects/${a.id}/new`);
+      const sessions = `${origin}/api/sessions`;
+      await page.goto(`${origin}/projects/${a.id}/new`);
       await check(a);
       const text = "same project task";
       await input.fill(text);
@@ -158,7 +167,7 @@ fi
         [first, a],
         [second, b],
       ] as const) {
-        await page.goto(`${server.url}/sessions/${id}`);
+        await page.goto(`${origin}/sessions/${id}`);
         await expect(page.getByText(`confirmed-${p.model}`, { exact: true }).first()).toBeVisible();
         await stored(id, p);
       }
@@ -168,6 +177,7 @@ fi
       );
     } finally {
       release.resolve();
+      await proxy?.close();
       await server.stop();
     }
   });

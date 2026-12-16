@@ -8,9 +8,10 @@ import {
   type BrowserContextOptions,
   expect,
   type Page,
+  type WebSocket as PageSocket,
   test,
-  type WebSocketRoute,
 } from "@playwright/test";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface HoldStub {
@@ -164,17 +165,21 @@ async function serverTurns(request: APIRequestContext, server: E2eServer, sessio
 
 interface StreamSocket {
   serial: number;
-  upstream: WebSocketRoute;
   hello: boolean;
   fromSeq: number | null;
 }
 
 interface StreamLink {
   offline: boolean;
-  live: Map<WebSocketRoute, StreamSocket>;
+  live: Map<PageSocket, StreamSocket>;
   opened: number;
-  refused: number;
+  proxyRefused: number;
+  offlineAttempts: number;
 }
+
+const STREAM_PATH = "/ws";
+
+const refusedCount = (link: StreamLink) => Math.max(link.proxyRefused, link.offlineAttempts);
 
 function readyFromSeq(link: StreamLink, after: number): number | null {
   const sockets = [...link.live.values()];
@@ -187,6 +192,7 @@ function readyFromSeq(link: StreamLink, after: number): number | null {
 interface Screen {
   context: BrowserContext;
   page: Page;
+  proxy: LoopbackProxy;
   link: StreamLink;
   sends: string[];
   interrupts: string[];
@@ -205,31 +211,39 @@ async function openScreen(
   context: BrowserContext,
   server: E2eServer,
   sessionId: string,
+  proxies: LoopbackProxy[],
 ): Promise<Screen> {
   const page = await context.newPage();
   const link: StreamLink = {
     offline: false,
     live: new Map(),
     opened: 0,
-    refused: 0,
+    proxyRefused: 0,
+    offlineAttempts: 0,
   };
-  await page.routeWebSocket(/\/ws$/, (ws) => {
+  const proxy = await startLoopbackProxy({
+    target: server.url,
+    onUpgrade: ({ pathname }) => {
+      if (pathname !== STREAM_PATH || !link.offline) return undefined;
+      link.proxyRefused += 1;
+      return { status: 503, reason: "offline" };
+    },
+  });
+  proxies.push(proxy);
+  page.on("websocket", (ws) => {
+    if (new URL(ws.url()).pathname !== STREAM_PATH) return;
     if (link.offline) {
-      link.refused += 1;
-      void ws.close({ code: 4000, reason: "offline" });
+      link.offlineAttempts += 1;
       return;
     }
-    const upstream = ws.connectToServer();
     link.opened += 1;
-    const socket: StreamSocket = { serial: link.opened, upstream, hello: false, fromSeq: null };
+    const socket: StreamSocket = { serial: link.opened, hello: false, fromSeq: null };
     link.live.set(ws, socket);
-    upstream.onMessage((message) => {
-      ws.send(message);
-      if (frameType(message).type === "hello") socket.hello = true;
+    ws.on("framereceived", ({ payload }) => {
+      if (frameType(payload).type === "hello") socket.hello = true;
     });
-    ws.onMessage((message) => {
-      upstream.send(message);
-      const frame = frameType(message);
+    ws.on("framesent", ({ payload }) => {
+      const frame = frameType(payload);
       if (
         socket.fromSeq === null &&
         frame.type === "subscribe" &&
@@ -238,14 +252,8 @@ async function openScreen(
         socket.fromSeq = frame.fromSeq;
       }
     });
-    upstream.onClose(() => {
-      link.live.delete(ws);
-      void ws.close();
-    });
-    ws.onClose(() => {
-      link.live.delete(ws);
-      void upstream.close();
-    });
+    ws.on("close", () => link.live.delete(ws));
+    ws.on("socketerror", () => link.live.delete(ws));
   });
   const sends: string[] = [];
   const interrupts: string[] = [];
@@ -254,25 +262,27 @@ async function openScreen(
     if (SEND_URL.test(req.url())) sends.push(req.postData() ?? "");
     if (INTERRUPT_URL.test(req.url())) interrupts.push(req.url());
   });
-  await page.goto(server.launchUrl);
+  await page.goto(proxy.rewriteUrl(server.launchUrl));
   const opened = link.opened;
-  await page.goto(`${server.url}/sessions/${sessionId}`);
+  link.live.clear();
+  await page.goto(`${proxy.url}/sessions/${sessionId}`);
   await expect.poll(() => readyFromSeq(link, opened), { timeout: 30_000 }).not.toBeNull();
-  return { context, page, link, sends, interrupts };
+  return { context, page, proxy, link, sends, interrupts };
 }
 
 async function dropStream(screen: Screen) {
-  const { link } = screen;
+  const { link, proxy } = screen;
   expect(link.live.size).toBe(1);
-  const refused = link.refused;
+  const refused = refusedCount(link);
   link.offline = true;
   await screen.context.setOffline(true);
-  for (const [ws, { upstream }] of [...link.live]) {
-    link.live.delete(ws);
-    await ws.close({ code: 4000, reason: "offline" });
-    await upstream.close({ code: 4000, reason: "offline" });
-  }
-  await expect.poll(() => link.refused, { timeout: 20_000 }).toBeGreaterThan(refused);
+  link.live.clear();
+  proxy.closeWebSockets({
+    code: 4000,
+    reason: "offline",
+    match: (pathname) => pathname === STREAM_PATH,
+  });
+  await expect.poll(() => refusedCount(link), { timeout: 20_000 }).toBeGreaterThan(refused);
 }
 
 async function restoreStream(screen: Screen) {
@@ -301,9 +311,15 @@ async function newContext(
   return context;
 }
 
-async function closeAll(contexts: BrowserContext[], stub: HoldStub, server: E2eServer) {
+async function closeAll(
+  contexts: BrowserContext[],
+  proxies: LoopbackProxy[],
+  stub: HoldStub,
+  server: E2eServer,
+) {
   release(stub, "all");
   await Promise.allSettled(contexts.map((context) => context.close()));
+  await Promise.allSettled(proxies.map((proxy) => proxy.close()));
   await server.stop();
 }
 
@@ -340,14 +356,15 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
 }) => {
   const { server, stub } = await startHoldServer();
   const contexts: BrowserContext[] = [];
+  const proxies: LoopbackProxy[] = [];
 
   try {
     const contextA = await newContext(browser, contexts, DESKTOP);
     const contextB = await newContext(browser, contexts, MOBILE);
     const sessionId = await startHeldSession(request, server, "q822-t0-hold first turn");
 
-    const a = await openScreen(contextA, server, sessionId);
-    const b = await openScreen(contextB, server, sessionId);
+    const a = await openScreen(contextA, server, sessionId, proxies);
+    const b = await openScreen(contextB, server, sessionId, proxies);
     await expect.poll(() => providerRuns(stub)).toEqual(["q822-t0-hold"]);
     await expect(stopButton(a.page)).toBeVisible({ timeout: 30_000 });
     await expect(stopButton(b.page)).toBeVisible({ timeout: 30_000 });
@@ -446,7 +463,7 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
       expect(await serverTurns(request, server, sessionId)).toHaveLength(4);
     });
   } finally {
-    await closeAll(contexts, stub, server);
+    await closeAll(contexts, proxies, stub, server);
   }
 });
 
@@ -456,13 +473,14 @@ test("C03 #822 queue order after a dropped stream and cancel: cancelled queued t
 }) => {
   const { server, stub } = await startHoldServer();
   const contexts: BrowserContext[] = [];
+  const proxies: LoopbackProxy[] = [];
 
   try {
     const context = await newContext(browser, contexts, DESKTOP);
     const observerContext = await newContext(browser, contexts, MOBILE);
     const sessionId = await startHeldSession(request, server, "q822-b0-hold first turn");
-    const a = await openScreen(context, server, sessionId);
-    const o = await openScreen(observerContext, server, sessionId);
+    const a = await openScreen(context, server, sessionId, proxies);
+    const o = await openScreen(observerContext, server, sessionId, proxies);
     await expect.poll(() => providerRuns(stub)).toEqual(["q822-b0-hold"]);
     await expect(stopButton(a.page)).toBeVisible({ timeout: 30_000 });
 
@@ -561,6 +579,6 @@ test("C03 #822 queue order after a dropped stream and cancel: cancelled queued t
       expect(await serverTurns(request, server, sessionId)).toHaveLength(6);
     });
   } finally {
-    await closeAll(contexts, stub, server);
+    await closeAll(contexts, proxies, stub, server);
   }
 });

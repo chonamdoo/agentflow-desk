@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 for (const theme of ["light", "dark"] as const) {
@@ -13,7 +14,31 @@ for (const theme of ["light", "dark"] as const) {
     const name = "release-check.txt";
     const bytes = Buffer.from("isolated-bot-upload-fixture");
     const endpoint = `/api/bots/${bot}/messages`;
+    const firstResponse = Promise.withResolvers<void>();
+    const upstreamAccepted: boolean[] = [];
+    let armed = false;
+    let proxiedSends = 0;
+    let proxy: LoopbackProxy | undefined;
     try {
+      proxy = await startLoopbackProxy({
+        target: server.url,
+        keepAlive: false,
+        onRequest: async (ctx) => {
+          if (!armed || ctx.method !== "POST" || ctx.pathname !== endpoint) return undefined;
+          proxiedSends += 1;
+          if (proxiedSends === 1) {
+            await firstResponse.promise;
+            return { status: 405, json: { error: { message: "unavailable" } } };
+          }
+          if (proxiedSends === 2) {
+            const accepted = await ctx.forward();
+            upstreamAccepted.push(accepted.status >= 200 && accepted.status < 300);
+            return { destroy: true };
+          }
+          return undefined;
+        },
+      });
+      const origin = proxy.url;
       const headers = { authorization: `Bearer ${server.token}` };
       const setup = async (path: string, data: object, method = "POST") => {
         const response = await page.request.fetch(`${server.url}/api/${path}`, {
@@ -29,7 +54,7 @@ for (const theme of ["light", "dark"] as const) {
           JSON.stringify({ state: { preference }, version: 0 }),
         );
       }, theme);
-      await page.goto(server.launchUrl);
+      await page.goto(proxy.rewriteUrl(server.launchUrl));
       await setup("setup/complete", {});
       await setup(
         "settings",
@@ -58,7 +83,7 @@ for (const theme of ["light", "dark"] as const) {
         agentHarness: "claude",
         model: discoveredModel,
       });
-      await page.goto(`${server.url}/bots/${bot}`);
+      await page.goto(`${origin}/bots/${bot}`);
       const add = page.getByTestId("bot-attach-btn");
       const form = page.getByTestId("bot-run-form");
       const input = page.getByTestId("bot-run-prompt-input");
@@ -101,14 +126,13 @@ for (const theme of ["light", "dark"] as const) {
       if (text) await input.fill(text);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.locator(`a[href="/bots/${other}"]`).first().click();
-      await expect(page).toHaveURL(`${server.url}/bots/${other}`);
+      await expect(page).toHaveURL(`${origin}/bots/${other}`);
       await expect(form).not.toContainText(name);
       await expect(input).toHaveValue("");
       await expect(submit).toBeDisabled();
       await page.locator(`a[href="/bots/${bot}"]`).first().click();
       await expect(form).toContainText(name);
       await expect(input).toHaveValue(text);
-      const firstResponse = Promise.withResolvers<void>();
       const ids: string[] = [];
       let runs = 0;
       page.on("request", (request) => {
@@ -117,19 +141,7 @@ for (const theme of ["light", "dark"] as const) {
         if (path.endsWith(`/bots/${bot}/runs`)) runs++;
         if (path === endpoint) ids.push(request.postDataJSON().clientMessageId);
       });
-      await page.route(`**${endpoint}`, async (route) => {
-        if (route.request().method() !== "POST") return route.continue();
-        if (ids.length === 1) {
-          await firstResponse.promise;
-          return route.fulfill({ status: 405, json: { error: { message: "unavailable" } } });
-        }
-        if (ids.length === 2) {
-          const accepted = await route.fetch();
-          expect(accepted.ok()).toBe(true);
-          return route.abort("failed");
-        }
-        return route.continue();
-      });
+      armed = true;
       for (const attempt of [1, 2]) {
         await submit.click();
         await expect.poll(() => ids.length).toBe(attempt);
@@ -146,6 +158,8 @@ for (const theme of ["light", "dark"] as const) {
         await expect(input).toHaveValue(text);
         await expect(submit).toBeEnabled();
       }
+      expect(proxiedSends).toBe(2);
+      expect(upstreamAccepted).toEqual([true]);
       const retry = page.waitForResponse(
         (r) => r.request().method() === "POST" && new URL(r.url()).pathname === endpoint,
       );
@@ -170,6 +184,8 @@ for (const theme of ["light", "dark"] as const) {
       if (!saved) throw new Error("No attachment saved");
       expect(readFileSync(join(saved.parentPath, saved.name)).equals(bytes)).toBe(true);
     } finally {
+      firstResponse.resolve();
+      await proxy?.close();
       await server.stop();
     }
   });
