@@ -2150,7 +2150,7 @@ extension LiveRepositoryContractTests {
 
     func testInboxAccessLossReachesTheApprovalGate() async throws {
         let (repo, _) = try await makeRepository()
-        for (status, code) in [(403, "mobile_scope_denied"), (500, "database_error")] {
+        for (status, code) in [(403, "mobile_scope_denied"), (403, "approval_device_retired"), (500, "database_error")] {
             MockDeskURLProtocol.configure { request in
                 let url = try XCTUnwrap(request.url)
                 let failing = url.path == "/api/inbox"

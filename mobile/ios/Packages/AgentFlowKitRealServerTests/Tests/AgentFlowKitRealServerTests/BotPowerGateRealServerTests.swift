@@ -412,13 +412,16 @@ final class BotPowerGateRealServerTests: XCTestCase {
         }
         func deny(_ id: String) async throws -> [InboxEffect] {
             let effects = send(.decide(approvalId: id, decision: .deny, reason: "Cancel"))
-            guard case .executeDecision(let approval, let decision, let reason) = try XCTUnwrap(effects.first) else {
+            guard case .executeDecision(let approval, let decision, let reason, let connection, let attempt) = try XCTUnwrap(effects.first) else {
                 throw DomainError.invalidInput("거절 효과 없음")
             }
             let outcome = try await repo.submitApprovalDecision(approval: approval, decision: decision, biometricAttested: false, denialReason: reason)
             XCTAssertTrue(outcome.acceptedByServer)
             XCTAssertNil(outcome.refusalCode)
-            return send(.decisionSubmitted(outcome))
+            let staleAttempt = send(.decisionSubmitted(outcome, key: ApprovalDraftKey(approval: approval), connection: connection, attempt: attempt - 1))
+            XCTAssertTrue(staleAttempt.isEmpty)
+            XCTAssertTrue(state.pendingSubmissionIds.contains(approval.id))
+            return send(.decisionSubmitted(outcome, key: ApprovalDraftKey(approval: approval), connection: connection, attempt: attempt))
         }
 
         _ = send(try await readSnapshot(send(.load)))
