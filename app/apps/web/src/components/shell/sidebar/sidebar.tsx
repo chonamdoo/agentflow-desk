@@ -46,6 +46,7 @@ import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
+import { SubscriptionStrip } from "./subscription-strip";
 
 const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
@@ -308,9 +309,10 @@ export function Sidebar({
   const rooms = botsQuery.data?.rooms ?? [];
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
-  const selectedProjectId =
-    projectId ??
-    (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
+  const selectedSession = sessionId
+    ? data?.sessions.find((session) => session.id === sessionId)
+    : undefined;
+  const selectedProjectId = projectId ?? selectedSession?.projectId;
 
   return (
     <aside
@@ -675,6 +677,7 @@ export function Sidebar({
       </div>
 
       <SidebarFooter />
+      <SubscriptionStrip activeId={selectedSession?.accountId} />
       {botCtxMenu && (
         <DsContextMenu
           open

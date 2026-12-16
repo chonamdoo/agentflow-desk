@@ -1,0 +1,348 @@
+import type { ProviderAccountWithStatus, RateLimitWindow } from "@codeden/contracts";
+import { Link } from "@tanstack/react-router";
+import { ChevronRight, X } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { ProviderMark } from "@/components/common/bits";
+import { useNow } from "@/components/factory-view/hooks";
+import { Button } from "@/components/ui/button";
+import { Meter } from "@/components/ui/card";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useRateLimits } from "@/components/usage/api";
+import {
+  currentLimit,
+  isFiveHourWindow,
+  PROVIDER_NAMES,
+  quotaPeriod,
+  remainingLimit,
+} from "@/components/usage/format";
+import {
+  normalizeAccountFailoverProvider,
+  useProviderAccountsList,
+} from "@/lib/api/provider-accounts-api";
+import { useI18n } from "@/lib/i18n";
+import { shellMetrics } from "@/lib/shell-metrics";
+
+type Account = {
+  id: string;
+  label: string;
+  active: boolean;
+  signedOut: boolean;
+  windows: RateLimitWindow[];
+};
+
+type Service = { provider: string; accounts: Account[] };
+
+function groupSubscriptions(
+  items: ProviderAccountWithStatus[],
+  limits: RateLimitWindow[],
+  activeId: string | null | undefined,
+  now: number,
+) {
+  const services = new Map<string, Service>();
+  for (const { account, status } of items) {
+    const provider = normalizeAccountFailoverProvider(account.providerKind);
+    const service: Service = services.get(provider) ?? { provider, accounts: [] };
+    services.set(provider, service);
+    const signedOut =
+      status.authState === "needs_login" ||
+      status.authState === "not_connected" ||
+      (!!status.loginExpiresAt && Date.parse(status.loginExpiresAt) <= now);
+    const latest = new Map<string, RateLimitWindow>();
+    const remember = (w: RateLimitWindow) => {
+      if (normalizeAccountFailoverProvider(w.provider) !== provider) return;
+      const prev = latest.get(w.windowId);
+      if (!prev || Date.parse(w.observedAt) >= Date.parse(prev.observedAt))
+        latest.set(w.windowId, w);
+    };
+    if (!signedOut) {
+      for (const w of status.quotaSnapshot.windows)
+        if (!w.accountId || w.accountId === account.id) remember(w);
+      for (const w of limits) if (w.accountId === account.id) remember(w);
+    }
+    const windows = [...latest.values()].filter((w) => currentLimit(w, now));
+    const row = {
+      id: account.id,
+      label: account.label,
+      active: account.id === activeId,
+      signedOut,
+      windows,
+    };
+    if (row.active) service.accounts.unshift(row);
+    else service.accounts.push(row);
+  }
+  return [...services.values()];
+}
+
+function ServiceButton({
+  services,
+  overflow,
+  warnPercent,
+}: {
+  services: Service[];
+  overflow: boolean;
+  warnPercent: number;
+}) {
+  const { t, lang } = useI18n();
+  const [open, setOpen] = useState(false);
+  const first = services[0];
+  const current = first?.accounts[0];
+  if (!first || !current) return null;
+  const count = services.reduce((sum, g) => sum + g.accounts.length, 0);
+  const title = overflow
+    ? t("subscriptions.more")
+    : (PROVIDER_NAMES[first.provider] ?? first.provider);
+  const known = current.windows.filter((w) => remainingLimit(w) !== null);
+  const primary = known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0];
+  const left = remainingLimit(primary);
+  const warn =
+    left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
+  const detail = current.signedOut
+    ? t("subscriptions.login")
+    : left === null || !primary
+      ? t("subscriptions.unknown")
+      : `${quotaPeriod(primary, lang)} ${t("subscriptions.remaining", { pct: left })}`;
+  const label = overflow
+    ? `${title} +${services.length}`
+    : [title, current.label, detail, t("subscriptions.accounts", { count })].join(" · ");
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-lg"
+          className="rounded-full pointer-coarse:size-[var(--sz-control-lg)]"
+          title={label}
+          aria-label={label}
+        >
+          {overflow ? (
+            `+${services.length}`
+          ) : (
+            <span
+              className="relative grid size-[var(--sz-control-sm)] place-items-center"
+              aria-hidden
+            >
+              <svg
+                viewBox="0 0 42 42"
+                className="absolute size-full -rotate-90"
+                fill="none"
+                strokeWidth={warn ? 4 : 3}
+                aria-hidden="true"
+              >
+                <circle
+                  cx="21"
+                  cy="21"
+                  r="19"
+                  stroke={left === 0 ? "var(--needs)" : "var(--line)"}
+                  strokeDasharray={left === null || left === 0 ? "4 3" : undefined}
+                />
+                {left !== null && left > 0 && (
+                  <circle
+                    cx="21"
+                    cy="21"
+                    r="19"
+                    stroke={warn ? "var(--needs)" : "var(--action)"}
+                    pathLength="100"
+                    strokeDasharray={`${left} 100`}
+                  />
+                )}
+              </svg>
+              <ProviderMark provider={first.provider} />
+            </span>
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label={title}
+        side="top"
+        align="start"
+        collisionPadding={shellMetrics.subscriptions.viewportInset}
+        style={{ width: shellMetrics.subscriptions.panelWidth }}
+        className="max-w-[var(--radix-popover-content-available-width)] max-h-[var(--radix-popover-content-available-height)] gap-0 overflow-y-auto bg-s1 p-0"
+      >
+        <div className="flex items-center gap-[var(--s2u)] border-b border-line p-[var(--s3u)] pl-[var(--s5u)]">
+          {!overflow && <ProviderMark provider={first.provider} className="size-[var(--s6u)]" />}
+          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            <strong>{title}</strong>
+            <p className="text-xs text-fg3">{t("subscriptions.accounts", { count })}</p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-lg"
+            className="pointer-coarse:size-[var(--sz-control-lg)]"
+            aria-label={t("reports.close")}
+            onClick={() => setOpen(false)}
+          >
+            <X />
+          </Button>
+        </div>
+        <div className="divide-y divide-line px-[var(--s5u)]">
+          {services.map(({ provider, accounts }) => (
+            <section key={provider} className="py-[var(--s3u)]">
+              {overflow && <strong>{PROVIDER_NAMES[provider] ?? provider}</strong>}
+              <div className="divide-y divide-dashed divide-line">
+                {accounts.map((a) => (
+                  <div
+                    key={a.id}
+                    className="space-y-[var(--s2u)] py-[var(--s2u)] text-xs [overflow-wrap:anywhere]"
+                  >
+                    <strong>{a.label}</strong>
+                    {a.active && (
+                      <span className="ml-[var(--s2u)] text-fg3">{t("subscriptions.active")}</span>
+                    )}
+                    {!a.windows.length ? (
+                      <p className="text-fg3">
+                        {t(a.signedOut ? "subscriptions.login" : "subscriptions.unknown")}
+                      </p>
+                    ) : (
+                      <div
+                        style={{
+                          gridTemplateColumns: `repeat(auto-fit,minmax(min(${shellMetrics.subscriptions.windowMinWidth}px,100%),1fr))`,
+                        }}
+                        className="grid gap-x-[var(--s4u)] gap-y-[var(--s2u)]"
+                      >
+                        {a.windows.map((w) => {
+                          const pct = remainingLimit(w);
+                          const period = quotaPeriod(w, lang);
+                          return (
+                            <div key={w.windowId} className="space-y-[var(--s1u)]">
+                              <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
+                                <span>{period}</span>
+                                <b>
+                                  {pct === null
+                                    ? t("subscriptions.unknown")
+                                    : t("subscriptions.remaining", { pct })}
+                                </b>
+                              </div>
+                              {pct !== null && (
+                                <Meter
+                                  value={pct}
+                                  tone={
+                                    w.status === "warning" || 100 - pct >= warnPercent
+                                      ? "needs"
+                                      : "running"
+                                  }
+                                  aria-label={`${a.label} · ${period}`}
+                                />
+                              )}
+                              {w.resetsAt && (
+                                <div className="text-fg3">
+                                  {t("subscriptions.reset", {
+                                    time: new Date(w.resetsAt).toLocaleString(lang, {
+                                      month: "numeric",
+                                      day: "numeric",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    }),
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+        <div className="grid border-t border-line px-[var(--s2u)] py-[var(--s1u)]">
+          <Button
+            variant="ghost"
+            asChild
+            className="justify-between pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
+            <Link to="/reports" onClick={() => setOpen(false)}>
+              {t("subscriptions.reports")}
+              <ChevronRight />
+            </Link>
+          </Button>
+          <Button
+            variant="ghost"
+            asChild
+            className="justify-between pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
+            <Link
+              to="/settings/$section"
+              params={{ section: "providers" }}
+              onClick={() => setOpen(false)}
+            >
+              {t("subscriptions.manage")}
+              <ChevronRight />
+            </Link>
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function SubscriptionRow({
+  items,
+  activeId,
+}: {
+  items: ProviderAccountWithStatus[];
+  activeId?: string | null;
+}) {
+  const { t } = useI18n();
+  const { data } = useRateLimits();
+  const now = useNow();
+  const services = groupSubscriptions(items, data?.windows ?? [], activeId, now);
+  const [capacity, setCapacity] = useState(Infinity);
+  const ref = useRef<HTMLFieldSetElement>(null);
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    if (!bar || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      const width = bar.querySelector("button")?.offsetWidth;
+      const gap = parseFloat(getComputedStyle(bar).columnGap);
+      if (entry && width && Number.isFinite(gap))
+        setCapacity(Math.max(1, Math.floor((entry.contentRect.width + gap) / (width + gap))));
+    });
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, []);
+  if (services.length > capacity) {
+    services.sort(
+      (a, b) => Number(Boolean(b.accounts[0]?.active)) - Number(Boolean(a.accounts[0]?.active)),
+    );
+  }
+  const visible = services.length > capacity ? capacity - 1 : services.length;
+  const warnPercent = data?.warnPercent ?? 100;
+  return (
+    <fieldset
+      ref={ref}
+      aria-label={t("subscriptions.strip")}
+      className="mb-[var(--s2u)] flex min-w-0 shrink-0 items-center gap-[var(--s1u)] px-[var(--s4u)]"
+    >
+      {services.slice(0, visible).map((service) => (
+        <ServiceButton
+          key={service.provider}
+          services={[service]}
+          overflow={false}
+          warnPercent={warnPercent}
+        />
+      ))}
+      {services.length > visible && (
+        <ServiceButton services={services.slice(visible)} overflow warnPercent={warnPercent} />
+      )}
+    </fieldset>
+  );
+}
+
+export function SubscriptionStrip({ activeId }: { activeId?: string | null }) {
+  const { data, isError } = useProviderAccountsList();
+  if (isError || !data || data.isBOff) return null;
+  const items = data.accounts.filter(
+    ({ account, status }) =>
+      account.enabled &&
+      !account.archivedAt &&
+      account.authMode === "subscription_cli" &&
+      account.id === status.accountId,
+  );
+  items.sort((a, b) => a.account.priority - b.account.priority);
+  return items.length ? <SubscriptionRow items={items} activeId={activeId} /> : null;
+}
