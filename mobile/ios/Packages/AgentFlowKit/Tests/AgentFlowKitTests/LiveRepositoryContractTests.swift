@@ -1879,3 +1879,201 @@ extension LiveRepositoryContractTests {
         }
     }
 }
+
+extension LiveRepositoryContractTests {
+    private func toolFixture(risk: String = "medium", mobile: Bool = true, status: String = "pending", decision: String? = nil, hash: String = String(repeating: "a", count: 64)) -> String {
+        """
+        {"approvalId":"a1","sessionId":"s1","turnId":"t1","provider":"claude","requestId":"r1","toolName":"Bash","toolInput":{"command":"pwd"},"projectId":"public-first","executionCwd":"/work/first/src","riskLevel":"\(risk)","mobileApprovable":\(mobile),"actionHash":"\(hash)","status":"\(status)","decision":\(decision.map { "\"\($0)\"" } ?? "null"),"createdAt":"2026-01-01T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}
+        """
+    }
+
+    private func serveTool(_ row: String, response: String = "") {
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body: String
+            switch url.path {
+            case "/api/bots/approvals": body = #"{"approvals":[]}"#
+            case "/api/inbox": body = "[]"
+            case "/api/tool-approvals": body = "{\"approvals\":[\(row)]}"
+            case "/api/snapshot":
+                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            case "/api/sessions/s1/tool-approvals/a1/decision": body = "{\"approval\":\(response)}"
+            default: throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+    }
+
+    func testToolApprovalResolvesOnlyTheBoundSession() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture(), response: toolFixture(status: "denied", decision: "deny"))
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        XCTAssertEqual(item.id, "tool-approval:a1")
+        XCTAssertEqual(item.orderedActionButtons, [.deny, .approve])
+        XCTAssertTrue(item.botExplanation.contains("pwd"))
+        XCTAssertTrue(item.authorityTarget.contains("/work/first/src"))
+        XCTAssertTrue(item.requiresBiometric)
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+            XCTFail("승인에 필요한 생체 인증이 누락되었습니다.")
+        } catch DomainError.biometricRequired {}
+        let noProject = toolFixture().replacingOccurrences(of: #""projectId":"public-first","#, with: "")
+        serveTool(noProject, response: toolFixture(status: "denied", decision: "deny"))
+        let denyOnly = try await repo.fetchPendingApprovals()
+        XCTAssertEqual(denyOnly.first?.orderedActionButtons, [.deny])
+        XCTAssertTrue(denyOnly.first?.authorityTarget.contains("/work/first/src") == true)
+        let result = try await repo.submitApprovalDecision(approval: item, decision: .deny, biometricAttested: false, denialReason: "수정 요청")
+        XCTAssertTrue(result.acceptedByServer)
+        XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.url?.path == "/api/snapshot" })
+        let posts = MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(posts.map { $0.url?.path }, ["/api/sessions/s1/tool-approvals/a1/decision"])
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: readBody(try XCTUnwrap(posts.first))) as? [String: String])
+        XCTAssertEqual(body, ["decision": "deny", "reason": "수정 요청", "actionHash": String(repeating: "a", count: 64)])
+    }
+
+    func testToolApprovalBlocksRestrictedRisksAndChangedInputs() async throws {
+        let (repo, _) = try await makeRepository()
+        let uncertainInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""sequence":18446744073709551615"#)
+        let collidingKeys = toolFixture().replacingOccurrences(
+            of: #""command":"pwd""#, with: #""files":{"\u00e9":"first","e\u0301":"second"}"#
+        )
+        let reorderedInput = toolFixture().replacingOccurrences(
+            of: #""command":"pwd""#, with: #""file_path":"\u202Etxt.etadpu\u202C""#
+        )
+        let reorderedFolder = toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u202Efirst"#)
+        let reorderedTool = toolFixture().replacingOccurrences(of: #""toolName":"Bash""#, with: #""toolName":"Bash\u202Ehsab""#)
+        let reorderedProvider = toolFixture().replacingOccurrences(of: #""provider":"claude""#, with: #""provider":"claude\u2066x""#)
+        let hiddenInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""command":"cat READ\u200BME.md""#)
+        let wideSpaceInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""command":"rm a\u00A0b""#)
+        let reorderedApproval = toolFixture().replacingOccurrences(of: #""approvalId":"a1""#, with: #""approvalId":"a1\u200F""#)
+        for row in [
+            toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys,
+            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider, reorderedApproval, hiddenInput, wideSpaceInput
+        ] {
+            serveTool(row)
+            let items = try await repo.fetchPendingApprovals()
+            let item = try XCTUnwrap(items.first)
+            XCTAssertEqual(item.orderedActionButtons, [.deny])
+            XCTAssertFalse(item.requiresBiometric)
+            do {
+                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+                XCTFail("Restricted tool was accepted")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(code, "mobile_tool_risk_blocked")
+            }
+            XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+        }
+        serveTool(toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u00e9"#))
+        let composedItems = try await repo.fetchPendingApprovals()
+        let composed = try XCTUnwrap(composedItems.first)
+        serveTool(toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/e\u0301"#))
+        let decomposedItems = try await repo.fetchPendingApprovals()
+        let decomposed = try XCTUnwrap(decomposedItems.first)
+        XCTAssertTrue(composed.isIdentical(to: composed))
+        XCTAssertFalse(composed.isIdentical(to: decomposed))
+        do {
+            _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("A different folder spelling was accepted")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "approval_changed")
+        }
+        serveTool(toolFixture().replacingOccurrences(of: #""turnId":"t1""#, with: #""turnId":"t\u00e9""#))
+        let composedTurnItems = try await repo.fetchPendingApprovals()
+        let composedTurn = try XCTUnwrap(composedTurnItems.first)
+        serveTool(toolFixture().replacingOccurrences(of: #""turnId":"t1""#, with: #""turnId":"te\u0301""#))
+        let decomposedTurnItems = try await repo.fetchPendingApprovals()
+        let decomposedTurn = try XCTUnwrap(decomposedTurnItems.first)
+        XCTAssertEqual(composedTurn, decomposedTurn)
+        XCTAssertFalse(composedTurn.isIdentical(to: decomposedTurn))
+        serveTool(toolFixture())
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        serveTool(toolFixture(hash: String(repeating: "b", count: 64)))
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("Stale approval was accepted")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "approval_changed")
+        }
+        XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+    }
+
+    func testToolApprovalRejectsMismatchedResponse() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture(), response: toolFixture(status: "approved", decision: "approve", hash: String(repeating: "c", count: 64)))
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("Wrong acknowledgement")
+        } catch DomainError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("원래 요청"))
+        }
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }.count, 1)
+    }
+
+    func testInboxAccessLossReachesTheApprovalGate() async throws {
+        let (repo, _) = try await makeRepository()
+        for (status, code) in [(403, "mobile_scope_denied"), (500, "database_error")] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let failing = url.path == "/api/inbox"
+                let body = failing ? #"{"error":{"code":""# + code + #"","message":"x"}}"#
+                    : url.path == "/api/bots/approvals" ? #"{"approvals":[]}"# : #"{"approvals":[]}"#
+                return (HTTPURLResponse(url: url, statusCode: failing ? status : 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            do {
+                let items = try await repo.fetchPendingApprovals()
+                XCTAssertEqual(status, 500)
+                XCTAssertTrue(items.isEmpty)
+            } catch let error as DomainError {
+                XCTAssertEqual(status, 403)
+                XCTAssertTrue(error.revokesApprovalAccess)
+            }
+        }
+    }
+
+    func testToolApprovalOutagePreservesInboxAndBlocksPost() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture())
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        let structured = [500: "database_error", 503: "service_unavailable", 403: "mobile_scope_denied"]
+        for status in [404, 500, 502, 503, 200, 401, 403] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let code = url.path == "/api/tool-approvals" ? status : 200
+                let body = url.path == "/api/inbox"
+                    ? #"[{"id":"other","kind":"approval","status":"open","title":"Review"}]"#
+                    : url.path == "/api/bots/approvals" ? #"{"approvals":[]}"#
+                    : structured[code].map { #"{"error":{"code":""# + $0 + #"","message":"unavailable"}}"# } ?? "{}"
+                return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            do {
+                let existing = try await repo.fetchPendingApprovals()
+                XCTAssertFalse([401, 403].contains(status))
+                XCTAssertEqual(existing.map(\.title), ["Review"])
+            } catch DomainError.unauthorized {
+                XCTAssertEqual(status, 401)
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(status, 403)
+                XCTAssertEqual(code, "mobile_scope_denied")
+            }
+            do {
+                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+                XCTFail("Tool verification was unavailable")
+            } catch DomainError.networkFailure {
+                XCTAssertNotEqual(status, 500)
+                XCTAssertNotEqual(status, 401)
+            } catch DomainError.unauthorized {
+                XCTAssertEqual(status, 401)
+            } catch let error as DomainError {
+                guard case .serverRefused(let code, _) = error else { throw error }
+                XCTAssertEqual(code, structured[status])
+                XCTAssertEqual(error.revokesApprovalAccess, status == 403)
+            }
+            XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+        }
+    }
+}

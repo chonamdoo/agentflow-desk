@@ -215,6 +215,8 @@ public struct BoardState: Sendable, Equatable {
     public var isLoading: Bool
     public var hasLoaded: Bool
     public var errorMessage: String?
+    public fileprivate(set) var loadGeneration = 0
+    public fileprivate(set) var reloadPending = false
 
     public init(
         cards: [BoardCard] = [],
@@ -284,13 +286,24 @@ public struct BoardState: Sendable, Equatable {
 
 public enum BoardIntent: Sendable, Equatable {
     case load
-    case loaded(BoardSnapshot)
-    case loadFailed(String)
+    case loaded(BoardSnapshot, generation: Int? = nil)
+    case loadFailed(String, generation: Int? = nil)
+    case loadDiscarded(generation: Int)
+    case approvalAccessLost(String?)
     case select(BoardFilter)
 }
 
+extension BoardState {
+    fileprivate mutating func followUpFetch() -> BoardEffect? {
+        guard reloadPending else { return nil }
+        reloadPending = false
+        loadGeneration += 1
+        return .fetchBoard(generation: loadGeneration)
+    }
+}
+
 public enum BoardEffect: Sendable, Equatable {
-    case fetchBoard
+    case fetchBoard(generation: Int)
 }
 
 public struct BoardReducer: MviReducer {
@@ -300,21 +313,50 @@ public struct BoardReducer: MviReducer {
         var next = state
         switch intent {
         case .load:
+            guard !next.isLoading else {
+                next.reloadPending = true
+                return ReduceResult(state: next)
+            }
             next.isLoading = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchBoard])
-        case .loaded(let snapshot):
-            next.isLoading = false
+            next.loadGeneration += 1
+            return ReduceResult(state: next, effects: [.fetchBoard(generation: next.loadGeneration)])
+        case .loaded(let snapshot, let generation):
+            guard generation.map({ $0 == next.loadGeneration }) ?? true else { return ReduceResult(state: next) }
+            let followUp = next.followUpFetch()
+            next.isLoading = followUp != nil
             next.hasLoaded = true
+            next.errorMessage = nil
             next.cards = BoardState.ordered(snapshot.cards)
             next.pullRequests = snapshot.pullRequests
             if !next.visibleFilters.contains(next.filter) {
                 next.filter = .all
             }
-            return ReduceResult(state: next)
-        case .loadFailed(let message):
+            return ReduceResult(state: next, effects: followUp.map { [$0] } ?? [])
+        case .loadFailed(let message, let generation):
+            guard generation.map({ $0 == next.loadGeneration }) ?? true else { return ReduceResult(state: next) }
+            let followUp = next.followUpFetch()
+            next.isLoading = followUp != nil
+            next.hasLoaded = true
+            next.errorMessage = message
+            return ReduceResult(state: next, effects: followUp.map { [$0] } ?? [])
+        case .loadDiscarded(let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
+            let followUp = next.followUpFetch()
+            next.isLoading = followUp != nil
+            return ReduceResult(state: next, effects: followUp.map { [$0] } ?? [])
+        case .approvalAccessLost(let message):
+            next.loadGeneration += 1
+            next.reloadPending = false
             next.isLoading = false
             next.hasLoaded = true
+            next.cards = next.cards.filter {
+                if case .approval = $0.origin { return false }
+                return true
+            }
+            if !next.visibleFilters.contains(next.filter) {
+                next.filter = .all
+            }
             next.errorMessage = message
             return ReduceResult(state: next)
         case .select(let filter):

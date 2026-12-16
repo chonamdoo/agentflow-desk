@@ -356,6 +356,8 @@ final class BotParityTests: XCTestCase {
                 }
                 """
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            } else if url.path == "/api/tool-approvals" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"approvals":[]}"#.utf8))
             } else if url.path == "/api/inbox" {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("[]".utf8))
             }

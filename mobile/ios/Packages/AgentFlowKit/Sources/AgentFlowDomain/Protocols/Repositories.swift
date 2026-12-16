@@ -1,5 +1,22 @@
 import Foundation
 
+public extension DomainError {
+    static let approvalAccessCodes: Set<String> = [
+        "unauthorized", "sign_in_required", "forbidden", "mobile_scope_denied", "mobile_readonly", "http_401", "http_403"
+    ]
+
+    var revokesApprovalAccess: Bool {
+        switch self {
+        case .unauthorized, .noActiveProfile, .networkFailure("HTTP 401"), .networkFailure("HTTP 403"):
+            return true
+        case .serverRefused(let code, _):
+            return Self.approvalAccessCodes.contains(code)
+        default:
+            return false
+        }
+    }
+}
+
 public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case noActiveProfile
     case biometricRequired

@@ -122,6 +122,46 @@ final class MviReducersTests: XCTestCase {
             state: decideStep.state,
             intent: .decisionFailed(approvalId: highRisk.id, message: "Offline")
         )
+        XCTAssertEqual(failed.state.decisionErrors[highRisk.id], "Offline")
+        XCTAssertNil(failed.state.errorMessage)
+        let listFailure = reducer.reduce(
+            state: failed.state,
+            intent: .loadFailed("HTTP 503", generation: failed.state.loadGeneration, unauthorized: false)
+        )
+        XCTAssertEqual(listFailure.state.errorMessage, "HTTP 503")
+        XCTAssertEqual(listFailure.state.decisionErrors[highRisk.id], "Offline")
+        let inFlight = reducer.reduce(state: failed.state, intent: .load).state
+        let revoked = reducer.reduce(
+            state: inFlight,
+            intent: .loadFailed("Unauthorized", generation: inFlight.loadGeneration, unauthorized: true)
+        )
+        XCTAssertTrue(revoked.state.approvals.isEmpty)
+        XCTAssertTrue(revoked.state.decisionErrors.isEmpty)
+        XCTAssertEqual(revoked.effects, [.sessionUnauthorized])
+        let scopeLost = reducer.reduce(state: inFlight, intent: .accessLost("mobile_scope_denied"))
+        XCTAssertFalse(scopeLost.state.isLoading)
+        XCTAssertTrue(scopeLost.state.approvals.isEmpty)
+        XCTAssertTrue(scopeLost.state.pendingSubmissionIds.isEmpty)
+        XCTAssertNil(scopeLost.state.selectedApprovalId)
+        XCTAssertEqual(scopeLost.state.errorMessage, "mobile_scope_denied")
+        XCTAssertTrue(scopeLost.effects.isEmpty)
+        let restoredBeforeRevocation = reducer.reduce(
+            state: scopeLost.state,
+            intent: .loaded([highRisk], generation: inFlight.loadGeneration)
+        )
+        XCTAssertTrue(restoredBeforeRevocation.state.approvals.isEmpty)
+        let reload = reducer.reduce(state: scopeLost.state, intent: .load).state
+        let reauthorized = reducer.reduce(state: reload, intent: .loaded([highRisk], generation: reload.loadGeneration))
+        XCTAssertEqual(reauthorized.state.approvals.map(\.id), [highRisk.id])
+        XCTAssertNil(reauthorized.state.errorMessage)
+        let switched = reducer.reduce(state: failed.state, intent: .resetForConnectionChange)
+        XCTAssertTrue(switched.state.approvals.isEmpty)
+        XCTAssertNil(switched.state.selectedApprovalId)
+        let lateLoad = reducer.reduce(
+            state: switched.state,
+            intent: .loaded([highRisk], generation: failed.state.loadGeneration)
+        )
+        XCTAssertTrue(lateLoad.state.approvals.isEmpty)
         let retry = reducer.reduce(state: failed.state, intent: repeatDecision)
         XCTAssertEqual(retry.effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
         let nextLoad = reducer.reduce(state: retryLoad, intent: .load).state
@@ -138,6 +178,37 @@ final class MviReducersTests: XCTestCase {
         let reopenedLoad = reducer.reduce(state: refreshed.state, intent: .load).state
         let reopened = reducer.reduce(state: reopenedLoad, intent: .loaded([highRisk, lowRisk], generation: reopenedLoad.loadGeneration))
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
+    }
+
+    func testDiscardedNotificationsLoadStopsLoadingAndKeepsItems() {
+        let reducer = NotificationsReducer()
+        let loading = reducer.reduce(state: NotificationsState(), intent: .load).state
+        XCTAssertTrue(loading.isLoading)
+        let newer = reducer.reduce(state: loading, intent: .load).state
+        XCTAssertTrue(reducer.reduce(state: newer, intent: .loadDiscarded(generation: loading.loadGeneration)).state.isLoading)
+        let discarded = reducer.reduce(state: newer, intent: .loadDiscarded(generation: newer.loadGeneration))
+        XCTAssertFalse(discarded.state.isLoading)
+        XCTAssertNil(discarded.state.errorMessage)
+        XCTAssertTrue(discarded.effects.isEmpty)
+    }
+
+    func testReadOnlyRefusalRevokesApprovalAccess() {
+        XCTAssertTrue(DomainError.serverRefused(code: "mobile_readonly", message: "").revokesApprovalAccess)
+        XCTAssertTrue(DomainError.approvalAccessCodes.contains("mobile_readonly"))
+    }
+
+    func testApprovalGateRevokesOnlyFromTheCurrentEpoch() {
+        var gate = ApprovalAccessGate()
+        let older = gate.begin()
+        let newer = gate.begin()
+        XCTAssertTrue(gate.revoke(older))
+        XCTAssertFalse(gate.isCurrent(newer))
+        XCTAssertFalse(gate.revoke(newer))
+        let fresh = gate.begin()
+        XCTAssertTrue(gate.isCurrent(fresh))
+        gate.invalidate()
+        XCTAssertFalse(gate.isCurrent(fresh))
+        XCTAssertFalse(gate.revoke(fresh))
     }
 
     func testGlobalHaltReducerEnforcesTwoStepRelease() {

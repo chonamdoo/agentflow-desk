@@ -1055,14 +1055,14 @@ enum SurfaceMapper {
             cards.append(
                 BoardCard(
                     id: "approval:\(approval.id)",
-                    title: approval.source == .decisionInbox ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
+                    title: approval.source != .botApproval ? approval.title : "\(approval.authorityTool) → \(approval.authorityTarget)",
                     cardState: .needsYou,
                     waitingKind: .human,
                     kindTag: "approval",
                     origin: .approval(approvalId: approval.id),
                     characterSeed: approval.botId,
                     waitingSince: approval.createdAt,
-                    expiresAt: approval.source == .botApproval ? approval.expiresAt : nil,
+                    expiresAt: approval.source != .decisionInbox ? approval.expiresAt : nil,
                     requiresBiometric: approval.requiresBiometric,
                     summary: approval.summary
                 )

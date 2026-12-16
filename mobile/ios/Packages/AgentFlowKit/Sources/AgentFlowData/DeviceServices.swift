@@ -294,18 +294,32 @@ public actor ApprovalAlertService {
         self.defaults = defaults
     }
 
-    public func observe(_ approvals: [ApprovalRequest], now: Date = Date()) async {
+    public func observe(
+        _ approvals: [ApprovalRequest], now: Date = Date(), isCurrent: @escaping @Sendable @MainActor () -> Bool = { true }
+    ) async {
         let ids = Set(approvals.map(\.id))
-        defer { seen = (seen ?? []).union(ids) }
-        guard let previous = seen else { return }
+        guard let previous = seen else {
+            seen = ids
+            return
+        }
         let fresh = approvals.filter { !previous.contains($0.id) }
-        guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else { return }
-        guard await NotificationPermission.isAuthorized() else { return }
+        guard !fresh.isEmpty, !DevicePreferences.quietHours(defaults).contains(now) else {
+            seen = previous.union(ids)
+            return
+        }
+        guard await NotificationPermission.isAuthorized() else {
+            seen = (seen ?? []).union(ids)
+            return
+        }
+        guard await isCurrent() else { return }
+        seen = (seen ?? []).union(ids)
         #if canImport(UserNotifications)
         let center = UNUserNotificationCenter.current()
         for approval in fresh {
+            guard await isCurrent() else { return }
             let content = UNMutableNotificationContent()
-            content.body = "\(approval.botName): \(Self.kindLabel(approval.actionClass)) 승인 필요"
+            let action = approval.source == .sessionTool ? approval.authorityTool : Self.kindLabel(approval.actionClass)
+            content.body = "\(approval.botName): \(action) 승인 필요"
             content.sound = .default
             let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: nil)
             // A refused local alert has nothing the user could act on; the approval itself stays in the inbox.
