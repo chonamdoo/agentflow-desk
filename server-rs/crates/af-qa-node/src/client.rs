@@ -227,6 +227,12 @@ impl LeaseActionResponse {
     pub fn should_cancel(&self) -> bool {
         self.cancel_requested || self.cancel
     }
+
+    pub fn confirms_running_lease(&self) -> bool {
+        self.ok
+            && self.state.as_deref() == Some("running")
+            && self.lease_expires_in_ms.is_some_and(|ms| ms > 0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

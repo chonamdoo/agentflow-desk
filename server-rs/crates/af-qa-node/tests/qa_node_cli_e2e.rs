@@ -88,6 +88,7 @@ enum HeartbeatMode {
     CancelRequested,
     StaleLease409,
     Unavailable503,
+    Body(Value),
 }
 
 struct MockDeskState {
@@ -303,6 +304,7 @@ async fn handle_mock_request(
                         "leaseExpiresInMs": 60000
                     }),
                 ),
+                HeartbeatMode::Body(body) => (StatusCode::OK, body),
                 HeartbeatMode::Unavailable503 => (
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({
@@ -2347,7 +2349,12 @@ async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
 async fn run_gate_job_with_heartbeat(
     tag: &str,
     mode: HeartbeatMode,
-) -> (RunOnceOutcome, bool, Vec<RecordedRequest>) {
+) -> (
+    RunOnceOutcome,
+    bool,
+    Vec<RecordedRequest>,
+    Vec<JournalState>,
+) {
     let root = temp_dir(tag);
     let secret_token = "cds_gate_heartbeat_token_778800";
     let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
@@ -2385,13 +2392,20 @@ async fn run_gate_job_with_heartbeat(
     let ran = touched.exists();
     let requests = state.lock().expect("lock").requests.clone();
     srv.abort();
+    let journal = RunOptions::from_config_path(&root.join("config.json")).journal_dir;
+    let states = JobJournal::new(journal)
+        .list_entries()
+        .expect("list journal")
+        .into_iter()
+        .map(|e| e.state)
+        .collect();
     let _ = fs::remove_dir_all(&root);
-    (outcome, ran, requests)
+    (outcome, ran, requests, states)
 }
 
 #[tokio::test]
 async fn gate_stays_closed_while_the_server_cannot_confirm_the_lease() {
-    let (outcome, ran, requests) =
+    let (outcome, ran, requests, _) =
         run_gate_job_with_heartbeat("gate-503", HeartbeatMode::Unavailable503).await;
     assert!(
         !ran,
@@ -2414,20 +2428,54 @@ async fn gate_stays_closed_while_the_server_cannot_confirm_the_lease() {
 }
 
 #[tokio::test]
-async fn gate_lease_lost_reports_interrupted_instead_of_acknowledging_a_cancel() {
-    let (outcome, ran, requests) =
+async fn gate_lease_lost_closes_the_journal_without_a_report_or_cancel_ack() {
+    let (outcome, ran, requests, states) =
         run_gate_job_with_heartbeat("gate-stale", HeartbeatMode::StaleLease409).await;
     assert!(!ran, "app-qa must not start on a lost lease");
     assert!(
-        !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
-        "a lost lease is not a cancel request: {outcome:?}"
+        matches!(outcome, RunOnceOutcome::LeaseLost { .. }),
+        "outcome {outcome:?}"
     );
-    let report = requests
-        .iter()
-        .find(|r| r.path.ends_with("/report"))
-        .expect("the lost lease is reported as interrupted");
-    assert_eq!(report.json()["verdict"], "BLOCKED");
-    assert_eq!(report.json()["code"], "interrupted");
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.ends_with("/report") || r.path.ends_with("/cancel-ack")),
+        "a lost lease leaves the attempt unknown on the server, so the node sends no result"
+    );
+    assert!(
+        !states.is_empty()
+            && states
+                .iter()
+                .all(|state| matches!(state, JournalState::Completed { .. })),
+        "the journal is closed: {states:?}"
+    );
+}
+
+#[tokio::test]
+async fn gate_opens_only_on_an_ok_running_heartbeat_with_a_live_lease() {
+    for (tag, body) in [
+        ("gate-empty", json!({})),
+        (
+            "gate-not-ok",
+            json!({ "ok": false, "state": "running", "leaseExpiresInMs": 60000 }),
+        ),
+        (
+            "gate-unknown",
+            json!({ "ok": true, "state": "unknown", "leaseExpiresInMs": 60000 }),
+        ),
+        (
+            "gate-no-ttl",
+            json!({ "ok": true, "state": "running", "leaseExpiresInMs": 0 }),
+        ),
+    ] {
+        let (outcome, ran, requests, _) =
+            run_gate_job_with_heartbeat(tag, HeartbeatMode::Body(body)).await;
+        assert!(!ran, "{tag}: app-qa must not touch the device: {outcome:?}");
+        assert!(
+            !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
+            "{tag}: nobody asked to cancel"
+        );
+    }
 }
 
 #[test]

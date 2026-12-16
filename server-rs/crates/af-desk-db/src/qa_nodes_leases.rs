@@ -2852,28 +2852,6 @@ impl DeskDb {
                         evidence_root,
                     )?;
                 }
-                if !is_reported_replay
-                    && !interrupted_recovery
-                    && let Some(active_lid) = row.lease_id.as_deref()
-                {
-                    let pre_update_mono = override_pre_update_mono_ms
-                        .or(override_mono_ms)
-                        .unwrap_or_else(now_mono_ms);
-                    if !verify_active_lease_unexpired_at_commit(
-                        tx,
-                        &row,
-                        active_lid,
-                        &owner_node,
-                        pre_update_mono,
-                    )? {
-                        expired_at_commit = true;
-                        expired_sweep_mono = pre_update_mono;
-                        return Err(DbError::Conflict {
-                            code: "stale_lease",
-                            message: "QA attempt lease has expired".to_string(),
-                        });
-                    }
-                }
 
                 let req_tests_json = parsed
                     .required_test_ids
@@ -2896,6 +2874,29 @@ impl DeskDb {
                 } else {
                     None
                 };
+
+                if !is_reported_replay
+                    && !interrupted_recovery
+                    && let Some(active_lid) = row.lease_id.as_deref()
+                {
+                    let pre_update_mono = override_pre_update_mono_ms
+                        .or(override_mono_ms)
+                        .unwrap_or_else(now_mono_ms);
+                    if !verify_active_lease_unexpired_at_commit(
+                        tx,
+                        &row,
+                        active_lid,
+                        &owner_node,
+                        pre_update_mono,
+                    )? {
+                        expired_at_commit = true;
+                        expired_sweep_mono = pre_update_mono;
+                        return Err(DbError::Conflict {
+                            code: "stale_lease",
+                            message: "QA attempt lease has expired".to_string(),
+                        });
+                    }
+                }
 
                 tx.execute(
                     "UPDATE qa_attempts
