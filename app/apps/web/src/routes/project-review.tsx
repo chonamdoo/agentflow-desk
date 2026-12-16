@@ -44,7 +44,7 @@ const views = [
 ] as const;
 type View = (typeof views)[number]["id"];
 const selectClass =
-  "min-h-[var(--sz-control-lg)] min-w-0 w-full rounded-[var(--s2_5u)] border border-line-2 bg-s1 pr-[var(--s3u)] pl-[var(--s9u)] py-[var(--s2u)] text-body font-medium text-fg2 focus-visible:ring-2 focus-visible:ring-ring";
+  "min-h-[var(--sz-control-lg)] min-w-0 w-full rounded-[var(--s2_5u)] border border-line-2 bg-s1 pr-[var(--s3u)] pl-[calc(var(--s7u)+var(--s1u))] py-[var(--s2u)] text-body font-medium text-fg2 focus-visible:ring-2 focus-visible:ring-ring";
 
 function ReviewNavigation({
   projectId,
