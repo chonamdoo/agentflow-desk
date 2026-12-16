@@ -1369,3 +1369,452 @@ async fn tool_approval_routes_reject_malformed_ids_decisions_hashes_and_missing_
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
 }
+
+async fn setup_claude_failover_accounts(fx: &ApprovalFixture) {
+    for id in ["acc-c1", "acc-c2"] {
+        let (st, body) = send_json(
+            fx.port,
+            "POST",
+            "/api/provider-accounts",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "create account {id}: {body}");
+    }
+    let (st, body) = send_json(
+        fx.port,
+        "PATCH",
+        "/api/settings",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["acc-c2"]
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch failover settings: {body}");
+}
+
+async fn create_registered_project_alias(fx: &ApprovalFixture, public_id: &str) -> String {
+    let (st, body) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "name": "Failover Project",
+            "path": fx.workspace.to_str().unwrap()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create project: {body}");
+    let stored_id = body["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let stored_path = fx
+        .server
+        .state()
+        .db
+        .as_ref()
+        .unwrap()
+        .get_project(&stored_id)
+        .unwrap()
+        .path;
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&fx.data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": public_id,
+                "path": stored_path,
+                "board": { "runs": [] }
+            }]
+        }))
+        .unwrap();
+    assert!(applied.is_complete());
+    assert_ne!(stored_id, public_id);
+    stored_id
+}
+
+async fn approve_card_as_owner(fx: &ApprovalFixture, sid: &str, card: &Value) {
+    let aid = card["approvalId"].as_str().expect("approvalId");
+    let hash = card["actionHash"].as_str().expect("actionHash");
+    let (st, body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/tool-approvals/{aid}/decision"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "decision": "approve",
+            "actionHash": hash
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve card: {body}");
+}
+
+async fn wait_turns_terminal(fx: &ApprovalFixture, sid: &str, expected_turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let (st, detail) = send_json(
+            fx.port,
+            "GET",
+            &format!("/api/sessions/{sid}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "get session: {detail}");
+        let turns = detail["turns"].as_array().map_or(0, Vec::len);
+        let status = detail["session"]["status"].as_str().unwrap_or("");
+        if turns >= expected_turns && status != "running" {
+            return detail;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for session terminal state: {detail}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_supervised_failover_preserves_turn_start_public_project_id_after_registry_removed()
+{
+    let stage = temp_dir("sup-fo-stage");
+    let fake_claude = stage.join("bin/claude");
+    let fx = ApprovalFixture::start("sup-fo", fake_claude.clone(), None).await;
+    setup_claude_failover_accounts(&fx).await;
+    let stored_id = create_registered_project_alias(&fx, "public-fo-preserved").await;
+    let projection_path = fx.data_dir.join("projection.db");
+
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+acct = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "default"))
+if "--permission-prompt-tool" in sys.argv:
+    sys.stdin.readline()
+
+if acct == "acc-c1":
+    proj_db = __PROJ_DB__
+    if os.path.exists(proj_db):
+        os.remove(proj_db)
+    sys.stdout.write(json.dumps({
+        "type": "result",
+        "is_error": True,
+        "result": "You've hit your limit \u00b7 resets 2099-01-01T00:00:00Z",
+    }) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+sys.stdout.write(json.dumps({
+    "type": "control_request",
+    "request_id": "req-fo-edit",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Edit",
+        "input": {"file_path": "README.md"},
+    },
+}) + "\n")
+sys.stdout.flush()
+resp_line = sys.stdin.readline()
+resp = json.loads(resp_line) if resp_line else {}
+behavior = resp.get("response", {}).get("response", {}).get("behavior", "deny")
+sys.stdout.write(json.dumps({
+    "type": "assistant",
+    "message": {
+        "id": "msg_fo_1",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": "backup:" + behavior}],
+    },
+}) + "\n")
+sys.stdout.write(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "result": "backup:" + behavior,
+    "session_id": "cl-fo-backup-1",
+}) + "\n")
+sys.stdout.flush()
+"#
+    .replace(
+        "__PROJ_DB__",
+        &serde_json::to_string(&projection_path.display().to_string()).unwrap(),
+    );
+    write_executable(&fake_claude, &script);
+
+    let (st, created) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "provider": "claude",
+            "accountId": "acc-c1",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": fx.workspace.to_str().unwrap(),
+            "projectId": stored_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    fx.send_message(&sid, "run supervised failover").await;
+    let backup_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        !projection_path.exists(),
+        "attempt 1 must have removed projection.db before backup account ran"
+    );
+    assert_eq!(backup_card["projectId"], "public-fo-preserved");
+    assert!(backup_card["executionCwd"].is_string());
+
+    approve_card_as_owner(&fx, &sid, &backup_card).await;
+    let detail_t1 = wait_turns_terminal(&fx, &sid, 1).await;
+    assert_eq!(detail_t1["turns"][0]["status"], "completed", "{detail_t1}");
+    assert_eq!(detail_t1["session"]["accountId"], "acc-c2");
+
+    fx.send_message(&sid, "second turn without registry").await;
+    let next_turn_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        next_turn_card.get("projectId").is_none(),
+        "next turn with missing registry must fail closed: {next_turn_card}"
+    );
+    approve_card_as_owner(&fx, &sid, &next_turn_card).await;
+    let detail_t2 = wait_turns_terminal(&fx, &sid, 2).await;
+    assert_eq!(detail_t2["turns"][1]["status"], "completed", "{detail_t2}");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn claude_supervised_turn_bounds_locked_projection_and_keeps_fail_closed_across_failover() {
+    let stage = temp_dir("locked-fo-stage");
+    let fake_claude = stage.join("bin/claude");
+    let started_file = stage.join("attempt1-started");
+    let release_file = stage.join("attempt1-release");
+    let fx = ApprovalFixture::start("locked-fo", fake_claude.clone(), None).await;
+    setup_claude_failover_accounts(&fx).await;
+    let stored_id = create_registered_project_alias(&fx, "public-fo-locked").await;
+
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+acct = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "default"))
+if "--permission-prompt-tool" in sys.argv:
+    sys.stdin.readline()
+
+if acct == "acc-c1":
+    with open(__STARTED__, "w", encoding="utf-8") as f:
+        f.write("started")
+    deadline = time.time() + 10.0
+    while not os.path.exists(__RELEASE__) and time.time() < deadline:
+        time.sleep(0.02)
+    sys.stdout.write(json.dumps({
+        "type": "result",
+        "is_error": True,
+        "result": "You've hit your limit \u00b7 resets 2099-01-01T00:00:00Z",
+    }) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+sys.stdout.write(json.dumps({
+    "type": "control_request",
+    "request_id": "req-locked-edit",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Edit",
+        "input": {"file_path": "README.md"},
+    },
+}) + "\n")
+sys.stdout.flush()
+resp_line = sys.stdin.readline()
+resp = json.loads(resp_line) if resp_line else {}
+behavior = resp.get("response", {}).get("response", {}).get("behavior", "deny")
+sys.stdout.write(json.dumps({
+    "type": "assistant",
+    "message": {
+        "id": "msg_locked_1",
+        "model": "claude-sonnet-4-5",
+        "content": [{"type": "text", "text": "locked:" + behavior}],
+    },
+}) + "\n")
+sys.stdout.write(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "result": "locked:" + behavior,
+    "session_id": "cl-locked-backup-1",
+}) + "\n")
+sys.stdout.flush()
+"#
+    .replace(
+        "__STARTED__",
+        &serde_json::to_string(&started_file.display().to_string()).unwrap(),
+    )
+    .replace(
+        "__RELEASE__",
+        &serde_json::to_string(&release_file.display().to_string()).unwrap(),
+    );
+    write_executable(&fake_claude, &script);
+
+    let (st, created) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "provider": "claude",
+            "accountId": "acc-c1",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": fx.workspace.to_str().unwrap(),
+            "projectId": stored_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let lock_conn =
+        af_desk_db::rusqlite::Connection::open(fx.data_dir.join("projection.db")).unwrap();
+    lock_conn
+        .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    let started = tokio::time::Instant::now();
+    fx.send_message(&sid, "run while projection is locked")
+        .await;
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !started_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for attempt 1 to start while projection.db was locked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "locked projection lookup should time out well before sqlite 5s busy_timeout, took {:?}",
+        started.elapsed()
+    );
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+    fs::write(&release_file, "go").expect("release attempt 1");
+
+    let backup_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        backup_card.get("projectId").is_none(),
+        "turn-start fail-closed None must not flip mid-turn after lock clears: {backup_card}"
+    );
+    assert!(backup_card["executionCwd"].is_string());
+
+    approve_card_as_owner(&fx, &sid, &backup_card).await;
+    let detail_t1 = wait_turns_terminal(&fx, &sid, 1).await;
+    assert_eq!(detail_t1["turns"][0]["status"], "completed", "{detail_t1}");
+    assert_eq!(detail_t1["session"]["accountId"], "acc-c2");
+
+    fx.send_message(&sid, "next turn after projection unlocked")
+        .await;
+    let next_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert_eq!(next_card["projectId"], "public-fo-locked");
+    approve_card_as_owner(&fx, &sid, &next_card).await;
+    let detail_t2 = wait_turns_terminal(&fx, &sid, 2).await;
+    assert_eq!(detail_t2["turns"][1]["status"], "completed", "{detail_t2}");
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}
+
+#[tokio::test]
+async fn codex_supervised_turn_skips_locked_projection_registry_lookup() {
+    let stage = temp_dir("codex-skip-stage");
+    let fake_codex = stage.join("bin/codex");
+    write_executable(
+        &fake_codex,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-th-1\"}'\n\
+         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex ok\"}}'\n\
+         printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'\n",
+    );
+
+    let fx = ApprovalFixture::start("codex-skip", fake_codex, None).await;
+    let stored_id = create_registered_project_alias(&fx, "public-codex-unused").await;
+    let (st, created) = send_json(
+        fx.port,
+        "POST",
+        "/api/sessions",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "provider": "codex",
+            "role": "worker",
+            "autonomy": "supervised",
+            "cwd": fx.workspace.to_str().unwrap(),
+            "projectId": stored_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let lock_conn =
+        af_desk_db::rusqlite::Connection::open(fx.data_dir.join("projection.db")).unwrap();
+    lock_conn
+        .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    let started = tokio::time::Instant::now();
+    fx.send_message(&sid, "hello codex").await;
+    let server_state = fx.server.state();
+    let db = server_state.db.as_ref().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let completed_status = loop {
+        let session = db.get_session(&sid).unwrap();
+        let turns = db.list_turns(&sid).unwrap();
+        if !turns.is_empty() && session.status != "running" {
+            break turns[0].status.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "codex supervised turn stalled while projection.db was locked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let elapsed = started.elapsed();
+
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    assert_eq!(completed_status, "completed");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "codex supervised turn should not wait on locked projection.db, took {elapsed:?}"
+    );
+
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage);
+}

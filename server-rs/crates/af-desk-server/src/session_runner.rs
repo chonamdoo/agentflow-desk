@@ -8824,6 +8824,13 @@ pub fn spawn_session_turn_with_provenance(
             will_start: true,
             deny_reason: None,
         });
+        let tool_approval_live = is_live_tool_approval_enabled(provider, permission);
+        let public_project_id_slot = TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
+        let public_project_id = if tool_approval_live {
+            public_project_id_slot.resolve_once(&db).await
+        } else {
+            None
+        };
         let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let _write_lease = if permission.is_workspace_writable() {
             let lease_outcome =
@@ -9008,14 +9015,6 @@ pub fn spawn_session_turn_with_provenance(
             TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
         ));
         let cancel_timeout = cancel_timeout_duration();
-        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
-            && !permission.rejects_interactive_prompts();
-        let public_project_id = if tool_approval_live {
-            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
-                .await
-        } else {
-            None
-        };
         let tool_approval_ctx =
             tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
                 broker: Arc::clone(&state.tool_approvals),
@@ -9024,7 +9023,7 @@ pub fn spawn_session_turn_with_provenance(
                 session_id: session.id.clone(),
                 turn_id: turn_id.clone(),
                 provider: provider.id().to_string(),
-                public_project_id: public_project_id.clone(),
+                public_project_id,
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
             });
@@ -9610,7 +9609,7 @@ pub fn spawn_session_turn_with_provenance(
                 effective_model: model_executed.as_deref(),
                 first_limit_scope: &first_limit_scope,
                 first_zero_side_effects,
-                public_project_id: public_project_id.as_deref(),
+                public_project_id: &public_project_id_slot,
             };
             let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
                 let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
@@ -10632,6 +10631,73 @@ fn is_transient_retryable_turn_error(err: &CliTurnError) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+const PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
+
+const fn provider_supports_live_tool_approval(provider: SupportedProvider) -> bool {
+    match provider {
+        SupportedProvider::Claude | SupportedProvider::Agy => true,
+        SupportedProvider::Codex => false,
+    }
+}
+
+const fn is_live_tool_approval_enabled(
+    provider: SupportedProvider,
+    permission: ResolvedPermission,
+) -> bool {
+    provider_supports_live_tool_approval(provider)
+        && matches!(permission.policy(), TurnPermissionPolicy::Supervised)
+        && !permission.rejects_interactive_prompts()
+}
+
+async fn resolve_public_project_id_bounded(
+    db: &Arc<DeskDb>,
+    stored_project_id: Option<&str>,
+    timeout: Duration,
+) -> Option<String> {
+    let stored = stored_project_id?;
+    tokio::time::timeout(
+        timeout,
+        crate::tool_approvals::resolve_public_project_id(db, Some(stored)),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
+struct TurnPublicProjectIdSlot {
+    stored_project_id: Option<String>,
+    resolved: tokio::sync::OnceCell<Option<String>>,
+    timeout: Duration,
+}
+
+impl TurnPublicProjectIdSlot {
+    fn for_turn(stored_project_id: Option<String>) -> Self {
+        Self::with_timeout(stored_project_id, PUBLIC_PROJECT_ID_LOOKUP_TIMEOUT)
+    }
+
+    fn with_timeout(stored_project_id: Option<String>, timeout: Duration) -> Self {
+        Self {
+            stored_project_id,
+            resolved: tokio::sync::OnceCell::new(),
+            timeout,
+        }
+    }
+
+    async fn resolve_once(&self, db: &Arc<DeskDb>) -> Option<String> {
+        self.resolved
+            .get_or_init(|| async {
+                resolve_public_project_id_bounded(
+                    db,
+                    self.stored_project_id.as_deref(),
+                    self.timeout,
+                )
+                .await
+            })
+            .await
+            .clone()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SessionFailoverContext<'a> {
     db: &'a Arc<DeskDb>,
@@ -10654,7 +10720,7 @@ struct SessionFailoverContext<'a> {
     effective_model: Option<&'a str>,
     first_limit_scope: &'a crate::account_failover::RateLimitScope,
     first_zero_side_effects: bool,
-    public_project_id: Option<&'a str>,
+    public_project_id: &'a TurnPublicProjectIdSlot,
 }
 
 struct SwitchedSessionFailover {
@@ -11081,6 +11147,12 @@ async fn execute_session_failover_attempt(
         Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
     let (acp_tx, acp_rx) = oneshot::channel::<()>();
     let mut acp_tx = Some(acp_tx);
+    let fo_tool_approval_live = is_live_tool_approval_enabled(ctx.provider, attempt_permission);
+    let fo_public_project_id = if fo_tool_approval_live {
+        ctx.public_project_id.resolve_once(ctx.db).await
+    } else {
+        None
+    };
     let started_ms = chrono::Utc::now().timestamp_millis();
     let _lease = if attempt_permission.is_workspace_writable() {
         use crate::workspace_isolation::{
@@ -11125,8 +11197,6 @@ async fn execute_session_failover_attempt(
             launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
-        let fo_tool_approval_live = attempt_permission.policy() == TurnPermissionPolicy::Supervised
-            && !attempt_permission.rejects_interactive_prompts();
         let fo_tool_approval =
             fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
                 broker: Arc::clone(&ctx.state.tool_approvals),
@@ -11135,7 +11205,7 @@ async fn execute_session_failover_attempt(
                 session_id: attempt_session.id.clone(),
                 turn_id: ctx.turn_id.to_string(),
                 provider: ctx.provider.id().to_string(),
-                public_project_id: ctx.public_project_id.map(str::to_owned),
+                public_project_id: fo_public_project_id,
                 cwd: Some(ctx.cli.cwd.clone()),
                 execution_cwd: None,
             });
@@ -17126,6 +17196,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let trace = InvocationTrace::root();
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let public_project_id =
+            super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
 
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
@@ -17158,7 +17230,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
-                public_project_id: None,
+                public_project_id: &public_project_id,
             },
             &mut session,
             &mut resolved_account_id,
@@ -17905,6 +17977,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let trace = InvocationTrace::root();
         let mut resolved_account_id = Some("acc-c1".to_string());
         let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let public_project_id =
+            super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
 
         let result = super::run_session_account_failover(
             super::SessionFailoverContext {
@@ -17937,7 +18011,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
-                public_project_id: None,
+                public_project_id: &public_project_id,
             },
             &mut session,
             &mut resolved_account_id,
@@ -18637,6 +18711,481 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(
             super::resolve_delivered_resume_token(None, Some("live-tok"), false, false),
             Some("live-tok")
+        );
+    }
+
+    #[test]
+    fn live_tool_approval_gate_excludes_codex_and_non_supervised_or_unattended_turns() {
+        use crate::providers::SupportedProvider;
+        use af_protocol::policy::{ApprovalAskPolicy, AutonomyLevel};
+
+        assert!(super::provider_supports_live_tool_approval(
+            SupportedProvider::Claude
+        ));
+        assert!(super::provider_supports_live_tool_approval(
+            SupportedProvider::Agy
+        ));
+        assert!(!super::provider_supports_live_tool_approval(
+            SupportedProvider::Codex
+        ));
+
+        let db =
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": "/tmp/ws"
+            }))
+            .unwrap();
+
+        let supervised_interactive = super::ResolvedPermission::from_session_policy(
+            &session,
+            AutonomyLevel::Supervised,
+            ApprovalAskPolicy::Owner,
+        );
+        let supervised_unattended = super::ResolvedPermission::from_session_policy(
+            &session,
+            AutonomyLevel::Supervised,
+            ApprovalAskPolicy::Reject,
+        );
+        let workspace_auto = super::ResolvedPermission::from_session_policy(
+            &session,
+            AutonomyLevel::WorkspaceAuto,
+            ApprovalAskPolicy::Owner,
+        );
+        let full = super::ResolvedPermission::from_session_policy(
+            &session,
+            AutonomyLevel::Full,
+            ApprovalAskPolicy::Owner,
+        );
+        let read_only = super::ResolvedPermission::from_session_policy(
+            &session,
+            AutonomyLevel::ReadOnly,
+            ApprovalAskPolicy::Owner,
+        );
+
+        assert!(super::is_live_tool_approval_enabled(
+            SupportedProvider::Claude,
+            supervised_interactive
+        ));
+        assert!(super::is_live_tool_approval_enabled(
+            SupportedProvider::Agy,
+            supervised_interactive
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Codex,
+            supervised_interactive
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Claude,
+            supervised_unattended
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Agy,
+            supervised_unattended
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Claude,
+            workspace_auto
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Claude,
+            full
+        ));
+        assert!(!super::is_live_tool_approval_enabled(
+            SupportedProvider::Claude,
+            read_only
+        ));
+    }
+
+    #[tokio::test]
+    async fn public_project_id_slot_caches_turn_start_resolution_and_bounds_locked_projection() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-runner-public-proj-slot-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let work_dir = dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).unwrap(),
+        );
+        let (project, _) = db
+            .create_project(&json!({
+                "id": "stored-proj-slot",
+                "name": "Slot Project",
+                "path": work_dir
+            }))
+            .unwrap();
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{
+                    "id": "public-proj-slot",
+                    "path": project.path,
+                    "board": { "runs": [] }
+                }]
+            }))
+            .unwrap();
+        assert!(applied.is_complete());
+
+        let cached_slot = super::TurnPublicProjectIdSlot::for_turn(Some(project.id.clone()));
+        assert_eq!(
+            cached_slot.resolve_once(&db).await.as_deref(),
+            Some("public-proj-slot")
+        );
+        std::fs::remove_file(dir.join("projection.db")).unwrap();
+        assert_eq!(
+            cached_slot.resolve_once(&db).await.as_deref(),
+            Some("public-proj-slot")
+        );
+
+        let reapplied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{
+                    "id": "public-proj-slot",
+                    "path": project.path,
+                    "board": { "runs": [] }
+                }]
+            }))
+            .unwrap();
+        assert!(reapplied.is_complete());
+
+        let lock_conn = af_desk_db::rusqlite::Connection::open(dir.join("projection.db")).unwrap();
+        lock_conn
+            .execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        let bounded_slot = super::TurnPublicProjectIdSlot::with_timeout(
+            Some(project.id.clone()),
+            std::time::Duration::from_millis(60),
+        );
+        let started = tokio::time::Instant::now();
+        let timed_out = bounded_slot.resolve_once(&db).await;
+        let elapsed = started.elapsed();
+        assert_eq!(timed_out, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "bounded lookup should return promptly on locked projection.db, took {elapsed:?}"
+        );
+
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+
+        assert_eq!(bounded_slot.resolve_once(&db).await, None);
+
+        let fresh_slot = super::TurnPublicProjectIdSlot::for_turn(Some(project.id.clone()));
+        assert_eq!(
+            fresh_slot.resolve_once(&db).await.as_deref(),
+            Some("public-proj-slot")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    async fn run_failover_approval_card_case(
+        pre_resolve: bool,
+        remove_registry_before_failover: bool,
+    ) -> serde_json::Value {
+        use http::Method;
+        use http_body_util::BodyExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-runner-fo-proj-id-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let work_dir = dir.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let cli = dir.join("fake-claude");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+sys.stdin.readline()
+sys.stdout.write(json.dumps({
+    "type": "control_request",
+    "request_id": "req-fo-1",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Edit",
+        "input": {"file_path": "README.md"},
+    },
+}) + "\n")
+sys.stdout.flush()
+resp_line = sys.stdin.readline()
+resp = json.loads(resp_line) if resp_line else {}
+behavior = resp.get("response", {}).get("response", {}).get("behavior", "deny")
+sys.stdout.write(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "result": "fo:" + behavior,
+    "session_id": "cl-fo-1",
+}) + "\n")
+sys.stdout.flush()
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).unwrap(),
+        );
+        for id in ["acc-c1", "acc-c2"] {
+            db.create_provider_account(&json!({
+                "id": id,
+                "providerKind": "claude",
+                "label": id,
+                "enabled": true,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            }))
+            .unwrap();
+        }
+        db.patch_settings_json(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2"] }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let (project, _) = db
+            .create_project(&json!({
+                "id": "stored-proj-fo",
+                "name": "Failover Project",
+                "path": work_dir
+            }))
+            .unwrap();
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{
+                    "id": "public-proj-fo",
+                    "path": project.path,
+                    "board": { "runs": [] }
+                }]
+            }))
+            .unwrap();
+        assert!(applied.is_complete());
+
+        let (mut session, _) = db
+            .create_session(&json!({
+                "projectId": project.id,
+                "role": "agent",
+                "provider": "claude",
+                "accountId": "acc-c1",
+                "cwd": work_dir.display().to_string()
+            }))
+            .unwrap();
+        let turn_val = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "edit readme" }),
+                TurnOrigin::Host,
+            )
+            .unwrap();
+        let thread_id = turn_val["threadId"].as_str().unwrap().to_string();
+        let turn_id = turn_val["turnId"].as_str().unwrap().to_string();
+
+        let public_project_id_slot =
+            super::TurnPublicProjectIdSlot::for_turn(session.project_id.clone());
+        if pre_resolve {
+            assert_eq!(
+                public_project_id_slot.resolve_once(&db).await.as_deref(),
+                Some("public-proj-fo")
+            );
+        }
+        if remove_registry_before_failover {
+            std::fs::remove_file(dir.join("projection.db")).unwrap();
+        }
+
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        let provider_cli = super::ProviderCli {
+            binary: cli,
+            path: "/usr/bin:/bin".to_string(),
+            cwd: work_dir.clone(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        };
+        let trace = InvocationTrace::root();
+        let mut resolved_account_id = Some("acc-c1".to_string());
+        let (_cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let sid = session.id.clone();
+
+        let fo_ctx = super::SessionFailoverContext {
+            db: &db,
+            state: &state,
+            realtime: &realtime,
+            data_dir: &dir,
+            provider: crate::providers::SupportedProvider::Claude,
+            cli: &provider_cli,
+            role_extras: &crate::orchestration::pm_runtime::RoleTurnExtras::default(),
+            preferred_cwd: &work_dir.to_string_lossy(),
+            thread_id: &thread_id,
+            turn_id: &turn_id,
+            prompt: "edit readme",
+            attachments: &[],
+            extra_readable_dirs: &[],
+            trace: &trace,
+            autonomy_input: af_protocol::policy::AutonomyInput {
+                requested: af_protocol::policy::AutonomyLevel::Supervised,
+                owner_cap: af_protocol::policy::AutonomyLevel::Full,
+                unattended_cap: af_protocol::policy::AutonomyLevel::Supervised,
+                shape_cap: af_protocol::policy::AutonomyLevel::Full,
+                parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                grant: af_protocol::policy::ElevationGrant::Owner,
+                attended: true,
+                is_blackbox: false,
+            },
+            heartbeat_interval: std::time::Duration::from_secs(1),
+            cancel_timeout: std::time::Duration::from_secs(1),
+            effective_model: None,
+            first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
+            first_zero_side_effects: true,
+            public_project_id: &public_project_id_slot,
+        };
+
+        let failover_fut = super::run_session_account_failover(
+            fo_ctx,
+            &mut session,
+            &mut resolved_account_id,
+            Some("2099-01-01T00:00:00Z"),
+            &mut cancel_rx,
+        );
+
+        let db_poll = std::sync::Arc::clone(&db);
+        let state_poll = std::sync::Arc::clone(&state);
+        let realtime_poll = std::sync::Arc::clone(&realtime);
+        let dir_poll = dir.clone();
+        let sid_poll = sid.clone();
+        let approve_fut = async move {
+            let model_discovery = crate::model_discovery::ModelDiscoveryCache::new(None);
+            let b2 = std::sync::Arc::new(crate::routes_batch2::Batch2State::default());
+            let host_state =
+                crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+            let ingress = crate::auth::IngressMode::Local;
+            let query = format!("sessionId={sid_poll}&status=pending");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+            let card = loop {
+                let ctx = crate::routes_batch3::Batch3Context {
+                    model_discovery: &model_discovery,
+                    db: &db_poll,
+                    b2: &b2,
+                    state: &state_poll,
+                    realtime: &realtime_poll,
+                    data_dir: &dir_poll,
+                    host_state: &host_state,
+                    ingress_mode: &ingress,
+                    actor: "desktop_owner:local-human",
+                    install_token: "tok",
+                    version: "0.1.0",
+                    port: 0,
+                    csp_host: None,
+                    skip_csp: true,
+                    bearer_token: None,
+                    raw_query: Some(&query),
+                    body: b"",
+                };
+                let resp =
+                    crate::tool_approvals::handle_route(&Method::GET, "/tool-approvals", &ctx)
+                        .await
+                        .expect("list approvals route");
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(found) = body["approvals"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|c| c["toolName"] == "Edit"))
+                    .cloned()
+                {
+                    break found;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for failover pending approval card"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            };
+
+            let aid = card["approvalId"].as_str().unwrap();
+            let hash = card["actionHash"].as_str().unwrap();
+            let dec_body = serde_json::to_vec(&json!({
+                "decision": "approve",
+                "actionHash": hash
+            }))
+            .unwrap();
+            let dec_path = format!("/sessions/{sid_poll}/tool-approvals/{aid}/decision");
+            let dec_ctx = crate::routes_batch3::Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db_poll,
+                b2: &b2,
+                state: &state_poll,
+                realtime: &realtime_poll,
+                data_dir: &dir_poll,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor: "desktop_owner:local-human",
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: None,
+                raw_query: None,
+                body: &dec_body,
+            };
+            let dec_resp = crate::tool_approvals::handle_route(&Method::POST, &dec_path, &dec_ctx)
+                .await
+                .expect("decide approval route");
+            assert_eq!(dec_resp.status(), http::StatusCode::OK);
+            card
+        };
+
+        let (result, card) = tokio::join!(failover_fut, approve_fut);
+        assert!(matches!(
+            result,
+            super::SessionFailoverResult::SwitchedSucceeded(_)
+        ));
+        assert!(card["executionCwd"].is_string());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        card
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_session_account_failover_preserves_and_resolves_public_project_id_on_approval_cards()
+     {
+        let preserved_after_removal = run_failover_approval_card_case(true, true).await;
+        assert_eq!(
+            preserved_after_removal["projectId"].as_str(),
+            Some("public-proj-fo")
+        );
+
+        let resolved_on_transition = run_failover_approval_card_case(false, false).await;
+        assert_eq!(
+            resolved_on_transition["projectId"].as_str(),
+            Some("public-proj-fo")
+        );
+
+        let fail_closed_on_missing_registry = run_failover_approval_card_case(false, true).await;
+        assert!(
+            fail_closed_on_missing_registry.get("projectId").is_none(),
+            "missing registry during supervised transition must omit projectId: {fail_closed_on_missing_registry}"
         );
     }
 }

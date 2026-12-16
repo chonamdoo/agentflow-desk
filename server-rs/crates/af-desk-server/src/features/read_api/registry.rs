@@ -97,7 +97,7 @@ impl Registry {
         Ok(registry
             .projects
             .into_iter()
-            .find(|p| p.id == stored)
+            .find(|p| p.id == stored && !registry.storage.contains_key(&p.id))
             .map(|p| p.id))
     }
 
@@ -334,5 +334,63 @@ mod tests {
         ));
         assert_eq!(db.get_project("first").unwrap().path, "/first");
         assert_eq!(db.get_project("second").unwrap().path, "/second");
+    }
+
+    #[test]
+    fn verified_public_id_maps_registered_ids_and_rejects_foreign_alias_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-registry-verified-public-id-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let direct_path = dir.join("work-direct");
+        let aliased_path = dir.join("work-aliased");
+        let unregistered_path = dir.join("work-unregistered");
+        std::fs::create_dir_all(&direct_path).unwrap();
+        std::fs::create_dir_all(&aliased_path).unwrap();
+        std::fs::create_dir_all(&unregistered_path).unwrap();
+
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .unwrap();
+        db.create_project(&json!({"id": "direct", "path": direct_path}))
+            .unwrap();
+        db.create_project(&json!({"id": "stored-b", "path": aliased_path}))
+            .unwrap();
+        db.create_project(&json!({"id": "unregistered", "path": unregistered_path}))
+            .unwrap();
+
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [
+                    {"id": "direct", "path": direct_path, "board": {"runs": []}},
+                    {"id": "deleted-a", "path": aliased_path, "board": {"runs": []}}
+                ]
+            }))
+            .unwrap();
+        assert!(applied.is_complete());
+
+        assert_eq!(
+            Registry::verified_public_id(&db, "direct").unwrap(),
+            Some("direct".to_string())
+        );
+        assert_eq!(
+            Registry::verified_public_id(&db, "stored-b").unwrap(),
+            Some("deleted-a".to_string())
+        );
+        assert_eq!(
+            Registry::verified_public_id(&db, "deleted-a").unwrap(),
+            None
+        );
+        assert_eq!(
+            Registry::verified_public_id(&db, "unregistered").unwrap(),
+            None
+        );
+        assert_eq!(Registry::verified_public_id(&db, "missing").unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
