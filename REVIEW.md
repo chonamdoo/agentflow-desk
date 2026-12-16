@@ -139,3 +139,31 @@ Every PR must satisfy [`docs/adr/0029-end-to-end-wiring-gates.md`](docs/adr/0029
   - Fill in every applicable section of [`.github/pull_request_template.md`](.github/pull_request_template.md) with exact executed commands and observed outputs (real-server journey test output, complementary UI/capability-gating proof, auxiliary unit/boundary checks, disable-to-fail mutation proof when introducing a gate/invariant, and local `sh tools/lint-diff.sh --staged` + `cargo run --locked --manifest-path server-rs/Cargo.toml -p af-arch-lint --bin af-arch-lint -- check --repo-root . --config .agent-flow/arch-rules.toml --base origin/main`).
   - Checks that could not run must be listed explicitly as unexecuted with reason (`NOT RUN (<reason>)` / `미실행(<사유>)`); unexecuted checks are never treated as passing.
   - Reviewers must raise a `BLOCKING` finding if a PR changing user-visible behavior submits only mocked-server unit tests or offline UI checks without a real-server + real-client journey test (or verified capability gating).
+
+## 9. Pre-Merge Regression Checklist (#1494)
+
+Every PR answers the four items below before merge. Real screen display, Behavior, and Permissions are each either checked with evidence or marked `N/A (<reason>)` / `해당 없음(<사유>)`. Related-path regression never accepts `N/A` and always carries evidence. An empty item blocks merge. The record lives in the `병합 전 확인` section of [`.github/pull_request_template.md`](.github/pull_request_template.md).
+
+| Item | Required evidence when it applies | `N/A` is allowed only when |
+|---|---|---|
+| Real screen display | Screenshot or measurement captured from the real build for every touched surface (Web, Mac GPUI, Android, iOS), including both themes and the narrowest supported width for layout changes | No client file changes and no user-visible state, text, or list content changes |
+| Behavior | Real-server journey or E2E output from §8 that drives the changed user path end to end | The change is docs, process, or tooling only |
+| Permissions | Positive and negative case for every touched auth, credential, token, capability, TCC, or bot write-scope path (for example `401` clear, `403` deny, `snapshot.capabilities` hidden or disabled) | No auth, credential, capability, or write-scope path changes |
+| Related-path regression | The matching rows of [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md) plus the tests of every caller or consumer of the changed contract, route, store, or shared token | Never; list the searched callers even when the result is "none" |
+
+Evidence rules:
+
+- The record names the PR head SHA (`head`) and, for each item, the commit its evidence ran on (`evidence_sha`).
+- An item's evidence counts only when `merge-base < evidence_sha <= head`: `evidence_sha` is strictly after the PR `merge-base` with `main`, and is `head` or an ancestor of `head`. Evidence from the `merge-base`, from before it, or from a commit that diverged from `head` does not count.
+- When `evidence_sha` is not `head`, the commits in `evidence_sha..head` must change nothing that affects that item. Otherwise rerun the item on `head`.
+- Checks that did not run go under `미실행 항목과 사유`. An unexecuted check never counts as passing.
+- A user-visible change without real screen display evidence or real-server behavior evidence is a `BLOCKING` finding (§8).
+
+Wait reduction without lowering the bar:
+
+- Close non-applicable items at PR open with a one-line `N/A` reason instead of waiting for a reviewer to ask. This never applies to Related-path regression.
+- Run screen capture, journey or E2E, and the dual review when required (`AGENTS.md` item 9) in parallel on the same head SHA instead of in sequence.
+- After a fix commit, always rerun Related-path regression on the new `head`.
+- After a fix commit, rerun every item whose evidence the fix can affect. A fix that touches a shared contract, route, store, token, or server behavior that callers or UI consume reruns every affected item, even when the item's own files did not change.
+- Reuse an earlier item's evidence only under the evidence rules above, and record that item's `evidence_sha`.
+- Do not wait on optional external checks that are not listed in this file or in `ADR-0029`; required gates and the four items above still block.
