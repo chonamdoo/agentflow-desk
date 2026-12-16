@@ -1,6 +1,9 @@
 ---
 name: project-review
 description: 현재 프로젝트에서 병합 후 수정된 변경, 사용자가 확인한 결함, 저장된 리뷰 결과를 읽기 전용으로 확인합니다.
+license: MIT
+metadata:
+  version: "1.0.0"
 ---
 
 사용자가 현재 프로젝트의 병합 후 품질이나 리뷰 결과를 물을 때만 사용합니다.

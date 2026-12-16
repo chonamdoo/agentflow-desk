@@ -237,6 +237,7 @@ dependencies = [
  "af-adr-lint",
  "af-arch-lint",
  "af-protocol",
+ "af-skills-mcp",
  "serde",
  "serde_json",
  "sha2",

@@ -16,6 +16,7 @@ name = "af-review-gate"
 path = "src/main.rs"
 
 [dependencies]
+af-skills-mcp = { path = "../af-skills-mcp" }
 af-protocol = { path = "../af-protocol" }
 af-adr-lint = { path = "../af-adr-lint" }
 af-arch-lint = { path = "../af-arch-lint" }

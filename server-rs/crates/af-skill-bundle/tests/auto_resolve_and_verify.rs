@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 89);
+    assert_eq!(releases.len(), 90);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -87,6 +87,7 @@ fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
         embedded_ids.contains("codebase-gardener"),
         "Bundled codebase-gardener skill missing from embedded skills.lock.json"
     );
+    assert!(embedded_ids.contains("project-review"));
     let affinity_vec = affinity_skill_ids();
     let affinity_ids: BTreeSet<&str> = affinity_vec.iter().copied().collect();
     assert_eq!(

@@ -3,6 +3,7 @@ use af_review_gate::attribute::{
     AttributeOptions, AttributeReport, attribute_repo, is_class_b_disabled_from_env,
 };
 use af_review_gate::git_io::resolve_commit_sha;
+use af_review_gate::outcomes::{current, full, load, now, scores, tool_view};
 use af_review_gate::sha256_hex;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -10,7 +11,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const DAY: i64 = 86400;
@@ -20,10 +20,6 @@ const LABELS: [&str; 4] = [
     "non_reviewable_escape",
     "unclear",
 ];
-
-fn now() -> Result<i64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
-}
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -48,14 +44,6 @@ fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     fs::rename(tmp, path)?;
     Ok(())
-}
-
-fn load(path: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
-}
-
-fn full(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
 fn head(root: &Path, branch: &str) -> Result<String> {
@@ -266,7 +254,7 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
         }
     }
     let score = replay(out)?;
-    let models = builder::scores(out, project)?;
+    let models = scores(out, project)?;
     pairs.sort_by_key(|p| match p["owner_verdict"].as_str() {
         Some("true_defect") => 0,
         Some("unclear") => 1,
@@ -382,40 +370,8 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
     Ok(())
 }
 
-fn current(out: &Path, project: &str) -> Result<Value> {
-    let report = load(&out.join("latest.json"))?;
-    let state = load(&out.join("status.json"))?;
-    let age = now()?.saturating_sub(report["at"].as_i64().ok_or("Missing timestamp")?);
-    if report["project"] != project
-        || report["schema"] != "outer-loop/1"
-        || state["state"] != "ok"
-        || state["at"] != report["at"]
-        || state["head"] != report["head"]
-        || !(0..=36 * 3600).contains(&age)
-    {
-        return Err("No fresh project report".into());
-    }
-    Ok(report)
-}
-
-fn tool_view(out: &Path, project: &str, params: &Value) -> Result<Value> {
-    let r = current(out, project)?;
-    let mut view = json!({"at":r["at"],"head":r["head"],"stats":r["stats"],"feedback":r["feedback"],
-                            "model_scores":builder::scores(out,project)?,"review_score":r["review_score"],"needs_case":r["needs_case"],"links_checked":r["case_links"].as_object().map_or(0,|m|m.len())});
-    if params["name"] == "review_candidates" {
-        view["candidates"] = json!(
-            r["candidates"]
-                .as_array()
-                .ok_or("Invalid report")?
-                .iter()
-                .take(10)
-                .collect::<Vec<_>>()
-        );
-    }
-    Ok(view)
-}
-
 fn mcp(out: &Path, project: &str) -> Result<()> {
+    let skills = af_skills_mcp::wire::SkillsWireState::from_embedded(Some("project-review"))?;
     let tools = [
         (
             "review_outcomes",
@@ -435,30 +391,25 @@ fn mcp(out: &Path, project: &str) -> Result<()> {
             continue;
         };
         let Some(id) = req.get("id") else { continue };
-        let mut reply = json!({"jsonrpc":"2.0","id":id});
         let params = &req["params"];
-        match req["method"].as_str().unwrap_or_default() {
-            "initialize" => {
-                let supported = [
-                    "2024-11-05",
-                    "2025-03-26",
-                    "2025-06-18",
-                    "2025-11-25",
-                    "2026-07-28",
-                ];
-                let ver = params["protocolVersion"]
-                    .as_str()
-                    .filter(|v| supported.contains(v))
-                    .unwrap_or("2025-11-25");
-                reply["result"] = json!({"protocolVersion":ver,"capabilities":{"tools":{}},
-                    "serverInfo":{"name":"project-review-outcomes","version":"1.0.0"}});
-            }
-            "ping" => reply["result"] = json!({}),
-            "tools/list" => {
-                reply["result"] = json!({"tools":tools.iter().map(|(name,desc)|json!({
-                "name":name,"description":desc,"annotations":{"readOnlyHint":true},
-                "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
-            })).collect::<Vec<_>>()})
+        let method = req["method"].as_str().unwrap_or_default();
+        let mut reply = json!({"jsonrpc":"2.0","id":id});
+        match method {
+            "initialize" | "tools/list" => {
+                let Some(mut message) = skills.dispatch_request(&req) else {
+                    continue;
+                };
+                if let Some(result) = message.get_mut("result") {
+                    if method == "initialize" {
+                        result["serverInfo"]["name"] = json!("project-review-outcomes");
+                    } else if let Some(entries) = result["tools"].as_array_mut() {
+                        entries.extend(tools.iter().map(|(name,desc)|json!({
+                            "name":name,"description":desc,"annotations":{"readOnlyHint":true},
+                            "inputSchema":{"type":"object","properties":{},"additionalProperties":false}
+                        })));
+                    }
+                }
+                reply = message;
             }
             "tools/call"
                 if tools.iter().any(|(name, _)| params["name"] == *name)
@@ -474,8 +425,10 @@ fn mcp(out: &Path, project: &str) -> Result<()> {
                 };
             }
             _ => {
-                reply["error"] =
-                    json!({"code":-32601,"message":"Unknown method, tool or arguments"})
+                let Some(message) = skills.dispatch_request(&req) else {
+                    continue;
+                };
+                reply = message;
             }
         }
         println!("{reply}");
