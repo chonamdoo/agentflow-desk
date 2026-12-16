@@ -175,15 +175,119 @@ pub fn sibling_workspace_root(data_dir: &Path) -> PathBuf {
     }
 }
 
+const WORKSPACE_CLAIM_SUFFIX: &str = "owner";
+const MAX_WORKSPACE_CLAIM_BYTES: u64 = 4096;
+
 fn isolated_workspace_paths(
     data_dir: &Path,
     kind: &str,
     scope_id: &str,
-) -> (PathBuf, PathBuf, PathBuf) {
+) -> (PathBuf, PathBuf, String) {
     let root = sibling_workspace_root(data_dir);
     let kind_dir = root.join(sanitize_workspace_segment(kind, "misc"));
-    let target = kind_dir.join(sanitize_workspace_segment(scope_id, "default"));
-    (root, kind_dir, target)
+    let segment = sanitize_workspace_segment(scope_id, "default");
+    (root, kind_dir, segment)
+}
+
+fn workspace_claim_path(kind_dir: &Path, segment: &str) -> PathBuf {
+    kind_dir.join(format!("{segment}.{WORKSPACE_CLAIM_SUFFIX}"))
+}
+
+fn disambiguated_workspace_segment(segment: &str, scope_id: &str) -> String {
+    let digest = Sha256::digest(scope_id.as_bytes());
+    let mut suffix = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    format!("{segment}.{suffix}")
+}
+
+fn read_workspace_claim(claim: &Path) -> std::io::Result<Option<String>> {
+    let meta = match fs::symlink_metadata(claim) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_WORKSPACE_CLAIM_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Isolated workspace owner record is not a regular file",
+        ));
+    }
+    let raw = fs::read(claim)?;
+    String::from_utf8(raw).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Isolated workspace owner record is not valid UTF-8",
+        )
+    })
+}
+
+fn workspace_claim_token(scope_id: &str) -> String {
+    let digest = Sha256::digest(scope_id.as_bytes());
+    let mut token = String::with_capacity(64);
+    for b in &digest[..] {
+        use std::fmt::Write;
+        let _ = write!(&mut token, "{b:02x}");
+    }
+    token
+}
+
+fn segment_for_claim(segment: String, scope_id: &str, owner: Option<&str>) -> String {
+    match owner {
+        Some(owner) if owner != workspace_claim_token(scope_id) => {
+            disambiguated_workspace_segment(&segment, scope_id)
+        }
+        Some(_) | None => segment,
+    }
+}
+
+fn planned_claimed_segment(kind_dir: &Path, segment: String, scope_id: &str) -> String {
+    let owner = read_workspace_claim(&workspace_claim_path(kind_dir, &segment))
+        .ok()
+        .flatten();
+    segment_for_claim(segment, scope_id, owner.as_deref())
+}
+
+fn write_workspace_claim_file(path: &Path, scope_id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(workspace_claim_token(scope_id).as_bytes())?;
+    file.sync_all()
+}
+
+fn claim_workspace_segment(
+    kind_dir: &Path,
+    segment: String,
+    scope_id: &str,
+) -> std::io::Result<String> {
+    let claim = workspace_claim_path(kind_dir, &segment);
+    if let Some(owner) = read_workspace_claim(&claim)? {
+        return Ok(segment_for_claim(segment, scope_id, Some(&owner)));
+    }
+    let staging = kind_dir.join(format!(
+        "{segment}.{WORKSPACE_CLAIM_SUFFIX}-{}",
+        af_desk_db::write::new_uuid()
+    ));
+    write_workspace_claim_file(&staging, scope_id)?;
+    let linked = fs::hard_link(&staging, &claim);
+    let _ = fs::remove_file(&staging);
+    match linked {
+        Ok(()) => Ok(segment),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let owner = read_workspace_claim(&claim)?;
+            Ok(segment_for_claim(segment, scope_id, owner.as_deref()))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn ensure_isolated_workspace_dir(
@@ -191,9 +295,10 @@ fn ensure_isolated_workspace_dir(
     kind: &str,
     scope_id: &str,
 ) -> std::io::Result<PathBuf> {
-    let (root, kind_dir, target) = isolated_workspace_paths(data_dir, kind, scope_id);
+    let (root, kind_dir, segment) = isolated_workspace_paths(data_dir, kind, scope_id);
     create_secure_dir(&root)?;
     create_secure_dir(&kind_dir)?;
+    let target = kind_dir.join(claim_workspace_segment(&kind_dir, segment, scope_id)?);
     create_secure_dir(&target)?;
     let canon_root = fs::canonicalize(&root)?;
     let canon_target = fs::canonicalize(&target)?;
@@ -222,15 +327,20 @@ pub fn ensure_room_workspace_dir(data_dir: &Path, room_id: &str) -> std::io::Res
     ensure_isolated_workspace_dir(data_dir, "rooms", room_id)
 }
 
+fn planned_isolated_workspace_dir(data_dir: &Path, kind: &str, scope_id: &str) -> PathBuf {
+    let (_, kind_dir, segment) = isolated_workspace_paths(data_dir, kind, scope_id);
+    let segment = planned_claimed_segment(&kind_dir, segment, scope_id);
+    kind_dir.join(segment)
+}
+
 pub fn planned_bot_workspace_dir(data_dir: &Path, bot_id: &str) -> PathBuf {
-    isolated_workspace_paths(data_dir, "bots", bot_id).2
+    planned_isolated_workspace_dir(data_dir, "bots", bot_id)
 }
 
 pub fn planned_room_workspace_dir(data_dir: &Path, room_id: Option<&str>) -> PathBuf {
-    let (_, kind_dir, target) = isolated_workspace_paths(data_dir, "rooms", room_id.unwrap_or(""));
     match room_id {
-        Some(_) => target,
-        None => kind_dir,
+        Some(room_id) => planned_isolated_workspace_dir(data_dir, "rooms", room_id),
+        None => isolated_workspace_paths(data_dir, "rooms", "").1,
     }
 }
 
@@ -632,6 +742,177 @@ mod tests {
         let mcp_tmp = ensure_isolated_mcp_tmp_dir().expect("mcp tmp");
         assert!(!mcp_tmp.starts_with(&canon_data));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn claim_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "af-ws-claim-{tag}-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        (base, data_dir)
+    }
+
+    #[test]
+    fn colliding_scope_ids_get_distinct_workspaces_and_keep_each_others_files() {
+        let (base, data_dir) = claim_fixture("collide");
+        let spoof = sanitize_workspace_segment("bot one", "default");
+        let pairs = [
+            ("Bot-Twin", "bot-twin"),
+            ("bot one", spoof.as_str()),
+            ("!!!", "???"),
+            ("default", "@@@"),
+        ];
+        for (first, second) in pairs {
+            let first_dir = ensure_bot_workspace_dir(&data_dir, first).expect("first dir");
+            fs::write(first_dir.join("same.txt"), first).expect("first write");
+            let second_dir = ensure_bot_workspace_dir(&data_dir, second).expect("second dir");
+            assert_ne!(
+                fs::canonicalize(&first_dir).expect("canon first"),
+                fs::canonicalize(&second_dir).expect("canon second"),
+                "{first} and {second} must not share a workspace"
+            );
+            assert!(!second_dir.join("same.txt").exists());
+            fs::write(second_dir.join("same.txt"), second).expect("second write");
+            assert_eq!(
+                fs::read_to_string(first_dir.join("same.txt")).expect("first read"),
+                first
+            );
+            assert_eq!(
+                ensure_bot_workspace_dir(&data_dir, first).expect("first again"),
+                first_dir
+            );
+            assert_eq!(
+                ensure_bot_workspace_dir(&data_dir, second).expect("second again"),
+                second_dir
+            );
+            assert_eq!(
+                fs::canonicalize(planned_bot_workspace_dir(&data_dir, first)).expect("plan"),
+                first_dir
+            );
+            assert_eq!(
+                fs::canonicalize(planned_bot_workspace_dir(&data_dir, second)).expect("plan"),
+                second_dir
+            );
+            fs::remove_dir_all(&first_dir).expect("clean first");
+            assert_eq!(
+                fs::read_to_string(second_dir.join("same.txt")).expect("second survives"),
+                second
+            );
+        }
+        let room_a = ensure_room_workspace_dir(&data_dir, "Room-X").expect("room a");
+        let room_b = ensure_room_workspace_dir(&data_dir, "room-x").expect("room b");
+        assert_ne!(room_a, room_b);
+        assert_eq!(
+            fs::canonicalize(planned_room_workspace_dir(&data_dir, Some("room-x")))
+                .expect("room plan"),
+            room_b
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_workspace_without_owner_record_is_kept_by_its_first_claimer() {
+        let (base, data_dir) = claim_fixture("legacy");
+        let legacy = sibling_workspace_root(&data_dir)
+            .join("bots")
+            .join("bot-legacy");
+        create_secure_dir(&sibling_workspace_root(&data_dir)).expect("root");
+        create_secure_dir(legacy.parent().expect("kind")).expect("kind");
+        create_secure_dir(&legacy).expect("legacy");
+        fs::write(legacy.join("uncommitted.txt"), "keep").expect("legacy file");
+        assert_eq!(planned_bot_workspace_dir(&data_dir, "bot-legacy"), legacy);
+        let dir = ensure_bot_workspace_dir(&data_dir, "bot-legacy").expect("claim");
+        assert_eq!(dir, fs::canonicalize(&legacy).expect("canon legacy"));
+        assert_eq!(
+            fs::read_to_string(dir.join("uncommitted.txt")).expect("kept"),
+            "keep"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_owner_record_fails_closed() {
+        let (base, data_dir) = claim_fixture("symlink");
+        let kind_dir = sibling_workspace_root(&data_dir).join("bots");
+        create_secure_dir(&sibling_workspace_root(&data_dir)).expect("root");
+        create_secure_dir(&kind_dir).expect("kind");
+        let decoy = base.join("decoy");
+        fs::write(&decoy, "bot-sym").expect("decoy");
+        std::os::unix::fs::symlink(&decoy, workspace_claim_path(&kind_dir, "bot-sym"))
+            .expect("symlink");
+        let err = ensure_bot_workspace_dir(&data_dir, "bot-sym").expect_err("fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!kind_dir.join("bot-sym").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_claims_for_colliding_ids_never_share_a_workspace() {
+        let (base, data_dir) = claim_fixture("race");
+        let spoof = sanitize_workspace_segment("race one", "default");
+        let ids: Vec<String> = vec![
+            "Race-Twin".into(),
+            "race-twin".into(),
+            "RACE-TWIN".into(),
+            "race one".into(),
+            spoof,
+        ];
+        let handles: Vec<_> = ids
+            .iter()
+            .cloned()
+            .flat_map(|id| {
+                let data_dir = data_dir.clone();
+                (0..4).map(move |_| {
+                    let data_dir = data_dir.clone();
+                    let id = id.clone();
+                    std::thread::spawn(move || {
+                        let dir = ensure_bot_workspace_dir(&data_dir, &id).expect("claim");
+                        (id, fs::canonicalize(dir).expect("canon"))
+                    })
+                })
+            })
+            .collect();
+        let mut by_id: HashMap<String, HashSet<PathBuf>> = HashMap::new();
+        for handle in handles {
+            let (id, dir) = handle.join().expect("join");
+            by_id.entry(id).or_default().insert(dir);
+        }
+        let mut seen = HashSet::new();
+        for id in &ids {
+            let dirs = by_id.get(id).expect("claimed");
+            assert_eq!(dirs.len(), 1, "{id} must resolve to one stable workspace");
+            let dir = dirs.iter().next().expect("dir").clone();
+            assert!(seen.insert(dir.clone()), "{id} shares {}", dir.display());
+            assert_eq!(
+                fs::canonicalize(planned_bot_workspace_dir(&data_dir, id)).expect("plan"),
+                dir
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn colliding_ids_hold_independent_write_leases() {
+        let (base, data_dir) = claim_fixture("lease");
+        let a = ensure_bot_workspace_dir(&data_dir, "Lease-Twin").expect("a");
+        let b = ensure_bot_workspace_dir(&data_dir, "lease-twin").expect("b");
+        let _held = acquire_workspace_write_lease(&a).await;
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            acquire_workspace_write_lease(&b),
+        )
+        .await;
+        assert!(other.is_ok(), "a sibling bot workspace lease must not wait");
+        let same = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            acquire_workspace_write_lease(&a),
+        )
+        .await;
+        assert!(same.is_err(), "the same workspace must stay serialized");
         let _ = fs::remove_dir_all(&base);
     }
 
