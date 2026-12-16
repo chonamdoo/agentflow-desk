@@ -18,8 +18,8 @@ function Tile({
   testId?: string;
 }) {
   return (
-    <div className="stat min-w-0">
-      <div className="l flex items-center gap-1.5">{label}</div>
+    <div className="stat min-w-0 first:col-span-full sm:first:col-span-1">
+      <div className="l flex flex-wrap items-center gap-[var(--s1_5u)]">{label}</div>
       <div className="v flex items-baseline gap-2 text-fg">
         <span data-testid={testId} className="truncate">
           {value}

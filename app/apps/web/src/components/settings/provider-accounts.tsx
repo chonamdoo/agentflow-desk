@@ -224,9 +224,9 @@ export function ProviderAccountsSettings() {
                   <li
                     key={account.id}
                     data-testid={`provider-account-row-${account.id}`}
-                    className="flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-lg border border-border bg-card px-3.5 py-2.5"
+                    className="@container/account flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-lg border border-border bg-card px-[var(--s3_5u)] py-[var(--s2_5u)]"
                   >
-                    <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)]">
+                    <div className="flex min-w-0 flex-1 basis-full items-center gap-[var(--s3u)] @xl/account:basis-0">
                       <ProviderMark provider={account.providerKind} className="size-5 shrink-0" />
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -273,7 +273,7 @@ export function ProviderAccountsSettings() {
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="grid w-full grid-cols-[1fr_1fr_auto] items-center justify-items-center gap-[var(--s1_5u)] @sm/account:flex @sm/account:w-auto @sm/account:flex-wrap">
                       <Button
                         type="button"
                         variant="ghost"
