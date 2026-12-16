@@ -166,6 +166,11 @@ fn reserve_spot_check_publication_on_tx(
     Ok(attempt_token)
 }
 
+enum SpotCheckFilingStep {
+    Reserved(SpotCheckFilingReservation),
+    Checked { fresh: bool },
+}
+
 fn load_factory_item_for_spot_check_tx(
     tx: &Connection,
     project_id: &str,
@@ -186,6 +191,10 @@ fn load_factory_item_for_spot_check_tx(
     Ok((stage, item))
 }
 
+fn decidable_spot_check_sample(spot: &Value) -> Option<&str> {
+    pending_spot_check_sample(spot).filter(|at| DateTime::parse_from_rfc3339(at).is_ok())
+}
+
 fn apply_pending_spot_check_verdict(
     item: &mut Value,
     verdict: SpotCheckVerdict,
@@ -194,10 +203,7 @@ fn apply_pending_spot_check_verdict(
 ) -> Result<String, DbError> {
     let spot = item
         .get_mut("spotCheck")
-        .filter(|spot| {
-            pending_spot_check_sample(spot)
-                .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
-        })
+        .filter(|spot| decidable_spot_check_sample(spot).is_some())
         .ok_or_else(|| DbError::Conflict {
             code: "spot_check_not_pending",
             message: "This item has no pending spot-check sample".to_string(),
@@ -2167,6 +2173,47 @@ impl DeskDb {
         item_id: &str,
         has_repo: bool,
     ) -> Result<SpotCheckFilingReservation, DbError> {
+        match self.spot_check_issue_filing_step(project_id, item_id, has_repo, false)? {
+            SpotCheckFilingStep::Reserved(reservation) => Ok(reservation),
+            SpotCheckFilingStep::Checked { .. } => Err(DbError::Conflict {
+                code: "spot_check_issue_filing",
+                message: "The follow-up issue filing was not reserved".to_string(),
+            }),
+        }
+    }
+
+    pub fn factory_spot_check_issue_filing_is_fresh(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        has_repo: bool,
+    ) -> Result<bool, DbError> {
+        match self.spot_check_issue_filing_step(project_id, item_id, has_repo, true)? {
+            SpotCheckFilingStep::Checked { fresh } => Ok(fresh),
+            SpotCheckFilingStep::Reserved(_) => Ok(false),
+        }
+    }
+
+    pub fn factory_spot_check_is_pending(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let (_, item) = load_factory_item_for_spot_check_tx(conn, project_id, item_id)?;
+            Ok(item
+                .get("spotCheck")
+                .is_some_and(|spot| decidable_spot_check_sample(spot).is_some()))
+        })
+    }
+
+    fn spot_check_issue_filing_step(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        has_repo: bool,
+        check_only: bool,
+    ) -> Result<SpotCheckFilingStep, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let (_, mut item) = load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
@@ -2237,6 +2284,11 @@ impl DeskDb {
                         message: "Project has no GitHub repository configured".to_string(),
                     });
                 }
+                if check_only {
+                    return Ok(SpotCheckFilingStep::Checked {
+                        fresh: existing.as_ref().is_none_or(|row| row.status == "failed"),
+                    });
+                }
                 let (attempt_token, reconcile_since) = match existing {
                     Some(row) if row.status != "failed" => {
                         (row.attempt_token, Some(row.started_at))
@@ -2253,13 +2305,13 @@ impl DeskDb {
                     ),
                 };
                 filter_closed_unmerged_merge_checks(&mut item);
-                Ok(SpotCheckFilingReservation {
+                Ok(SpotCheckFilingStep::Reserved(SpotCheckFilingReservation {
                     item,
                     sample_key,
                     note: normalized_note,
                     attempt_token,
                     reconcile_since,
-                })
+                }))
             })
         })
     }
@@ -5115,7 +5167,7 @@ mod tests {
                 &proj.id,
                 Some(id),
                 "merged",
-                "issue:3",
+                &format!("issue:{id}"),
                 &json!({ "id": id, "spotCheck": spot }),
             )
             .unwrap();

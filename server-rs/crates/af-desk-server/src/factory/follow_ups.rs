@@ -500,13 +500,23 @@ pub(super) async fn handle_spot_check_file_issue(
         Ok(repo) => repo,
         Err(err) => return db_error_response(err, &b1),
     };
+    let pid_check = project_id.clone();
+    let iid_check = item_id.clone();
+    let has_repo = repo.is_some();
+    let fresh = match run_db(ctx.db, move |db| {
+        db.factory_spot_check_issue_filing_is_fresh(&pid_check, &iid_check, has_repo)
+    })
+    .await
+    {
+        Ok(fresh) => fresh,
+        Err(err) => return db_error_response(err, &b1),
+    };
     let label_preflight = match repo.as_ref() {
-        Some(repo) => preflight_spot_check_label(repo).await,
-        None => Ok(()),
+        Some(repo) if fresh => preflight_spot_check_label(repo).await,
+        _ => Err(SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
     };
     let pid_load = project_id.clone();
     let iid_load = item_id.clone();
-    let has_repo = repo.is_some();
     let reservation = match run_db(ctx.db, move |db| {
         db.reserve_factory_spot_check_issue_filing(&pid_load, &iid_load, has_repo)
     })
@@ -534,6 +544,9 @@ pub(super) async fn handle_spot_check_file_issue(
     )
     .await
 }
+
+pub(super) const SPOT_CHECK_PREFLIGHT_SKIPPED: &str =
+    "The spot-check changed while the label was being checked. Use File issue to try again.";
 
 pub(super) async fn preflight_spot_check_label(repo: &RepoRef) -> Result<(), String> {
     GhCli::new()

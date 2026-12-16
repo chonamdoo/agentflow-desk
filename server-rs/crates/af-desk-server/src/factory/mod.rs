@@ -1675,18 +1675,18 @@ async fn handle_factory_item_action(
             };
             let label_preflight = if file_issue {
                 let pid_repo = project_id.clone();
-                let repo = match run_db(ctx.db, move |db| {
+                let iid_repo = item_id.clone();
+                let checked = run_db(ctx.db, move |db| {
                     let project = db.get_project(&pid_repo)?;
-                    Ok(loop_task::resolve_project_repo(&project))
+                    let repo = loop_task::resolve_project_repo(&project);
+                    let pending = db.factory_spot_check_is_pending(&pid_repo, &iid_repo)?;
+                    Ok(repo.filter(|_| pending))
                 })
-                .await
-                {
-                    Ok(repo) => repo,
+                .await;
+                match checked {
+                    Ok(Some(repo)) => follow_ups::preflight_spot_check_label(&repo).await,
+                    Ok(None) => Err(follow_ups::SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
                     Err(err) => return Some(db_error_response(err, &b1)),
-                };
-                match repo {
-                    Some(repo) => follow_ups::preflight_spot_check_label(&repo).await,
-                    None => Ok(()),
                 }
             } else {
                 Ok(())

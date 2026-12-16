@@ -1060,6 +1060,8 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
             ],
             "spotCheck": {
                 "state": "problem",
+                "reason": "sampled",
+                "sampledAt": "2026-12-08T00:00:00Z",
                 "note": "Missing bounds check on retry",
                 "issue": null,
                 "checkedAt": "2026-12-08T00:05:00Z"
@@ -1095,6 +1097,8 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
             "title": "Transient GH fail PR",
             "spotCheck": {
                 "state": "problem",
+                "reason": "sampled",
+                "sampledAt": "2026-12-08T00:00:00Z",
                 "note": "FAIL_GH_TRIGGER note",
                 "issue": null
             }
