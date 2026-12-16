@@ -183,7 +183,14 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
     },
     orchestration: {
       proposedBatches: async () => ({ batches: [] }),
+      listBatches: async () => ({ batches: [] }),
+      inspectBatch: async () => {
+        throw new Error("Batch not found");
+      },
       decideBatch: async () => {
+        throw new Error("Batch not found");
+      },
+      retryBatch: async () => {
         throw new Error("Batch not found");
       },
       ensure: (role, projectId) => delay(ensure(role, projectId)),

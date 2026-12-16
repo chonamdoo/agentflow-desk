@@ -1,3 +1,4 @@
+use crate::backend::BackendMsg;
 use crate::bots_pane;
 
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use gpui::{
 use serde_json::Value;
 
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
-use crate::model_picker::{PickerModelOption, PickerProvider};
+use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
 use crate::theme::{ThemeMode, space};
 use crate::thread_pane::ThreadPane;
 
@@ -381,7 +382,10 @@ fn hydrate_from_real_server(
         let bot_key = format!("bot:{}", bot.bot_id);
         let room_key = format!("room:{}", room.room_id);
         let bot_usage = client.get_usage_session(&bot_key).await.expect("bot usage");
-        let room_usage = client.get_usage_session(&room_key).await.expect("room usage");
+        let room_usage = client
+            .get_usage_session(&room_key)
+            .await
+            .expect("room usage");
         assert_eq!(bot_usage.session_id, bot_key);
         assert_eq!(room_usage.session_id, room_key);
         ServerHydratedFixture {
@@ -836,6 +840,107 @@ fn verify_bots_composer_surface(
         space::S3_5U,
         expected_input_right - space::S0_5U,
     );
+}
+
+fn verify_connection_release(
+    pane: &Entity<BotsPane>,
+    bot_id: &str,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    pane.update(cx, |pane, cx| {
+        let confirmed_badge = pane.bot_model_badge(bot_id);
+        pane.hold_connection_requests(
+            bot_id,
+            "card-1482",
+            ModelSelection {
+                provider: "claude".to_string(),
+                model: Some("sonnet".to_string()),
+                effort: None,
+            },
+        );
+        if !pane.connection_requests_pending() {
+            failures.push("connection_release: pending requests were not held".to_string());
+        }
+        pane.release_connection_requests(cx);
+        if pane.connection_requests_pending() {
+            failures.push(
+                "connection_release: busy, card commit, model or paging survived the replaced connection"
+                    .to_string(),
+            );
+        }
+        if pane.bot_model_badge(bot_id) != confirmed_badge {
+            failures.push(format!(
+                "connection_release: optimistic model badge kept {:?}",
+                pane.bot_model_badge(bot_id)
+            ));
+        }
+        pane.submit_bot_inline_a2ui_for_test("block-1532-done", "확정");
+        pane.settle_bot_inline_a2ui(true, cx);
+        pane.submit_bot_inline_a2ui_for_test("block-1532-pending", "대기");
+        if pane.submit_bot_inline_a2ui_for_test("block-1532-replaced", "교체") {
+            failures.push(
+                "connection_release: pending inline choice was replaced before settling"
+                    .to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending") != Some("대기") {
+            failures.push(
+                "connection_release: replacement attempt changed the pending inline choice"
+                    .to_string(),
+            );
+        }
+        pane.release_connection_requests(cx);
+        if pane.inline_a2ui_submitted_label("block-1532-replaced").is_some() {
+            failures.push(
+                "connection_release: refused inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending").is_some() {
+            failures.push(
+                "connection_release: unconfirmed inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-done") != Some("확정") {
+            failures.push(
+                "connection_release: confirmed inline choice was rolled back".to_string(),
+            );
+        }
+    });
+}
+
+fn verify_thread_draft_helpers(
+    pane: &Entity<ThreadPane>,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    pane.update(cx, |pane, cx| {
+        pane.composer.clear();
+        pane.set_composer_prefill("   ", cx);
+        if pane.has_unsent_draft() {
+            failures.push("thread_draft: blank prefill created a draft".to_string());
+        }
+        pane.set_composer_prefill("  draft-1482  ", cx);
+        if !pane.has_unsent_draft() || pane.composer.text() != "draft-1482" {
+            failures.push(format!(
+                "thread_draft: prefill wrote {:?}",
+                pane.composer.text()
+            ));
+        }
+        pane.merge_composer_prefill("task-1482", cx);
+        pane.merge_composer_prefill("task-1482", cx);
+        let merged = pane.composer.text().to_string();
+        if merged != "draft-1482\n\ntask-1482" {
+            failures.push(format!(
+                "thread_draft: merge overwrote or duplicated the draft: {merged:?}"
+            ));
+        }
+        pane.composer.clear();
+        if pane.has_unsent_draft() {
+            failures.push("thread_draft: cleared composer still reports a draft".to_string());
+        }
+        cx.notify();
+    });
 }
 
 fn verify_thread_composer_surface(
@@ -1299,14 +1404,18 @@ fn verify_thread_recovery_dismiss_persistence(
 }
 
 fn isolated_workspace() -> (TempDirGuard, PathBuf, PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "af-gpui-l09-real-journey-{}-{nanos}",
+        "af-gpui-l09-real-journey-{}-{nanos}-{sequence}",
         std::process::id()
     ));
+    std::fs::create_dir(&root).expect("create isolated workspace");
     let data_dir = root.join("data");
     let fake_host_home = root.join("fake-host-home");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
@@ -1376,7 +1485,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 
 #[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
-    use crate::backend::{BackendController, BackendMsg};
+    use crate::backend::BackendController;
 
     let (root, data, home) = isolated_workspace();
     let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);
@@ -1403,8 +1512,13 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let mut refreshed = false;
                 loop {
-                    match rx.recv().await.expect("desktop update") {
-                        BackendMsg::BotsLoaded { estop, bots, .. } => {
+                    match rx
+                        .recv()
+                        .await
+                        .expect("desktop update")
+                        .for_connection(backend.connection_generation())
+                    {
+                        Some(BackendMsg::BotsLoaded { estop, bots, .. }) => {
                             assert_eq!(estop, expected_stop);
                             let bot = bots
                                 .iter()
@@ -1413,7 +1527,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
                             assert_eq!(bot.state, expected_state);
                             refreshed = true;
                         }
-                        BackendMsg::BotsActionResult(result) => {
+                        Some(BackendMsg::BotsActionResult(result)) => {
                             result.expect("settings stop toggle");
                             assert!(refreshed);
                             break;
@@ -1614,6 +1728,9 @@ pub fn run() {
                 window.refresh();
                 let _ = cx;
             });
+
+            verify_connection_release(&bots_pane, &bot_id, cx, &mut failures);
+            verify_thread_draft_helpers(&thread_pane, cx, &mut failures);
 
             let _ = root_handle.update(cx, |root, _, cx| {
                 root.active = ActivePane::Thread(thread_pane.clone());

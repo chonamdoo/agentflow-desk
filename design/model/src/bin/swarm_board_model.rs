@@ -36,7 +36,8 @@ const FZ: usize = 46;
 const LOCK: usize = 47;
 const XB: usize = 48;
 const TE: usize = 49;
-const NA: usize = 50;
+const RT: usize = 50;
+const NA: usize = 51;
 
 const P_NONE: i32 = 0;
 const P_DRAFT: i32 = 1;
@@ -80,7 +81,7 @@ const F_A: [&str; NA] = [
     "ph0", "md0", "pv0", "dc0", "ls0", "sa0", "ae0", "af0", "an0", "cc0", "cw0", "dn0", "om0",
     "gs0", "lp0", "sm0", "cr0", "ue0", "ph1", "md1", "pv1", "dc1", "ls1", "sa1", "ae1", "af1",
     "an1", "cc1", "cw1", "dn1", "om1", "gs1", "lp1", "sm1", "cr1", "ue1", "turn", "wku", "plan",
-    "pa", "pb", "pe", "pc", "es", "srv", "cf", "fz", "lock", "xb", "te",
+    "pa", "pb", "pe", "pc", "es", "srv", "cf", "fz", "lock", "xb", "te", "rt",
 ];
 
 type AState = [i32; NA];
@@ -115,6 +116,9 @@ struct ACfg {
     skip_lock_check: bool,
     pm_model_override: bool,
     mismatch_unflagged: bool,
+    retry_unbound_approval: bool,
+    retry_ignores_epoch: bool,
+    retry_unconfirmed_unknown: bool,
 }
 
 fn ga(s: &AState, i: usize, f: usize) -> i32 {
@@ -316,6 +320,63 @@ fn pm_actions(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
     }
 }
 
+fn retry_source_terminal(s: &AState, c: &ACfg, i: usize) -> bool {
+    let af = ga(s, i, AF);
+    match ga(s, i, PH) {
+        P_WITHDRAWN => true,
+        P_SUBMITTED => af == AF_ABORTED,
+        P_UNKNOWN => {
+            af == AF_ABORTED
+                || (af == AF_NONE && (ga(s, i, LP) == 0 || c.retry_unconfirmed_unknown))
+        }
+        _ => false,
+    }
+}
+
+fn pm_retry(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
+    if s[PLAN] != 1 {
+        return;
+    }
+    let approved = s[PA] == 1 && s[PB] == 1 && s[PC] == 1;
+    if !approved && !c.retry_unbound_approval {
+        return;
+    }
+    if s[ES] == 1 && !c.retry_ignores_epoch {
+        return;
+    }
+    if s[PE] != s[ES] && !c.retry_ignores_epoch {
+        return;
+    }
+    for i in 0..2 {
+        let j = 1 - i;
+        if ga(s, i, MD) != M_PLAN || s[RT] & (1 << i) != 0 || !retry_source_terminal(s, c, i) {
+            continue;
+        }
+        let lease_overlap = ga(s, j, LS) == 1 && (ga(s, i, DC) & ga(s, j, DC)) != 0;
+        let dirty_overlap = blocked_by_changes(s, i, false);
+        let frozen = (ga(s, i, DC) & APROT) != 0;
+        if lease_overlap || dirty_overlap || frozen {
+            continue;
+        }
+        let mut t = *s;
+        t[RT] |= 1 << i;
+        for f in [AF, AN, SA, GS, CC, CW, DN, OM, SM] {
+            sa(&mut t, i, f, 0);
+        }
+        sa(&mut t, i, PH, P_APPROVED);
+        sa(&mut t, i, LS, 1);
+        sa(&mut t, i, AE, s[ES]);
+        sa(&mut t, i, CR, 1);
+        o.push(step(
+            format!(
+                "E:PM이 실패한 슬라이스{i}를 재시도(소비된 같은 plan_sha 승인·estop_epoch 재확인, 새 attempt를 Approved로)"
+            ),
+            StepKind::Env,
+            t,
+        ));
+    }
+}
+
 fn restart(s: &AState, c: &ACfg) -> AState {
     let mut t = *s;
     t[SRV] = 2;
@@ -377,6 +438,7 @@ fn env_a(s: &AState, c: &ACfg, o: &mut Vec<Step<AState>>) {
         o.push(step("E:PM 크래시".to_string(), StepKind::Env, t));
         if up {
             pm_actions(s, c, o);
+            pm_retry(s, c, o);
         }
     }
     let pending_plan = s[PC] == 0
@@ -1634,7 +1696,7 @@ fn run_a(show: bool, tally: &mut Tally) {
     )
     .0;
     println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
-    let muts: [(ACfg, &str, &[&str]); 25] = [
+    let muts: [(ACfg, &str, &[&str]); 28] = [
         (
             ACfg {
                 no_lease_admission: true,
@@ -1835,6 +1897,30 @@ fn run_a(show: bool, tally: &mut Tally) {
             },
             "mismatch_unflagged 관측 모델 불일치를 예외로 올리지 않음",
             &["B9"],
+        ),
+        (
+            ACfg {
+                retry_unbound_approval: true,
+                ..d()
+            },
+            "retry_unbound_approval 소비된 plan 승인 없이 재시도",
+            &["B4"],
+        ),
+        (
+            ACfg {
+                retry_ignores_epoch: true,
+                ..d()
+            },
+            "retry_ignores_epoch 승인 estop_epoch와 다른 epoch에서 재시도",
+            &["B5"],
+        ),
+        (
+            ACfg {
+                retry_unconfirmed_unknown: true,
+                ..d()
+            },
+            "retry_unconfirmed_unknown 부재 미확인 Unknown을 재시도",
+            &["B7"],
         ),
     ];
     for (cfg, name, must) in muts {

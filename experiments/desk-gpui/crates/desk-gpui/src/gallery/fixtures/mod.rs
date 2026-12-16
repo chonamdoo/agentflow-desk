@@ -32,6 +32,7 @@ pub mod mobile_pairing_view;
 pub mod model_picker;
 pub mod new_session_modal;
 pub mod project_header;
+pub mod project_home;
 pub mod provider_accounts_view;
 pub mod qa_browser_field;
 pub mod qa_browser_frame;
