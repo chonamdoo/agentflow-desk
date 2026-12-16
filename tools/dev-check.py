@@ -1,5 +1,6 @@
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,33 @@ TASKS = {
     "ios": ("client", "mobile/ios/Packages/AgentFlowKit", ["swift", "test", "--jobs", "4"]),
     "web": ("client", "app/apps/web", ["pnpm", "exec", "vitest", "run", "--maxWorkers=4"]),
 }
+
+READS = {
+    "web": ("app", "design", "docs"),
+    "ios": ("mobile/ios", "design", "server-rs"),
+    "android": ("mobile/android", "design", "docs", "server-rs"),
+    "gpui": ("experiments/desk-gpui", "server-rs", "design", "tests", "skills"),
+    "server": ("",),
+}
+
+CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model:test", ":domain:test"]}
+
+TOOLCHAINS = {
+    "web": [["node", "--version"], ["pnpm", "--version"]],
+    "ios": [["swift", "--version"], ["xcodebuild", "-version"]],
+    "android": [["java", "-version"]],
+    "gpui": [["rustc", "-vV"], ["cargo", "-V"]],
+    "server": [["rustc", "-vV"], ["cargo", "-V"]],
+}
+
+VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE"}
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+
+STATE_TASKS = ("server", "gpui")
+
+EXTRA_FILES = {"android": ["mobile/android/local.properties"]}
+
+TTL = 86400
 
 LANE_SLOTS = {"rust": 2}
 
@@ -98,6 +126,277 @@ def admit(stack, folder, lane, parallel, deadline):
     return level, shared
 
 
+def git(*args, feed=b""):
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off",
+                               "-c", "core.fileMode=true", *args],
+                              input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return 127, b""
+    return done.returncode, done.stdout
+
+
+def covers(prefix, path):
+    return not prefix or path == prefix or path.startswith(prefix + "/")
+
+
+def select(files):
+    return [task for task, prefixes in READS.items()
+            if any(covers(prefix, path) for prefix in prefixes for path in files)]
+
+
+def changed_files(base):
+    code, merge_base = git("merge-base", base, "HEAD")
+    if code:
+        raise ValueError("cannot find the merge base of the changes")
+    listed = set()
+    for args in (["diff", "--no-renames", "--name-only", "-z", merge_base.decode().strip(), "--"],
+                 ["ls-files", "-z", "--others", "--exclude-standard"]):
+        code, out = git(*args)
+        if code:
+            raise ValueError("cannot list changed files")
+        listed.update(name for name in out.decode(errors="surrogateescape").split("\0") if name)
+    return sorted(listed)
+
+
+def split(out):
+    return [name for name in out.split(b"\0") if name]
+
+
+def blobs(names):
+    found, regular = {}, []
+    for name in names:
+        path = ROOT / os.fsdecode(name)
+        if path.is_symlink():
+            target = os.fsencode(os.readlink(path))
+            found[name] = "120000", hashlib.sha1(b"blob %d\0" % len(target) + target).hexdigest().encode()
+        elif path.is_file():
+            regular.append(name)
+        elif os.path.lexists(path):
+            raise OSError(f"cannot fingerprint a special file: {path}")
+    if any(b"\n" in name for name in regular):
+        raise OSError("cannot hash a file name with a line break")
+    code, out = git("hash-object", "--stdin-paths", feed=b"".join(name + b"\n" for name in regular))
+    oids = out.split()
+    if code or len(oids) != len(regular):
+        raise OSError("cannot hash changed files")
+    for name, oid in zip(regular, oids):
+        found[name] = ("100755" if os.access(ROOT / os.fsdecode(name), os.X_OK) else "100644"), oid
+    return found
+
+
+def cacheable(task, args):
+    if task not in READS:
+        return False
+    if task == "android":
+        names = [arg for arg in args if not arg.startswith("-")]
+        return bool(names) and len(names) == len(args) and all(
+            name.rsplit(":", 1)[-1].startswith("test") for name in names)
+    if task in ("server", "gpui"):
+        return "--no-run" not in args
+    return True
+
+
+def toolchain(task):
+    directory = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    found = []
+    for command in TOOLCHAINS.get(task, []):
+        try:
+            done = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, timeout=30)
+            found.append(done.stdout.decode(errors="replace"))
+        except (OSError, subprocess.SubprocessError) as exc:
+            found.append(type(exc).__name__)
+    return found
+
+
+def content(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError as exc:
+        return type(exc).__name__
+
+
+def shape(path):
+    try:
+        info = os.stat(path)
+        return [info.st_size, info.st_mtime_ns]
+    except OSError as exc:
+        return type(exc).__name__
+
+
+def state_root():
+    explicit = os.environ.get("AGENT_FLOW_STATE_ROOT")
+    if explicit:
+        return Path(explicit)
+    for base, tail in ((os.environ.get("XDG_STATE_HOME", "").strip(), ("agent-flow",)),
+                       (os.environ.get("HOME", "").strip(), (".local", "state", "agent-flow"))):
+        if base and os.path.isabs(base):
+            return Path(base, *tail)
+    return None
+
+
+def state_inputs():
+    root = state_root()
+    if root is None:
+        return None
+    lock = root / "tools.lock.json"
+    found = [str(lock), content(lock)]
+    try:
+        binary = json.loads(lock.read_bytes())["af"]["path"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return found
+    if isinstance(binary, str):
+        found.append([binary, shape(binary)])
+    return found
+
+
+def surroundings(task):
+    variables = sorted((name, value) for name, value in os.environ.items()
+                       if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
+    binaries = [[name, shape(value)] for name, value in variables if name.endswith("_BIN") and value]
+    folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    folders = [ROOT, *[parent for parent in reversed(folder.parents) if ROOT in parent.parents], folder]
+    env_files = [[str(path), content(path)]
+                 for directory in dict.fromkeys(folders) for path in sorted(directory.glob(".env*"))]
+    extra = [[name, content(ROOT / name)] for name in EXTRA_FILES.get(task, [])]
+    state = state_inputs() if task in STATE_TASKS else None
+    return [variables, binaries, env_files, extra, state]
+
+
+def fingerprint(task, args, tools=None):
+    if not cacheable(task, args):
+        return None
+    prefixes = READS[task]
+    specs = [f":(top){prefix}" for prefix in prefixes]
+    listings = [git("rev-parse", "--verify", "-q", "HEAD"),
+                git("ls-files", "-z", "-s"),
+                git("ls-files", "-z", "-v"),
+                git("ls-tree", "-r", "-z", "HEAD", "--", *specs),
+                git("diff", "--no-renames", "--name-only", "-z", "HEAD", "--", *specs),
+                git("ls-files", "-z", "--others", "--exclude-standard", "--", *specs)]
+    if any(code for code, _ in listings):
+        return None
+    head, index, tags, tree, changed, untracked = (out for _, out in listings)
+    if any(entry[:1].islower() or entry[:1] == b"S" for entry in split(tags)):
+        return None
+    files = {}
+    for entry in split(tree):
+        meta, name = entry.split(b"\t", 1)
+        mode, _, oid = meta.split(b" ")
+        files[name] = mode.decode(), oid
+    changed, untracked = split(changed), split(untracked)
+    for name in changed + untracked:
+        files.pop(name, None)
+    try:
+        files.update(blobs(changed + untracked))
+    except OSError:
+        return None
+    material = [task, TASKS[task][2] + list(args), toolchain(task) if tools is None else tools,
+                surroundings(task), head.decode().strip(), hashlib.sha256(index).hexdigest()]
+    digest = hashlib.sha256(json.dumps(material).encode())
+    for name in sorted(files):
+        mode, oid = files[name]
+        digest.update(b"%s %s %s\0" % (mode.encode(), oid, name))
+    return digest.hexdigest()
+
+
+def prune(records):
+    limit = time.time() - 2 * TTL
+    for entry in os.scandir(records):
+        try:
+            info = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mtime >= limit:
+                continue
+            with lock_file(Path(entry.path)) as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = os.fstat(handle.fileno())
+                live = os.lstat(entry.path)
+                if held.st_mtime < limit and (held.st_dev, held.st_ino) == (live.st_dev, live.st_ino):
+                    os.unlink(entry.path)
+        except OSError:
+            continue
+
+
+def live(path, handle):
+    try:
+        held, current = os.fstat(handle.fileno()), os.lstat(path)
+    except OSError:
+        return False
+    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+
+
+def claim(stack, folder, key, deadline):
+    records = folder / f"af-desk-{os.getuid()}-passed"
+    try:
+        try:
+            os.mkdir(records, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(records)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        prune(records)
+    except OSError:
+        return None
+    while True:
+        held = ExitStack()
+        try:
+            try:
+                record = held.enter_context(lock_file(records / key))
+            except OSError:
+                held.close()
+                return None
+            acquire_blocking(record, fcntl.LOCK_EX, "same-check", deadline)
+            if live(records / key, record):
+                stack.enter_context(held)
+                return record
+        except BaseException:
+            held.close()
+            raise
+        held.close()
+
+
+def reserve(stack, folder, task, args, tools, deadline):
+    key = fingerprint(task, args, tools)
+    while key:
+        held = ExitStack()
+        try:
+            record = claim(held, folder, key, deadline)
+        except BaseException:
+            held.close()
+            raise
+        fresh = fingerprint(task, args, tools)
+        if record is not None and fresh == key:
+            stack.enter_context(held)
+            return record, key
+        held.close()
+        if record is None:
+            return None, None
+        key = fresh
+    return None, None
+
+
+def passed(record):
+    record.seek(0)
+    fields = record.read().split()
+    try:
+        return len(fields) == 2 and fields[0] == b"pass" and time.time() - int(fields[1]) < TTL
+    except ValueError:
+        return False
+
+
+def mark(record):
+    record.seek(0)
+    record.truncate()
+    record.write(b"pass %d" % int(time.time()))
+
+
+def clear(record):
+    record.seek(0)
+    record.truncate()
+
+
 def execute(command, cwd, env):
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
     previous = {}
@@ -123,7 +422,7 @@ def execute(command, cwd, env):
         process.returncode = os.waitstatus_to_exitcode(status)
         code = process.returncode
         rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
-        return (128 - code if code < 0 else code), rss
+        return (128 - code if code < 0 else code), rss, round(usage.ru_utime + usage.ru_stime, 3)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -134,7 +433,7 @@ def report(**fields):
           file=sys.stderr, flush=True)
 
 
-def run(task, args, wait, parallel, folder=Path("/tmp")):
+def run(task, args, wait, parallel, folder=Path("/tmp"), force=False, spent=None):
     if os.environ.get("AF_DESK_CHECK_ACTIVE"):
         raise ValueError("nested dev-check is not supported")
     lane, directory, command = TASKS[task]
@@ -142,38 +441,78 @@ def run(task, args, wait, parallel, folder=Path("/tmp")):
     if lane == "rust":
         env.setdefault("CARGO_BUILD_JOBS", "6")
     start = time.monotonic()
+    tools = toolchain(task) if cacheable(task, args) else None
     with ExitStack() as stack:
         try:
+            record, key = reserve(stack, folder, task, args, tools, start + wait)
+            if record and force:
+                clear(record)
+            elif record and passed(record):
+                waited = round(time.monotonic() - start, 3)
+                if spent is not None:
+                    spent.append(waited)
+                report(task=task, lane=lane, cached=True, exit=0, wait_s=waited)
+                return 0
             level, shared = admit(stack, folder, lane, parallel, start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
         admitted = time.monotonic()
-        code, rss = execute(command + args, ROOT / directory if directory else None, env)
-    report(task=task, lane=lane, shared=shared, pressure=level, exit=code,
+        if spent is not None:
+            spent.append(admitted - start)
+        if record and fingerprint(task, args, tools) != key:
+            record = None
+        code, rss, cpu = execute(command + args, ROOT / directory if directory else None, env)
+        if record and code == 0 and fingerprint(task, args, tools) == key:
+            mark(record)
+    report(task=task, lane=lane, cached=False, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
-           max_rss_bytes=rss)
+           cpu_s=cpu, max_rss_bytes=rss)
     return code
+
+
+def run_changed(args, wait, force):
+    files = changed_files(args[0] if args else "origin/main")
+    plan = select(files)
+    print(json.dumps({"event": "af-dev-check-plan", "timestamp": int(time.time()),
+                      "files": len(files), "tasks": plan}), file=sys.stderr, flush=True)
+    spent = []
+    for task in plan:
+        code = run(task, CHANGED_ARGS.get(task, []), max(0, wait - sum(spent)), False, force=force, spent=spent)
+        if code:
+            return code
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--wait", type=int, default=1800)
     parser.add_argument("--parallel", action="store_true")
-    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join(TASKS))
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join([*TASKS, "changed"]))
     opts = parser.parse_args()
-    if not opts.command or opts.command[0] not in TASKS:
-        parser.error("expected one of " + ", ".join(TASKS))
+    if not opts.command or opts.command[0] not in [*TASKS, "changed"]:
+        parser.error("expected one of " + ", ".join([*TASKS, "changed"]))
     task, *args = opts.command
+    if opts.wait < 0:
+        parser.error("--wait must not be negative")
+    if task == "changed":
+        if opts.parallel or len(args) > 1:
+            parser.error("changed takes at most one base ref and runs full suites without --parallel")
+        if args and args[0].startswith("-"):
+            parser.error("put options before changed; the base ref must not start with -")
+        try:
+            return run_changed(args, opts.wait, opts.force)
+        except (OSError, ValueError) as exc:
+            print(f"dev-check: {exc}", file=sys.stderr)
+            return 1
     flags = args[:args.index("--")] if "--" in args else args
     if opts.parallel and task in ("server", "gpui"):
         scoped = any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
         if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
             parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
-    if opts.wait < 0:
-        parser.error("--wait must not be negative")
     try:
-        return run(task, args, opts.wait, opts.parallel)
+        return run(task, args, opts.wait, opts.parallel, force=opts.force)
     except (OSError, ValueError) as exc:
         print(f"dev-check: {exc}", file=sys.stderr)
         return 1

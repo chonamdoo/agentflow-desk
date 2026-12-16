@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import signal
 import subprocess
@@ -17,6 +18,7 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).with_name("dev-check.py")
 RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
+READS = dict(API["READS"])
 
 
 def lock_handle(path):
@@ -88,8 +90,8 @@ class BuildChecks(unittest.TestCase):
         for task, args in [("server", ["--", "--nocapture"]), ("ios", ["--parallel", "--filter", "Foo"]),
                            ("web", ["--help"]), ("android", ["--wait", "7"])]:
             with self.subTest(task=task), patch.object(sys, "argv", ["dev-check", task, *args]):
-                with patch.dict(API, run=lambda *values: values):
-                    self.assertEqual(API["main"](), (task, args, 1800, False))
+                with patch.dict(API, run=lambda *values, force: (*values, force)):
+                    self.assertEqual(API["main"](), (task, args, 1800, False, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
         for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
@@ -101,8 +103,8 @@ class BuildChecks(unittest.TestCase):
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
         with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
-            with patch.dict(API, run=lambda *values: values):
-                self.assertEqual(API["main"](), ("server", args, 1800, True))
+            with patch.dict(API, run=lambda *values, force: (*values, force)):
+                self.assertEqual(API["main"](), ("server", args, 1800, True, False))
 
     def test_child_cannot_leak_a_lock_to_a_daemon(self):
         child = """
@@ -236,6 +238,537 @@ for fd in os.listdir("/dev/fd"):
         with contextlib.ExitStack() as stack, self.assertRaises(OSError):
             self.enter(stack, "client")
         self.assertEqual(target.read_text(), "kept")
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+class ChangeSelection(unittest.TestCase):
+    def test_web_change_runs_web_and_repo_wide_server_gates_only(self):
+        self.assertEqual(API["select"](["app/apps/web/src/main.tsx"]), ["web", "server"])
+
+    def test_server_change_skips_web(self):
+        self.assertEqual(API["select"](["server-rs/crates/af-protocol/src/lib.rs"]),
+                         ["ios", "android", "gpui", "server"])
+
+    def test_shared_fixture_and_unowned_paths(self):
+        self.assertEqual(API["select"](["design/tokens/colors.json"]), ["web", "ios", "android", "gpui", "server"])
+        self.assertEqual(API["select"](["mobile/android/app/build.gradle.kts"]), ["android", "server"])
+        self.assertEqual(API["select"](["appendix.md", "tools/dev-check.py"]), ["server"])
+        self.assertEqual(API["select"]([]), [])
+
+    def test_changed_files_cover_commits_worktree_untracked_and_renames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "app").mkdir()
+            (root / "server-rs").mkdir()
+            (root / "app" / "a.ts").write_text("a")
+            (root / "server-rs" / "b.rs").write_text("b")
+            git(root, "init", "-q", "-b", "main")
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "base")
+            git(root, "checkout", "-q", "-b", "topic")
+            git(root, "mv", "server-rs/b.rs", "app/b.rs")
+            git(root, "commit", "-q", "-m", "move")
+            (root / "app" / "a.ts").write_text("changed")
+            (root / "docs").mkdir()
+            (root / "docs" / "new.md").write_text("n")
+            with patch.dict(API, ROOT=root):
+                files = API["changed_files"]("main")
+            self.assertEqual(sorted(files), ["app/a.ts", "app/b.rs", "docs/new.md", "server-rs/b.rs"])
+
+    def test_changed_mode_runs_selected_suites_in_order_and_stops_at_first_failure(self):
+        calls = []
+
+        def fake(task, args, wait, parallel, force, spent):
+            calls.append((task, args, wait, parallel, force))
+            return 3 if task == "android" else 0
+
+        output = io.StringIO()
+        files = ["mobile/android/x.kt", "app/x.ts"]
+        with patch.object(sys, "argv", ["dev-check", "--wait", "9", "changed", "main"]):
+            with patch.dict(API, run=fake, changed_files=lambda base: files), contextlib.redirect_stderr(output):
+                self.assertEqual(API["main"](), 3)
+        android = API["CHANGED_ARGS"]["android"]
+        self.assertEqual(calls, [("web", [], 9, False, False), ("android", android, 9, False, False)])
+        plan = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(plan["tasks"], ["web", "android", "server"])
+        self.assertEqual(plan["files"], 2)
+        self.assertNotIn("main", output.getvalue())
+
+    def test_changed_mode_outside_git_fails_without_running(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as plain, patch.dict(API, ROOT=Path(plain), run=None):
+            with patch.object(sys, "argv", ["dev-check", "changed"]), contextlib.redirect_stderr(output):
+                self.assertEqual(API["main"](), 1)
+        self.assertIn("merge base", output.getvalue())
+
+    def test_changed_android_runs_unit_tests_of_every_module(self):
+        android = ROOT / "mobile" / "android"
+        jvm = sorted(":" + ":".join(path.parent.relative_to(android).parts) + ":test"
+                     for path in android.glob("**/build.gradle.kts")
+                     if path.parent != android and "kotlin.jvm)" in path.read_text())
+        self.assertTrue(jvm)
+        self.assertEqual(API["CHANGED_ARGS"]["android"], ["testDebugUnitTest", *jvm])
+        self.assertTrue(API["cacheable"]("android", API["CHANGED_ARGS"]["android"]))
+
+    def test_changed_mode_shares_one_wait_budget(self):
+        waits = []
+
+        def fake(task, args, wait, parallel, force, spent):
+            waits.append(wait)
+            spent.append(4)
+            return 0
+
+        with patch.object(sys, "argv", ["dev-check", "--wait", "10", "changed"]):
+            with patch.dict(API, run=fake, changed_files=lambda base: ["design/x"]):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(API["main"](), 0)
+        self.assertEqual(waits, [10, 6, 2, 0, 0])
+
+    def test_changed_mode_rejects_option_like_base(self):
+        for argv in [["changed", "--force"], ["changed", "-x"]]:
+            with patch.object(sys, "argv", ["dev-check", *argv]), patch.dict(API, changed_files=None):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    API["main"]()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_changed_mode_rejects_parallel_lane_and_extra_arguments(self):
+        for argv in [["--parallel", "changed"], ["changed", "a", "b"]]:
+            with patch.object(sys, "argv", ["dev-check", *argv]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    API["main"]()
+                self.assertEqual(error.exception.code, 2)
+
+
+ROOT = SCRIPT.parents[1]
+
+
+def literal_inputs(folder, tests=True):
+    pattern = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"|path\s*=\s*"([^"]+)"')
+    for source in list(folder.glob("**/*.rs")) + list(folder.glob("**/Cargo.toml")):
+        parts = source.relative_to(ROOT).parts
+        if "target" in parts or (not tests and "tests" in parts):
+            continue
+        for match in pattern.finditer(source.read_text(errors="ignore")):
+            relative = match.group(1) or match.group(2)
+            if "{" in relative:
+                continue
+            target = os.path.normpath(source.parent / relative)
+            if target.startswith(str(ROOT) + os.sep) and os.path.exists(target):
+                yield source, os.path.relpath(target, ROOT)
+
+
+class ReadsMatchBuildInputs(unittest.TestCase):
+    def test_compile_time_inputs_are_covered(self):
+        reads = API["READS"]
+        self.assertTrue(list(literal_inputs(ROOT / "server-rs")))
+        for task, folders in [("server", [("server-rs", True)]),
+                              ("gpui", [("experiments/desk-gpui", True), ("server-rs", False)])]:
+            for folder, tests in folders:
+                for source, target in literal_inputs(ROOT / folder, tests):
+                    with self.subTest(task=task, source=str(source.relative_to(ROOT)), target=target):
+                        self.assertTrue(any(API["covers"](prefix, target) for prefix in reads[task]))
+
+
+class SameContentRuns(unittest.TestCase):
+    def setUp(self):
+        repo = tempfile.TemporaryDirectory()
+        locks = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.addCleanup(locks.cleanup)
+        self.root = Path(repo.name)
+        self.folder = Path(locks.name)
+        (self.root / "app").mkdir()
+        (self.root / "app" / "a.ts").write_text("a")
+        (self.root / "other.md").write_text("o")
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+        self.counter = self.folder / "runs"
+        self.code = self.folder / "code"
+        self.code.write_text("0")
+        child = "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write('x'); sys.exit(int(pathlib.Path(sys.argv[2]).read_text()))"
+        self.tasks = {"trial": ("client", None, [sys.executable, "-c", child, str(self.counter), str(self.code)])}
+        self.patcher = patch.dict(API, TASKS=self.tasks, READS={"trial": ("app",)}, ROOT=self.root,
+                                  pressure=lambda: 1)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def check(self, *args, force=False):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = RUN("trial", list(args), 0, False, self.folder, force=force)
+        return code, json.loads(output.getvalue())
+
+    def runs(self):
+        return len(self.counter.read_text()) if self.counter.exists() else 0
+
+    def test_passed_content_is_not_rebuilt(self):
+        self.assertEqual(self.check()[0], 0)
+        code, record = self.check()
+        self.assertEqual((code, record["cached"], record["exit"]), (0, True, 0))
+        self.assertEqual(self.runs(), 1)
+
+    def test_unrelated_change_reuses_and_related_change_reruns(self):
+        self.check()
+        (self.root / "other.md").write_text("changed")
+        (self.root / "loose.txt").write_text("new")
+        self.assertTrue(self.check()[1]["cached"])
+        (self.root / "app" / "a.ts").write_text("edited")
+        self.assertFalse(self.check()[1]["cached"])
+        (self.root / "app" / "new.ts").write_text("untracked")
+        self.assertFalse(self.check()[1]["cached"])
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "next")
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertTrue(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 4)
+
+    def test_head_and_index_are_part_of_the_key(self):
+        self.check()
+        (self.root / "app" / "a.ts").write_text("next")
+        git(self.root, "commit", "-q", "-am", "next")
+        self.check()
+        git(self.root, "reset", "-q", "--soft", "HEAD~1")
+        self.assertFalse(self.check()[1]["cached"])
+        (self.root / "loose.txt").write_text("new")
+        self.check()
+        self.assertTrue(self.check()[1]["cached"])
+        git(self.root, "add", "loose.txt")
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 4)
+
+    def test_hidden_or_special_changes_are_not_reused(self):
+        cases = []
+
+        def skip_worktree():
+            git(self.root, "update-index", "--skip-worktree", "app/a.ts")
+            (self.root / "app" / "a.ts").write_text("hidden")
+
+        def mode_only():
+            git(self.root, "config", "core.fileMode", "false")
+            (self.root / "app" / "a.ts").chmod(0o755)
+
+        def fifo():
+            (self.root / "app" / "a.ts").unlink()
+            os.mkfifo(self.root / "app" / "a.ts")
+
+        def directory():
+            (self.root / "app" / "a.ts").unlink()
+            (self.root / "app" / "a.ts").mkdir()
+
+        def deleted():
+            (self.root / "app" / "a.ts").unlink()
+
+        def link_target():
+            (self.root / "app" / "link").symlink_to("a.ts")
+            self.check()
+            (self.root / "app" / "link").unlink()
+            (self.root / "app" / "link").symlink_to("b.ts")
+
+        for change in (skip_worktree, mode_only, fifo, directory, deleted, link_target):
+            cases.append(change.__name__)
+            with self.subTest(change=change.__name__):
+                tracked = self.root / "app" / "a.ts"
+                if tracked.is_dir():
+                    tracked.rmdir()
+                elif os.path.lexists(tracked) and not tracked.is_file():
+                    tracked.unlink()
+                git(self.root, "update-index", "--no-skip-worktree", "app/a.ts")
+                git(self.root, "reset", "-q", "--hard")
+                git(self.root, "clean", "-qfdx")
+                git(self.root, "config", "core.fileMode", "true")
+                (self.root / "app" / "a.ts").chmod(0o644)
+                self.check()
+                self.assertTrue(self.check()[1]["cached"])
+                change()
+                self.assertFalse(self.check()[1]["cached"])
+
+    def test_environment_toolchain_env_files_and_age_are_part_of_the_key(self):
+        tool = self.folder / "tool"
+        tool.write_text("1.0")
+        tools = {"trial": [[sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", str(tool)]]}
+        with patch.dict(API, TOOLCHAINS=tools):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            for variable in ("AF_DESK_SERVER_BIN", "AFDESK_SERVER_BIN", "PATH"):
+                with self.subTest(variable=variable), patch.dict(os.environ, {variable: os.environ.get("PATH", "") + ":/x"}):
+                    self.assertFalse(self.check()[1]["cached"])
+            tool.write_text("2.0")
+            self.assertFalse(self.check()[1]["cached"])
+            (self.root / ".gitignore").write_text(".env*\n")
+            git(self.root, "add", ".gitignore")
+            self.check()
+            (self.root / ".env.local").write_text("A=1")
+            self.assertFalse(self.check()[1]["cached"])
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            record = self.folder / f"af-desk-{os.getuid()}-passed" / API["fingerprint"]("trial", [])
+            record.write_text(f"pass {int(time.time()) - API['TTL'] - 1}")
+            self.assertFalse(self.check()[1]["cached"])
+
+    def test_whole_environment_is_keyed_except_volatile_names(self):
+        self.check()
+        for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
+                     "WINDOWID"):
+            with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
+                self.assertTrue(self.check()[1]["cached"])
+        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
+            with self.subTest(keyed=name), patch.dict(os.environ, {name: "changed"}):
+                self.assertFalse(self.check()[1]["cached"])
+
+    def test_binaries_named_by_environment_are_keyed_by_size_and_time(self):
+        binary = self.folder / "server-bin"
+        binary.write_text("one")
+        with patch.dict(os.environ, AF_DESK_SERVER_BIN=str(binary)):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            binary.write_text("other")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+            os.utime(binary, ns=(1, 1))
+            self.assertFalse(self.check()[1]["cached"])
+
+    def test_agent_flow_state_lock_and_its_binary_are_keyed(self):
+        state = self.folder / "state"
+        xdg = self.folder / "xdg"
+        home = self.folder / "home"
+        locks = [state / "tools.lock.json", xdg / "agent-flow" / "tools.lock.json",
+                 home / ".local" / "state" / "agent-flow" / "tools.lock.json"]
+        binary = self.folder / "af"
+        binary.write_text("af")
+        for lock in locks:
+            lock.parent.mkdir(parents=True)
+            lock.write_text(json.dumps({"af": {"path": str(binary), "sha256": "a"}}))
+        settings = [{"AGENT_FLOW_STATE_ROOT": str(state), "XDG_STATE_HOME": str(xdg), "HOME": str(home)},
+                    {"XDG_STATE_HOME": str(xdg), "HOME": str(home)},
+                    {"HOME": str(home)}]
+        with patch.dict(API, STATE_TASKS=("trial",)):
+            for lock, setting in zip(locks, settings):
+                with self.subTest(lock=str(lock.relative_to(self.folder))), patch.dict(os.environ, setting):
+                    for name in {"AGENT_FLOW_STATE_ROOT", "XDG_STATE_HOME"} - set(setting):
+                        os.environ.pop(name, None)
+                    self.check()
+                    self.assertTrue(self.check()[1]["cached"])
+                    lock.write_text(json.dumps({"af": {"path": str(binary), "sha256": "b"}}))
+                    self.assertFalse(self.check()[1]["cached"])
+                    binary.write_text(binary.read_text() + "x")
+                    self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(API["STATE_TASKS"], ("server", "gpui"))
+
+    def test_ignored_env_files_above_the_task_folder_and_extra_files_are_keyed(self):
+        (self.root / "app" / "web").mkdir()
+        (self.root / ".gitignore").write_text(".env*\nlocal.properties\n")
+        git(self.root, "add", ".gitignore")
+        self.tasks["trial"] = ("client", "app/web", self.tasks["trial"][2])
+        with patch.dict(API, EXTRA_FILES={"trial": ["app/local.properties"]}):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            (self.root / "app" / ".env.test").write_text("A=1")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+            (self.root / "app" / "local.properties").write_text("sdk.dir=/a")
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(API["EXTRA_FILES"]["android"], ["mobile/android/local.properties"])
+
+    def test_prune_leaves_a_record_that_is_in_use(self):
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        stale = records / ("1" * 64)
+        stale.write_text("pass 0")
+        os.utime(stale, (0, 0))
+        with lock_handle(stale) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.check()
+            self.assertTrue(stale.exists())
+        self.check()
+        self.assertFalse(stale.exists())
+
+    def test_waiter_on_a_replaced_record_retries_on_the_live_file(self):
+        key = API["fingerprint"]("trial", [])
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        with lock_handle(records / key) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            holder.write(f"pass {int(time.time())}".encode())
+
+            def replace_then_release():
+                (records / key).unlink()
+                (records / key).write_text("")
+                holder.close()
+
+            timer = threading.Timer(0.3, replace_then_release)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            code, record = self.check_waiting()
+        self.assertEqual((code, record["cached"]), (0, False))
+        self.assertEqual((records / key).read_text().split()[0], "pass")
+        self.assertEqual(self.runs(), 1)
+
+    def test_forced_failure_clears_the_previous_pass(self):
+        self.check()
+        self.code.write_text("4")
+        self.assertEqual(self.check(force=True)[0], 4)
+        self.assertEqual(self.check()[0], 4)
+        self.assertEqual(self.runs(), 3)
+
+    def test_build_like_commands_are_not_reused(self):
+        with patch.dict(API, READS=READS):
+            self.assert_only_tests_are_cacheable()
+        with patch.dict(API, TASKS={"android": self.tasks["trial"]}, READS={"android": ("app",)}):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                RUN("android", ["assembleDebug"], 0, False, self.folder)
+                RUN("android", ["assembleDebug"], 0, False, self.folder)
+            self.assertNotIn('"cached": true', output.getvalue())
+        self.assertEqual(self.runs(), 2)
+
+    def assert_only_tests_are_cacheable(self):
+        self.assertFalse(API["cacheable"]("android", []))
+        self.assertFalse(API["cacheable"]("android", ["assembleDebug"]))
+        self.assertFalse(API["cacheable"]("android", ["--max-workers", "2", ":app:testDebugUnitTest"]))
+        self.assertTrue(API["cacheable"]("android", [":app:testDebugUnitTest", "--tests", "*Foo*"][:1]))
+        self.assertFalse(API["cacheable"]("server", ["--no-run"]))
+        self.assertTrue(API["cacheable"]("server", ["-p", "af-protocol"]))
+        self.assertFalse(API["cacheable"]("build", []))
+
+    def test_old_records_are_removed(self):
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        stale = records / ("0" * 64)
+        stale.write_text("pass 0")
+        os.utime(stale, (0, 0))
+        self.check()
+        self.assertFalse(stale.exists())
+        self.assertEqual(len(list(records.iterdir())), 1)
+
+    def test_change_while_waiting_for_the_same_check_is_not_reused(self):
+        key = API["fingerprint"]("trial", [])
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        with lock_handle(records / key) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            holder.write(f"pass {int(time.time())}".encode())
+
+            def edit_then_release():
+                (self.root / "app" / "a.ts").write_text("edited while waiting")
+                holder.close()
+
+            timer = threading.Timer(0.3, edit_then_release)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            code, record = self.check_waiting()
+        self.assertEqual((code, record["cached"]), (0, False))
+        self.assertEqual(self.runs(), 1)
+
+    def check_waiting(self):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = RUN("trial", [], 5, False, self.folder)
+        return code, json.loads(output.getvalue())
+
+    def test_arguments_failures_and_force_rerun(self):
+        self.check()
+        self.assertFalse(self.check("--other")[1]["cached"])
+        self.assertTrue(self.check(force=True)[1]["cached"] is False)
+        self.code.write_text("4")
+        (self.root / "app" / "a.ts").write_text("broken")
+        self.assertEqual(self.check()[0], 4)
+        self.assertEqual(self.check()[0], 4)
+        self.assertEqual(self.runs(), 5)
+
+
+    def test_run_reports_cpu_time(self):
+        record = self.check()[1]
+        self.assertGreaterEqual(record["cpu_s"], 0)
+        self.assertFalse(record["cached"])
+
+
+    def test_edit_during_run_is_not_recorded_as_passed(self):
+        edit = f"import pathlib; pathlib.Path({str(self.root / 'app' / 'a.ts')!r}).write_text('mid')"
+        self.tasks["trial"] = ("client", None, [sys.executable, "-c", edit])
+        self.assertEqual(self.check()[0], 0)
+        (self.root / "app" / "a.ts").write_text("a")
+        self.assertFalse(self.check()[1]["cached"])
+
+
+    def test_identical_concurrent_request_waits_and_reuses_result(self):
+        gate = self.folder / "release"
+        child = ("import pathlib, sys, time\n"
+                 "pathlib.Path(sys.argv[1]).open('a').write('x')\n"
+                 "print('ready', flush=True)\n"
+                 "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.05)\n")
+        command = [sys.executable, "-c", child, str(self.counter), str(gate)]
+        self.tasks["trial"] = ("client", None, command)
+        script = ("import json, pathlib, runpy, sys\n"
+                  "run = runpy.run_path(sys.argv[1])['run']\n"
+                  "run.__globals__.update(TASKS={'trial': ('client', None, json.loads(sys.argv[4]))},\n"
+                  "    READS={'trial': ('app',)}, ROOT=pathlib.Path(sys.argv[3]), pressure=lambda: 1)\n"
+                  "sys.exit(run('trial', [], 0, True, pathlib.Path(sys.argv[2])))\n")
+        with subprocess.Popen([sys.executable, "-c", script, str(SCRIPT), str(self.folder), str(self.root),
+                               json.dumps(command)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as first:
+            self.assertEqual(first.stdout.readline().strip(), "ready")
+            threading.Timer(0.3, gate.touch).start()
+            output = io.StringIO()
+            started = time.monotonic()
+            with contextlib.redirect_stderr(output):
+                code = RUN("trial", [], 5, True, self.folder)
+            self.assertEqual(first.wait(timeout=5), 0)
+        record = json.loads(output.getvalue())
+        self.assertEqual((code, record["cached"]), (0, True))
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.assertEqual(self.runs(), 1)
+
+    def test_timeout_on_identical_running_request_does_not_start_a_child(self):
+        self.check()
+        (self.root / "app" / "a.ts").write_text("edited")
+        key = API["fingerprint"]("trial", [])
+        record = self.folder / f"af-desk-{os.getuid()}-passed" / key
+        with lock_handle(record) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            code, report = self.check()
+        self.assertEqual((code, report["waiting_for"]), (75, "same-check"))
+        self.assertEqual(self.runs(), 1)
+
+    def test_outside_git_runs_without_reuse(self):
+        with tempfile.TemporaryDirectory() as plain, patch.dict(API, ROOT=Path(plain)):
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 2)
+
+    def test_unhashable_content_or_missing_git_runs_without_reuse(self):
+        (self.root / "app" / "line\nbreak.ts").write_text("x")
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertFalse(self.check()[1]["cached"])
+        (self.root / "app" / "line\nbreak.ts").unlink()
+        with patch.dict(os.environ, PATH=str(self.folder)):
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 4)
+
+    def test_unsafe_record_folder_runs_without_reuse(self):
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        target = self.folder / "elsewhere"
+        target.mkdir()
+        records.symlink_to(target)
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertFalse(self.check()[1]["cached"])
+        records.unlink()
+        records.mkdir(mode=0o755)
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(list(records.iterdir()), [])
+        records.chmod(0o700)
+        (records / API["fingerprint"]("trial", [])).symlink_to(target / "record")
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(self.runs(), 6)
 
 
 if __name__ == "__main__":
