@@ -306,7 +306,7 @@ package struct WorkspaceClient: Sendable {
         }
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
-        let cleanExcludes = Array(Set(excludeMemoryIds.filter { ConversationRecallPolicy.isValidMemoryId($0) })).sorted()
+        let cleanExcludes = try ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
         let requestBody = CreateGeneralSessionRequest(
             projectId: projectId,
@@ -326,7 +326,7 @@ package struct WorkspaceClient: Sendable {
                 path: "/api/sessions",
                 body: requestBody,
                 bearerToken: context.token,
-                classifyRecall: usesRecall
+                classifyRecallSend: usesRecall
             )
             let mapped = DtoMapper.mapProjectSession(receipt.session)
             guard !mapped.id.isEmpty, mapped.projectId == projectId else {

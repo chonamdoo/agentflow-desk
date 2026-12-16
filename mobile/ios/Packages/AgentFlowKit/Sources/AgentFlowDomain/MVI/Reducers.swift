@@ -2723,6 +2723,7 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case reportRecallSendBlocked(ConversationRecallBlockReason)
     case reportAttachmentError(String)
     case sendMessage
+    case sendMessageWithVerifiedQuotes([QuoteRef])
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(
@@ -3096,6 +3097,68 @@ public struct ProjectSessionReducer: MviReducer {
                             attachments: next.attachments,
                             materialRef: attachedRef,
                             quoteRefs: quoteRefs,
+                            clientMessageId: UUID().uuidString
+                        )
+                    ]
+                )
+            }
+            if let attachedRef {
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .postMessageWithMaterial(
+                            sessionId: next.sessionId,
+                            text: rawText,
+                            sendToken: token,
+                            model: next.selectedModel,
+                            attachments: next.attachments,
+                            materialRef: attachedRef
+                        )
+                    ]
+                )
+            }
+            return ReduceResult(
+                state: next,
+                effects: [.postMessage(sessionId: next.sessionId, text: trimmed, sendToken: token, model: next.selectedModel, attachments: next.attachments)]
+            )
+
+        case .sendMessageWithVerifiedQuotes(let verifiedQuoteRefs):
+            let rawText = next.composerText
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(verifiedQuoteRefs)
+            guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSending else {
+                return ReduceResult(state: next)
+            }
+            next.nextSendToken += 1
+            let token = next.nextSendToken
+            next.activeSendToken = token
+            next.activeSendIsChoice = false
+            next.isSending = true
+            next.sendingAttachmentCount = next.attachments.count
+            next.materialSendRefusal = nil
+            next.recallSendRefusal = nil
+            next.errorMessage = nil
+            let attachedRef = next.attachedMaterial?.ref
+            next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
+                PendingComposerSubmission(
+                    sendToken: token,
+                    text: attachedRef == nil ? trimmed : rawText,
+                    attachmentIds: Set(next.attachments.map(\.id)),
+                    materialRef: attachedRef
+                )
+            )
+            if !canonicalQuotes.isEmpty {
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .postMessageWithRecall(
+                            sessionId: next.sessionId,
+                            text: attachedRef == nil ? trimmed : rawText,
+                            sendToken: token,
+                            model: next.selectedModel,
+                            attachments: next.attachments,
+                            materialRef: attachedRef,
+                            quoteRefs: canonicalQuotes,
                             clientMessageId: UUID().uuidString
                         )
                     ]

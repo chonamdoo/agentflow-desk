@@ -1756,7 +1756,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
         let effectiveText = materialRef == nil ? trimmed : text
         let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
-        let cleanExcludes = Array(Set(excludeMemoryIds.filter { ConversationRecallPolicy.isValidMemoryId($0) })).sorted()
+        let cleanExcludes = try ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
         let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
@@ -1771,7 +1771,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 clientMessageId: clientMessageId
             ),
             bearerToken: token,
-            classifyRecall: usesRecall
+            classifyRecallSend: usesRecall
         )
         return response.status ?? "sent"
     }

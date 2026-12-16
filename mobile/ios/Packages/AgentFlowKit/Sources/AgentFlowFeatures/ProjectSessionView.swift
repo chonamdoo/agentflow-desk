@@ -507,24 +507,32 @@ public struct ProjectSessionView: View {
                         let isConnected = (hostId != nil) && (connectionStore?.state.requiresRepair != true)
                         let requiresRepair = connectionStore?.state.requiresRepair ?? false
                         let quotesToVerify = state.attachedQuotes
-                        let currentSessionId = state.sessionId
+                        let startSessionId = state.sessionId
+                        let startHostId = hostId
+                        let startPairedGeneration = connectionStore?.state.pairedGeneration
                         isVerifyingQuotes = true
                         Task {
                             defer { isVerifyingQuotes = false }
                             let verification = await NewSessionRecallController.verifySessionQuotesBeforeSend(
                                 quotes: quotesToVerify,
                                 targetProjectId: resolvedProjectId,
-                                hostId: hostId,
+                                hostId: startHostId,
                                 isConnected: isConnected,
                                 requiresRepair: requiresRepair,
                                 scope: sessionScope,
                                 client: activeClient,
                                 onUnauthorized: { connectionStore?.send(.sessionUnauthorized) }
                             )
-                            guard store.state.sessionId == currentSessionId else { return }
+                            let currentHostId = connectionStore?.state.activeProfile?.id ?? hostId
+                            guard store.state.sessionId == startSessionId,
+                                  hostId == startHostId,
+                                  currentHostId == startHostId,
+                                  connectionStore?.state.pairedGeneration == startPairedGeneration else {
+                                return
+                            }
                             switch verification {
-                            case .success:
-                                store.send(.sendMessage)
+                            case .success(let verifiedRefs):
+                                store.send(.sendMessageWithVerifiedQuotes(verifiedRefs))
                             case .failure(let reason):
                                 store.send(.reportRecallSendBlocked(reason))
                             }

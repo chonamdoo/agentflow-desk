@@ -9,6 +9,7 @@ import SwiftUI
 @Observable
 public final class OwnerRecallSearchViewModel {
     public private(set) var capabilities: ConversationRecallCapabilities?
+    public private(set) var capabilitiesError: ConversationRecallBlockReason?
     public private(set) var hits: [OwnerTranscriptSearchHit] = []
     public private(set) var nextCursor: String?
     public private(set) var isLoadingSearch: Bool = false
@@ -47,6 +48,7 @@ public final class OwnerRecallSearchViewModel {
         self.activeHostId = hostId
         self.canEditWorkspace = canEditWorkspace
         capabilities = nil
+        capabilitiesError = nil
         hits = []
         nextCursor = nil
         isLoadingSearch = false
@@ -81,12 +83,15 @@ public final class OwnerRecallSearchViewModel {
         let seq = capabilitiesSeq
         guard isConnected, !requiresRepair, scope != nil, let client else {
             capabilities = nil
+            capabilitiesError = requiresRepair ? .unauthorized : .offline
             return
         }
+        capabilitiesError = nil
         do {
             let loaded = try await client.loadCapabilities()
             guard seq == capabilitiesSeq else { return }
             capabilities = loaded
+            capabilitiesError = nil
         } catch {
             guard seq == capabilitiesSeq else { return }
             let reason = ConversationRecallPolicy.classifyError(error)
@@ -95,6 +100,10 @@ public final class OwnerRecallSearchViewModel {
             }
             if reason == .oldServer {
                 capabilities = .oldServer
+                capabilitiesError = nil
+            } else {
+                capabilities = nil
+                capabilitiesError = reason
             }
         }
     }
@@ -132,6 +141,11 @@ public final class OwnerRecallSearchViewModel {
                 onUnauthorized: onUnauthorized
             )
             guard seq == searchSeq else { return }
+            if capabilities == nil, let capabilitiesError {
+                isLoadingSearch = false
+                searchBlockReason = capabilitiesError
+                return
+            }
         }
 
         let gate = ConversationRecallPolicy.evaluateQuoteGate(
@@ -591,10 +605,16 @@ public final class NewSessionRecallController {
                 quoteVerificationError = memoriesError
                 return .failure(memoriesError)
             }
-            verifiedExcludes = ConversationRecallPolicy.sendableExcludeMemoryIds(
-                excluded: excludedMemoryIds,
-                plannedIds: plannedMemoryIds
-            )
+            do {
+                verifiedExcludes = try ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
+                    excluded: excludedMemoryIds,
+                    plannedIds: plannedMemoryIds
+                )
+            } catch {
+                let reason = ConversationRecallPolicy.classifyError(error)
+                quoteVerificationError = reason
+                return .failure(reason)
+            }
         }
 
         var verifiedQuoteRefs: [QuoteRef] = []
@@ -1021,15 +1041,17 @@ public final class ApprovedMemoriesViewModel {
     }
 
     public func confirmRevoke(
+        _ memory: RecallMemory? = nil,
         isConnected: Bool,
         requiresRepair: Bool,
         scope: MobileScope?,
         client: (any ConversationRecallClientProtocol)?,
         onUnauthorized: (@MainActor () -> Void)? = nil
     ) async -> RevokeRecallMemoryResponse? {
-        guard let memory = pendingRevokeMemory, !isRevoking else { return nil }
+        guard let targetMemory = memory ?? pendingRevokeMemory, !isRevoking else { return nil }
         revokeSeq &+= 1
         let seq = revokeSeq
+        pendingRevokeMemory = nil
         revokeError = nil
         revokeNotice = nil
 
@@ -1055,7 +1077,7 @@ public final class ApprovedMemoriesViewModel {
             }
         }
         do {
-            let response = try await client.revokeMemory(memoryId: memory.memoryId)
+            let response = try await client.revokeMemory(memoryId: targetMemory.memoryId)
             guard seq == revokeSeq else { return nil }
             pendingRevokeMemory = nil
             if let index = memories.firstIndex(where: { $0.memoryId == response.memory.memoryId }) {
@@ -1895,11 +1917,14 @@ public struct ApprovedMemoriesSettingsView: View {
                 get: { viewModel.pendingRevokeMemory != nil },
                 set: { if !$0 { viewModel.cancelRevoke() } }
             ),
-            titleVisibility: .visible
-        ) {
+            titleVisibility: .visible,
+            presenting: viewModel.pendingRevokeMemory
+        ) { targetMemory in
             Button("철회 확인", role: .destructive) {
+                let confirmed = targetMemory
                 Task {
                     _ = await viewModel.confirmRevoke(
+                        confirmed,
                         isConnected: isConnected,
                         requiresRepair: requiresRepair,
                         scope: scope,
@@ -1911,7 +1936,7 @@ public struct ApprovedMemoriesSettingsView: View {
             Button("취소", role: .cancel) {
                 viewModel.cancelRevoke()
             }
-        } message: {
+        } message: { _ in
             Text("철회하면 원래 대화는 남고 이후 새 대화에는 들어가지 않습니다. 이미 보낸 요청에서는 회수되지 않습니다.")
         }
     }

@@ -731,6 +731,46 @@ public enum ConversationRecallPolicy {
         )
     }
 
+    public static func validateExcludeMemoryIds(_ ids: [String]) throws -> [String] {
+        guard ids.count <= ConversationRecallContract.maxExcludeMemoryIds else {
+            throw DomainError.invalidInput("제외할 기억은 최대 64개까지 선택할 수 있습니다.")
+        }
+        var seen: Set<String> = []
+        for raw in ids {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidMemoryId(trimmed) else {
+                throw DomainError.invalidInput("유효하지 않은 기억 식별자가 포함되어 있어 요청을 중단했습니다.")
+            }
+            seen.insert(trimmed)
+        }
+        return seen.sorted()
+    }
+
+    public static func validatedSendableExcludeMemoryIds(
+        excluded: Set<String>,
+        plannedIds: [String]
+    ) throws -> [String] {
+        let validated = try validateExcludeMemoryIds(Array(excluded))
+        guard !validated.isEmpty, !plannedIds.isEmpty else { return [] }
+        let plannedSet = Set(plannedIds)
+        return validated.filter { plannedSet.contains($0) }
+    }
+
+    public static func isRecallSpecificErrorCode(
+        code: String?,
+        capability: String?
+    ) -> Bool {
+        guard let rawCode = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawCode.isEmpty else {
+            return false
+        }
+        if rawCode == "capability_unavailable" {
+            return capability == ConversationRecallContract.quoteCapabilityId
+                || capability == ConversationRecallContract.approvedRecallCapabilityId
+        }
+        return recallSpecificCodes.contains(rawCode)
+    }
+
     public static func evaluateQuoteGate(
         capabilities: ConversationRecallCapabilities?,
         isConnected: Bool,

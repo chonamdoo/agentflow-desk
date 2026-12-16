@@ -9,6 +9,13 @@ import XCTest
 import AppKit
 #endif
 
+private struct RecallNoopBiometricSigner: BiometricSigner {
+    var isHardwareSecureEnclaveAvailable: Bool { false }
+    func existingPublicKey() -> String? { nil }
+    func createKeyIfNeeded() throws -> String { "stub-key" }
+    func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("stub-sig") }
+}
+
 private final class RecallMockTokenStore: SecureTokenStore, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [String: String] = [:]
@@ -256,7 +263,7 @@ final class ConversationRecallTests: XCTestCase {
         super.tearDown()
     }
 
-    private func readBodyData(from request: URLRequest) -> Data? {
+    private static func readBodyData(from request: URLRequest) -> Data? {
         if let data = request.httpBody { return data }
         guard let stream = request.httpBodyStream else { return nil }
         stream.open()
@@ -272,7 +279,7 @@ final class ConversationRecallTests: XCTestCase {
         return data
     }
 
-    private func makeLiveHarness(
+    private static func makeLiveHarness(
         server: RecallServerStub,
         scope: MobileScope = .standard,
         hostId: String = "desk-a",
@@ -284,7 +291,7 @@ final class ConversationRecallTests: XCTestCase {
         profile: RemoteHostProfile
     ) {
         RecallMockURLProtocol.configure { request in
-            let bodyData = self.readBodyData(from: request)
+            let bodyData = Self.readBodyData(from: request)
             let url = try XCTUnwrap(request.url)
             let method = request.httpMethod ?? "GET"
             let path = url.path
@@ -557,7 +564,7 @@ final class ConversationRecallTests: XCTestCase {
             """#
         )
 
-        let harness = try await makeLiveHarness(server: server, scope: .standard)
+        let harness = try await Self.makeLiveHarness(server: server, scope: .standard)
         let caps = try await harness.client.loadCapabilities()
         XCTAssertTrue(caps.isQuoteAvailable)
         XCTAssertTrue(caps.isApprovedRecallAvailable)
@@ -620,7 +627,7 @@ final class ConversationRecallTests: XCTestCase {
             json: #"{"items":[]}"#
         )
 
-        let harness = try await makeLiveHarness(server: server, scope: .readonly)
+        let harness = try await Self.makeLiveHarness(server: server, scope: .readonly)
         let search = try await harness.client.searchOwnerTranscripts(query: "지시")
         XCTAssertTrue(search.hits.isEmpty)
         let source = try await harness.client.fetchItemSource(sessionId: "sess-1", itemId: "item-1")
@@ -697,7 +704,7 @@ final class ConversationRecallTests: XCTestCase {
             json: #"{"error":{"code":"capability_unavailable","message":"This feature is turned off.","capability":"sessions.approved_recall","reason":"disabled"}}"#
         )
 
-        let harness = try await makeLiveHarness(server: server, scope: .standard)
+        let harness = try await Self.makeLiveHarness(server: server, scope: .standard)
 
         do {
             _ = try await harness.client.fetchItemSource(sessionId: "sess-other", itemId: "item-2")
@@ -739,7 +746,7 @@ final class ConversationRecallTests: XCTestCase {
             status: 200,
             json: #"{"items":[]}"#
         )
-        let harness = try await makeLiveHarness(
+        let harness = try await Self.makeLiveHarness(
             server: server,
             scope: .standard,
             hostId: "desk-a",
@@ -1057,6 +1064,241 @@ final class ConversationRecallTests: XCTestCase {
         let reset = reducer.reduce(state: failedState, intent: .resetForConnectionChange).state
         XCTAssertTrue(reset.attachedQuotes.isEmpty)
         XCTAssertNil(reset.recallSendRefusal)
+    }
+
+    @MainActor
+    func testConfirmRevokeFiresEvenWhenDialogClearsPendingRevokeMemoryBeforeAsyncTask() async {
+        let stub = StubRecallClient()
+        let activeMem = sampleMemory(memoryId: "mem-42", status: .active)
+        let revokedMem = sampleMemory(memoryId: "mem-42", status: .revoked)
+        await stub.setCapabilities(.success(.allAvailable))
+        await stub.setListMemoriesResult(
+            .success(
+                RecallMemoryListResponse(
+                    items: [activeMem],
+                    nextSession: RecallNextSessionPlan(memoryIds: ["mem-42"], skipped: [], totalBytes: 64)
+                )
+            )
+        )
+        await stub.setRevokeResult(
+            .success(RevokeRecallMemoryResponse(memory: revokedMem, alreadyRevoked: false))
+        )
+        await stub.setAuditResult(.success(RecallAuditListResponse(items: [])))
+
+        let vm = ApprovedMemoriesViewModel(canEditWorkspace: true)
+        await vm.loadInitial(
+            projectId: "proj-1",
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard,
+            client: stub
+        )
+        vm.requestRevoke(activeMem)
+        let captured = vm.pendingRevokeMemory
+        vm.cancelRevoke()
+        XCTAssertNil(vm.pendingRevokeMemory)
+
+        let response = await vm.confirmRevoke(
+            captured,
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard,
+            client: stub
+        )
+        XCTAssertEqual(response?.memory.status, .revoked)
+        XCTAssertEqual(vm.memories.first?.status, .revoked)
+        let revokeCalls = await stub.revokeCalls
+        XCTAssertEqual(revokeCalls, ["mem-42"])
+    }
+
+    func testRecallSendPreservesMaterialRefusalDomainErrorWhileClassifyingRecallErrors() async throws {
+        let server = RecallServerStub()
+        await server.setRoute(
+            method: "POST",
+            path: "/api/sessions/sess-1/messages",
+            status: 409,
+            json: #"{"error":{"code":"material_version_mismatch","message":"Material version changed"}}"#
+        )
+        let harness = try await Self.makeLiveHarness(server: server, scope: .standard)
+        let repo = LiveAgentFlowRepository(
+            apiClient: harness.api,
+            profileStore: harness.profileStore,
+            signer: RecallNoopBiometricSigner()
+        )
+        let materialRef = MaterialRef(
+            id: "mat-1",
+            projectId: "proj-1",
+            sha256: Self.sampleSha,
+            kind: .notes
+        )
+        do {
+            _ = try await repo.sendSessionMessage(
+                sessionId: "sess-1",
+                text: "자료와 인용 함께 전송",
+                model: nil,
+                attachments: [],
+                materialRef: materialRef,
+                quoteRefs: [sampleSource().quoteRef],
+                excludeMemoryIds: [],
+                clientMessageId: "cmid-mat-1"
+            )
+            XCTFail("Expected material_version_mismatch refusal")
+        } catch let domainError as DomainError {
+            XCTAssertEqual(MaterialSendRefusalKind.parse(error: domainError), .versionMismatch)
+        } catch {
+            XCTFail("Expected DomainError.serverRefused, got \(error)")
+        }
+
+        await server.setRoute(
+            method: "POST",
+            path: "/api/sessions/sess-1/messages",
+            status: 409,
+            json: #"{"error":{"code":"source_revision_mismatch","message":"Quote revision mismatch"}}"#
+        )
+        do {
+            _ = try await repo.sendSessionMessage(
+                sessionId: "sess-1",
+                text: "인용 전송",
+                model: nil,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [sampleSource().quoteRef],
+                excludeMemoryIds: [],
+                clientMessageId: "cmid-quote-1"
+            )
+            XCTFail("Expected source_revision_mismatch recall error")
+        } catch let recallError as ConversationRecallApiError {
+            XCTAssertEqual(recallError.code, "source_revision_mismatch")
+            XCTAssertEqual(ConversationRecallPolicy.classifyError(recallError), .sourceRevisionMismatch)
+        } catch {
+            XCTFail("Expected ConversationRecallApiError, got \(error)")
+        }
+    }
+
+    func testSendMessageWithVerifiedQuotesUsesSnapshotOnlyAndIgnoresLateUnverifiedQuotes() {
+        let reducer = ProjectSessionReducer()
+        let verifiedSource = sampleSource(sessionId: "sess-1", itemId: "item-1")
+        let lateUnverifiedSource = sampleSource(sessionId: "sess-2", itemId: "item-2")
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-target", projectName: "Alpha", cachedSession: nil)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .attachQuote(AttachedQuoteDraft(source: verifiedSource, hostId: "desk-a"))
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .attachQuote(AttachedQuoteDraft(source: lateUnverifiedSource, hostId: "desk-a"))
+        ).state
+        state = reducer.reduce(state: state, intent: .updateComposer("검증된 인용만 전송")).state
+
+        let result = reducer.reduce(
+            state: state,
+            intent: .sendMessageWithVerifiedQuotes([verifiedSource.quoteRef])
+        )
+        guard case .postMessageWithRecall(_, _, _, _, _, _, let sentQuoteRefs, _) = result.effects.first else {
+            XCTFail("Expected postMessageWithRecall effect")
+            return
+        }
+        XCTAssertEqual(sentQuoteRefs, [verifiedSource.quoteRef])
+    }
+
+    @MainActor
+    func testExcludeMemoryIdsFailsClosedOnInvalidEntriesAndSearchSurfacesCapabilityLoadError() async throws {
+        let server = RecallServerStub()
+        let harness = try await Self.makeLiveHarness(server: server, scope: .standard)
+        let workspace = WorkspaceClient(api: harness.api, profiles: harness.profileStore, host: harness.profile)
+        let repo = LiveAgentFlowRepository(
+            apiClient: harness.api,
+            profileStore: harness.profileStore,
+            signer: RecallNoopBiometricSigner()
+        )
+
+        do {
+            _ = try await workspace.createGeneralSession(
+                projectId: "proj-1",
+                prompt: "새 대화",
+                attachments: [],
+                requestId: "req-1",
+                quoteRefs: [],
+                excludeMemoryIds: ["mem-1", "bad/id"]
+            )
+            XCTFail("Expected invalid excludeMemoryIds to fail closed")
+        } catch let error as DomainError {
+            guard case .invalidInput = error else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
+        }
+
+        do {
+            _ = try await repo.sendSessionMessage(
+                sessionId: "sess-1",
+                text: "메시지",
+                model: nil,
+                attachments: [],
+                materialRef: nil,
+                quoteRefs: [],
+                excludeMemoryIds: ["mem-1", ""],
+                clientMessageId: "cmid-invalid-exclude"
+            )
+            XCTFail("Expected invalid excludeMemoryIds to fail closed")
+        } catch let error as DomainError {
+            guard case .invalidInput = error else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
+        }
+        let sentRequests = await server.requests()
+        XCTAssertTrue(sentRequests.isEmpty)
+
+        let stub = StubRecallClient()
+        await stub.setCapabilities(.success(.allAvailable))
+        await stub.setListMemoriesResult(
+            .success(
+                RecallMemoryListResponse(
+                    items: [sampleMemory(memoryId: "mem-1")],
+                    nextSession: RecallNextSessionPlan(memoryIds: ["mem-1"], skipped: [], totalBytes: 64)
+                )
+            )
+        )
+        let controller = NewSessionRecallController()
+        await controller.loadForNewSession(
+            projectId: "proj-1",
+            hostId: "desk-a",
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard,
+            client: stub
+        )
+        controller.toggleExcludeMemory("bad/memory/id")
+        let invalidExcludeResult = await controller.verifyBeforeSend(
+            projectId: "proj-1",
+            hostId: "desk-a",
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard,
+            client: stub
+        )
+        if case .failure(let reason) = invalidExcludeResult {
+            XCTAssertNotEqual(reason, .checking)
+        } else {
+            XCTFail("Expected invalid excludeMemoryIds to block send")
+        }
+
+        await stub.setCapabilities(.failure(DomainError.transportFailure(.hostUnreachable, "offline")))
+        let searchVM = OwnerRecallSearchViewModel(hostId: "desk-a", canEditWorkspace: true)
+        await searchVM.search(
+            query: "백업",
+            projectId: "proj-1",
+            client: stub,
+            isConnected: true,
+            requiresRepair: false,
+            scope: .standard
+        )
+        XCTAssertEqual(searchVM.searchBlockReason, .offline)
+        XCTAssertEqual(searchVM.capabilitiesError, .offline)
     }
 
     @MainActor

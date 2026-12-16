@@ -1053,19 +1053,27 @@ public struct NewProjectSessionView: View {
 
     private func triggerExplicitSend() {
         composerFocused = false
+        let startBoundaryKey = connectionBoundaryKey
+        let startHostId = connection.state.activeProfile?.id
+        let startProjectId = projectId
         Task {
             var verifiedQuoteRefs: [QuoteRef] = []
             var verifiedExcludes: [String] = []
             if !recallController.attachedQuotes.isEmpty || !recallController.excludedMemoryIds.isEmpty {
                 let verification = await recallController.verifyBeforeSend(
-                    projectId: projectId,
-                    hostId: connection.state.activeProfile?.id,
+                    projectId: startProjectId,
+                    hostId: startHostId,
                     isConnected: isConnected,
                     requiresRepair: connection.state.requiresRepair,
                     scope: connection.state.activeProfile?.scope,
                     client: activeRecallClient,
                     onUnauthorized: { connection.send(.sessionUnauthorized) }
                 )
+                guard connectionBoundaryKey == startBoundaryKey,
+                      connection.state.activeProfile?.id == startHostId,
+                      projectId == startProjectId else {
+                    return
+                }
                 switch verification {
                 case .success(let verified):
                     verifiedQuoteRefs = verified.quoteRefs
@@ -1075,10 +1083,15 @@ public struct NewProjectSessionView: View {
                     return
                 }
             }
+            guard connectionBoundaryKey == startBoundaryKey,
+                  connection.state.activeProfile?.id == startHostId,
+                  projectId == startProjectId else {
+                return
+            }
             if let created = await viewModel.submitExplicitSend(
-                projectId: projectId,
-                hostId: connection.state.activeProfile?.id,
-                hostBoundaryKey: connectionBoundaryKey,
+                projectId: startProjectId,
+                hostId: startHostId,
+                hostBoundaryKey: startBoundaryKey,
                 canCompose: canCompose,
                 client: activeClient,
                 quoteRefs: verifiedQuoteRefs,
