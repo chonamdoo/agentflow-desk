@@ -85,7 +85,8 @@ export function createHttpUsageApi(origin: string): UsageApi {
       http.get(`/usage/breakdown?${breakdownQueryString(q)}`, (v) =>
         UsageBreakdownResponse.parse(v),
       ),
-    session: (id) => http.get(`/usage/sessions/${enc(id)}`, (v) => SessionUsage.parse(v)),
+    session: (id) =>
+      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => SessionUsage.parse(v)),
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),

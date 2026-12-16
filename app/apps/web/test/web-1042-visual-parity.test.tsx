@@ -263,7 +263,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       "padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));",
     );
     expect(css).toContain("border-radius: var(--r-composer);");
-    expect(css).toContain("--r-composer: var(--r-xl);");
+    expect(css).toContain("--r-composer: var(--sz-composer-radius);");
 
     const utilityBlocks = extractLayerBlocks(css, "utilities");
     expect(utilityBlocks.length).toBeGreaterThan(0);

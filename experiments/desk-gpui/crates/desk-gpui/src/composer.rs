@@ -1910,7 +1910,7 @@ impl ComposerLayout {
             .map(|b| {
                 f32::from(b.size.width) + layout::INSET * 2.0 + crate::theme::border::HAIRLINE * 2.0
             })
-            .unwrap_or_default();
+            .unwrap_or(component_size::COMPOSER_MAX_WIDTH);
         Self::for_width(width)
     }
     pub fn for_width(width: f32) -> Self {
@@ -1978,6 +1978,8 @@ impl ComposerLayout {
         percent: Option<f32>,
         expanded: bool,
         palette: &'static ThemePalette,
+        toggle: ContextToggleBounds,
+        can_configure: bool,
     ) -> Stateful<Div> {
         let percent = percent.filter(|p| p.is_finite()).map(|p| p.clamp(0., 100.));
         let ring = gpui::canvas(
@@ -2011,6 +2013,20 @@ impl ComposerLayout {
         .size(px(component_size::ICON_LG));
         div()
             .id("thread-context-toggle")
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        if let Ok(mut guard) = toggle.lock() {
+                            *guard = Some(bounds);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .cursor_pointer()
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -2025,7 +2041,11 @@ impl ComposerLayout {
             .hover(|s| s.bg(rgb(palette.s2)))
             .when(expanded, |d| d.bg(rgb(palette.s3)))
             .tooltip(crate::bots_pane::build_room_hint_tooltip(
-                "컨텍스트 사용량 및 압축 설정",
+                if can_configure {
+                    "컨텍스트 사용량 및 압축 설정"
+                } else {
+                    "컨텍스트 사용량"
+                },
                 palette,
             ))
             .child(ring)
@@ -2033,6 +2053,146 @@ impl ComposerLayout {
                 d.child(percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%")))
             })
     }
+}
+
+pub(crate) fn context_toggle_hit(
+    toggle: Option<Bounds<Pixels>>,
+    position: gpui::Point<Pixels>,
+) -> bool {
+    toggle.is_some_and(|bounds| bounds.contains(&position))
+}
+
+pub(crate) type ContextToggleBounds = std::sync::Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>;
+
+pub(crate) fn context_card<T: 'static>(
+    bounds: Bounds<Pixels>,
+    toggle_bounds: ContextToggleBounds,
+    display: &crate::thread_pane::SessionContextDisplayModel,
+    palette: &'static ThemePalette,
+    window: &Window,
+    cx: &mut Context<T>,
+    close_panel: fn(&mut T),
+) -> (Stateful<Div>, Pixels) {
+    let width = (bounds.size.width + px(crate::theme::composer_layout::INSET) * 2.)
+        .min(px(crate::theme::composer_layout::PANEL));
+    let top = bounds.top() - px(space::S6U);
+    let top = top.min(window.viewport_size().height);
+    let close = div()
+        .id("thread-context-close")
+        .size(px(crate::theme::component_size::CONTROL_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            close_panel(this);
+            cx.notify();
+        }))
+        .child(icon_svg(
+            IconName::Close,
+            crate::theme::component_size::ICON_MD,
+            rgb(palette.fg2).into(),
+        ));
+    let mut card = div()
+        .id("thread-context-compaction-card")
+        .w(width)
+        .max_h((top - px(space::S2U)).max(px(space::S8U)))
+        .overflow_y_scroll()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg2))
+        .on_mouse_down_out(cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+            let toggle = toggle_bounds.lock().ok().and_then(|guard| *guard);
+            if !context_toggle_hit(toggle, ev.position) {
+                close_panel(this);
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("컨텍스트"),
+                )
+                .child(close),
+        )
+        .child(
+            div()
+                .id("thread-context-usage-reading")
+                .flex_shrink_0()
+                .child(display.usage_summary.clone()),
+        );
+    if let Some(pct) = display.used_percent_clamped {
+        card = card.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(space::S1U))
+                .rounded_full()
+                .bg(rgb(palette.s3))
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(rgb(palette.ring))
+                        .w(gpui::relative(pct / 100.)),
+                ),
+        );
+    }
+    if let Some(label) = display.model_label.clone() {
+        card = card.child(div().flex_shrink_0().truncate().child(label));
+    }
+    card = card
+        .child(
+            div()
+                .id("thread-context-policy-summary")
+                .flex_shrink_0()
+                .child(format!(
+                    "{} · {}",
+                    display.source_label, display.policy_summary
+                )),
+        )
+        .child(
+            div()
+                .id("thread-context-compaction-counts")
+                .flex_shrink_0()
+                .text_color(rgb(palette.fg3))
+                .child(display.counts_summary.clone()),
+        );
+    (card, top)
+}
+
+pub(crate) fn place_context_card(
+    bounds: Bounds<Pixels>,
+    top: Pixels,
+    card: Stateful<Div>,
+) -> gpui::AnyElement {
+    gpui::deferred(
+        gpui::anchored()
+            .anchor(gpui::Corner::BottomRight)
+            .position(gpui::point(
+                bounds.right() + px(crate::theme::composer_layout::INSET),
+                top,
+            ))
+            .snap_to_window_with_margin(px(space::S2U))
+            .child(card),
+    )
+    .with_priority(2)
+    .into_any_element()
 }
 
 pub(crate) fn render_composer_card(palette: &ThemePalette, focused: bool) -> Div {
@@ -2214,6 +2374,10 @@ mod tests {
 
     #[test]
     fn composer_layout_reserves_actions_at_compact_widths() {
+        assert_eq!(
+            ComposerLayout::from_input(None),
+            ComposerLayout::for_width(component_size::COMPOSER_MAX_WIDTH)
+        );
         for (width, expected) in [
             (780., (true, true, true)),
             (358., (false, true, true)),

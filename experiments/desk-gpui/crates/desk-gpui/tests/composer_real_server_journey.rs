@@ -60,6 +60,8 @@ struct ServerHydratedFixture {
     bot: BotSummary,
     room: RoomSummary,
     room_detail: RoomDetail,
+    bot_usage: desk_protocol::UsageSessionSummary,
+    room_usage: desk_protocol::UsageSessionSummary,
     snapshot: Snapshot,
 }
 
@@ -376,7 +378,15 @@ fn hydrate_from_real_server(
         let room_detail = client.get_room(&room.room_id).await.expect("get_room");
         let snapshot = client.get_snapshot().await.expect("get_snapshot");
 
+        let bot_key = format!("bot:{}", bot.bot_id);
+        let room_key = format!("room:{}", room.room_id);
+        let bot_usage = client.get_usage_session(&bot_key).await.expect("bot usage");
+        let room_usage = client.get_usage_session(&room_key).await.expect("room usage");
+        assert_eq!(bot_usage.session_id, bot_key);
+        assert_eq!(room_usage.session_id, room_key);
         ServerHydratedFixture {
+            bot_usage,
+            room_usage,
             base_url: base_url.clone(),
             token: token.to_string(),
             bot,
@@ -1486,6 +1496,8 @@ pub fn run() {
             pane.set_rooms(vec![room], cx);
             pane.set_room_detail(room_detail, cx);
             pane.select_bot_external(bot_id.clone(), cx);
+            assert_eq!(pane.usage_id().as_deref(), Some(fixture.bot_usage.session_id.as_str()));
+            pane.apply_usage(fixture.bot_usage.clone(), cx);
             pane
         });
 
@@ -1553,6 +1565,10 @@ pub fn run() {
             bots_pane.update(cx, |pane, cx| {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
+                assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
+                pane.apply_usage(fixture.room_usage.clone(), cx);
+                pane.apply_usage(fixture.bot_usage.clone(), cx);
+                assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
                 pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(

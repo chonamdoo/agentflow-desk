@@ -32,9 +32,15 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Text
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -375,7 +381,7 @@ internal fun UnifiedChatComposer(
                         if (onOpenPlus != null) PlusActionButton(onClick = onOpenPlus)
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.End,
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)
@@ -511,8 +517,20 @@ internal fun UnifiedChatComposer(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlusActionButton(onClick: () -> Unit) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+        tooltip = { PlainTooltip { Text("추가") } },
+        state = rememberTooltipState(),
+    ) {
+        ComposerPlusIcon(onClick)
+    }
+}
+
+@Composable
+private fun ComposerPlusIcon(onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
@@ -532,7 +550,7 @@ private fun PlusActionButton(onClick: () -> Unit) {
                 interactionSource = interactionSource,
                 indication = null,
                 role = Role.Button,
-                onClickLabel = "빠른 동작",
+                onClickLabel = "추가",
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,

@@ -1944,6 +1944,7 @@ pub struct ThreadPane {
     pub session_context_tokens: Option<u64>,
     pub session_context_usage: Option<SessionContextUsageSummary>,
     pub context_panel_expanded: bool,
+    context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
@@ -2126,6 +2127,7 @@ impl ThreadPane {
             session_context_tokens: None,
             session_context_usage: None,
             context_panel_expanded: false,
+            context_toggle_bounds: Arc::new(Mutex::new(None)),
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
@@ -2831,105 +2833,15 @@ impl ThreadPane {
             .or(usage.compaction.threshold_percent)
             .unwrap_or(50);
         let bounds = self.composer_bounds?;
-        let width = (bounds.size.width + px(crate::theme::composer_layout::INSET) * 2.)
-            .min(px(crate::theme::composer_layout::PANEL));
-        let top = bounds.top() - px(space::S6U);
-        let top = top.min(window.viewport_size().height);
-        let close = div()
-            .id("thread-context-close")
-            .size(px(crate::theme::component_size::CONTROL_SM))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.context_panel_expanded = false;
-                cx.notify();
-            }))
-            .child(icon_svg(
-                IconName::Close,
-                crate::theme::component_size::ICON_MD,
-                rgb(palette.fg2).into(),
-            ));
-        let mut card = div()
-            .id("thread-context-compaction-card")
-            .w(width)
-            .max_h((top - px(space::S2U)).max(px(space::S8U)))
-            .overflow_y_scroll()
-            .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_2())
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .text_size(px(type_scale::XS2))
-            .text_color(rgb(palette.fg2))
-            .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                if this.composer_bounds.is_none_or(|b| ev.position.y < b.top()) {
-                    this.context_panel_expanded = false;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("컨텍스트"),
-                    )
-                    .child(close),
-            )
-            .child(
-                div()
-                    .id("thread-context-usage-reading")
-                    .flex_shrink_0()
-                    .child(display.usage_summary.clone()),
-            );
-        if let Some(pct) = display.used_percent_clamped {
-            card = card.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .h(px(space::S1U))
-                    .rounded_full()
-                    .bg(rgb(palette.s3))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(palette.ring))
-                            .w(gpui::relative(pct / 100.)),
-                    ),
-            );
-        }
-        if let Some(label) = display.model_label {
-            card = card.child(div().flex_shrink_0().truncate().child(label));
-        }
-        card = card
-            .child(
-                div()
-                    .id("thread-context-policy-summary")
-                    .flex_shrink_0()
-                    .child(format!(
-                        "{} · {}",
-                        display.source_label, display.policy_summary
-                    )),
-            )
-            .child(
-                div()
-                    .id("thread-context-compaction-counts")
-                    .flex_shrink_0()
-                    .text_color(rgb(palette.fg3))
-                    .child(display.counts_summary),
-            );
+        let (mut card, top) = crate::composer::context_card(
+            bounds,
+            self.context_toggle_bounds.clone(),
+            &display,
+            palette,
+            window,
+            cx,
+            |pane| pane.context_panel_expanded = false,
+        );
         if !is_archived {
             let mut preset_row = div()
                 .flex_shrink_0()
@@ -3013,20 +2925,7 @@ impl ThreadPane {
             }
             card = card.child(preset_row).child(actions_row);
         }
-        Some(
-            deferred(
-                anchored()
-                    .anchor(gpui::Corner::BottomRight)
-                    .position(gpui::point(
-                        bounds.right() + px(crate::theme::composer_layout::INSET),
-                        top,
-                    ))
-                    .snap_to_window_with_margin(px(space::S2U))
-                    .child(card),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
+        Some(crate::composer::place_context_card(bounds, top, card))
     }
 
     pub fn dismiss_compact_suggestion(&mut self, cx: &mut Context<Self>) {
@@ -7622,9 +7521,9 @@ impl Render for ThreadPane {
                             .when(!self.new_task_draft && self.session_id.is_some(), |d| {
                                 d.when_some(self.session_context_usage.as_ref(), |d, usage| {
                                     let pct = build_session_context_display(usage).used_percent_clamped;
+                                    let toggle = self.context_toggle_bounds.clone();
                                     d.child(
-                                        layout.context(pct, self.context_panel_expanded, palette)
-                                            .cursor_pointer()
+                                        layout.context(pct, self.context_panel_expanded, palette, toggle, true)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.close_model_picker(cx);
                                                 this.context_panel_expanded = !this.context_panel_expanded;
@@ -10698,6 +10597,25 @@ fn thread_now_epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_popup_only_exempts_its_own_toggle_from_outside_clicks() {
+        let bounds = Bounds::new(
+            gpui::point(px(150.), px(300.)),
+            gpui::size(px(40.), px(40.)),
+        );
+        assert!(crate::composer::context_toggle_hit(
+            Some(bounds),
+            bounds.center()
+        ));
+        for (x, y) in [(100., 320.), (160., 280.), (210., 320.), (150., 370.)] {
+            assert!(!crate::composer::context_toggle_hit(
+                Some(bounds),
+                gpui::point(px(x), px(y))
+            ));
+        }
+        assert!(!crate::composer::context_toggle_hit(None, bounds.center()));
+    }
+
     use super::*;
     use crate::genui_view::parse_inline_a2ui_block;
 

@@ -6,6 +6,15 @@ struct ComposerUsageSource: Sendable {
     let profile: RemoteHostProfile
     let repository: any ComposerUsageRepository
 
+    static func sessionID(for target: ComposerModelTarget?, roomID: String?) -> String? {
+        if let roomID { return roomID.isEmpty ? nil : "room:\(roomID)" }
+        switch target {
+        case .session(let id): return id.isEmpty ? nil : id
+        case .bot(let id): return id.isEmpty ? nil : "bot:\(id)"
+        case nil: return nil
+        }
+    }
+
     func identity(for sessionID: String) -> [String] {
         [profile.id, profile.baseURL.absoluteString, profile.environmentId ?? "", sessionID]
     }
@@ -30,6 +39,13 @@ struct ComposerUsageButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var usage: ComposerUsage?
     @State private var expanded = false
+    @State private var refresh = 0
+    @State private var stale = false
+
+    private struct Request: Equatable {
+        let busy: Bool
+        let refresh: Int
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -38,6 +54,7 @@ struct ComposerUsageButton: View {
                 let label = usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "미확인"
                 Button {
                     expanded = true
+                    refresh += 1
                 } label: {
                     HStack(spacing: AgentFlowSpace.u1) {
                         ZStack {
@@ -64,6 +81,9 @@ struct ComposerUsageButton: View {
                 .popover(isPresented: $expanded) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                         Text("컨텍스트 · \(label)").font(.headline)
+                        if stale {
+                            Text("새로고침하지 못해 이전 사용량을 표시합니다.").font(.footnote)
+                        }
                         LabeledContent("사용한 토큰", value: usage.usageStatus == "observed" ? usage.usedTokens?.formatted() ?? "—" : "—")
                         LabeledContent("남은 토큰", value: usage.usageStatus == "observed" ? usage.remainingTokens?.formatted() ?? "—" : "—")
                         LabeledContent("전체 토큰", value: usage.contextWindowTokens?.formatted() ?? "—")
@@ -74,11 +94,16 @@ struct ComposerUsageButton: View {
                 }
             }
         }
-        .task(id: [busy, expanded]) {
+        .task(id: Request(busy: busy, refresh: refresh)) {
             guard !busy || expanded else { return }
-            let snapshot = try? await source.repository.fetchContextUsage(sessionID: id)
-            guard !Task.isCancelled else { return }
-            usage = snapshot
+            do {
+                let snapshot = try await source.repository.fetchContextUsage(sessionID: id)
+                guard !Task.isCancelled else { return }
+                usage = snapshot
+                stale = false
+            } catch {
+                if !Task.isCancelled { stale = true }
+            }
         }
     }
 }

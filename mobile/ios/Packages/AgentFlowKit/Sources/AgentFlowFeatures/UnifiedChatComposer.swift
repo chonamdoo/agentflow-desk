@@ -284,11 +284,7 @@ struct UnifiedChatComposer: View {
     @Environment(\.composerUsageSource) private var usageSource
 
     private var usageID: String? {
-        switch modelConfig?.target {
-        case .session(let id): return id
-        case .bot(let id): return "bot:\(id)"
-        case nil: return roomUsageID
-        }
+        ComposerUsageSource.sessionID(for: modelConfig?.target, roomID: roomUsageID)
     }
 
     private var hasRoomPlusMenuItems: Bool {
@@ -806,7 +802,9 @@ struct UnifiedChatComposer: View {
                 )
             }
         )
+        .help("추가")
         .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
+        .accessibilityHint("추가 메뉴를 엽니다")
         .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
         .fixedSize(horizontal: true, vertical: false)
         .layoutPriority(1)

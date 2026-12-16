@@ -139,7 +139,11 @@ fn seed_settings_with_fake_claude(data_dir: &Path, claude_bin: &Path) {
         "setupCompleted": true,
         "setup": { "completed": true },
         "providers": {
-            "claude": { "path": claude_bin.display().to_string() }
+            "claude": { "path": claude_bin.display().to_string() },
+            "allowlist": [
+                { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                { "provider": "claude", "model": "claude-opus-4-6[1m]", "account": "default" }
+            ]
         }
     });
     fs::write(

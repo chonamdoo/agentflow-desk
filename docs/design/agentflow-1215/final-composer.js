@@ -129,9 +129,10 @@ function mountFinalComposer() {
   });
   function mount() {
     const box = root.querySelector(".composer");
+    if (box?.classList.contains("af-box")) return;
     panel.hidePopover();
     observer.disconnect();
-    if (!box || box.classList.contains("af-box")) return;
+    if (!box) return;
     const field = box.querySelector("textarea"), send = box.querySelector('[data-k="send"]');
     const file = box.querySelector('[data-k="attach"],[data-k="tools"]');
     const model = box.querySelector('[data-k="pickModel"]') || document.createElement("button");

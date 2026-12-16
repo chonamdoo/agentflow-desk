@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,6 +35,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ComposerUsage
+import java.text.NumberFormat
 import kotlin.math.roundToInt
 
 internal data class ComposerUsageSource(
@@ -51,10 +53,16 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
     val colors = AgentFlowTokens.colors
     var usage by remember(source, id) { mutableStateOf<ComposerUsage?>(null) }
     var expanded by remember(source, id) { mutableStateOf(false) }
-    LaunchedEffect(source, id, busy, expanded) {
+    var refresh by remember(source, id) { mutableIntStateOf(0) }
+    var stale by remember(source, id) { mutableStateOf(false) }
+    LaunchedEffect(source, id, busy, refresh) {
         if (!busy || expanded) {
-            usage = source.read(id).getOrNull()
-            if (usage == null) expanded = false
+            source.read(id).onSuccess {
+                usage = it
+                stale = false
+            }.onFailure {
+                stale = true
+            }
         }
     }
     val current = usage ?: return
@@ -65,7 +73,10 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
             .sizeIn(minWidth = AgentFlowComponentSize.composerButton, minHeight = AgentFlowComponentSize.composerButton)
             .testTag("composer-usage")
             .semantics { contentDescription = "컨텍스트 $label" }
-            .clickable(role = Role.Button) { expanded = true },
+            .clickable(role = Role.Button) {
+                expanded = true
+                refresh++
+            },
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -76,7 +87,14 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
             trackColor = colors.line2,
             strokeWidth = AgentFlowBorder.thick,
         )
-        if (wide && percent != null) Text(label, color = colors.fg2, style = MaterialTheme.typography.labelMedium)
+        if (wide && percent != null) {
+            Text(
+                label,
+                modifier = Modifier.clearAndSetSemantics {},
+                color = colors.fg2,
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
     }
     if (expanded) {
         AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }) {
@@ -89,10 +107,12 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
                     .padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
+                val format = NumberFormat.getIntegerInstance()
                 Text("컨텍스트 · $label", style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                Text("사용한 토큰  " + (current.used ?: "—"), color = colors.fg2)
-                Text("남은 토큰  " + (current.remaining ?: "—"), color = colors.fg2)
-                Text("전체 토큰  " + (current.capacity ?: "—"), color = colors.fg2)
+                if (stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
+                Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
+                Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
+                Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
             }
         }
     }

@@ -5130,6 +5130,10 @@ impl DeskApp {
             app.load_session_surfaces(&sid, cx);
         }
 
+        cx.observe(&app.bots_pane, |this, _, cx| {
+            this.sync_bot_usage(cx);
+        })
+        .detach();
         app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
             app.backend.refresh_bots_summary();
@@ -5220,8 +5224,9 @@ impl DeskApp {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
-                let alive = this.update(cx, |app, _| {
+                let alive = this.update(cx, |app, cx| {
                     if app.surface_state.connection.connected {
+                        app.sync_bot_usage(cx);
                         app.backend.refresh_usage_limits();
                         if app.center_mode == CenterMode::Reports {
                             app.backend.load_usage_server_limits();
@@ -6059,6 +6064,27 @@ impl DeskApp {
         let branch = meta.and_then(|m| m.branch.clone());
         let worktree_path = meta.and_then(|m| m.worktree_path.clone());
         (project_name, branch, worktree_path)
+    }
+
+    fn sync_bot_usage(&mut self, cx: &mut Context<Self>) {
+        if self.center_mode != CenterMode::Bots || !self.surface_state.connection.connected {
+            return;
+        }
+        let Some(sid) = self.bots_pane.read(cx).usage_id() else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .status_bar_last_session_usage_fetch
+            .as_ref()
+            .is_some_and(|(last, ts)| {
+                last == &sid && now.duration_since(*ts) < Duration::from_secs(3)
+            })
+        {
+            return;
+        }
+        self.status_bar_last_session_usage_fetch = Some((sid.clone(), now));
+        self.backend.refresh_status_bar_session_usage(sid);
     }
 
     fn sync_status_bar_usage(&mut self, force: bool) {
@@ -12250,7 +12276,14 @@ impl DeskApp {
             BackendMsg::StatusBarSessionUsageLoaded {
                 session_id, result, ..
             } => {
-                if let Ok(summary) = result {
+                if let Ok(summary) = result
+                    && summary.session_id == session_id
+                {
+                    if session_id.starts_with("bot:") || session_id.starts_with("room:") {
+                        self.bots_pane
+                            .update(cx, |pane, cx| pane.apply_usage(summary, cx));
+                        return;
+                    }
                     self.status_bar_session_usage_cache
                         .insert(session_id, summary);
                     self.sync_thread_context_tokens(cx);

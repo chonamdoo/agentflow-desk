@@ -529,7 +529,7 @@ pub(crate) fn render_sized_model_picker_trigger(
                 d.child(icon_svg(
                     IconName::Settings,
                     crate::theme::component_size::ICON_LG,
-                    Hsla::from(rgb(palette.fg2)),
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
                 ))
             })
             .when(!icon_only, |d| {

@@ -35,6 +35,7 @@ import {
   ComposerFrame,
   ComposerToolbar,
 } from "@/components/composer/composer-frame";
+import { ComposerContext } from "@/components/composer/context-window";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -4460,6 +4461,13 @@ export function BotWorkspace({
                   >
                     {activeBot.modelLabel}
                   </span>
+                  {ambientQueryClient && (
+                    <ComposerContext
+                      key={activeBot.botId}
+                      usageSessionId={`bot:${activeBot.botId}`}
+                      refreshKey={`${chronologicalMessages.at(-1)?.messageId}:${runBusy}:${streamingMessageId}`}
+                    />
+                  )}
                   {(Boolean(streamingChatMessage) || runBusy) &&
                   !runPrompt.trim() &&
                   onToggleBotState ? (
@@ -4468,7 +4476,8 @@ export function BotWorkspace({
                       data-testid="bot-run-stop-btn"
                       aria-label="답변 멈추기"
                       onClick={() => onToggleBotState(activeBot.botId, "paused")}
-                      className="ds-press inline-flex size-8 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                      data-composer-stop=""
+                      className="ds-press"
                     >
                       <Square className="size-3 fill-current" />
                     </button>
@@ -5469,6 +5478,13 @@ export function BotWorkspace({
                             </fieldset>
                           </ActionSheetDialog>
                         </div>
+                        {ambientQueryClient && (
+                          <ComposerContext
+                            key={activeRoom.roomId}
+                            usageSessionId={`room:${activeRoom.roomId}`}
+                            refreshKey={`${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`}
+                          />
+                        )}
                         {!pendingRetry &&
                         responding &&
                         !estopActive &&
@@ -5481,7 +5497,8 @@ export function BotWorkspace({
                             data-testid="room-composer-stop-btn"
                             aria-label="대화 멈추기"
                             onClick={activeRoomStopHandler}
-                            className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                            data-composer-stop=""
+                            className="ds-press"
                           >
                             <Square className="size-3 fill-current" />
                           </button>

@@ -208,12 +208,20 @@ function SessionCompactionControls({
   );
 }
 
-function useContextReading(session: Session) {
-  const liveUsage = useTranscriptsStore((s) => s.byId[session.id]?.usage ?? null);
-  const { data: sessionUsage } = useLiveSessionUsage(
-    session.id,
-    `${session.model}:${session.status}`,
-  );
+type ContextSource =
+  | { session: Session }
+  | { usageSessionId: `bot:${string}` | `room:${string}`; refreshKey: string };
+
+function useContextReading(source: ContextSource) {
+  const sessionId = "session" in source ? source.session.id : source.usageSessionId;
+  const refreshKey =
+    "session" in source ? `${source.session.model}:${source.session.status}` : source.refreshKey;
+  const liveUsage = useTranscriptsStore((s) => s.byId[sessionId]?.usage ?? null);
+  const {
+    data: sessionUsage,
+    refetch,
+    isRefetchError,
+  } = useLiveSessionUsage(sessionId, refreshKey);
   const restContext = sessionUsage?.contextUsage;
   const restObserved = restContext?.usageStatus === "observed" && restContext.usedTokens !== null;
   const used =
@@ -239,6 +247,10 @@ function useContextReading(session: Session) {
       ? "—"
       : `${hasObservedUsage ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens${pctLabel !== null ? ` · ${pctLabel}` : ""}`;
   return {
+    sessionId,
+    session: "session" in source ? source.session : undefined,
+    refetch,
+    isRefetchError,
     hasObservedUsage,
     pct,
     pctLabel,
@@ -248,12 +260,18 @@ function useContextReading(session: Session) {
   };
 }
 
-export function ComposerContext({ session }: { session: Session }) {
+export function ComposerContext(source: ContextSource) {
   const { lang } = useI18n();
-  const { pct, pctLabel, reading } = useContextReading(session);
+  const usage = useContextReading(source);
+  const { pct, pctLabel, reading } = usage;
   const label = lang === "ko" ? "컨텍스트" : "Context";
+  if (!usage.session && !usage.sessionUsage?.contextUsage) return null;
   return (
-    <Popover>
+    <Popover
+      onOpenChange={(open) => {
+        if (open && !usage.session) void usage.refetch();
+      }}
+    >
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -283,7 +301,7 @@ export function ComposerContext({ session }: { session: Session }) {
               />
             )}
           </svg>
-          <span>{pctLabel ?? "—"}</span>
+          {pctLabel !== null && <span>{pctLabel}</span>}
         </Button>
       </PopoverTrigger>
       <PopoverContent
@@ -293,16 +311,21 @@ export function ComposerContext({ session }: { session: Session }) {
         collisionPadding={12}
         className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
       >
-        <ContextWindow session={session} />
+        <ContextPanel usage={usage} />
       </PopoverContent>
     </Popover>
   );
 }
 
 export function ContextWindow({ session }: { session: Session }) {
+  const usage = useContextReading({ session });
+  return <ContextPanel usage={usage} />;
+}
+
+function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const { hasObservedUsage, pct, reading, sessionUsage, compaction } = useContextReading(session);
+  const { session, sessionId, hasObservedUsage, pct, reading, sessionUsage, compaction } = usage;
   const thresholdPercent = compaction?.thresholdPercent ?? null;
   const thresholdTokens = compaction?.thresholdTokens ?? null;
   const hasCumulativeTotals =
@@ -315,8 +338,15 @@ export function ContextWindow({ session }: { session: Session }) {
         <h3 className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">
           {isKo ? "대화 문맥" : "Context window"}
         </h3>
-        <CompactNow key={session.id} session={session} />
+        {session && <CompactNow key={session.id} session={session} />}
       </div>
+      {usage.isRefetchError && (
+        <p className="text-2xs text-muted-foreground">
+          {isKo
+            ? "새로고침하지 못해 이전 사용량을 표시합니다."
+            : "Could not refresh. Showing previous usage."}
+        </p>
+      )}
       {pct !== null && (
         <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
           <div
@@ -342,15 +372,21 @@ export function ContextWindow({ session }: { session: Session }) {
         >
           {reading}
         </span>
-        <SessionCostText sessionId={session.id} />
+        <SessionCostText sessionId={sessionId} />
       </div>
+      {!session && sessionUsage?.contextUsage?.remainingTokens != null && (
+        <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
+          <span>{isKo ? "남은 토큰" : "Remaining tokens"}</span>
+          <span>{compact(sessionUsage.contextUsage.remainingTokens)}</span>
+        </div>
+      )}
       {hasCumulativeTotals && (
         <div className="flex items-center justify-between gap-(--s3u) text-3xs text-muted-foreground tabular-nums">
           <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
-          <SessionTotalTokensText sessionId={session.id} />
+          <SessionTotalTokensText sessionId={sessionId} />
         </div>
       )}
-      {compaction && (
+      {session && compaction && (
         <div className="space-y-(--s1u) pt-(--s0_5u)">
           {thresholdPercent !== null && (
             <div

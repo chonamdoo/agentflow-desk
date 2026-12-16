@@ -2544,6 +2544,9 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
+    usage: Option<desk_protocol::UsageSessionSummary>,
+    pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
+    context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
@@ -2729,6 +2732,9 @@ impl BotsPane {
             picker_providers: Vec::new(),
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
+            usage: None,
+            context_toggle_bounds: Default::default(),
+            context_panel_for: None,
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
@@ -2799,6 +2805,8 @@ impl BotsPane {
         {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
+            self.usage = None;
+            self.context_panel_for = None;
             self.connected = connected;
             cx.notify();
         }
@@ -4830,6 +4838,70 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn usage_id(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        self.active_room_id
+            .as_ref()
+            .map(|id| format!("room:{id}"))
+            .or_else(|| self.selected_bot_id.as_ref().map(|id| format!("bot:{id}")))
+    }
+
+    pub(crate) fn apply_usage(
+        &mut self,
+        summary: desk_protocol::UsageSessionSummary,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage_id().as_deref() == Some(summary.session_id.as_str())
+            && self.usage.as_ref() != Some(&summary)
+        {
+            self.usage = Some(summary);
+            cx.notify();
+        }
+    }
+
+    fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
+        let id = self.usage_id()?;
+        let summary = self.usage.as_ref().filter(|v| v.session_id == id)?;
+        summary
+            .context_usage
+            .as_ref()
+            .map(crate::thread_pane::build_session_context_display)
+    }
+
+    fn usage_button(
+        &self,
+        layout: crate::composer::ComposerLayout,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let display = self.usage_display()?;
+        let expanded =
+            self.context_panel_for.is_some() && self.context_panel_for == self.usage_id();
+        Some(
+            layout
+                .context(
+                    display.used_percent_clamped,
+                    expanded,
+                    palette,
+                    self.context_toggle_bounds.clone(),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_model_picker(cx);
+                    this.close_room_reply_picker(cx);
+                    let id = this.usage_id();
+                    this.context_panel_for = if this.context_panel_for == id {
+                        None
+                    } else {
+                        id
+                    };
+                    cx.notify();
+                })),
+        )
+    }
+
     pub fn active_room_id(&self) -> Option<&str> {
         self.active_room_id.as_deref()
     }
@@ -5923,6 +5995,8 @@ impl BotsPane {
     }
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
+        self.usage = None;
+        self.context_panel_for = None;
         if self.active_room_id.is_some() {
             self.park_composer();
         }
@@ -6133,6 +6207,7 @@ impl BotsPane {
     }
 
     fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.context_panel_for = None;
         if self.model_picker_open {
             self.model_picker_open = false;
         } else {
@@ -7692,6 +7767,11 @@ impl BotsPane {
             if self.composer.is_composing() {
                 return;
             }
+            if self.context_panel_for.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.room_reply_picker_open {
                 self.close_room_reply_picker(cx);
                 cx.stop_propagation();
@@ -8682,6 +8762,24 @@ impl Render for BotsPane {
         }
 
         root = root.child(body);
+        if self.context_panel_for != self.usage_id() {
+            self.context_panel_for = None;
+        }
+        if self.context_panel_for.is_some()
+            && let Some(bounds) = self.composer_bounds
+            && let Some(display) = self.usage_display()
+        {
+            let (card, top) = crate::composer::context_card(
+                bounds,
+                self.context_toggle_bounds.clone(),
+                &display,
+                palette,
+                window,
+                cx,
+                |pane| pane.context_panel_for = None,
+            );
+            root = root.child(crate::composer::place_context_card(bounds, top, card));
+        }
 
         if let Some(menu) = self.context_menu.clone() {
             let has_selection = self.text_selection.borrow().has_selection();
@@ -13003,6 +13101,7 @@ impl BotsPane {
             );
         }
 
+        right_actions = right_actions.children(self.usage_button(layout, palette, cx));
         let show_room_stop = should_render_room_composer_stop(
             is_running,
             &current_text,
@@ -13609,7 +13708,7 @@ impl BotsPane {
         let pane_for_attach = cx.entity().clone();
         let mut left_hints = div()
             .flex_1()
-            .min_w(px(160.0))
+            .min_w(px(layout.button()))
             .max_w_full()
             .flex()
             .flex_wrap()
@@ -13894,6 +13993,7 @@ impl BotsPane {
                                         ),
                                 )
                             })
+                            .children(self.usage_button(layout, palette, cx))
                             .child(
                                 if should_render_bot_composer_stop(
                                     self.is_active_bot_working_turn(bot),

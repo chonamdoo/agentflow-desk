@@ -1079,6 +1079,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
 
     public func fetchContextUsage(sessionID: String) async throws -> ComposerUsage? {
         struct UsageResponse: Decodable, Sendable {
+            let sessionId: String
             let contextUsage: ComposerUsage?
         }
         let (profile, token) = try await activeContext()
@@ -1088,7 +1089,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             path: "/api/usage/sessions/\(key)",
             bearerToken: token
         )
-        return response.contextUsage
+        return response.sessionId == sessionID ? response.contextUsage : nil
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {

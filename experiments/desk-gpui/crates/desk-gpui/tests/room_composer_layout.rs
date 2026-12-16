@@ -282,6 +282,15 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 pane.set_rooms(vec![room], cx);
                 pane.set_room_detail(detail, cx);
                 pane.select_room(Some("room-ux-p2".to_string()), cx);
+                pane.apply_usage(desk_protocol::UsageSessionSummary {
+                    session_id: "room:room-ux-p2".to_string(),
+                    context_usage: Some(Default::default()),
+                    ..Default::default()
+                }, cx);
+                pane.apply_usage(desk_protocol::UsageSessionSummary {
+                    session_id: "bot:bot-long-kr".to_string(),
+                    ..Default::default()
+                }, cx);
                 pane
             });
 
@@ -358,6 +367,11 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "attach_btn", attach, card, failures);
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
+                let usage = bots_pane.read(cx).context_toggle_bounds.lock().expect("context bounds").expect("room usage retained after stale bot response");
+                check_inside(&tag, "context", usage, card, failures);
+                if usage.left() < model.right() || usage.right() > send.left() {
+                    failures.push(format!("{tag}: expected model, context and send in order"));
+                }
                 check_inside(&tag, "send_btn", send, card, failures);
                 check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
                 check_inside(&tag, "msg_duration", msg_dur, msg_card, failures);

@@ -1,5 +1,5 @@
 import { Plus } from "lucide-react";
-import type { ComponentProps } from "react";
+import { type ComponentProps, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
@@ -28,11 +28,22 @@ export function ComposerAttachButton({
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
+  const button = useRef<HTMLButtonElement>(null);
+  const [offset, setOffset] = useState(0);
   return (
     <TooltipProvider>
-      <Tooltip>
+      <Tooltip
+        onOpenChange={(open) => {
+          const target = button.current;
+          const frame = target?.closest(".message-box");
+          if (open && target && frame) {
+            setOffset(target.getBoundingClientRect().top - frame.getBoundingClientRect().top);
+          }
+        }}
+      >
         <TooltipTrigger asChild>
           <Button
+            ref={button}
             type="button"
             variant="ghost"
             size="icon"
@@ -43,7 +54,7 @@ export function ComposerAttachButton({
             <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom" sideOffset={4}>
+        <TooltipContent side="top" align="start" sideOffset={offset}>
           {t("composer.attachTooltip")}
         </TooltipContent>
       </Tooltip>

@@ -13,15 +13,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -73,6 +78,97 @@ class UnifiedChatComposerReplySpecTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun compactModelMenuChangesEffortAndPlusLongPressShowsAddHint() {
+        val model = ChatModelOption("test", "local", "m", "모델", efforts = listOf("low", "high"))
+        var selected by mutableStateOf<ChatModelOption?>(model)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(239.dp)) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        onOpenPlus = {},
+                        modelTargetId = "session",
+                        selectedModel = selected,
+                        onLoadModels = { Result.success(listOf(model)) },
+                        onSelectModel = { selected = it },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("composer-plus-button").performTouchInput { longClick() }
+        composeRule.onNodeWithText("추가").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("모델 및 추론 강도 선택", substring = true).performClick()
+        composeRule.onNodeWithText("추론 강도").assertIsDisplayed()
+        composeRule.onNodeWithText("높음").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.runOnIdle { assertEquals("high", selected?.effort) }
+    }
+
+    @Test
+    fun contextRefreshFailureKeepsReadingWithoutReloadingAtDismissAndIsolatesRoom() {
+        val calls = mutableListOf<String>()
+        var scope by mutableStateOf("bot:42")
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            calls.add(id)
+            if (calls.size == 1) Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+            else Result.failure(IllegalStateException("offline"))
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        usageSessionId = scope,
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertIsDisplayed()
+        composeRule.onNodeWithText("64,000", substring = true).assertIsDisplayed()
+        composeRule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+            .performSemanticsAction(SemanticsActions.Dismiss)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42"), calls) }
+        scope = "room:42"
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42", "room:42"), calls) }
+    }
+
+    @Test
+    fun contextSessionPathPreservesLiteralBotAndRoomPrefix() {
+        val baseUrl = System.getenv("AFDESK_TEST_SERVER_URL")?.takeIf(String::isNotBlank)
+        val localServer = if (baseUrl == null) MockWebServer().apply { start() } else null
+        try {
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl ?: requireNotNull(localServer).url("/").toString(), if (localServer == null) System.getenv("AFDESK_TEST_TOKEN") else null)
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            for (id in listOf("room:room-release-check", "bot:room-release-check")) {
+                localServer?.enqueue(MockResponse().setBody("""{"sessionId":"$id","contextUsage":{"usageStatus":"unknown"}}"""))
+                val result = runBlocking { api.getSessionUsage(id) }
+                assertEquals("/api/usage/sessions/$id", result.raw().request.url.encodedPath)
+                assertTrue(result.isSuccessful)
+                assertEquals(id, result.body()?.sessionId)
+                assertTrue(result.body()?.contextUsage != null)
+            }
+        } finally {
+            localServer?.shutdown()
+        }
+    }
 
     @Test
     fun toolbarKeepsModelUsageAndSendInsideTheCardWhileResizing() {

@@ -10,7 +10,8 @@ import {
   Square,
 } from "lucide-react";
 import { type ChangeEvent, useRef, useState } from "react";
-import { ComposerAttachButton } from "../composer/composer-frame";
+import { useI18n } from "@/lib/i18n";
+import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "../composer/composer-frame";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -187,6 +188,7 @@ export function StudioSessionView({
   onSignOff,
   onSelectDeliverable,
 }: StudioSessionViewProps) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState("");
   const [selectedModel, setSelectedModel] = useState(session.model);
   const [selectedEffort, setSelectedEffort] = useState<StudioEffortLevel>(session.effort);
@@ -625,88 +627,47 @@ export function StudioSessionView({
         )}
       </div>
 
-      <div
-        data-testid="studio-composer"
-        className="flex flex-col gap-2.5 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] p-3.5 shadow-[var(--lift-2,inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),0_6px_18px_-6px_oklch(0_0_0/36%))]"
-      >
-        <div
-          data-testid="bot-command-hints"
-          className="flex flex-wrap items-center gap-1.5 text-[11px]"
-        >
-          <span className="text-muted-foreground">봇 명령:</span>
-          {BOT_COMPOSER_HINTS.map((hint) => (
-            <button
-              key={hint.label}
-              type="button"
-              disabled={readOnly}
-              onClick={() => setDraft(hint.template)}
-              className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[11px] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {hint.label}
-            </button>
-          ))}
-        </div>
+      <div className="message-dock">
+        <ComposerFrame data-testid="studio-composer">
+          <div
+            data-testid="bot-command-hints"
+            className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]"
+          >
+            <span className="text-muted-foreground">봇 명령:</span>
+            {BOT_COMPOSER_HINTS.map((hint) => (
+              <button
+                key={hint.label}
+                type="button"
+                disabled={readOnly}
+                onClick={() => setDraft(hint.template)}
+                className="rounded-full bg-[var(--s2,var(--muted))] px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] text-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))] transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {hint.label}
+              </button>
+            ))}
+          </div>
 
-        <textarea
-          aria-label="스튜디오 지시 입력"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          disabled={readOnly}
-          rows={3}
-          placeholder={
-            readOnly
-              ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
-              : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
-          }
-          className="w-full resize-none rounded-[var(--r-md,9px)] border border-border bg-[var(--sunk,transparent)] px-3 py-2 text-sm outline-none focus-visible:border-ring disabled:cursor-not-allowed disabled:opacity-60"
-        />
+          <textarea
+            aria-label="스튜디오 지시 입력"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            disabled={readOnly}
+            rows={3}
+            placeholder={
+              readOnly
+                ? "읽기 전용 세션에서는 메시지를 보낼 수 없습니다."
+                : "대본 수정, 컷 검수, 카드뉴스 시안 요청 또는 /bot 명령을 입력하세요..."
+            }
+            className="message-body disabled:cursor-not-allowed disabled:opacity-60"
+          />
 
-        {attachmentError && (
-          <p role="alert" className="text-xs text-status-failed">
-            {attachmentError}
-          </p>
-        )}
+          {attachmentError && (
+            <p role="alert" className="text-xs text-status-failed">
+              {attachmentError}
+            </p>
+          )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="모델 선택"
-              value={selectedModel}
-              disabled={readOnly}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              className="h-7 rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-            >
-              {modelChoices.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="추론 강도"
-              value={selectedEffort}
-              disabled={readOnly}
-              onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
-              className="h-7 rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
-            >
-              {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
-                <option key={level} value={level}>
-                  {EFFORT_LABELS[level]}
-                </option>
-              ))}
-            </select>
-
-            <span
-              data-testid="context-window-pill"
-              className={cn(
-                "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-                contextToneClass,
-              )}
-            >
-              문맥 {clampedContextPct}%
-            </span>
-
+          <ComposerToolbar>
             <input
               ref={fileInputRef}
               type="file"
@@ -717,36 +678,75 @@ export function StudioSessionView({
               onChange={handleFileChange}
             />
             <ComposerAttachButton
-              aria-label="이미지 첨부"
+              aria-label={t("composer.attachImageAria")}
               disabled={readOnly}
               onClick={() => fileInputRef.current?.click()}
             />
-          </div>
+            <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+              <select
+                aria-label="모델 선택"
+                value={selectedModel}
+                disabled={readOnly}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+              >
+                {modelChoices.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
 
-          <div className="flex items-center gap-2">
-            {session.status === "running" && (
+              <select
+                aria-label="추론 강도"
+                value={selectedEffort}
+                disabled={readOnly}
+                onChange={(e) => setSelectedEffort(e.target.value as StudioEffortLevel)}
+                className="h-7 max-w-full rounded-md border border-border bg-background px-2 text-xs disabled:opacity-50"
+              >
+                {(Object.keys(EFFORT_LABELS) as StudioEffortLevel[]).map((level) => (
+                  <option key={level} value={level}>
+                    {EFFORT_LABELS[level]}
+                  </option>
+                ))}
+              </select>
+
+              <span
+                data-testid="context-window-pill"
+                className={cn(
+                  "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
+                  contextToneClass,
+                )}
+              >
+                문맥 {clampedContextPct}%
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {session.status === "running" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  disabled={readOnly}
+                  onClick={() => onStopSession?.(session.id)}
+                >
+                  <Square className="size-3" />
+                  중지
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
-                variant="destructive"
-                disabled={readOnly}
-                onClick={() => onStopSession?.(session.id)}
+                disabled={readOnly || draft.trim().length === 0}
+                onClick={handleSend}
               >
-                <Square className="size-3" />
-                중지
+                <Send className="size-3.5" />
+                전송
               </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              disabled={readOnly || draft.trim().length === 0}
-              onClick={handleSend}
-            >
-              <Send className="size-3.5" />
-              전송
-            </Button>
-          </div>
-        </div>
+            </div>
+          </ComposerToolbar>
+        </ComposerFrame>
       </div>
     </section>
   );

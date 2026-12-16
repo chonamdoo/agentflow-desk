@@ -163,12 +163,23 @@ internal fun ChatModelPicker(
 
     BoxWithConstraints(modifier) {
         val showEffort = maxWidth >= AgentFlowComponentSize.composerButton * 4
+        val actionLabel = if (!showEffort && !selected?.efforts.isNullOrEmpty()) {
+            "모델 및 추론 강도 선택, ${formatEffortLabelKo(selected?.effort)}"
+        } else {
+            "모델 선택"
+        }
         if (maxWidth < AgentFlowComponentSize.composerCompactButton * 2) {
             Box(
-                modifier = Modifier.size(AgentFlowComponentSize.composerCompactButton).clickable(enabled = chipEnabled) { open = true },
+                modifier = Modifier
+                    .size(AgentFlowComponentSize.composerCompactButton)
+                    .clickable(enabled = chipEnabled, role = Role.Button) { open = true },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(DsIcons.Layers, contentDescription = "모델 선택, $labelText", tint = tokens.fg2)
+                Icon(
+                    DsIcons.Layers,
+                    contentDescription = "$actionLabel, $labelText",
+                    tint = if (chipEnabled) tokens.fg2 else tokens.fg4,
+                )
             }
         } else Row(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
@@ -176,7 +187,7 @@ internal fun ChatModelPicker(
         ) {
             ComposerPickerChip(
                 label = labelText,
-                actionLabel = "모델 선택",
+                actionLabel = actionLabel,
                 enabled = chipEnabled,
                 background = tokens.sunk,
                 modifier = Modifier.weight(1f, fill = false),

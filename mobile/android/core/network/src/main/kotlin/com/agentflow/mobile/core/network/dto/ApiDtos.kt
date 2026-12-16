@@ -874,7 +874,7 @@ data class UsageTotalsDto(
 )
 
 @Serializable
-data class SessionUsageDto(val contextUsage: SessionContextDto? = null)
+data class SessionUsageDto(val sessionId: String, val contextUsage: SessionContextDto? = null)
 
 @Serializable
 data class SessionContextDto(

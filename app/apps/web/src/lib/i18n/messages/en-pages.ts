@@ -419,6 +419,7 @@ export const enPages = {
   "composer.placeholder.running": "Queue a follow-up, or steer the running turn…",
   "composer.boxAria": "Message composer",
   "composer.messageAria": "Message",
+  "composer.attachImageAria": "Attach image",
   "composer.attachAria": "Attach files",
   "composer.mention": "Mention",
   "composer.attachTooltip": "Add",

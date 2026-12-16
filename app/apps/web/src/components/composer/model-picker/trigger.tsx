@@ -81,9 +81,9 @@ export function PickerTrigger({
       className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
     >
-      <SlidersHorizontal className="model-compact-icon hidden" aria-hidden />
+      <SlidersHorizontal className="model-compact-icon" aria-hidden />
       {providerId ? (
-        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
+        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0 grayscale">
           <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />
           {!ready && (
             <span

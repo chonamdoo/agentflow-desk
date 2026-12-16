@@ -428,6 +428,11 @@ final class AppUpdateAndComposerTests: XCTestCase {
                 starterPrompt: nil
             )
             XCTAssertFalse(room.id.isEmpty)
+            for sessionID in ["room:\(room.id)", "bot:room-release-check"] {
+                let usage = try await liveRepo.fetchContextUsage(sessionID: sessionID)
+                XCTAssertNotNil(usage, "Usage session id mismatch: \(sessionID)")
+            }
+
 
             let draftReply = "실서버 답장 전송 첫 줄\n재진입 저장 확인 둘째 줄"
             var updatesRequest = URLRequest(url: baseURL.appendingPathComponent("api/updates"))
@@ -661,6 +666,25 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertEqual(fourLineField.height, 96)
         XCTAssertEqual(fiveLineField.height, fourLineField.height)
         #endif
+    }
+
+    func testContextKeyKeepsRoomBotAndConversationWithSameIdentifierSeparate() {
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .session("42"), roomID: nil), "42")
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .bot("42"), roomID: nil), "bot:42")
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .bot("42"), roomID: "42"), "room:42")
+        XCTAssertNil(ComposerUsageSource.sessionID(for: .bot(""), roomID: nil))
+        XCTAssertNil(ComposerUsageSource.sessionID(for: nil, roomID: ""))
+        XCTAssertNil(ComposerUsageSource.sessionID(for: nil, roomID: nil))
+    }
+
+    func testModelSheetRetainsEffortChoicesWithOrWithoutStandaloneChip() throws {
+        let selection = ComposerModel(accountId: "a", provider: "local", model: "m", label: "Model")
+        let model = ComposerModel(accountId: "a", provider: "local", model: "m", label: "Model", efforts: ["low", "high"])
+        let loaded = try XCTUnwrap(ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: [model]))
+        XCTAssertEqual(loaded.efforts, ["low", "high"])
+        let selected = loaded.withEffort("high")
+        XCTAssertEqual(ComposerModelFormatters.activeModelWithEfforts(selection: selected, models: nil)?.effort, "high")
+        XCTAssertNil(ComposerModelFormatters.activeModelWithEfforts(selection: selected, models: [selection]))
     }
 
     func testContextUsageSeparatesUnknownAndObservedZero() throws {

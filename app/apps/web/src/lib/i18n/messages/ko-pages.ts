@@ -421,6 +421,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "대기열에 후속 메시지를 추가하거나 진행 중인 턴에 바로 전달하세요…",
   "composer.boxAria": "메시지 입력창",
   "composer.messageAria": "메시지",
+  "composer.attachImageAria": "이미지 첨부",
   "composer.attachAria": "파일 첨부",
   "composer.mention": "멘션",
   "composer.attachTooltip": "추가",

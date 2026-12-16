@@ -142,7 +142,7 @@ class UsageRepositoryImpl @Inject constructor(
         hostRepository.requireHost()
         val response = api.getSessionUsage(id)
         if (response.code() == 401) throw UnauthorizedSessionException()
-        val summary = response.body()?.contextUsage
+        val summary = response.body()?.takeIf { it.sessionId == id }?.contextUsage
         check(response.isSuccessful && summary != null) { "컨텍스트를 불러올 수 없습니다." }
         val observed = summary.takeIf { it.usageStatus == "observed" }
         ComposerUsage(observed?.usedTokens, observed?.remainingTokens, summary.contextWindowTokens, observed?.usedPercent)
