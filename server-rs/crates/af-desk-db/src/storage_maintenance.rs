@@ -1230,7 +1230,7 @@ pub fn restore_offline_verified_backup_staged<T>(
         });
     }
 
-    let mut live_was_wal = false;
+    let mut live_journal_guard = LiveJournalModeGuard::new(db_path);
     let live_memory_snapshot = if db_path.is_file() {
         {
             let live_conn = Connection::open(db_path)?;
@@ -1249,16 +1249,10 @@ pub fn restore_offline_verified_backup_staged<T>(
             }
             let previous_mode: String =
                 live_conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
-            live_was_wal = previous_mode.eq_ignore_ascii_case("wal");
+            live_journal_guard.restore_wal = previous_mode.eq_ignore_ascii_case("wal");
             live_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
         }
-        match read_live_memory_restore_snapshot(db_path) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                restore_live_journal_mode(db_path, live_was_wal);
-                return Err(err);
-            }
-        }
+        read_live_memory_restore_snapshot(db_path)?
     } else {
         MemoryRestoreSnapshot::default()
     };
@@ -1272,7 +1266,7 @@ pub fn restore_offline_verified_backup_staged<T>(
     let staged_path = parent.join(format!("{file_name}.restore-{nonce}.staging"));
     let fallback_path = parent.join(format!("{file_name}.restore-{nonce}.bak"));
 
-    let (outcome, mut memory_report) = match prepare_staged_backup_file(
+    let (outcome, mut memory_report) = prepare_staged_backup_file(
         db_path,
         backup_path,
         meta.len(),
@@ -1280,17 +1274,10 @@ pub fn restore_offline_verified_backup_staged<T>(
         &staged_path,
         &live_memory_snapshot,
         sanitize_staged,
-    ) {
-        Ok(prepared) => prepared,
-        Err(err) => {
-            restore_live_journal_mode(db_path, live_was_wal);
-            return Err(err);
-        }
-    };
+    )?;
 
     if let Err(err) = offline_lock.verify_still_owned() {
         cleanup_sqlite_staging_files(&staged_path);
-        restore_live_journal_mode(db_path, live_was_wal);
         return Err(err);
     }
 
@@ -1298,7 +1285,6 @@ pub fn restore_offline_verified_backup_staged<T>(
         Ok(s) => s,
         Err(err) => {
             cleanup_sqlite_staging_files(&staged_path);
-            restore_live_journal_mode(db_path, live_was_wal);
             return Err(err);
         }
     };
@@ -1316,7 +1302,6 @@ pub fn restore_offline_verified_backup_staged<T>(
         staged_projections.rollback();
         cleanup_sqlite_staging_files(&staged_path);
         let _ = fs::remove_file(&fallback_path);
-        restore_live_journal_mode(db_path, live_was_wal);
         return Err(DbError::Io(err));
     }
 
@@ -1331,7 +1316,6 @@ pub fn restore_offline_verified_backup_staged<T>(
         staged_projections.rollback();
         cleanup_sqlite_staging_files(&staged_path);
         let _ = fs::remove_file(&fallback_path);
-        restore_live_journal_mode(db_path, live_was_wal);
         return Err(DbError::Io(err));
     }
     if let Err(err) = fsync_dir(parent) {
@@ -1343,10 +1327,8 @@ pub fn restore_offline_verified_backup_staged<T>(
         if restored_original {
             let _ = fsync_dir(parent);
             staged_projections.rollback();
-            if had_live_db {
-                restore_live_journal_mode(db_path, live_was_wal);
-            }
         } else {
+            live_journal_guard.disarm();
             staged_projections.commit();
         }
         return Err(err);
@@ -1365,29 +1347,48 @@ pub fn restore_offline_verified_backup_staged<T>(
         if restored_original {
             let _ = fsync_dir(parent);
             staged_projections.rollback();
-            if had_live_db {
-                restore_live_journal_mode(db_path, live_was_wal);
-            }
         } else {
+            live_journal_guard.disarm();
             staged_projections.commit();
         }
         return Err(err);
     }
 
+    live_journal_guard.disarm();
     staged_projections.commit();
     let _ = fs::remove_file(&fallback_path);
     Ok((outcome, memory_report))
 }
 
-fn restore_live_journal_mode(db_path: &Path, was_wal: bool) {
-    if !was_wal || !db_path.is_file() {
-        return;
+struct LiveJournalModeGuard<'a> {
+    db_path: &'a Path,
+    restore_wal: bool,
+}
+
+impl<'a> LiveJournalModeGuard<'a> {
+    fn new(db_path: &'a Path) -> Self {
+        Self {
+            db_path,
+            restore_wal: false,
+        }
     }
-    if let Ok(conn) = Connection::open(db_path) {
-        let _ = conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA journal_mode = WAL;",
-        );
+
+    fn disarm(&mut self) {
+        self.restore_wal = false;
+    }
+}
+
+impl Drop for LiveJournalModeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.restore_wal || !self.db_path.is_file() {
+            return;
+        }
+        if let Ok(conn) = Connection::open(self.db_path) {
+            let _ = conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = WAL;",
+            );
+        }
     }
 }
 

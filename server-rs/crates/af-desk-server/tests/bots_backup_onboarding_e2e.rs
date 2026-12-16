@@ -1239,7 +1239,70 @@ async fn c38_failed_offline_restore_preserves_live_data_and_reports_failure() {
         "{moved_state}"
     );
     assert!(c38_restore_leftovers(&moved_home).is_empty());
+    c38_assert_fresh_host_unbound(
+        &moved_res,
+        &moved_state,
+        &[kept_id.as_str(), revoked_id.as_str()],
+    );
 
+    let empty_root = temp_root("c38-empty-live-home");
+    let empty_home = empty_root.join("data");
+    fs::create_dir_all(&empty_home).expect("empty live home");
+    DeskDb::open(&empty_home.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("create empty live db")
+        .close()
+        .expect("close empty live db");
+    let mut empty = OfflineBackupRestoreOptions::new(empty_home.clone(), backup_path.clone());
+    empty.lock_home = Some(empty_root.join("home"));
+    empty.migrations_dir = Some(migrations_dir());
+    let empty_res = restore_backup_offline(empty).expect("restore into empty live db");
+    assert!(empty_res.ok && empty_res.restored);
+    let empty_state = c38_credential_state(&empty_home);
+    c38_assert_fresh_host_unbound(
+        &empty_res,
+        &empty_state,
+        &[kept_id.as_str(), revoked_id.as_str()],
+    );
+    assert_eq!(empty_state["accounts"], moved_state["accounts"]);
+    assert_eq!(empty_state["generations"], moved_state["generations"]);
+
+    let _ = fs::remove_dir_all(empty_root);
     let _ = fs::remove_dir_all(moved_root);
     let _ = fs::remove_dir_all(root);
+}
+
+fn c38_assert_fresh_host_unbound(
+    res: &af_desk_server::host_adopt::OfflineBackupRestoreResult,
+    state: &Value,
+    account_ids: &[&str],
+) {
+    assert!(res.sqlite_sanitization.revoked_restored_mcp_tokens >= 2);
+    assert_eq!(
+        res.sqlite_sanitization.archived_restored_provider_accounts,
+        0
+    );
+    assert!(
+        res.sqlite_sanitization.reset_restored_key_registrations >= account_ids.len() as u64,
+        "{state}"
+    );
+    let accounts = state["accounts"].as_array().expect("accounts");
+    let generations = state["generations"].as_array().expect("generations");
+    for id in account_ids {
+        assert!(accounts.iter().any(|a| a[0] == *id), "{id}: {state}");
+        let row = generations
+            .iter()
+            .find(|g| g[0] == *id)
+            .unwrap_or_else(|| panic!("{id} has no bumped key generation: {state}"));
+        assert!(row[1].as_i64().expect("generation") >= 1, "{state}");
+        assert!(row[2].is_null(), "{id} kept key binding: {state}");
+    }
+    assert!(generations.iter().all(|g| g[2].is_null()), "{state}");
+    assert!(
+        state["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .all(|t| t[2].is_string()),
+        "{state}"
+    );
 }
