@@ -55,7 +55,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -122,7 +121,7 @@ import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -180,6 +179,8 @@ fun BriefingScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val contentState = HomeContentState.from(home)
+    val approvalsAuthoritative = home.hasAuthoritativeApprovals()
+    val effectivePendingConfirmCount = if (approvalsAuthoritative) pendingConfirmCount else 0
     val sessionId = state.sessionId
         ?: (contentState as? HomeContentState.Loaded)?.snapshot?.orchestratorSessionId
     val isConnected = contentState != HomeContentState.Unpaired && contentState !is HomeContentState.AuthExpired
@@ -203,23 +204,24 @@ fun BriefingScreen(
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         hostStatus = hostStatus,
         isOffline = hostOffline,
     )
     val heroStatusPill = HomeBriefingHelpers.resolveHeroStatusPill(
         contentState = contentState,
         estopActive = estopActive,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         pendingQaCount = pendingQaCount,
         hostStatus = hostStatus,
         isOffline = hostOffline,
     )
     val attentionSection = HomeBriefingHelpers.buildAttentionSection(
         contentState = contentState,
-        pendingConfirmCount = pendingConfirmCount,
+        pendingConfirmCount = effectivePendingConfirmCount,
         pendingQaCount = pendingQaCount,
         nowMs = nowMs,
+        approvalsAuthoritative = approvalsAuthoritative,
     )
 
     var showQuickMenu by rememberSaveable { mutableStateOf(false) }
@@ -600,7 +602,7 @@ fun BriefingScreen(
 
     if (showQuickActions) {
         HomeQuickActionsSheet(
-            pendingConfirmCount = pendingConfirmCount,
+            pendingConfirmCount = effectivePendingConfirmCount,
             pendingQaCount = pendingQaCount,
             onDismiss = { showQuickActions = false },
             onTakePhoto = {
@@ -1012,17 +1014,18 @@ private fun HomeIdleCanvas(
             if (showStarters) {
                 val projectId = selectedProject?.projectId
                 val fallback = remember(projectId) { HomeBriefingHelpers.homeStartItems(selectedProject) }
-                var items by remember(activeHost, projectId, canReadMaterials) {
+                val itemsState = remember(activeHost, projectId, canReadMaterials, snapshotTime) {
                     mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
                 }
-                val latestSnapshot = rememberUpdatedState(snapshotTime)
-                LaunchedEffect(activeHost, projectId, canReadMaterials) {
+                val latestOnReadMaterialKind by rememberUpdatedState(onReadMaterialKind)
+                LaunchedEffect(itemsState) {
                     if (activeHost != null && projectId != null && canReadMaterials) {
-                        snapshotFlow { latestSnapshot.value }.collectLatest {
-                            items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
-                        }
+                        val kind = latestOnReadMaterialKind(activeHost, projectId)
+                        ensureActive()
+                        itemsState.value = HomeBriefingHelpers.homeStartItems(selectedProject, kind)
                     }
                 }
+                val items = itemsState.value
                 HomeStarterList(
                     items = items ?: fallback,
                     loadingFirst = items == null,

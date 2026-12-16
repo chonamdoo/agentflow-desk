@@ -12,10 +12,8 @@ public struct ApprovalDetailView: View {
     private let hostMode: HostMode?
     @State private var confirmation: ApprovalRequest?
     @State private var requestedId: String?
-    @AccessibilityFocusState private var cancelFocused: Bool
     @State private var denial: ApprovalRequest?
     @FocusState private var reasonFocused: Bool
-    @State private var reason = ""
 
     private var english: Bool {
         if locale != .current { return locale.language.languageCode == "en" }
@@ -45,7 +43,7 @@ public struct ApprovalDetailView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let approval = current {
                     content(approval, state: state, palette: palette)
-                } else if let message = state.acceptedMessages[approvalId] {
+                } else if let message = state.settledMessage(for: approvalId) {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
@@ -85,7 +83,7 @@ public struct ApprovalDetailView: View {
             confirmationSheet(original)
         }
         #endif
-        .sheet(item: $denial, onDismiss: { reason = "" }) { original in
+        .sheet(item: $denial) { original in
             denialSheet(original)
         }
         .navigationTitle(UserFacingCopy.confirmationsTitle)
@@ -208,7 +206,7 @@ public struct ApprovalDetailView: View {
                 .accessibilityIdentifier("outbound-send-gate-notice")
             }
 
-            let phase = phase(for: approval, state: state)
+            let phase = Self.phase(for: approval, state: state)
             if case .accepted = phase {
                 InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
                 ResultButton(title: "승인", phase: .awaitingSnapshot) {}
@@ -295,104 +293,53 @@ public struct ApprovalDetailView: View {
     }
 
     private func confirmationSheet(_ original: ApprovalRequest) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let controls = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text(english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?")
-                    .font(AgentFlowFont.h2)
-                    .foregroundStyle(palette.fg)
-                    .accessibilityAddTraits(.isHeader)
-                Text(verbatim: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)")
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg3)
-                Text(verbatim: original.botExplanation)
-                    .font(AgentFlowFont.ui.monospaced())
-                    .foregroundStyle(palette.fg)
-                    .textSelection(.enabled)
-                Button {
-                    confirmation = nil
-                    guard canConfirm(original) else {
-                        inbox.send(.load)
-                        return
-                    }
-                    inbox.send(.decide(approvalId: original.id, decision: .approve))
-                } label: {
-                    confirmationLabel(english ? "Allow once" : "이번 한 번 승인")
-                        .foregroundStyle(palette.actionInk)
-                        .background(palette.action)
+        ToolApprovalConfirmationPanel(
+            palette: AgentFlowPalette.resolved(for: colorScheme),
+            english: english,
+            summary: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)",
+            input: original.botExplanation,
+            canConfirm: canConfirm(original),
+            onApprove: {
+                confirmation = nil
+                guard canConfirm(original) else {
+                    inbox.send(.load)
+                    return
                 }
-                .disabled(!canConfirm(original))
-                .padding(.top, AgentFlowSpace.u1_5)
-                Button {
-                    confirmation = nil
-                } label: {
-                    confirmationLabel(english ? "Cancel" : "취소")
-                        .foregroundStyle(palette.fg)
-                        .background(palette.s1)
-                        .overlay(Rectangle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                }
-                .keyboardShortcut(.cancelAction)
-                .accessibilityFocused($cancelFocused)
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, AgentFlowSpace.u5)
-        .padding(.top, AgentFlowSpace.u5)
-
-        return GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
-                Color.black.opacity(0.56)
-                    .ignoresSafeArea()
-                    .onTapGesture { confirmation = nil }
-                    .accessibilityHidden(true)
-                ViewThatFits(in: .vertical) {
-                    controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom))
-                        .fixedSize(horizontal: false, vertical: true)
-                    ScrollView { controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom)) }
-                }
-                .frame(maxWidth: 480)
-                .background(palette.s1)
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26))
-                .frame(maxHeight: geometry.size.height * 0.95, alignment: .bottom)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .overlay(alignment: .bottom) {
-                palette.s1.frame(maxWidth: 480).frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
-                    .allowsHitTesting(false)
-            }
-        }
-        .tint(palette.ring)
+                inbox.send(.decide(approvalId: original.id, decision: .approve))
+            },
+            onCancel: { confirmation = nil }
+        )
         .presentationBackground(.clear)
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape) { confirmation = nil }
-        .onAppear { cancelFocused = true }
     }
 
-    private func confirmationLabel(_ title: String) -> some View {
-        Text(title)
-            .font(AgentFlowFont.ui.weight(.semibold))
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u2_5)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.confirmationHeight)
+    private func reasonBinding(for original: ApprovalRequest) -> Binding<String> {
+        let key = ApprovalDraftKey(approval: original)
+        return Binding(
+            get: { inbox.state.denialDraft(for: original) },
+            set: { inbox.send(.updateDenialDraft(key, $0)) }
+        )
     }
 
     private func canDeny(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
         let allowed = original.sessionTool == nil ? sessionScope != .readonly && !estopActive : sessionScope == .standard
-        return allowed && reason.count <= 2000
+        return allowed && state.denialDraft(for: original).count <= 2000
             && original == state.approvals.first(where: { $0.id == approvalId })
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
     }
 
     private func denialSheet(_ original: ApprovalRequest) -> some View {
         let working = inbox.state.pendingSubmissionIds.contains(original.id)
+        let reason = reasonBinding(for: original)
         return NavigationStack {
                 Form {
                     Section {
-                        TextField(english ? "Reason for rejection" : "거절 이유", text: $reason, axis: .vertical)
+                        TextField(english ? "Reason for rejection" : "거절 이유", text: reason, axis: .vertical)
                             .lineLimit(1...5)
                             .focused($reasonFocused)
                             .accessibilityIdentifier("deny-reason-field")
                     } footer: {
-                        if reason.count > 2000 {
+                        if reason.wrappedValue.count > 2000 {
                             Text(english ? "Use 2,000 characters or fewer." : "2,000자 이내로 적어 주세요.")
                         } else if original.source == .botApproval {
                             Text(english ? "The reason will be sent as a revision request." : "거절 이유는 재작업 지시로 전달됩니다.")
@@ -408,7 +355,10 @@ public struct ApprovalDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(english ? "Cancel" : "취소") { denial = nil }
+                        Button(english ? "Cancel" : "취소") {
+                            reason.wrappedValue = ""
+                            denial = nil
+                        }
                             .disabled(working)
                             .accessibilityIdentifier("deny-cancel")
                     }
@@ -416,7 +366,7 @@ public struct ApprovalDetailView: View {
                         Button(english ? "Reject" : "거절 보내기", role: .destructive) {
                             guard canDeny(original) else { return }
                             reasonFocused = false
-                            let note = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let note = reason.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             inbox.send(.decide(approvalId: approvalId, decision: .deny, reason: note.isEmpty ? nil : note))
                         }
                         .disabled(!canDeny(original))
@@ -482,9 +432,10 @@ public struct ApprovalDetailView: View {
         return false
     }
 
-    private func phase(for approval: ApprovalRequest, state: InboxState) -> ResultButtonPhase {
+    static func phase(for approval: ApprovalRequest, state: InboxState) -> ResultButtonPhase {
         if state.pendingSubmissionIds.contains(approval.id) {
-            return .working(approval.requiresBiometric ? "Face ID 확인 중" : "요청 중")
+            let usesFaceId = approval.requiresBiometric && state.pendingDecisions[approval.id] != .deny
+            return .working(usesFaceId ? "Face ID 확인 중" : "요청 중")
         }
         if state.acceptedMessages[approval.id] != nil { return .accepted }
         if let refusal = state.refusals[approval.id] { return .refused(code: refusal.code) }

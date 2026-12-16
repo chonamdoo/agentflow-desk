@@ -86,6 +86,7 @@ export function ActionSheetDialog({
         data-testid={testId}
         data-sheet-width="590"
         aria-label={ariaLabel}
+        {...(description ? {} : { "aria-describedby": undefined })}
         onCloseAutoFocus={(event) => {
           const target = returnFocusTo?.current ?? capturedTriggerRef.current;
           capturedTriggerRef.current = null;

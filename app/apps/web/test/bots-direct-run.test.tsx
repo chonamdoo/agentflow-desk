@@ -4,10 +4,24 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRunSummaryRow } from "@/components/bots/bots-api";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { clearScopedComposerDraftStorage } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
+
+const revokedBot = {
+  botId: "bot-revoked",
+  slug: "revoked",
+  displayName: "Revoked",
+  kind: "specialist",
+  role: "QA Bot",
+  soulSha256: HEX_A,
+  autonomyLevel: 1,
+  execTier: 1,
+  policyEpoch: 1,
+  state: "active",
+};
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -159,14 +173,29 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     const promptInput = within(threadView).getByTestId(
       "bot-run-prompt-input",
     ) as HTMLTextAreaElement;
-    expect(promptInput.rows).toBeGreaterThanOrEqual(4);
-    expect(promptInput.className).toContain("block");
-    expect(promptInput.className).toContain("w-full");
-    expect(promptInput.className).toContain("min-h-[104px]");
-    expect(promptInput.className).toContain("resize-y");
-    expect(promptInput.parentElement?.className).toContain("relative");
-    expect(promptInput.parentElement?.className).toContain("w-full");
+    expect(promptInput.rows).toBe(1);
+    expect(promptInput.classList.contains("message-body")).toBe(true);
+    expect(promptInput.parentElement?.classList.contains("relative")).toBe(true);
+    expect(promptInput.parentElement?.classList.contains("w-full")).toBe(true);
+    const composerFrame = promptInput.closest("fieldset");
+    expect(composerFrame?.classList.contains("message-box")).toBe(true);
+    expect(composerFrame?.getAttribute("aria-label")).toContain("Alpha Ops");
+    expect(composerFrame?.closest("form")).toBe(within(threadView).getByTestId("bot-run-form"));
+    const composerToolbar = composerFrame?.querySelector(":scope > .message-tools");
+    expect(composerToolbar).toBeTruthy();
+    expect(composerToolbar?.compareDocumentPosition(promptInput)).toBe(
+      Node.DOCUMENT_POSITION_PRECEDING,
+    );
     const submitBtn = within(threadView).getByTestId("bot-run-submit-btn") as HTMLButtonElement;
+    expect(submitBtn.type).toBe("submit");
+    expect(submitBtn.hasAttribute("data-composer-submit")).toBe(true);
+    expect(submitBtn.getAttribute("aria-label")).toBe("보내기");
+    expect(submitBtn.closest(".message-tools")).toBe(composerToolbar);
+    expect(
+      within(composerToolbar as HTMLElement)
+        .getByTestId("bot-attach-btn")
+        .classList.contains("message-attach"),
+    ).toBe(true);
     expect(submitBtn.disabled).toBe(true);
 
     fireEvent.change(promptInput, { target: { value: "Summarize today PR queue" } });
@@ -316,6 +345,89 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
     expect(promptInput.value).toBe("Run diagnostics");
   });
 
+  it("returns focus to the error preview when a short error replaces the long one while the full error dialog is open", async () => {
+    const longError = "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40).trim();
+    const shortError = "E-Stop unavailable";
+    let releaseEstop: (res: Response) => void = () => {};
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function (this: Element) {
+      return this.getAttribute("data-testid") === "bots-dispatch-error" &&
+        (this.textContent ?? "").length > shortError.length
+        ? 120
+        : 0;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (method === "POST" && path === "/api/bots/estop") {
+        return new Promise<Response>((resolve) => {
+          releaseEstop = resolve;
+        });
+      }
+      if (method === "POST") {
+        return jsonResponse({ error: { message: longError } }, 400);
+      }
+      if (method === "GET" && path === "/api/bots/status") {
+        return jsonResponse({
+          estop: false,
+          estopEpoch: 1,
+          runDriverRunning: true,
+          classBEnabled: true,
+        });
+      }
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-err",
+              slug: "err",
+              displayName: "Err Bot",
+              kind: "specialist",
+              role: "QA Bot",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-err/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage />);
+    const promptInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+    fireEvent.click(screen.getByTestId("estop-toggle-btn"));
+    fireEvent.change(promptInput, { target: { value: "long failure" } });
+    fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+
+    const more = await screen.findByTestId("bots-dispatch-error-more");
+    more.focus();
+    fireEvent.click(more);
+    const dialog = await screen.findByTestId("bots-dispatch-error-dialog");
+    expect((screen.getByTestId("bots-dispatch-error-text") as HTMLTextAreaElement).value).toBe(
+      longError,
+    );
+
+    await act(async () => {
+      releaseEstop(jsonResponse({ error: { message: shortError } }, 503));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("bots-dispatch-error").textContent).toBe(shortError);
+    });
+    expect(screen.queryByTestId("bots-dispatch-error-more")).toBeNull();
+    expect(screen.getByTestId("bots-dispatch-error-dialog")).toBe(dialog);
+
+    fireEvent.click(within(dialog).getByTestId("action-sheet-close-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("bots-dispatch-error-dialog")).toBeNull();
+    });
+    expect(document.activeElement).toBe(screen.getByTestId("bots-dispatch-error"));
+  });
+
   it("locks the session instead of falling back when the 1:1 send answers 401", async () => {
     const posts: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -363,6 +475,107 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       });
       expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
       expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    } finally {
+      useConnectionStore.setState(initialConnection, true);
+    }
+  });
+
+  it("locks the session when the /runs fallback answers 401", async () => {
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (method === "POST") posts.push(path);
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({ bots: [revokedBot] });
+      }
+      if (method === "GET" && path === "/api/bots/bot-revoked/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      if (method === "POST" && path === "/api/bots/bot-revoked/messages") {
+        return jsonResponse({ error: { code: "not_found", message: "Not found" } }, 404);
+      }
+      if (method === "POST" && path === "/api/bots/bot-revoked/runs") {
+        return jsonResponse({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+      }
+      return jsonResponse({});
+    });
+    const initialConnection = useConnectionStore.getState();
+    useConnectionStore.setState({ auth: "ok" });
+    try {
+      renderWithClient(<BotsPage />);
+      const promptInput = (await screen.findByTestId(
+        "bot-run-prompt-input",
+      )) as HTMLTextAreaElement;
+      fireEvent.change(promptInput, { target: { value: "fallback send" } });
+      fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+
+      await waitFor(() => {
+        expect(useConnectionStore.getState().auth).toBe("unauthorized");
+      });
+      expect(posts).toEqual(["/api/bots/bot-revoked/messages", "/api/bots/bot-revoked/runs"]);
+      expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    } finally {
+      useConnectionStore.setState(initialConnection, true);
+    }
+  });
+
+  it("ignores a 401 that arrives after the session changed and keeps the new draft", async () => {
+    const posts: string[] = [];
+    const delayed = Promise.withResolvers<Response>();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (method === "POST") posts.push(path);
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({ bots: [revokedBot] });
+      }
+      if (method === "GET" && path === "/api/bots/bot-revoked/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      if (method === "POST" && path === "/api/bots/bot-revoked/messages") {
+        return delayed.promise;
+      }
+      return jsonResponse({});
+    });
+    const initialConnection = useConnectionStore.getState();
+    useConnectionStore.setState({ auth: "ok" });
+    try {
+      renderWithClient(<BotsPage />);
+      const staleInput = (await screen.findByTestId("bot-run-prompt-input")) as HTMLTextAreaElement;
+      fireEvent.change(staleInput, { target: { value: "stale send" } });
+      fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+      await waitFor(() => {
+        expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
+      });
+
+      act(() => clearScopedComposerDraftStorage());
+      await waitFor(() => {
+        expect(screen.getByTestId("bot-run-prompt-input")).not.toBe(staleInput);
+      });
+      const freshInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+      fireEvent.change(freshInput, { target: { value: "new session draft" } });
+
+      const staleResponse = jsonResponse(
+        { error: { code: "unauthorized", message: "Unauthorized" } },
+        401,
+      );
+      const staleBody = vi.spyOn(staleResponse, "json");
+      await act(async () => {
+        delayed.resolve(staleResponse);
+        await delayed.promise;
+      });
+      await waitFor(() => expect(staleBody).toHaveBeenCalled());
+      await act(async () => {
+        await staleBody.mock.results[0]?.value;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(useConnectionStore.getState().auth).toBe("ok");
+      const currentInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+      expect(currentInput).toBe(freshInput);
+      expect(currentInput.value).toBe("new session draft");
+      expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
     } finally {
       useConnectionStore.setState(initialConnection, true);
     }

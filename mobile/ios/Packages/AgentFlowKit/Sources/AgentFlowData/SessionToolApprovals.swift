@@ -129,7 +129,8 @@ extension LiveAgentFlowRepository {
             baseURL: context.profile.baseURL, path: "/api/tool-approvals",
             queryItems: query,
             bearerToken: context.token,
-            accept: "application/json"
+            accept: "application/json",
+            classifyApprovalRead: true
         )
         try await profileStore.verifyContextActive(context)
         let decoder = JSONDecoder()
