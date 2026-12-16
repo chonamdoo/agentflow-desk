@@ -1755,7 +1755,7 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
 fn init_git_repo(dir: &Path) -> String {
     fs::create_dir_all(dir).expect("mkdir git repo");
     let git = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(args)
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1805,7 +1805,7 @@ fn advance_main(dir: &Path) -> String {
             "move main",
         ],
     ] {
-        let out = Command::new("git")
+        let out = af_desk_server::git_env::git_std_command()
             .args(&args)
             .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1814,7 +1814,7 @@ fn advance_main(dir: &Path) -> String {
             .expect("spawn git");
         assert!(out.status.success(), "git {args:?} failed");
     }
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .args(["rev-parse", "main"])
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
