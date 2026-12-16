@@ -1,3 +1,5 @@
+mod codex_output;
+
 use std::fmt::Write;
 
 use af_redact::redact_sensitive_text_untruncated;
@@ -230,6 +232,13 @@ impl FileEvidence {
         match field(item, "type") {
             Some("file_change") => self.changes(item, pending),
             Some("command_execution") => {
+                if field(event, "type") == Some("item.completed")
+                    && item["exit_code"].as_i64() == Some(0)
+                    && item.get("status").is_none_or(|status| status == "completed")
+                    && let Some(path) = field(item, "command").and_then(codex_output::output_path)
+                {
+                    self.observe(field(item, "id"), &path, Action::Edit, State::Reported);
+                }
                 let Some(actions) = item["command_actions"]
                     .as_array()
                     .or_else(|| item["commandActions"].as_array())
