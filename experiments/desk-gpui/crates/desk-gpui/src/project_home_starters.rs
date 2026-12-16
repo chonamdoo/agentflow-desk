@@ -178,12 +178,18 @@ pub fn resolve_focus_thread_target(
     active_project_id: Option<&str>,
     active_session_id: Option<&str>,
     orchestrator_session_id: Option<&str>,
-    new_task_draft_mode: bool,
+    new_task_draft_project: Option<&str>,
     active_session_owner: Option<Option<&str>>,
 ) -> FocusThreadTarget {
     let Some(project_id) = active_project_id else {
         return FocusThreadTarget::Home;
     };
+    if new_task_draft_project.is_some_and(|draft| draft != project_id) {
+        return FocusThreadTarget::Project {
+            reload_orchestrator: true,
+        };
+    }
+    let new_task_draft_mode = new_task_draft_project.is_some();
     let on_orchestrator = active_session_id == orchestrator_session_id;
     if !new_task_draft_mode
         && !on_orchestrator
@@ -332,7 +338,33 @@ impl IsolatedDraftStore {
     }
 
     pub fn confirm_connection_scope(&mut self) {
-        self.awaiting_scope_confirmation = false;
+        if matches!(self.current_scope, DraftConnectionScope::Bound(_)) {
+            self.awaiting_scope_confirmation = false;
+        }
+    }
+
+    pub fn restore_if_absent(
+        &mut self,
+        owner: ScopedDraftOwnerKey,
+        text: String,
+        attachments: Vec<ComposerAttachment>,
+    ) -> bool {
+        if (text.is_empty() && attachments.is_empty())
+            || self.active_owner.as_ref() == Some(&owner)
+            || self.drafts.contains_key(&owner)
+        {
+            return false;
+        }
+        let cursor_utf8 = text.len();
+        self.drafts.insert(
+            owner,
+            IsolatedComposerDraft {
+                text,
+                cursor_utf8,
+                attachments,
+            },
+        );
+        true
     }
 
     pub fn active_owner(&self) -> Option<&ScopedDraftOwnerKey> {
@@ -1677,6 +1709,35 @@ pub(crate) fn render_draft_protection_modal(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn scope_confirmation_and_parked_drafts_respect_their_owner() {
+        let account_a = DraftConnectionScope::Bound(Arc::from("s#acct:a"));
+        let account_b = DraftConnectionScope::Bound(Arc::from("s#acct:b"));
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut files = Vec::new();
+        store.on_connection_scope_changed(account_a.clone(), &mut composer, &mut files);
+        assert!(store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(2),
+            &mut composer,
+            &mut files
+        ));
+        store.confirm_connection_scope();
+        assert!(store.is_awaiting_scope_confirmation());
+        store.on_connection_scope_changed(account_b.clone(), &mut composer, &mut files);
+        store.confirm_connection_scope();
+        assert!(!store.is_awaiting_scope_confirmation());
+
+        let bot_a = ScopedDraftOwnerKey::new(account_a, None, DraftTargetKey::Bot("bot".into()));
+        assert!(store.restore_if_absent(bot_a.clone(), "실패한 A 전송".into(), Vec::new()));
+        assert!(!store.restore_if_absent(bot_a.clone(), "덮어쓰기".into(), Vec::new()));
+        assert!(!store.restore_if_absent(
+            ScopedDraftOwnerKey::new(account_b, None, DraftTargetKey::Bot("bot".into())),
+            String::new(),
+            Vec::new()
+        ));
+    }
+
+    #[test]
     fn unverified_connection_hides_previous_scope_until_the_new_scope_binds() {
         let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
         let s2 = DraftConnectionScope::Bound(Arc::from("server-2#acct:bbb"));
@@ -1753,37 +1814,43 @@ mod tests {
     fn focus_thread_keeps_projectless_or_foreign_session_out_of_active_project() {
         use super::FocusThreadTarget as T;
         let r = super::resolve_focus_thread_target;
-        assert_eq!(r(None, Some("s"), Some("o"), false, Some(None)), T::Home);
+        assert_eq!(r(None, Some("s"), Some("o"), None, Some(None)), T::Home);
         assert_eq!(
-            r(Some("p"), Some("s"), Some("o"), false, Some(None)),
+            r(Some("p"), Some("s"), Some("o"), None, Some(None)),
             T::Home
         );
         assert_eq!(
-            r(Some("p"), Some("s"), Some("o"), false, Some(Some("q"))),
+            r(Some("p"), Some("s"), Some("o"), None, Some(Some("q"))),
             T::Home
         );
         assert_eq!(
-            r(Some("p"), Some("s"), Some("o"), false, Some(Some("p"))),
+            r(Some("p"), Some("s"), Some("o"), None, Some(Some("p"))),
             T::Project {
                 reload_orchestrator: false
             }
         );
         assert_eq!(
-            r(Some("p"), Some("s"), Some("o"), false, None),
+            r(Some("p"), Some("s"), Some("o"), None, None),
             T::Project {
                 reload_orchestrator: false
             }
         );
         assert_eq!(
-            r(Some("p"), Some("o"), Some("o"), false, Some(None)),
+            r(Some("p"), Some("o"), Some("o"), None, Some(None)),
             T::Project {
                 reload_orchestrator: true
             }
         );
         assert_eq!(
-            r(Some("p"), Some("s"), Some("o"), true, Some(None)),
+            r(Some("p"), Some("s"), Some("o"), Some("p"), Some(None)),
             T::Project {
                 reload_orchestrator: false
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), Some("q"), Some(None)),
+            T::Project {
+                reload_orchestrator: true
             }
         );
     }

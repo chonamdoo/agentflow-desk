@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::install_desk_client;
+use crate::backend::install_desk_client_with_mode;
 use crate::composer::ComposerAttachmentKind;
 use crate::thread_pane::chat_send::{Origin, SendContent, SendOutbox};
 use desk_protocol::{DeskClient, DeskConfig, StartSessionRequest};
@@ -78,10 +78,10 @@ async fn respond(mut socket: TcpStream, status: &str, json: &str) {
 
 impl Harness {
     fn install(&mut self, server: &Server, chat: Chat) {
-        let generation = install_desk_client(&self.backend.client_slot, &self.backend.realtime_gen, &server.client);
-        let server = self.backend.chat_server_identity(generation, &ConnectionMode::Local {
+        let generation = install_desk_client_with_mode(&self.backend.client_slot, &self.backend.connection_mode_slot, &self.backend.realtime_gen, &server.client, ConnectionMode::Local {
             is_standalone: false, identity: Some(Arc::from(server.client.config().base_url().as_str())),
-        }).unwrap();
+        });
+        let server = self.backend.draft_connection_scope(generation).unwrap();
         self.outbox.generation = generation;
         self.outbox.active = Some(Origin { server, chat });
     }

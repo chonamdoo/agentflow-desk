@@ -53,48 +53,39 @@ fn remote_drafts_follow_device_credentials_not_forwarded_ports() {
     assert_ne!(local(&first), local(&second));
 }
 
-impl BackendController {
-    pub(crate) fn chat_server_identity(
-        &self,
-        generation: u64,
-        mode: &ConnectionMode,
-    ) -> Option<Arc<str>> {
-        let slot = self.client_slot.lock().expect("client slot");
-        if self.connection_generation() != generation {
-            return None;
+fn server_identity(client: &desk_protocol::DeskClient, mode: &ConnectionMode) -> Arc<str> {
+    match mode {
+        ConnectionMode::Local {
+            identity: Some(identity),
+            ..
+        } => Arc::clone(identity),
+        ConnectionMode::Local { identity: None, .. } => {
+            static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+            let config = client.config();
+            let installation = KEY.hash_one((config.base_url().as_str(), config.token()));
+            Arc::from(format!("local-installation:{installation:016x}"))
         }
-        let client = slot.as_ref()?;
-        Some(match mode {
-            ConnectionMode::Local {
-                identity: Some(identity),
-                ..
-            } => Arc::clone(identity),
-            ConnectionMode::Local { identity: None, .. } => {
-                static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-                let config = client.config();
-                let installation = KEY.hash_one((config.base_url().as_str(), config.token()));
-                Arc::from(format!("local-installation:{installation:016x}"))
-            }
-            ConnectionMode::Remote {
-                destination,
-                instance_id,
-                ..
-            } => Arc::from(format!("ssh:{destination}/{instance_id}")),
-        })
+        ConnectionMode::Remote {
+            destination,
+            instance_id,
+            ..
+        } => Arc::from(format!("ssh:{destination}/{instance_id}")),
     }
+}
 
-    pub(crate) fn draft_connection_scope(
-        &self,
-        generation: u64,
-        mode: &ConnectionMode,
-    ) -> Option<Arc<str>> {
-        let server_identity = self.chat_server_identity(generation, mode)?;
+impl BackendController {
+    pub(crate) fn draft_connection_scope(&self, generation: u64) -> Option<Arc<str>> {
         let slot = self.client_slot.lock().expect("client slot");
         if self.connection_generation() != generation {
             return None;
         }
         let client = slot.as_ref()?;
-        Some(draft_account_scope(&server_identity, client.config()))
+        let mode = self
+            .connection_mode_slot
+            .lock()
+            .expect("connection mode slot");
+        let server = server_identity(client, mode.as_ref()?);
+        Some(draft_account_scope(&server, client.config()))
     }
 
     pub(crate) fn send_chat(self: &Arc<Self>, intent: Arc<SendIntent>) {

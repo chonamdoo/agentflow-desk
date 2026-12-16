@@ -1151,10 +1151,7 @@ mod tests {
 
         state.apply_confirm_result("hb-2", Err("일시 오류".into()), |_| None);
         let restored_on_other = state.reconcile_target_change(Some("p-outside"));
-        assert_eq!(
-            restored_on_other.as_deref(),
-            Some("배포 상태를 확인해 줘")
-        );
+        assert_eq!(restored_on_other.as_deref(), Some("배포 상태를 확인해 줘"));
         assert_eq!(state, HomeProjectRequestUiState::Idle);
         assert_eq!(state.begin_confirm("p-b"), None);
 

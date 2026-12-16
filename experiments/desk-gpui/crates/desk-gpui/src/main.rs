@@ -2202,8 +2202,6 @@ pub struct DeskApp {
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
     connection_mode: ConnectionMode,
-    connection_mode_generation: u64,
-    deferred_snapshot_bind: Option<u64>,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
     show_target_switcher_menu: bool,
@@ -2997,7 +2995,14 @@ impl DeskApp {
                         backend_for_tunnel.set_remote_tunnel(Some(tunnel));
                     })
                     .await;
-                    backend.connect_client(attached.client);
+                    backend.connect_client_with_mode(
+                        attached.client,
+                        ConnectionMode::Remote {
+                            destination: attached.destination.clone(),
+                            instance_id: attached.instance_id.clone(),
+                            local_port: attached.local_port,
+                        },
+                    );
                     let generation = backend.connection_generation();
                     let _ = ev_tx
                         .send(RemoteAttachAttemptEvent::Connected {
@@ -3151,6 +3156,7 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        backend.adopt_initial_connection_mode(&initial_connection_mode);
         let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
             initial_connection_mode,
@@ -4987,8 +4993,6 @@ impl DeskApp {
             latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
-            connection_mode_generation: backend.connection_generation(),
-            deferred_snapshot_bind: None,
             cloud_registry_path: resolve_registry_path(args.home.as_deref()),
             cloud_hosts_registry: resolve_registry_path(args.home.as_deref())
                 .as_deref()
@@ -7034,12 +7038,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
-                self.connection_mode_generation = generation;
                 self.apply_verified_draft_scope(generation, false, cx);
-                if self.deferred_snapshot_bind.take() == Some(generation) {
-                    self.bind_snapshot_connection(generation, cx);
-                    self.apply_verified_draft_scope(generation, true, cx);
-                }
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
@@ -7491,7 +7490,7 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let mode_verified = self.connection_mode_generation == connection;
+                let mode_verified = self.backend.draft_connection_scope(connection).is_some();
                 let has_snapshot = state.snapshot.is_some();
                 let bind = mode_verified
                     && has_snapshot
@@ -7499,9 +7498,6 @@ impl DeskApp {
                 let prior_session = bind.then(|| self.active_session_id.clone()).flatten();
                 if bind {
                     self.bind_snapshot_connection(connection, cx);
-                }
-                if has_snapshot && !mode_verified {
-                    self.deferred_snapshot_bind = Some(connection);
                 }
                 self.apply_desk_state(*state, session_slot, cx);
                 if has_snapshot && mode_verified {
@@ -7521,11 +7517,7 @@ impl DeskApp {
                 let has_snapshot = state.snapshot.is_some();
                 self.apply_desk_state(*state, session_slot, cx);
                 if has_snapshot {
-                    if self.connection_mode_generation == generation {
-                        self.apply_verified_draft_scope(generation, true, cx);
-                    } else {
-                        self.deferred_snapshot_bind = Some(generation);
-                    }
+                    self.apply_verified_draft_scope(generation, true, cx);
                 }
             }
             BackendMsg::StateError(err) => {
@@ -10002,10 +9994,14 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::BotsLoaded {
+                connection,
                 estop,
                 bots,
                 requested_at,
             } => {
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
                 if self
                     .bot_roster_snapshot_at
                     .is_some_and(|latest| requested_at < latest)
@@ -10122,7 +10118,9 @@ impl DeskApp {
             BackendMsg::RequestDeleteBot(bot_id) => {
                 self.open_bot_delete_confirm(&bot_id, cx);
             }
-            BackendMsg::BotDeleted { bot_id, result } => match result {
+            BackendMsg::BotDeleted { connection, .. }
+                if connection != self.backend.connection_generation() => {}
+            BackendMsg::BotDeleted { bot_id, result, .. } => match result {
                 Ok(()) => {
                     self.backend.clear_bot_patch_state(&bot_id);
                     let matched_active_bot_id =
@@ -11950,6 +11948,17 @@ impl DeskApp {
                 if self.new_task_draft_mode
                     && self.active_draft_project_id().as_deref() == Some(project_id.as_str())
                 {
+                    let mut drafts = std::mem::take(&mut self.project_home_drafts);
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.discard_active_draft();
+                        drafts.clear_active_owner(
+                            &mut pane.composer,
+                            &mut pane.pending_attachments,
+                            true,
+                        );
+                    });
+                    self.project_home_drafts = drafts;
+                    self.thread_draft_origin = None;
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -14027,7 +14036,7 @@ impl DeskApp {
             self.active_project_id.as_deref(),
             self.active_session_id.as_deref(),
             self.orchestrator_session_id.as_deref(),
-            self.new_task_draft_mode,
+            self.active_draft_project_id().as_deref(),
             owner,
         )
     }
@@ -15035,10 +15044,7 @@ impl DeskApp {
     }
 
     fn bind_snapshot_connection(&mut self, connection: u64, cx: &mut Context<Self>) {
-        if let Some(server) = self
-            .backend
-            .draft_connection_scope(connection, &self.connection_mode)
-        {
+        if let Some(server) = self.backend.draft_connection_scope(connection) {
             self.thread_pane
                 .update(cx, |pane, _| pane.set_send_connection(connection, server));
         }
@@ -15050,13 +15056,7 @@ impl DeskApp {
         confirm: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.connection_mode_generation != connection {
-            return;
-        }
-        if let Some(scope_id) = self
-            .backend
-            .draft_connection_scope(connection, &self.connection_mode)
-        {
+        if let Some(scope_id) = self.backend.draft_connection_scope(connection) {
             let bound = project_home_starters::DraftConnectionScope::Bound(scope_id);
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let cleared = self.thread_pane.update(cx, |pane, cx| {
@@ -15270,7 +15270,10 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) {
         let pane = self.thread_pane.read(cx);
-        if !pane.composer.text().is_empty() || !pane.pending_attachments.is_empty() {
+        if pane.sending()
+            || !pane.composer.text().is_empty()
+            || !pane.pending_attachments.is_empty()
+        {
             return;
         }
         if let Some(restored) = self
@@ -16443,8 +16446,13 @@ impl DeskApp {
             project_header_bar::ProjectHeaderBarActions {
                 on_chat: Box::new(cx.listener(|this, _, window, cx| {
                     this.project_overview = None;
-                    if let (project_home_starters::FocusThreadTarget::Home, Some(pid)) =
-                        (this.focus_thread_target(), this.active_project_id.clone())
+                    if let (
+                        project_home_starters::FocusThreadTarget::Home
+                        | project_home_starters::FocusThreadTarget::Project {
+                            reload_orchestrator: true,
+                        },
+                        Some(pid),
+                    ) = (this.focus_thread_target(), this.active_project_id.clone())
                     {
                         this.handle_backend_msg(
                             BackendMsg::SelectProject(pid),
@@ -20675,17 +20683,13 @@ pub fn run() -> Result<()> {
         StartupBootstrapOutcome::RemoteConnected(attached) => {
             bench.lock().expect("bench").mark_auto_discovered(false);
             backend.set_remote_tunnel(Some(attached.tunnel));
-            backend.connect_client(attached.client);
-            (
-                None,
-                ConnectionMode::Remote {
-                    destination: attached.destination,
-                    instance_id: attached.instance_id,
-                    local_port: attached.local_port,
-                },
-                attached.host_mode,
-                None,
-            )
+            let mode = ConnectionMode::Remote {
+                destination: attached.destination,
+                instance_id: attached.instance_id,
+                local_port: attached.local_port,
+            };
+            backend.connect_client_with_mode(attached.client, mode.clone());
+            (None, mode, attached.host_mode, None)
         }
         StartupBootstrapOutcome::RemoteFailed(failure) => {
             if args.bench_report.is_some() {
@@ -20717,7 +20721,7 @@ pub fn run() -> Result<()> {
                     .mark_auto_discovered(conn.auto_discovered);
                 backend.set_managed_server_supervised(conn.managed_server, args.clone());
                 backend.set_remote_tunnel(conn.remote_tunnel);
-                backend.connect_client(conn.client);
+                backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
                 (None, conn.connection_mode, conn.initial_host_mode, None)
             }
             ResolvedConnection::DiscoveryFailed { error } => {

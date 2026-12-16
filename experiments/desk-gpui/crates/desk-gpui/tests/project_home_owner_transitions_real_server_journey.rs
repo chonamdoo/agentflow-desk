@@ -276,7 +276,11 @@ async fn wait_for_ui(
                 .read_with(cx, |app, cx| {
                     let tp = app.task_pane.read(cx);
                     format!(
-                        "mode={:?} active={:?} orch={:?} active_proj={:?} task_sessions={:?}",
+                        "request={:?} composer={:?} attachments={} readiness={:?} mode={:?} active={:?} orch={:?} active_proj={:?} task_sessions={:?}",
+                        app.home_project_request_state,
+                        app.thread_pane.read(cx).composer.text(),
+                        app.thread_pane.read(cx).pending_attachments.len(),
+                        *app.pre_send_readiness_slot.lock().expect("readiness"),
                         app.center_mode,
                         app.active_session_id,
                         app.orchestrator_session_id,
@@ -1781,7 +1785,14 @@ pub fn run() {
                         });
                     })
                     .expect("real in-flight send + next draft before server response");
-                connect_like_production(&backend_flow, client_reconnect_flow.clone());
+                backend_flow.connect_client_with_mode(
+                    client_reconnect_flow.clone(),
+                    ConnectionMode::Local {
+                        is_standalone: true,
+                        identity: None,
+                    },
+                );
+                println!("RECONNECT_SNAPSHOT_BEFORE_SERVER_READY gen_before={gen_before_reconnect}");
                 wait_for_ui(cx, &app_entity, "same-server reconnect hydration", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
@@ -1791,6 +1802,23 @@ pub fn run() {
                                 && app.has_project(&project_id_flow)
                         })
                         .expect("read reconnect hydration")
+                })
+                .await;
+                let _ = ui_tx_flow.try_send(BackendMsg::ServerReady {
+                    generation: backend_flow.connection_generation(),
+                    auto_discovered: false,
+                    connection_mode: ConnectionMode::Local {
+                        is_standalone: true,
+                        identity: None,
+                    },
+                    initial_host_mode: Some(HostMode::Normal),
+                });
+                wait_for_ui(cx, &app_entity, "Bot A selection after late ServerReady", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.bots_pane.read(cx).selected_bot_id() == Some(bot_a_id.as_str())
+                        })
+                        .expect("read bot selection after late ServerReady")
                 })
                 .await;
                 cx.background_executor()
@@ -1946,6 +1974,55 @@ pub fn run() {
                 );
                 assert_eq!(s1_return_b_files, vec!["inflight-next.txt".to_string()]);
 
+                app_entity
+                    .update(cx, |app, cx| {
+                        assert!(app.begin_new_project_task(Some(project_id_flow.clone()), None, cx));
+                    })
+                    .expect("open a new task draft to discard");
+                wait_for_ui(cx, &app_entity, "new task draft before discard", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.new_task_draft_mode)
+                        .expect("read new task draft mode")
+                })
+                .await;
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "버릴 새 작업 초안",
+                    Some(make_attachment(&root_flow, "discarded.txt")),
+                );
+                let _ = ui_tx_flow.try_send(BackendMsg::DiscardProjectDraft(project_id_flow.clone()));
+                wait_for_ui(cx, &app_entity, "discarded draft leaves the new task mode", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| !app.new_task_draft_mode)
+                        .expect("read discard result")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        assert!(app.begin_new_project_task(Some(project_id_flow.clone()), None, cx));
+                    })
+                    .expect("reopen a new task draft after discard");
+                wait_for_ui(cx, &app_entity, "reopened new task draft", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.new_task_draft_mode)
+                        .expect("read reopened draft mode")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (reopened_text, reopened_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(reopened_text, "", "discarded project draft reappeared");
+                assert!(reopened_files.is_empty(), "discarded project draft attachment reappeared: {reopened_files:?}");
+                let _ = ui_tx_flow.try_send(BackendMsg::DiscardProjectDraft(project_id_flow.clone()));
+                wait_for_ui(cx, &app_entity, "close the reopened empty draft", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| !app.new_task_draft_mode)
+                        .expect("read second discard")
+                })
+                .await;
+                println!("DISCARDED_PROJECT_DRAFT_STAYS_GONE");
+
                 backend_flow.refresh_bots();
                 let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_a_id.clone()));
                 wait_for_ui(cx, &app_entity, "return to Server 1 Bot A before remove_bot", |cx| {
@@ -1961,6 +2038,30 @@ pub fn run() {
                 })
                 .await;
                 settle_and_draw(cx, any_win).await;
+                let _ = ui_tx_flow.try_send(BackendMsg::BotsLoaded {
+                    connection: gen_before_s1_return,
+                    estop: false,
+                    bots: Vec::new(),
+                    requested_at: Instant::now(),
+                });
+                let _ = ui_tx_flow.try_send(BackendMsg::BotDeleted {
+                    connection: gen_before_s1_return,
+                    bot_id: bot_a_id.clone(),
+                    result: Ok(()),
+                });
+                settle_and_draw(cx, any_win).await;
+                assert!(
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            let pane = app.bots_pane.read(cx);
+                            pane.has_bot(&bot_a_id)
+                                && pane.has_bot(&bot_b_id)
+                                && pane.selected_bot_id() == Some(bot_a_id.as_str())
+                        })
+                        .expect("read roster after stale results"),
+                    "a roster or delete result from the previous connection changed this account's bots"
+                );
+                println!("STALE_BOT_RESULTS_IGNORED stale_gen={gen_before_s1_return}");
                 let (bot_a_pre_rm_text, bot_a_pre_rm_files) = read_bots_draft(cx, &app_entity);
                 assert_eq!(bot_a_pre_rm_text, "봇 A 초안");
                 assert_eq!(bot_a_pre_rm_files, vec!["bot-a.txt".to_string()]);
@@ -2921,7 +3022,13 @@ pub fn run() {
 }
 
 fn connect_like_production(backend: &BackendController, client: DeskClient) {
-    backend.connect_client(client);
+    backend.connect_client_with_mode(
+        client,
+        ConnectionMode::Local {
+            is_standalone: true,
+            identity: None,
+        },
+    );
     let _ = backend.ui_tx.try_send(BackendMsg::ServerReady {
         generation: backend.connection_generation(),
         auto_discovered: false,
