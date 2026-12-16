@@ -536,14 +536,37 @@ class Fixture:
         for spec in APPROVALS:
             body = dict(spec)
             bot_id = body.pop("botId")
+            bot_path = urllib.parse.quote(bot_id, safe="")
+            run = self.api("POST", f"/api/bots/{bot_path}/runs", {"runId": body["runId"], "domain": "custom"})
+            if run.get("runId") != body["runId"]:
+                raise RunnerError(f"run seed for {bot_id} returned runId={run.get('runId')!r}")
             body["ttlSec"] = 600
             body["payloadSha256"] = hashlib.sha256(
                 f"{bot_id}:{body['runId']}:{body['stepId']}:{body['tool']}".encode()
             ).hexdigest()
-            self.api("POST", f"/api/bots/{urllib.parse.quote(bot_id, safe='')}/approvals", body)
+            self.api("POST", f"/api/bots/{bot_path}/approvals", body)
         pending = self.api("GET", "/api/bots/approvals?status=pending").get("approvals") or []
         if len(pending) != len(APPROVALS):
             raise RunnerError(f"expected {len(APPROVALS)} pending approvals, got {len(pending)}")
+        self.verify_approval_cards(pending)
+
+    @staticmethod
+    def verify_approval_cards(pending):
+        by_run = {card.get("runId"): card for card in pending}
+        for spec in APPROVALS:
+            card = by_run.get(spec["runId"])
+            if card is None:
+                raise RunnerError(f"pending approvals missing run {spec['runId']}")
+            descriptor = card.get("descriptor") or {}
+            actual = {
+                "tool": descriptor.get("tool"),
+                "target": descriptor.get("target"),
+                "botExplanation": card.get("botExplanation"),
+            }
+            expected = {key: spec[key] for key in actual}
+            if actual != expected:
+                raise RunnerError(f"approval card for {spec['runId']} lost fixture metadata: {actual!r}")
+        log("approval_cards_verified", f"count={len(APPROVALS)}")
 
     def issue_pair_uri(self):
         issued = self.api(
