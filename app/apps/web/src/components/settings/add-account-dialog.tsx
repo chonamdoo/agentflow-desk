@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { formatProviderAccountMutationError } from "./provider-accounts";
 
 const PROVIDER_KIND_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
   { value: "claude", label: "Claude" },
@@ -78,7 +79,7 @@ export function AddAccountDialog({
       onOpenChange(false);
       toast.success("프로바이더 계정이 추가되었습니다.");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "계정을 추가하지 못했습니다.");
+      toast.error(formatProviderAccountMutationError(error, "계정을 추가하지 못했습니다."));
     } finally {
       setBusy(false);
     }

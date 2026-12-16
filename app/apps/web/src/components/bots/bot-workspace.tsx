@@ -161,6 +161,7 @@ import {
   type BotResultChecklistResult,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
+  type BotSubagentConfigStatus,
   type BotUpload,
   type BotWriteMode,
   type CommitRoomCardPayload,
@@ -235,6 +236,7 @@ export interface BotRosterItem {
   autonomyLevel: 0 | 1 | 2 | 3;
   writeMode?: BotWriteMode;
   effectiveWriteScope?: BotEffectiveWriteScopeView;
+  subagentConfigStatus?: BotSubagentConfigStatus;
   soulSha256: string;
   modelLabel: string;
   harnessLabel: string;
@@ -5853,6 +5855,22 @@ export function BotWorkspace({
                     <dt className="font-semibold text-muted-foreground">스킬</dt>
                     <dd className="text-foreground">{availableBotSkills.length}개 사용 가능</dd>
                   </dl>
+                  {activeBot.subagentConfigStatus === "corrupt" ? (
+                    <div
+                      data-testid="bot-subagent-config-corrupt-banner"
+                      role="alert"
+                      style={toneSurfaceStyle("failed")}
+                      className="mt-2.5 rounded-[var(--r-md)] p-2.5 text-xs"
+                    >
+                      <p className="font-semibold" style={{ color: TONE_VARS.failed }}>
+                        서브에이전트 설정 손상
+                      </p>
+                      <p className="mt-0.5 text-foreground/90">
+                        저장된 서브에이전트 설정을 읽지 못해 소유자 전용 보호가 잠겨 있습니다.
+                        설정을 다시 저장하거나 초기화하세요.
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div

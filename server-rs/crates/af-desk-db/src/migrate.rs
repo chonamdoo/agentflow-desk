@@ -34,12 +34,34 @@ pub enum DbError {
     Conflict { code: &'static str, message: String },
     #[error("forbidden: {code}: {message}")]
     Forbidden { code: &'static str, message: String },
+    #[error("forbidden: {code}: {message}")]
+    ForbiddenForBot {
+        code: &'static str,
+        message: String,
+        bot_id: String,
+    },
     #[error("gone: {code}: {message}")]
     Gone { code: &'static str, message: String },
     #[error("insufficient storage: {code}: {message}")]
     InsufficientStorage { code: &'static str, message: String },
     #[error("database mutex poisoned")]
     Poisoned,
+}
+
+impl DbError {
+    pub fn forbidden_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Forbidden { code, .. } | Self::ForbiddenForBot { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn forbidden_bot_id(&self) -> Option<&str> {
+        match self {
+            Self::ForbiddenForBot { bot_id, .. } => Some(bot_id.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]

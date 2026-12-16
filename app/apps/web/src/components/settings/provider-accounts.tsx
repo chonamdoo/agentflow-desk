@@ -14,7 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import { useClient } from "@/lib/api";
+import { ApiRequestError, useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
   failoverSettingsKey,
@@ -93,6 +93,20 @@ function authModeLabel(mode: ProviderAccountWithStatus["account"]["authMode"]): 
   }
 }
 
+export function formatProviderAccountMutationError(error: unknown, fallback: string): string {
+  if (
+    error instanceof ApiRequestError &&
+    (error.code === "direct_api_owner_only_chat_required" ||
+      error.code === "subscription_owner_only_required")
+  ) {
+    const botSuffix = error.botId ? ` (봇: ${error.botId})` : "";
+    return error.code === "direct_api_owner_only_chat_required"
+      ? `직접 API 봇의 소유자 전용 대화 설정 때문에 계정을 변경할 수 없습니다${botSuffix}.`
+      : `구독 로그인 또는 손상된 설정을 가진 봇의 소유자 전용 대화 설정 때문에 계정을 변경할 수 없습니다${botSuffix}.`;
+  }
+  return error instanceof Error ? error.message : fallback;
+}
+
 export function ProviderAccountsSettings() {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -118,7 +132,7 @@ export function ProviderAccountsSettings() {
       await client.providerAccounts.update(item.account.id, { enabled });
       refresh();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "계정 상태를 바꾸지 못했습니다.");
+      toast.error(formatProviderAccountMutationError(error, "계정 상태를 바꾸지 못했습니다."));
     }
   };
 
@@ -165,7 +179,7 @@ export function ProviderAccountsSettings() {
       refresh();
       toast.success("계정이 보관 처리되었습니다.");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "계정을 삭제하지 못했습니다.");
+      toast.error(formatProviderAccountMutationError(error, "계정을 삭제하지 못했습니다."));
     }
   };
 

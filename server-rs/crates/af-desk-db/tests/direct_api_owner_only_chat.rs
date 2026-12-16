@@ -70,10 +70,26 @@ fn settings_file(dir: &Path) -> Option<String> {
 
 fn assert_code(result: Result<Value, DbError>, code: &str, what: &str) {
     match result {
-        Err(DbError::Forbidden { code: got, .. }) => {
-            assert_eq!(got, code, "{what}: unexpected forbidden code");
-        }
+        Err(err) if err.forbidden_code() == Some(code) => {}
         other => panic!("{what}: expected 403 {code}, got {other:?}"),
+    }
+}
+
+fn assert_code_for_bot(result: Result<Value, DbError>, code: &str, bot_id: &str, what: &str) {
+    match result {
+        Err(DbError::ForbiddenForBot {
+            code: got,
+            message,
+            bot_id: got_bot,
+        }) => {
+            assert_eq!(got, code, "{what}: unexpected forbidden code");
+            assert_eq!(got_bot, bot_id, "{what}: unexpected offending botId");
+            assert!(
+                message.contains(bot_id),
+                "{what}: message should name {bot_id}, got: {message}"
+            );
+        }
+        other => panic!("{what}: expected 403 {code} for {bot_id}, got {other:?}"),
     }
 }
 
@@ -923,12 +939,37 @@ fn bot_number(db: &DeskDb, bot: &str, field: &str) -> i64 {
 #[test]
 fn point_7_corrupt_subagent_config_is_closed_for_account_changes() {
     let (dir, db) = fixture("p7-corrupt");
+    assert_eq!(
+        db.get_bot("b-open").expect("valid bot")["subagentConfigStatus"],
+        "valid"
+    );
+    assert_eq!(
+        db.get_bot_detail_payload("b-open").expect("valid detail")["subagentConfigStatus"],
+        "valid"
+    );
     corrupt_subagent_config(&db, "b-open");
-    assert_rejected_without_writes(&db, &dir, "direct api account create", |db| {
-        db.create_provider_account(&direct_account("acc-direct-new"))
-    });
+    let corrupt_bot = db.get_bot("b-open").expect("corrupt bot");
+    assert_eq!(corrupt_bot["subagentConfig"], Value::Null);
+    assert_eq!(corrupt_bot["subagentConfigStatus"], "corrupt");
+    let corrupt_detail = db.get_bot_detail_payload("b-open").expect("corrupt detail");
+    assert_eq!(corrupt_detail["subagentConfig"], Value::Null);
+    assert_eq!(corrupt_detail["subagentConfigStatus"], "corrupt");
+
     let before = snapshot(&db);
-    assert_code(
+    assert_code_for_bot(
+        db.create_provider_account(&direct_account("acc-direct-new")),
+        DIRECT_CODE,
+        "b-open",
+        "direct api account create with corrupt subagent config",
+    );
+    assert_eq!(
+        before,
+        snapshot(&db),
+        "direct api account create must not write"
+    );
+
+    let before = snapshot(&db);
+    assert_code_for_bot(
         db.create_provider_account(&json!({
             "id": "acc-sub-new",
             "providerKind": "codex",
@@ -936,6 +977,7 @@ fn point_7_corrupt_subagent_config_is_closed_for_account_changes() {
             "authMode": "subscription_cli"
         })),
         SUBSCRIPTION_CODE,
+        "b-open",
         "subscription account create with a corrupt subagent config",
     );
     assert_eq!(
@@ -1053,6 +1095,117 @@ fn mixed_update_bot_switch_commits_with_the_other_fields() {
         })
         .expect("actor flag");
     assert_eq!(actor.as_deref(), Some("mobile:standard"));
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn missing_subagent_config_reports_missing_status() {
+    let (dir, db) = fixture("subagent-status-missing");
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "DELETE FROM desk_flags WHERE key = 'bot_subagent_config:b-open'",
+            [],
+        )?)
+    })
+    .expect("delete subagent flag");
+    let bot = db.get_bot("b-open").expect("bot");
+    assert_eq!(bot["subagentConfig"], Value::Null);
+    assert_eq!(bot["subagentConfigStatus"], "missing");
+    let detail = db.get_bot_detail_payload("b-open").expect("detail");
+    assert_eq!(detail["subagentConfig"], Value::Null);
+    assert_eq!(detail["subagentConfigStatus"], "missing");
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn corrupt_legacy_bot_pref_closes_account_changes_and_provider_disable() {
+    let (dir, db) = fixture("corrupt-legacy-bot-pref");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = 'bot_provider_pref:b-open'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_pref:b-open', '{not json', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed corrupt legacy bot_pref");
+
+    assert!(
+        db.bot_requires_owner_only_chat("b-open")
+            .expect("owner-only judgment"),
+        "corrupt legacy bot_pref must close"
+    );
+    assert!(
+        matches!(
+            db.get_bot_provider_preference("b-open"),
+            Err(DbError::Json(_))
+        ),
+        "direct preference read must fail closed on corrupt legacy bot_pref"
+    );
+    let detail = db
+        .get_bot_detail_payload("b-open")
+        .expect("detail remains readable for inspection");
+    assert_eq!(detail["providerPreference"], Value::Null);
+
+    let before = snapshot(&db);
+    let settings_before = settings_file(&dir);
+    assert_code_for_bot(
+        db.create_provider_account(&direct_account("acc-direct-corrupt-pref")),
+        DIRECT_CODE,
+        "b-open",
+        "direct api account create with corrupt legacy bot_pref",
+    );
+    assert_eq!(
+        before,
+        snapshot(&db),
+        "direct api account create must not write"
+    );
+    assert_eq!(settings_before, settings_file(&dir));
+
+    assert_code_for_bot(
+        db.update_provider_account("acc-api", &json!({ "enabled": false })),
+        SUBSCRIPTION_CODE,
+        "b-open",
+        "account disable with corrupt legacy bot_pref",
+    );
+    assert_eq!(before, snapshot(&db), "account disable must not write");
+
+    assert_code_for_bot(
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["agy"] } })),
+        SUBSCRIPTION_CODE,
+        "b-open",
+        "provider disable with corrupt legacy bot_pref",
+    );
+    assert_eq!(before, snapshot(&db), "provider disable must not write");
+    assert_eq!(settings_before, settings_file(&dir));
+
+    db.update_bot(
+        "b-open",
+        &json!({ "agentHarness": "codex", "accountId": "acc-api" }),
+    )
+    .expect("repairing corrupt legacy bot_pref must succeed");
+    assert!(
+        !db.bot_requires_owner_only_chat("b-open")
+            .expect("repaired bot reopens")
+    );
+    let legacy_remaining: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = 'bot_pref:b-open'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok())
+        })
+        .expect("check legacy flag");
+    assert_eq!(legacy_remaining, None);
+
     drop(db);
     fs::remove_dir_all(dir).expect("cleanup");
 }

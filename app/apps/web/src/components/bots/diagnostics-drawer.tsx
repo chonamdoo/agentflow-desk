@@ -64,6 +64,21 @@ export function DiagnosticsDrawer({
           <span className="text-foreground">{hostId}</span>
         </div>
         <div>
+          <span className="text-muted-foreground">subagentConfig: </span>
+          <span
+            data-testid="diagnostics-subagent-config-status"
+            className={
+              bot.subagentConfigStatus === "corrupt"
+                ? "font-semibold text-[var(--failed)]"
+                : "text-foreground"
+            }
+          >
+            {bot.subagentConfigStatus === "corrupt"
+              ? "corrupt (owner-only closed)"
+              : (bot.subagentConfigStatus ?? "missing")}
+          </span>
+        </div>
+        <div>
           <span className="text-muted-foreground">extensionHost / shimStats: </span>
           <span className="text-foreground">
             {runtimeStatus?.runDriverRunning ? "driver-ready" : "standby"} / grants{" "}

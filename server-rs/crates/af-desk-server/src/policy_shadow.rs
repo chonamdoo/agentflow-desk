@@ -2448,6 +2448,18 @@ impl StopEnforceError {
                     csp_host,
                     skip_csp,
                 ),
+                DbError::ForbiddenForBot {
+                    code,
+                    message,
+                    bot_id,
+                } => crate::routes_wave0::json_error_for_bot_opts(
+                    StatusCode::FORBIDDEN,
+                    code,
+                    &message,
+                    &bot_id,
+                    csp_host,
+                    skip_csp,
+                ),
                 DbError::Gone { code, message } => crate::routes_wave0::json_error_opts(
                     StatusCode::GONE,
                     code,

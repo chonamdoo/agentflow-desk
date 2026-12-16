@@ -324,7 +324,13 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         origin_template_id.as_deref(),
     );
     let subagent_raw: Option<String> = r.get(22)?;
-    let subagent_config = parse_bot_subagent_config_str(subagent_raw.as_deref());
+    let (subagent_config, subagent_config_status) = match subagent_raw.as_deref() {
+        None => (None, "missing"),
+        Some(raw) => match parse_bot_subagent_config_str(Some(raw)) {
+            Some(cfg) => (Some(cfg), "valid"),
+            None => (None, "corrupt"),
+        },
+    };
     let tool_profile_raw: Option<String> = r.get(23)?;
     let project_id: Option<String> = r
         .get::<_, Option<String>>(24)?
@@ -362,6 +368,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
         "providerPreference": provider_preference,
         "subagentConfig": subagent_config,
+        "subagentConfigStatus": subagent_config_status,
         "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
         "writeMode": bot_write_mode(write_mode_raw.as_deref()),
         "projectId": project_id,
@@ -523,7 +530,9 @@ fn primary_runtime_uses_subscription_on_conn(
     disabled_providers: &[String],
     canonical_id: &str,
 ) -> Result<bool, DbError> {
-    let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)? else {
+    let StoredProviderPreference::Valid(pref) =
+        stored_provider_preference_on_conn(conn, canonical_id)?
+    else {
         return Ok(true);
     };
     let Some(raw_harness) = pref
@@ -575,10 +584,14 @@ pub(crate) fn bot_references_account_on_conn(
     binding_id: Option<&str>,
     account_id: &str,
 ) -> Result<bool, DbError> {
-    if let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)?
-        && pref.account_id.as_deref().map(str::trim) == Some(account_id)
-    {
-        return Ok(true);
+    match stored_provider_preference_on_conn(conn, canonical_id)? {
+        StoredProviderPreference::Corrupt => return Ok(true),
+        StoredProviderPreference::Valid(pref)
+            if pref.account_id.as_deref().map(str::trim) == Some(account_id) =>
+        {
+            return Ok(true);
+        }
+        _ => {}
     }
     match stored_subagent_config_on_conn(conn, canonical_id)? {
         StoredSubagentConfig::Corrupt => return Ok(true),
@@ -710,7 +723,8 @@ fn bot_references_direct_api_on_conn(
     canonical_id: &str,
     binding_id: Option<&str>,
 ) -> Result<bool, DbError> {
-    if let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)?
+    if let StoredProviderPreference::Valid(pref) =
+        stored_provider_preference_on_conn(conn, canonical_id)?
         && runtime_ref_is_direct_api_on_conn(
             conn,
             pref.harness.as_deref(),
@@ -873,6 +887,29 @@ pub(crate) fn bot_flag_on_conn(
         .optional()?)
 }
 
+pub(crate) enum StoredProviderPreference {
+    Missing,
+    Valid(BotProviderPreference),
+    Corrupt,
+}
+
+pub(crate) fn stored_provider_preference_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<StoredProviderPreference, DbError> {
+    let raw = match bot_flag_on_conn(conn, "bot_provider_pref", bot_id)? {
+        Some(raw) => Some(raw),
+        None => bot_flag_on_conn(conn, "bot_pref", bot_id)?,
+    };
+    let Some(raw) = raw else {
+        return Ok(StoredProviderPreference::Missing);
+    };
+    Ok(match serde_json::from_str::<BotProviderPreference>(&raw) {
+        Ok(pref) => StoredProviderPreference::Valid(pref),
+        Err(_) => StoredProviderPreference::Corrupt,
+    })
+}
+
 pub(crate) fn bot_provider_preference_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -880,7 +917,10 @@ pub(crate) fn bot_provider_preference_on_conn(
     if let Some(raw) = bot_flag_on_conn(conn, "bot_provider_pref", bot_id)? {
         return Ok(Some(serde_json::from_str(&raw)?));
     }
-    Ok(bot_flag_on_conn(conn, "bot_pref", bot_id)?.and_then(|raw| serde_json::from_str(&raw).ok()))
+    if let Some(raw) = bot_flag_on_conn(conn, "bot_pref", bot_id)? {
+        return Ok(Some(serde_json::from_str(&raw)?));
+    }
+    Ok(None)
 }
 
 pub(crate) enum StoredSubagentConfig {
@@ -991,8 +1031,9 @@ impl DeskDb {
                 "toolProfile": bot["toolProfile"],
                 "writeMode": bot["writeMode"],
                 "projectId": bot["projectId"],
-                "providerPreference": bot_provider_preference_on_conn(conn, id)?,
+                "providerPreference": bot["providerPreference"].clone(),
                 "subagentConfig": bot["subagentConfig"].clone(),
+                "subagentConfigStatus": bot["subagentConfigStatus"].clone(),
                 "routines": routines,
             }))
         })

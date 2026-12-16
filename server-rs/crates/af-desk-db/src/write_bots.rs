@@ -18,11 +18,11 @@ use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{
     BotProviderPreference, BotSubagentConfig, BotSubagentSpec, OwnerOnlyReason,
     REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS,
-    SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, bot_owner_only_reason_on_conn,
-    bot_owner_only_reason_with_disabled_on_conn, bot_provider_preference_on_conn,
+    SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, StoredProviderPreference,
+    bot_owner_only_reason_on_conn, bot_owner_only_reason_with_disabled_on_conn,
     bot_references_account_on_conn, bot_requires_owner_only_chat_on_conn,
     bot_uses_auto_or_failover_pool_on_conn, ensure_bot_exec_host_local_ready_on_conn,
-    get_bot_on_conn, validate_bot_exec_host_assignment_on_conn,
+    get_bot_on_conn, stored_provider_preference_on_conn, validate_bot_exec_host_assignment_on_conn,
 };
 use crate::settings::{is_known_provider_id, is_provider_disabled, normalize_provider_id};
 use crate::skill_release::{SkillReleaseBinding, lookup_reserved_host_tool};
@@ -1507,7 +1507,12 @@ impl<'a> BotChatSettingsPatch<'a> {
         if self.harness.is_none() && self.model.is_none() && self.account_id.is_none() {
             return Ok(());
         }
-        let mut pref = bot_provider_preference_on_conn(conn, bot_id)?.unwrap_or_default();
+        let mut pref = match stored_provider_preference_on_conn(conn, bot_id)? {
+            StoredProviderPreference::Valid(pref) => pref,
+            StoredProviderPreference::Missing | StoredProviderPreference::Corrupt => {
+                BotProviderPreference::default()
+            }
+        };
         if let Some(harness) = self.harness {
             pref.harness = harness.map(str::to_owned);
         }
@@ -1559,6 +1564,7 @@ impl<'a> BotChatSettingsPatch<'a> {
             delete_flag("bot_pref")?;
         } else {
             write_flag("bot_provider_pref", &serde_json::to_string(&pref)?)?;
+            delete_flag("bot_pref")?;
         }
         Ok(())
     }
@@ -1619,21 +1625,27 @@ fn parse_optional_clean_patch_text(
     }
 }
 
-fn owner_only_error(reason: OwnerOnlyReason) -> DbError {
-    DbError::Forbidden {
+fn owner_only_error(reason: OwnerOnlyReason, bot_id: String) -> DbError {
+    DbError::ForbiddenForBot {
         code: reason.code(),
-        message: reason.message().to_string(),
+        message: format!("{} (botId: {bot_id})", reason.message()),
+        bot_id,
     }
 }
 
-fn all_bindings_owner_only_error(reason: OwnerOnlyReason) -> DbError {
-    DbError::Forbidden {
+fn all_bindings_owner_only_error(reason: OwnerOnlyReason, bot_id: String) -> DbError {
+    DbError::ForbiddenForBot {
         code: reason.code(),
-        message: format!("{} on all channel bindings", reason.message()),
+        message: format!(
+            "{} on all channel bindings (botId: {bot_id})",
+            reason.message()
+        ),
+        bot_id,
     }
 }
 
 fn normalize_channel_binding_allowlist(
+    bot_id: &str,
     owner_only: bool,
     requires_owner_only: Option<OwnerOnlyReason>,
     allowlist: &Value,
@@ -1658,7 +1670,7 @@ fn normalize_channel_binding_allowlist(
     if let Some(reason) = requires_owner_only
         && (!owner_only || allowlist_owner_only == Some(false))
     {
-        return Err(owner_only_error(reason));
+        return Err(owner_only_error(reason, bot_id.to_string()));
     }
     if let Some(explicit) = allowlist_owner_only
         && explicit != owner_only
@@ -1678,7 +1690,7 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
     bot_id: &str,
 ) -> Result<(), DbError> {
     match bot_channel_bindings_violation_on_conn(conn, data_dir, bot_id)? {
-        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        Some((reason, canonical_id)) => Err(all_bindings_owner_only_error(reason, canonical_id)),
         None => Ok(()),
     }
 }
@@ -1690,27 +1702,33 @@ fn ensure_bots_channel_bindings_allow_auth_on_conn(
 ) -> Result<(), DbError> {
     let mut violation = None;
     for bot_id in bot_ids {
-        violation = strongest_owner_only_reason(
-            violation,
-            bot_channel_bindings_violation_on_conn(conn, data_dir, bot_id)?,
-        );
+        if let Some((reason, canonical_id)) =
+            bot_channel_bindings_violation_on_conn(conn, data_dir, bot_id)?
+        {
+            violation = strongest_owner_only_violation(violation, Some(reason), &canonical_id);
+        }
     }
     match violation {
-        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        Some((reason, bot_id)) => Err(all_bindings_owner_only_error(reason, bot_id)),
         None => Ok(()),
     }
 }
 
-fn strongest_owner_only_reason(
-    current: Option<OwnerOnlyReason>,
+fn strongest_owner_only_violation(
+    current: Option<(OwnerOnlyReason, String)>,
     next: Option<OwnerOnlyReason>,
-) -> Option<OwnerOnlyReason> {
-    match (current, next) {
-        (Some(OwnerOnlyReason::DirectApi), _) | (_, Some(OwnerOnlyReason::DirectApi)) => {
-            Some(OwnerOnlyReason::DirectApi)
+    bot_id: &str,
+) -> Option<(OwnerOnlyReason, String)> {
+    let Some(next_reason) = next else {
+        return current;
+    };
+    match current {
+        None => Some((next_reason, bot_id.to_string())),
+        Some((OwnerOnlyReason::DirectApi, id)) => Some((OwnerOnlyReason::DirectApi, id)),
+        Some((_, _)) if next_reason == OwnerOnlyReason::DirectApi => {
+            Some((OwnerOnlyReason::DirectApi, bot_id.to_string()))
         }
-        (Some(reason), _) | (None, Some(reason)) => Some(reason),
-        (None, None) => None,
+        Some(existing) => Some(existing),
     }
 }
 
@@ -1718,7 +1736,7 @@ fn bot_channel_bindings_violation_on_conn(
     conn: &Connection,
     data_dir: Option<&Path>,
     bot_id: &str,
-) -> Result<Option<OwnerOnlyReason>, DbError> {
+) -> Result<Option<(OwnerOnlyReason, String)>, DbError> {
     let bot = get_bot_on_conn(conn, bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
     let slug = bot["slug"].as_str().unwrap_or(canonical_id);
@@ -1739,7 +1757,7 @@ fn bot_channel_bindings_violation_on_conn(
             .ok()
             .and_then(|v| v.get("ownerOnlyChat").and_then(Value::as_bool));
         if owner_only_col == 0 || allow_owner_only == Some(false) {
-            return Ok(Some(reason));
+            return Ok(Some((reason, canonical_id.to_string())));
         }
     }
     Ok(None)
@@ -1748,8 +1766,10 @@ fn bot_channel_bindings_violation_on_conn(
 fn collect_active_open_channel_binding_bots_on_conn(
     conn: &Connection,
 ) -> Result<Vec<(String, Option<String>)>, DbError> {
-    let mut stmt =
-        conn.prepare("SELECT bot_id, owner_only_chat, allowlist_json FROM bot_channel_bindings")?;
+    let mut stmt = conn.prepare(
+        "SELECT bot_id, owner_only_chat, allowlist_json FROM bot_channel_bindings \
+         ORDER BY bot_id ASC, connector_id ASC",
+    )?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -1805,11 +1825,11 @@ pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
             } else {
                 reason
             };
-            violation = strongest_owner_only_reason(violation, Some(reason));
+            violation = strongest_owner_only_violation(violation, Some(reason), &canonical_id);
         }
     }
     match violation {
-        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        Some((reason, bot_id)) => Err(all_bindings_owner_only_error(reason, bot_id)),
         None => Ok(()),
     }
 }
@@ -1824,21 +1844,25 @@ pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
     }
     let mut violation = None;
     for (canonical_id, _) in collect_active_open_channel_binding_bots_on_conn(conn)? {
-        let pref_uses_newly_disabled = bot_provider_preference_on_conn(conn, &canonical_id)?
-            .and_then(|pref| pref.harness)
-            .is_some_and(|harness| {
-                is_provider_disabled(&harness.trim().to_ascii_lowercase(), newly_disabled)
-            });
+        let pref_uses_newly_disabled =
+            match stored_provider_preference_on_conn(conn, &canonical_id)? {
+                StoredProviderPreference::Corrupt => true,
+                StoredProviderPreference::Missing => false,
+                StoredProviderPreference::Valid(pref) => pref.harness.is_some_and(|harness| {
+                    is_provider_disabled(&harness.trim().to_ascii_lowercase(), newly_disabled)
+                }),
+            };
         if !pref_uses_newly_disabled {
             continue;
         }
-        violation = strongest_owner_only_reason(
+        violation = strongest_owner_only_violation(
             violation,
             bot_owner_only_reason_with_disabled_on_conn(conn, next_disabled, &canonical_id)?,
+            &canonical_id,
         );
     }
     match violation {
-        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        Some((reason, bot_id)) => Err(all_bindings_owner_only_error(reason, bot_id)),
         None => Ok(()),
     }
 }
@@ -5617,6 +5641,7 @@ impl DeskDb {
                 let requires_owner_only =
                     bot_owner_only_reason_on_conn(tx, self.data_dir(), &canonical_bot_id)?;
                 let normalized_allowlist = normalize_channel_binding_allowlist(
+                    &canonical_bot_id,
                     owner_only,
                     requires_owner_only,
                     allowlist,
@@ -10671,7 +10696,7 @@ mod bot_name_dedup_tests {
             assert!(
                 matches!(
                     err,
-                    crate::DbError::Forbidden {
+                    crate::DbError::ForbiddenForBot {
                         code: "subscription_owner_only_required",
                         ..
                     }
@@ -10690,7 +10715,7 @@ mod bot_name_dedup_tests {
                 .expect_err("subscription bot must reject allowlist.ownerOnlyChat=false");
             assert!(matches!(
                 err,
-                crate::DbError::Forbidden {
+                crate::DbError::ForbiddenForBot {
                     code: "subscription_owner_only_required",
                     ..
                 }
@@ -10734,7 +10759,7 @@ mod bot_name_dedup_tests {
             .expect_err("switching open channel bot to subscription binding must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10756,7 +10781,7 @@ mod bot_name_dedup_tests {
             .expect_err("mutating provider binding to host_cli_login for open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10780,7 +10805,7 @@ mod bot_name_dedup_tests {
             .expect_err("adding subscription route step to open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10802,7 +10827,7 @@ mod bot_name_dedup_tests {
             .expect_err("adding subscription subagent to open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10813,7 +10838,7 @@ mod bot_name_dedup_tests {
             .expect_err("switching open bot harness preference to agy host CLI must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10824,7 +10849,7 @@ mod bot_name_dedup_tests {
             .expect_err("clearing open bot accountId must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10835,7 +10860,7 @@ mod bot_name_dedup_tests {
             .expect_err("disabling api_key account backing open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10850,7 +10875,7 @@ mod bot_name_dedup_tests {
             .expect_err("deleting api_key subagent account backing open bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10883,7 +10908,7 @@ mod bot_name_dedup_tests {
             .expect_err("legacy slug-keyed open binding must block downgrade");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10902,7 +10927,7 @@ mod bot_name_dedup_tests {
             .expect_err("disabling primary provider of open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10912,7 +10937,7 @@ mod bot_name_dedup_tests {
             .expect_err("toggling off primary provider of open channel bot must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -10974,7 +10999,7 @@ mod bot_name_dedup_tests {
             );
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
@@ -11172,7 +11197,7 @@ mod bot_name_dedup_tests {
             .expect_err("un-archiving subscription bot with open channel binding must fail");
         assert!(matches!(
             err,
-            crate::DbError::Forbidden {
+            crate::DbError::ForbiddenForBot {
                 code: "subscription_owner_only_required",
                 ..
             }
