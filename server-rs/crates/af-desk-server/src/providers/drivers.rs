@@ -685,6 +685,14 @@ where
     let evidence_sink = control.evidence_sink.take();
     let live_progress_tx = control.live_progress.take().map(|cfg| cfg.tx);
     let mut cmd = cli.command_from_spec(spawn);
+    if let Some(context) = &mut control.tool_approval {
+        context.execution_cwd = cmd
+            .as_std()
+            .get_current_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .and_then(|path| std::path::absolute(path).ok());
+    }
     if control.interactive_control.is_some() {
         cmd.stdin(Stdio::piped());
     }

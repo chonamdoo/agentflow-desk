@@ -19,6 +19,8 @@ export type ToolApprovalDecision = z.infer<typeof ToolApprovalDecisionSchema>;
 export const SessionToolApprovalRecordSchema = z.object({
   approvalId: Id,
   sessionId: Id,
+  projectId: z.string().min(1).optional(),
+  executionCwd: z.string().min(1).optional(),
   turnId: z.string().min(1),
   provider: z.string().min(1),
   requestId: z.string().min(1),

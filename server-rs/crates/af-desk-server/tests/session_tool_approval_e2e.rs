@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::{ConsumeSessionToolApprovalInput, DeskDb};
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_without_af_projector};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -145,7 +145,7 @@ if "--settings" in argv:
 
 init_line = sys.stdin.readline().strip()
 with open(__ARGV_LOG__, "w", encoding="utf-8") as f:
-    json.dump({"argv": argv, "settings": settings_val, "init_line": init_line}, f)
+    json.dump({"argv": argv, "settings": settings_val, "init_line": init_line, "cwd": os.getcwd()}, f)
 
 steps = json.loads(__STEPS__)
 results = []
@@ -228,6 +228,8 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
     elif method == "session/new":
+        with open(sys.argv[0] + ".session-cwd", "w", encoding="utf-8") as receipt:
+            receipt.write(msg["params"]["cwd"])
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -321,7 +323,7 @@ impl ApprovalFixture {
         fs::create_dir_all(&lock_dir).expect("mkdir lock");
         fs::create_dir_all(&workspace).expect("mkdir workspace");
 
-        let server = spawn_server(
+        let server = spawn_server_without_af_projector(
             Config {
                 host: "127.0.0.1".to_string(),
                 port: 0,
@@ -360,6 +362,15 @@ impl ApprovalFixture {
     }
 
     async fn create_supervised_session(&self, provider: &str) -> String {
+        self.create_supervised_session_for_project(provider, None)
+            .await
+    }
+
+    async fn create_supervised_session_for_project(
+        &self,
+        provider: &str,
+        project_id: Option<&str>,
+    ) -> String {
         let (st, created) = send_json(
             self.port,
             "POST",
@@ -372,6 +383,7 @@ impl ApprovalFixture {
                 "autonomy": "supervised",
                 "cwd": self.workspace.to_str().unwrap(),
                 "title": format!("G1 supervised {provider}"),
+                "projectId": project_id,
             })),
         )
         .await;
@@ -490,12 +502,53 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     );
 
     let fx = ApprovalFixture::start("claude-approve-deny", fake_claude, None).await;
-    let sid = fx.create_supervised_session("claude").await;
+    let (status, project) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "source": { "type": "local", "path": fx.workspace } })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let sid = fx
+        .create_supervised_session_for_project("claude", Some(project_id))
+        .await;
+    let public_id = "approval-fixture-public";
+    let stored_path = fx
+        .server
+        .state()
+        .db
+        .as_ref()
+        .unwrap()
+        .get_project(project_id)
+        .unwrap()
+        .path;
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&fx.data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1", "projects": [{"id": public_id, "path": stored_path, "board": {"runs": []}}]
+        }))
+        .unwrap();
+    assert!(applied.is_complete());
+    fs::rename(&fx.workspace, fx.root.join("moved")).unwrap();
     fx.send_message(&sid, "run two tools").await;
 
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["riskLevel"], "medium");
     assert_eq!(edit_card["mobileApprovable"], true);
+    assert_ne!(project_id, public_id);
+    assert_eq!(edit_card["projectId"], public_id);
+    fs::rename(
+        fx.data_dir.join("projection.db"),
+        fx.root.join("saved-projection.db"),
+    )
+    .unwrap();
+    let process: Value = serde_json::from_slice(&fs::read(&argv_log).unwrap()).unwrap();
+    let effective_cwd = fs::canonicalize(edit_card["executionCwd"].as_str().unwrap()).unwrap();
+    assert_eq!(effective_cwd, Path::new(process["cwd"].as_str().unwrap()));
+    assert_ne!(effective_cwd, fx.workspace);
     let edit_aid = edit_card["approvalId"].as_str().unwrap();
     let edit_hash = edit_card["actionHash"].as_str().unwrap();
     assert_eq!(edit_hash.len(), 64);
@@ -512,6 +565,11 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     assert_eq!(st, StatusCode::OK, "approve edit: {dec}");
 
     let bash_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert_eq!(
+        bash_card["projectId"], public_id,
+        "the public ID checked at turn start is kept without a registry read"
+    );
+    assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
     assert_eq!(bash_card["mobileApprovable"], false);
     let bash_aid = bash_card["approvalId"].as_str().unwrap();
@@ -576,9 +634,36 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     let cards = all_body["approvals"].as_array().unwrap();
     let edit_final = cards.iter().find(|c| c["approvalId"] == edit_aid).unwrap();
     assert_eq!(edit_final["status"], "consumed");
+    assert!(edit_final.get("executionCwd").is_none());
+    assert!(edit_final.get("projectId").is_none());
     assert!(edit_final["consumedAt"].is_string());
     let bash_final = cards.iter().find(|c| c["approvalId"] == bash_aid).unwrap();
     assert_eq!(bash_final["status"], "denied");
+
+    fx.send_message(&sid, "run again without a registry").await;
+    let next_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        next_card.get("projectId").is_none(),
+        "missing registry must not leak the storage ID: {next_card}"
+    );
+    assert!(next_card["executionCwd"].is_string());
+    for tool in ["Edit", "Bash"] {
+        let card = fx.wait_pending_approval(&sid, tool).await;
+        let (st, body) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": "deny", "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "deny {tool}: {body}");
+    }
+    fx.wait_turn_done(&sid).await;
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
@@ -873,6 +958,10 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["provider"], "agy");
     assert_eq!(edit_card["riskLevel"], "medium");
+    let received = fs::read_to_string(stage.join("bin/agy.session-cwd")).unwrap();
+    assert_eq!(Path::new(&received), fx.workspace);
+    assert_eq!(edit_card["executionCwd"].as_str(), Some(received.as_str()));
+    assert!(edit_card.get("projectId").is_none());
     let (st_ok, _) = send_json(
         fx.port,
         "POST",
@@ -1022,6 +1111,22 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     .await;
     assert_eq!(st_ro_get, StatusCode::OK, "{ro_list}");
     assert_eq!(ro_list["approvals"][0]["approvalId"], edit_aid);
+    assert_eq!(
+        ro_list["approvals"][0]["executionCwd"].as_str(),
+        fx.workspace.to_str()
+    );
+    assert_eq!(edit_card["executionCwd"].as_str(), fx.workspace.to_str());
+    let (anonymous_status, anonymous) = send_json(
+        ingress_port,
+        "GET",
+        "/api/tool-approvals?status=pending",
+        Some(TS_HOST),
+        None,
+        None,
+    )
+    .await;
+    assert!(!anonymous_status.is_success());
+    assert!(anonymous.get("approvals").is_none());
 
     let (st_ro_post, ro_deny_body) = send_json(
         ingress_port,
