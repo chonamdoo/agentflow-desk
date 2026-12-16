@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod evidence;
+pub mod impact;
 pub mod install;
 pub mod jsonrpc;
 pub mod path_guard;
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 
 use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
+use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
 use install::{
     BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
     LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
@@ -53,6 +55,23 @@ const DEFAULT_PER_INSTANCE_RSS_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_GLOBAL_RSS_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_SOFT_EVICTION_RATIO_PCT: u8 = 80;
 const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
+
+fn remaining_budget(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
+}
+
+fn relative_worktree_path(root: &CanonicalWorktreeRoot, doc: &std::path::Path) -> String {
+    doc.strip_prefix(root.path())
+        .map(|rel| {
+            rel.components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_default()
+}
 
 pub fn is_lsp_disabled() -> bool {
     parse_off_flag(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
@@ -172,6 +191,8 @@ pub struct LspReadResponse {
     pub hover: Option<String>,
     pub diagnostics_generation: Option<u64>,
     pub document_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impact: Option<PreEditImpact>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -662,6 +683,7 @@ impl LspManager {
                     hover: None,
                     diagnostics_generation: None,
                     document_version: None,
+                    impact: None,
                 });
             }
             match req.operation {
@@ -700,6 +722,7 @@ impl LspManager {
                         hover: None,
                         diagnostics_generation: None,
                         document_version: None,
+                        impact: None,
                     })
                 }
                 ReadQueryKind::References => {
@@ -740,6 +763,114 @@ impl LspManager {
                         hover: None,
                         diagnostics_generation: None,
                         document_version: None,
+                        impact: None,
+                    })
+                }
+                ReadQueryKind::TypeDefinition => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for type_definition query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let locations = instance
+                        .connection
+                        .type_definition(DocumentPositionQuery {
+                            canonical_doc: &doc,
+                            language_id: lang_id,
+                            line: req.line.unwrap_or(0),
+                            utf8_character: req.character.unwrap_or(0),
+                            override_text: req.buffer_text.as_deref(),
+                            timeout,
+                        })
+                        .await?;
+                    Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations,
+                        symbols: Vec::new(),
+                        diagnostics: Vec::new(),
+                        hover: None,
+                        diagnostics_generation: None,
+                        document_version: None,
+                        impact: None,
+                    })
+                }
+                ReadQueryKind::Impact => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for impact query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let origin_path = relative_worktree_path(&root, &doc);
+                    let deadline = Instant::now() + timeout;
+                    let doc_ref = &doc;
+                    let override_text = req.buffer_text.as_deref();
+                    let line = req.line.unwrap_or(0);
+                    let utf8_character = req.character.unwrap_or(0);
+                    let position = move |budget: Duration| DocumentPositionQuery {
+                        canonical_doc: doc_ref,
+                        language_id: lang_id,
+                        line,
+                        utf8_character,
+                        override_text,
+                        timeout: budget,
+                    };
+                    let definitions = instance
+                        .connection
+                        .definition(position(remaining_budget(deadline)))
+                        .await?;
+                    let references = instance
+                        .connection
+                        .references(
+                            position(remaining_budget(deadline)),
+                            req.include_declaration.unwrap_or(false),
+                        )
+                        .await?;
+                    let type_definitions = if initial_caps.supports(LspCapabilityOp::TypeDefinition)
+                    {
+                        Some(
+                            instance
+                                .connection
+                                .type_definition(position(remaining_budget(deadline)))
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+                    let impact = summarize_pre_edit_impact(PreEditImpactInput {
+                        origin_path: &origin_path,
+                        definitions: &definitions,
+                        type_definitions: type_definitions.as_deref(),
+                        references: &references,
+                    });
+                    Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations: references,
+                        symbols: Vec::new(),
+                        diagnostics: Vec::new(),
+                        hover: None,
+                        diagnostics_generation: None,
+                        document_version: None,
+                        impact: Some(impact),
                     })
                 }
                 ReadQueryKind::Hover => {
@@ -777,6 +908,7 @@ impl LspManager {
                         hover,
                         diagnostics_generation: None,
                         document_version: None,
+                        impact: None,
                     })
                 }
                 ReadQueryKind::DocumentSymbols => {
@@ -807,6 +939,7 @@ impl LspManager {
                         hover: None,
                         diagnostics_generation: None,
                         document_version: None,
+                        impact: None,
                     })
                 }
                 ReadQueryKind::WorkspaceSymbols => {
@@ -830,6 +963,7 @@ impl LspManager {
                         hover: None,
                         diagnostics_generation: None,
                         document_version: None,
+                        impact: None,
                     })
                 }
                 ReadQueryKind::Diagnostics => {
@@ -866,6 +1000,7 @@ impl LspManager {
                         hover: None,
                         diagnostics_generation: Some(generation),
                         document_version: doc_version,
+                        impact: None,
                     })
                 }
             }

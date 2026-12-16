@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::impact::bound_pre_edit_impact;
 use super::install::LspLanguage;
 use super::jsonrpc::{
     NormalizedDiagnostic, NormalizedLocation, NormalizedRange, NormalizedSymbol, ReadQueryKind,
@@ -25,18 +26,22 @@ pub const TOOL_HOVER: &str = "lsp_hover";
 pub const TOOL_DOCUMENT_SYMBOLS: &str = "lsp_document_symbols";
 pub const TOOL_WORKSPACE_SYMBOLS: &str = "lsp_workspace_symbols";
 pub const TOOL_DIAGNOSTICS: &str = "lsp_diagnostics";
+pub const TOOL_TYPE_DEFINITION: &str = "lsp_type_definition";
+pub const TOOL_IMPACT: &str = "lsp_impact";
 
 const MAX_EVIDENCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_HOVER_BYTES: usize = 2048;
 const MAX_LANGUAGE_SCAN_ENTRIES: usize = 256;
 
-const ALLOWLISTED_READ_TOOLS: [&str; 6] = [
+const ALLOWLISTED_READ_TOOLS: [&str; 8] = [
     TOOL_DEFINITION,
     TOOL_REFERENCES,
     TOOL_HOVER,
     TOOL_DOCUMENT_SYMBOLS,
     TOOL_WORKSPACE_SYMBOLS,
     TOOL_DIAGNOSTICS,
+    TOOL_TYPE_DEFINITION,
+    TOOL_IMPACT,
 ];
 
 const ALL_LSP_LANGUAGES: [LspLanguage; 4] = [
@@ -55,6 +60,8 @@ pub enum LspCapabilityOp {
     DocumentSymbols,
     WorkspaceSymbols,
     Diagnostics,
+    TypeDefinition,
+    Impact,
 }
 
 impl LspCapabilityOp {
@@ -66,6 +73,8 @@ impl LspCapabilityOp {
             Self::DocumentSymbols => TOOL_DOCUMENT_SYMBOLS,
             Self::WorkspaceSymbols => TOOL_WORKSPACE_SYMBOLS,
             Self::Diagnostics => TOOL_DIAGNOSTICS,
+            Self::TypeDefinition => TOOL_TYPE_DEFINITION,
+            Self::Impact => TOOL_IMPACT,
         }
     }
 
@@ -77,6 +86,8 @@ impl LspCapabilityOp {
             Self::DocumentSymbols => ReadQueryKind::DocumentSymbols,
             Self::WorkspaceSymbols => ReadQueryKind::WorkspaceSymbols,
             Self::Diagnostics => ReadQueryKind::Diagnostics,
+            Self::TypeDefinition => ReadQueryKind::TypeDefinition,
+            Self::Impact => ReadQueryKind::Impact,
         }
     }
 
@@ -88,6 +99,8 @@ impl LspCapabilityOp {
             ReadQueryKind::DocumentSymbols => Self::DocumentSymbols,
             ReadQueryKind::WorkspaceSymbols => Self::WorkspaceSymbols,
             ReadQueryKind::Diagnostics => Self::Diagnostics,
+            ReadQueryKind::TypeDefinition => Self::TypeDefinition,
+            ReadQueryKind::Impact => Self::Impact,
         }
     }
 
@@ -99,6 +112,8 @@ impl LspCapabilityOp {
             TOOL_DOCUMENT_SYMBOLS => Some(Self::DocumentSymbols),
             TOOL_WORKSPACE_SYMBOLS => Some(Self::WorkspaceSymbols),
             TOOL_DIAGNOSTICS => Some(Self::Diagnostics),
+            TOOL_TYPE_DEFINITION => Some(Self::TypeDefinition),
+            TOOL_IMPACT => Some(Self::Impact),
             _ => None,
         }
     }
@@ -113,6 +128,8 @@ pub struct AdvertisedLspCapabilities {
     pub document_symbols: bool,
     pub workspace_symbols: bool,
     pub diagnostics: bool,
+    #[serde(default)]
+    pub type_definition: bool,
 }
 
 fn capability_flag_enabled(raw: Option<&Value>) -> bool {
@@ -151,6 +168,7 @@ impl AdvertisedLspCapabilities {
             document_symbols: capability_flag_enabled(caps.get("documentSymbolProvider")),
             workspace_symbols: capability_flag_enabled(caps.get("workspaceSymbolProvider")),
             diagnostics,
+            type_definition: capability_flag_enabled(caps.get("typeDefinitionProvider")),
         }
     }
 
@@ -162,6 +180,8 @@ impl AdvertisedLspCapabilities {
             LspCapabilityOp::DocumentSymbols => self.document_symbols,
             LspCapabilityOp::WorkspaceSymbols => self.workspace_symbols,
             LspCapabilityOp::Diagnostics => self.diagnostics,
+            LspCapabilityOp::TypeDefinition => self.type_definition,
+            LspCapabilityOp::Impact => self.definition && self.references,
         }
     }
 
@@ -175,6 +195,8 @@ impl AdvertisedLspCapabilities {
             LspCapabilityOp::DocumentSymbols,
             LspCapabilityOp::WorkspaceSymbols,
             LspCapabilityOp::Diagnostics,
+            LspCapabilityOp::TypeDefinition,
+            LspCapabilityOp::Impact,
         ] {
             if self.supports(op) {
                 tools.push(op.tool_name());
@@ -1088,8 +1110,20 @@ pub fn build_evidence_value_for_reply(
         buffer_override,
     };
     match op {
-        LspCapabilityOp::Definition | LspCapabilityOp::References => {
+        LspCapabilityOp::Definition
+        | LspCapabilityOp::References
+        | LspCapabilityOp::TypeDefinition => {
             json!(build_bounded_location_evidence(&ctx, op, &reply.locations))
+        }
+        LspCapabilityOp::Impact => {
+            let mut env = json!(build_bounded_location_evidence(&ctx, op, &reply.locations));
+            if let (Some(obj), Some(impact)) = (env.as_object_mut(), reply.impact.as_ref()) {
+                obj.insert(
+                    "impact".to_string(),
+                    json!(bound_pre_edit_impact(impact.clone(), limits.max_items)),
+                );
+            }
+            env
         }
         LspCapabilityOp::DocumentSymbols | LspCapabilityOp::WorkspaceSymbols => {
             json!(build_bounded_symbol_evidence(&ctx, op, &reply.symbols))
@@ -1135,6 +1169,10 @@ pub fn bound_reply_payload(
         let (bounded, _) = truncate_utf8(&redacted, MAX_HOVER_BYTES);
         reply.hover = Some(bounded);
     }
+    reply.impact = reply
+        .impact
+        .take()
+        .map(|impact| bound_pre_edit_impact(impact, limits.max_items));
     reply
 }
 
@@ -1238,6 +1276,7 @@ mod tests {
             document_symbols: true,
             workspace_symbols: true,
             diagnostics: true,
+            type_definition: true,
         };
         let locs = vec![
             NormalizedLocation {
@@ -1392,6 +1431,7 @@ mod tests {
             document_symbols: true,
             workspace_symbols: true,
             diagnostics: true,
+            type_definition: true,
         };
         let limits = BoundedEvidenceLimits {
             max_items: 2,
@@ -1484,6 +1524,7 @@ mod tests {
             document_symbols: true,
             workspace_symbols: true,
             diagnostics: true,
+            type_definition: true,
         };
         let ctx = EvidenceBuildContext {
             root: &root,
@@ -1592,6 +1633,7 @@ mod tests {
             document_symbols: true,
             workspace_symbols: false,
             diagnostics: false,
+            type_definition: false,
         };
         let mut running = BTreeMap::new();
         running.insert(LspLanguage::Rust, partial_rust);
@@ -1624,6 +1666,174 @@ mod tests {
             allowed_languages_for_op(&multi_langs, &running, LspCapabilityOp::Diagnostics),
             vec!["typescript"]
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ls4_type_definition_and_impact_capabilities_tools_and_bounded_reply() {
+        let full = AdvertisedLspCapabilities::from_server_capabilities(&json!({
+            "capabilities": {
+                "definitionProvider": true,
+                "referencesProvider": {},
+                "typeDefinitionProvider": { "workDoneProgress": false }
+            }
+        }));
+        assert!(full.type_definition);
+        assert!(full.supports(LspCapabilityOp::TypeDefinition));
+        assert!(full.supports(LspCapabilityOp::Impact));
+        assert_eq!(
+            full.exposed_tool_names(),
+            vec![
+                TOOL_DEFINITION,
+                TOOL_REFERENCES,
+                TOOL_TYPE_DEFINITION,
+                TOOL_IMPACT
+            ]
+        );
+
+        let no_refs = AdvertisedLspCapabilities::from_server_capabilities(&json!({
+            "capabilities": { "definitionProvider": true, "typeDefinitionProvider": false }
+        }));
+        assert!(!no_refs.type_definition);
+        assert!(!no_refs.supports(LspCapabilityOp::Impact));
+        assert_eq!(no_refs.exposed_tool_names(), vec![TOOL_DEFINITION]);
+
+        let legacy: AdvertisedLspCapabilities = serde_json::from_value(json!({
+            "definition": true,
+            "references": true,
+            "hover": false,
+            "documentSymbols": false,
+            "workspaceSymbols": false,
+            "diagnostics": false
+        }))
+        .expect("legacy capability payload without typeDefinition");
+        assert!(!legacy.type_definition);
+        assert!(legacy.supports(LspCapabilityOp::Impact));
+
+        for (tool, op, kind) in [
+            (
+                TOOL_TYPE_DEFINITION,
+                LspCapabilityOp::TypeDefinition,
+                ReadQueryKind::TypeDefinition,
+            ),
+            (TOOL_IMPACT, LspCapabilityOp::Impact, ReadQueryKind::Impact),
+        ] {
+            assert_eq!(
+                validate_readonly_evidence_request(tool, None).ok(),
+                Some(op)
+            );
+            assert_eq!(op.tool_name(), tool);
+            assert_eq!(op.to_read_query_kind(), kind);
+            assert_eq!(LspCapabilityOp::from_read_query_kind(kind), op);
+            let err = validate_readonly_evidence_request(tool, Some("textDocument/rename"))
+                .expect_err("rename stays forbidden on new tools");
+            assert_eq!(err.code, "lsp_write_forbidden");
+        }
+        assert!(
+            validate_readonly_evidence_request(TOOL_IMPACT, Some("textDocument/typeDefinition"))
+                .is_ok()
+        );
+        assert_eq!(
+            evaluate_lsp_read_gate(true, full, LspCapabilityOp::Impact),
+            LspEvidenceStatus::DisabledFallback
+        );
+        assert_eq!(
+            evaluate_lsp_read_gate(false, no_refs, LspCapabilityOp::Impact),
+            LspEvidenceStatus::Unsupported
+        );
+
+        let (dir, root) = temp_worktree();
+        let references: Vec<NormalizedLocation> = (0..6)
+            .map(|idx| NormalizedLocation {
+                path: "src/lib.rs".to_string(),
+                range: sample_range(idx * 10, idx * 10),
+            })
+            .chain(std::iter::once(NormalizedLocation {
+                path: "../outside.rs".to_string(),
+                range: sample_range(0, 0),
+            }))
+            .collect();
+        let impact = super::super::impact::summarize_pre_edit_impact(
+            super::super::impact::PreEditImpactInput {
+                origin_path: "src/lib.rs",
+                definitions: &references[..3],
+                type_definitions: None,
+                references: &references[..6],
+            },
+        );
+        let req = LspReadRequest {
+            language: LspLanguage::Rust,
+            worktree_root: root.path().display().to_string(),
+            operation: ReadQueryKind::Impact,
+            raw_method: None,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(0),
+            character: Some(7),
+            include_declaration: None,
+            query: None,
+            buffer_text: None,
+            timeout_ms: None,
+        };
+        let reply = LspReadResponse {
+            source: LSP_EVIDENCE_SOURCE,
+            language: LspLanguage::Rust,
+            worktree_root: root.path().display().to_string(),
+            operation: ReadQueryKind::Impact,
+            supported: true,
+            advertised_capabilities: full,
+            position_encoding: super::super::jsonrpc::PositionEncoding::Utf16,
+            pid: 1,
+            locations: references,
+            symbols: Vec::new(),
+            diagnostics: Vec::new(),
+            hover: None,
+            diagnostics_generation: None,
+            document_version: None,
+            impact: Some(impact),
+        };
+        let limits = BoundedEvidenceLimits {
+            max_items: 2,
+            ..BoundedEvidenceLimits::default()
+        };
+        let evidence = build_evidence_value_for_reply(&root, &req, &reply, limits);
+        assert_eq!(evidence["status"], json!("ok"));
+        assert_eq!(evidence["operation"], json!("impact"));
+        assert_eq!(evidence["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(evidence["totalCount"], json!(6));
+        assert_eq!(evidence["rejectedOutOfScopeCount"], json!(1));
+        assert_eq!(
+            evidence["items"][0]["fileSha256"].as_str().map(str::len),
+            Some(64)
+        );
+        assert_eq!(evidence["impact"]["status"], json!("partial"));
+        assert_eq!(
+            evidence["impact"]["definitions"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(evidence["impact"]["truncated"], json!(true));
+        assert_eq!(evidence["impact"]["referenceCount"], json!(6));
+
+        let bounded = bound_reply_payload(reply, limits);
+        assert_eq!(bounded.locations.len(), 2);
+        let bounded_impact = bounded.impact.expect("impact kept");
+        assert_eq!(bounded_impact.definitions.len(), 2);
+        assert_eq!(bounded_impact.reference_count, 6);
+        assert!(bounded_impact.truncated);
+
+        let unsupported_reply = LspReadResponse {
+            supported: false,
+            impact: None,
+            locations: Vec::new(),
+            ..bounded
+        };
+        let unsupported = build_evidence_value_for_reply(&root, &req, &unsupported_reply, limits);
+        assert_eq!(unsupported["status"], json!("unsupported"));
+        assert_eq!(
+            unsupported["fallbackTools"],
+            json!(["Read", "Grep", "Glob"])
+        );
+        assert!(unsupported.get("impact").is_none());
 
         let _ = fs::remove_dir_all(dir);
     }

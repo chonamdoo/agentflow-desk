@@ -40,14 +40,18 @@ pub const LSP_TOOL_HOVER: &str = "lsp_hover";
 pub const LSP_TOOL_DOCUMENT_SYMBOLS: &str = "lsp_document_symbols";
 pub const LSP_TOOL_WORKSPACE_SYMBOLS: &str = "lsp_workspace_symbols";
 pub const LSP_TOOL_DIAGNOSTICS: &str = "lsp_diagnostics";
+pub const LSP_TOOL_TYPE_DEFINITION: &str = "lsp_type_definition";
+pub const LSP_TOOL_IMPACT: &str = "lsp_impact";
 
-pub const LSP_BRIDGE_TOOLS: [&str; 6] = [
+pub const LSP_BRIDGE_TOOLS: [&str; 8] = [
     LSP_TOOL_DEFINITION,
     LSP_TOOL_REFERENCES,
     LSP_TOOL_HOVER,
     LSP_TOOL_DOCUMENT_SYMBOLS,
     LSP_TOOL_WORKSPACE_SYMBOLS,
     LSP_TOOL_DIAGNOSTICS,
+    LSP_TOOL_TYPE_DEFINITION,
+    LSP_TOOL_IMPACT,
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -542,6 +546,16 @@ fn bridge_tool_schemas(
             LSP_TOOL_DIAGNOSTICS,
             "Read-only shared afdesk_lsp_manager diagnostics returning bounded hashed evidence within the session canonical worktree",
         ),
+        (
+            LspCapabilityOp::TypeDefinition,
+            LSP_TOOL_TYPE_DEFINITION,
+            "Read-only shared afdesk_lsp_manager go-to-type-definition returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::Impact,
+            LSP_TOOL_IMPACT,
+            "Read-only shared afdesk_lsp_manager pre-edit impact summary aggregating definition, type definition and references per file before any change, returning bounded hashed evidence within the session canonical worktree",
+        ),
     ];
 
     for (op, name, description) in specs {
@@ -554,7 +568,7 @@ fn bridge_tool_schemas(
             "enum": allowed_langs
         });
         let input_schema = match op {
-            LspCapabilityOp::Definition => json!({
+            LspCapabilityOp::Definition | LspCapabilityOp::TypeDefinition => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
@@ -568,7 +582,7 @@ fn bridge_tool_schemas(
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
             }),
-            LspCapabilityOp::References => json!({
+            LspCapabilityOp::References | LspCapabilityOp::Impact => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {

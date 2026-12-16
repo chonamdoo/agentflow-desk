@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use super::impact::PreEditImpactStatus;
 use super::install::{
     ApprovalOrigin, BinaryOrigin, InstallApprovalRequest, InstallArtifactSource, InstallBinding,
     InstallLifecycleState, InstallPreviewInput, InstallSourceSpec, LspLanguage,
@@ -36,6 +37,7 @@ const FAKE_LSP_PY: &str = r#"import json, os, sys, time
 
 spawn_log = os.environ.get("FAKE_LSP_SPAWN_LOG", "")
 encoding = os.environ.get("FAKE_LSP_ENCODING", "utf-16")
+type_definition_enabled = os.environ.get("FAKE_LSP_TYPEDEF", "") == "1"
 docs = {}
 cancelled = set()
 request_count = 0
@@ -87,6 +89,7 @@ while True:
                     "referencesProvider": True,
                     "documentSymbolProvider": True,
                     "workspaceSymbolProvider": True,
+                    "typeDefinitionProvider": type_definition_enabled,
                 }
             },
         })
@@ -213,6 +216,56 @@ while True:
                 },
             ],
         })
+    elif method == "textDocument/typeDefinition":
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        base = uri.rsplit("/", 1)[0]
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": [
+                {
+                    "targetUri": base + "/types.rs",
+                    "targetRange": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 20},
+                    },
+                    "targetSelectionRange": {
+                        "start": {"line": 0, "character": 11},
+                        "end": {"line": 0, "character": 17},
+                    },
+                },
+                {
+                    "targetUri": "file:///etc/passwd",
+                    "targetRange": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 1},
+                    },
+                },
+            ],
+        })
+    elif method == "textDocument/references" and "MULTI_REF" in docs.get((params.get("textDocument") or {}).get("uri", ""), (1, ""))[1]:
+        uri = (params.get("textDocument") or {}).get("uri", "")
+        base = uri.rsplit("/", 1)[0]
+        include_decl = bool((params.get("context") or {}).get("includeDeclaration"))
+        def ref_at(target, line):
+            return {
+                "uri": target,
+                "range": {
+                    "start": {"line": line, "character": 0},
+                    "end": {"line": line, "character": 3},
+                },
+            }
+        refs = [
+            ref_at(uri, 1),
+            ref_at(base + "/a.rs", 0),
+            ref_at(base + "/a.rs", 1),
+            ref_at(base + "/a.rs", 1),
+            ref_at(base + "/b.rs", 0),
+            ref_at("file:///etc/passwd", 0),
+        ]
+        if include_decl:
+            refs.append(ref_at(uri, 0))
+        send({"jsonrpc": "2.0", "id": msg_id, "result": refs})
     elif method == "textDocument/references":
         uri = (params.get("textDocument") or {}).get("uri", "")
         pos = params.get("position") or {}
@@ -306,13 +359,23 @@ impl TempTestDir {
     }
 
     fn write_fake_lsp_wrapper(&self, spawn_log: &Path, encoding: &str) -> PathBuf {
+        self.write_fake_lsp_wrapper_with_typedef(spawn_log, encoding, false)
+    }
+
+    fn write_fake_lsp_wrapper_with_typedef(
+        &self,
+        spawn_log: &Path,
+        encoding: &str,
+        type_definition: bool,
+    ) -> PathBuf {
         let script_path = self.root.join("fake_lsp.py");
         fs::write(&script_path, FAKE_LSP_PY).expect("write fake lsp script");
         let wrapper_path = self.root.join(format!("fake-lsp-{}.sh", Uuid::new_v4()));
         let wrapper = format!(
-            "#!/bin/sh\nexport FAKE_LSP_SPAWN_LOG='{}'\nexport FAKE_LSP_ENCODING='{}'\nexec python3 -u '{}'\n",
+            "#!/bin/sh\nexport FAKE_LSP_SPAWN_LOG='{}'\nexport FAKE_LSP_ENCODING='{}'\nexport FAKE_LSP_TYPEDEF='{}'\nexec python3 -u '{}'\n",
             spawn_log.display(),
             encoding,
+            if type_definition { "1" } else { "0" },
             script_path.display()
         );
         fs::write(&wrapper_path, wrapper).expect("write wrapper");
@@ -3098,4 +3161,238 @@ async fn ls3_status_route_exposes_installing_then_cancelled_progress_with_zero_i
     assert_eq!(ls3_managed_file_count(&data_dir), 0);
 
     manager.shutdown().await;
+}
+
+fn ls4_request(
+    worktree: &Path,
+    operation: ReadQueryKind,
+    path: Option<&str>,
+    raw_method: Option<&str>,
+) -> LspReadRequest {
+    LspReadRequest {
+        language: LspLanguage::Rust,
+        worktree_root: worktree.display().to_string(),
+        operation,
+        raw_method: raw_method.map(str::to_string),
+        path: path.map(str::to_string),
+        line: Some(0),
+        character: Some(7),
+        include_declaration: None,
+        query: None,
+        buffer_text: None,
+        timeout_ms: Some(5_000),
+    }
+}
+
+fn ls4_worktree(tmp: &TempTestDir, name: &str) -> PathBuf {
+    tmp.create_worktree(
+        name,
+        &[
+            ("src/lib.rs", "pub fn target() {}\nMULTI_REF target();\n"),
+            ("src/a.rs", "use crate::target;\ntarget();\n"),
+            ("src/b.rs", "target();\n"),
+            ("src/types.rs", "pub struct Target;\n"),
+            (".git/config", "[core]\n"),
+        ],
+    )
+}
+
+fn ls4_manager(
+    tmp: &TempTestDir,
+    label: &str,
+    type_definition: bool,
+) -> (Arc<LspManager>, watch::Sender<bool>) {
+    let data_dir = tmp.path().join(format!("data-{label}"));
+    fs::create_dir_all(&data_dir).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper_with_typedef(
+        &tmp.path().join(format!("spawns-{label}.log")),
+        "utf-16",
+        type_definition,
+    );
+    let (tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        config_with_fake_rust(wrapper),
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+    (manager, tx)
+}
+
+#[tokio::test]
+async fn ls4_type_definition_unsupported_vs_supported_and_pre_edit_impact_partial_vs_complete() {
+    let tmp = TempTestDir::new("ls4-impact");
+    let outside = tmp.path().join("outside.rs");
+    fs::write(&outside, "pub fn outside() {}\n").unwrap();
+    let wt = ls4_worktree(&tmp, "wt-ls4");
+
+    let (partial, _partial_shutdown) = ls4_manager(&tmp, "partial", false);
+    let typedef_unsupported = partial
+        .query(ls4_request(
+            &wt,
+            ReadQueryKind::TypeDefinition,
+            Some("src/lib.rs"),
+            None,
+        ))
+        .await
+        .expect("type_definition against server without provider returns unsupported");
+    assert!(!typedef_unsupported.supported);
+    assert!(!typedef_unsupported.advertised_capabilities.type_definition);
+    assert!(typedef_unsupported.locations.is_empty());
+    assert!(typedef_unsupported.impact.is_none());
+
+    let partial_impact = partial
+        .query(ls4_request(
+            &wt,
+            ReadQueryKind::Impact,
+            Some("src/lib.rs"),
+            None,
+        ))
+        .await
+        .expect("impact without typeDefinition degrades to partial");
+    assert!(partial_impact.supported);
+    assert_eq!(partial_impact.operation, ReadQueryKind::Impact);
+    let summary = partial_impact.impact.as_ref().expect("impact summary");
+    assert_eq!(summary.status, PreEditImpactStatus::Partial);
+    assert_eq!(
+        summary.missing_operations,
+        vec![ReadQueryKind::TypeDefinition]
+    );
+    assert_eq!(summary.origin_path, "src/lib.rs");
+    assert_eq!(summary.definitions.len(), 1);
+    assert_eq!(summary.definitions[0].path, "src/lib.rs");
+    assert!(summary.type_definitions.is_empty());
+    assert_eq!(summary.reference_count, 4);
+    assert_eq!(summary.affected_file_count, 3);
+    assert_eq!(
+        summary
+            .affected_files
+            .iter()
+            .map(|f| (f.path.as_str(), f.reference_count))
+            .collect::<Vec<_>>(),
+        vec![("src/a.rs", 2), ("src/b.rs", 1), ("src/lib.rs", 1)]
+    );
+    assert!(summary.cross_file);
+    assert!(
+        partial_impact
+            .locations
+            .iter()
+            .all(|loc| !loc.path.contains("passwd")),
+        "out-of-worktree references must be dropped"
+    );
+    let wire = serde_json::to_value(&partial_impact).expect("serialize impact reply");
+    assert_eq!(wire["operation"], json!("impact"));
+    assert_eq!(wire["impact"]["status"], json!("partial"));
+    assert_eq!(
+        wire["impact"]["missingOperations"],
+        json!(["type_definition"])
+    );
+    assert_eq!(
+        wire["advertisedCapabilities"]["typeDefinition"],
+        json!(false)
+    );
+
+    let mut with_decl = ls4_request(&wt, ReadQueryKind::Impact, Some("src/lib.rs"), None);
+    with_decl.include_declaration = Some(true);
+    let with_decl = partial
+        .query(with_decl)
+        .await
+        .expect("impact with declaration");
+    assert_eq!(with_decl.impact.expect("impact").reference_count, 5);
+
+    let raw_typedef = partial
+        .query(ls4_request(
+            &wt,
+            ReadQueryKind::Impact,
+            Some("src/lib.rs"),
+            Some("textDocument/typeDefinition"),
+        ))
+        .await
+        .expect("typeDefinition is allowlisted as a read-only raw method");
+    assert!(raw_typedef.impact.is_some());
+
+    for forbidden in [
+        "workspace/applyEdit",
+        "textDocument/rename",
+        "workspace/executeCommand",
+        "textDocument/formatting",
+    ] {
+        let err = partial
+            .query(ls4_request(
+                &wt,
+                ReadQueryKind::Impact,
+                Some("src/lib.rs"),
+                Some(forbidden),
+            ))
+            .await
+            .expect_err("write method must be rejected");
+        assert_eq!(err.status, StatusCode::FORBIDDEN, "{forbidden}");
+        assert_eq!(err.code, "lsp_write_forbidden", "{forbidden}");
+    }
+
+    for escaped in ["../outside.rs", ".git/config"] {
+        for op in [ReadQueryKind::Impact, ReadQueryKind::TypeDefinition] {
+            let err = partial
+                .query(ls4_request(&wt, op, Some(escaped), None))
+                .await
+                .expect_err("escaped path must be blocked");
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{escaped} {op:?}");
+        }
+    }
+
+    let err = partial
+        .query(ls4_request(&wt, ReadQueryKind::Impact, None, None))
+        .await
+        .expect_err("missing path must be rejected");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err.code, "missing_document_path");
+    assert_eq!(
+        fs::read_to_string(wt.join("src/lib.rs")).unwrap(),
+        "pub fn target() {}\nMULTI_REF target();\n",
+        "read-only queries must leave the worktree untouched"
+    );
+    partial.shutdown().await;
+
+    let (full, _full_shutdown) = ls4_manager(&tmp, "full", true);
+    let typedef = full
+        .query(ls4_request(
+            &wt,
+            ReadQueryKind::TypeDefinition,
+            Some("src/lib.rs"),
+            None,
+        ))
+        .await
+        .expect("type_definition supported");
+    assert!(typedef.supported);
+    assert!(typedef.advertised_capabilities.type_definition);
+    assert_eq!(typedef.locations.len(), 1);
+    assert_eq!(typedef.locations[0].path, "src/types.rs");
+    assert_eq!(typedef.locations[0].range.start_character, 11);
+
+    let err = full
+        .query(ls4_request(&wt, ReadQueryKind::TypeDefinition, None, None))
+        .await
+        .expect_err("missing path must be rejected");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(err.code, "missing_document_path");
+
+    let complete = full
+        .query(ls4_request(
+            &wt,
+            ReadQueryKind::Impact,
+            Some("src/lib.rs"),
+            None,
+        ))
+        .await
+        .expect("impact complete");
+    let summary = complete.impact.expect("impact summary");
+    assert_eq!(summary.status, PreEditImpactStatus::Complete);
+    assert!(summary.missing_operations.is_empty());
+    assert_eq!(summary.type_definitions.len(), 1);
+    assert_eq!(summary.type_definitions[0].path, "src/types.rs");
+    assert_eq!(summary.reference_count, 4);
+    full.shutdown().await;
 }
