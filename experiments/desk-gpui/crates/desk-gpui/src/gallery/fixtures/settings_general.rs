@@ -203,7 +203,7 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
             });
             pane.code_review.selected_project_id = "proj-demo".to_string();
             pane.code_review
-                .apply_status_result("proj-demo", Ok(status));
+                .apply_status_result("proj-demo", None, Ok(status));
         }
         pane
     });

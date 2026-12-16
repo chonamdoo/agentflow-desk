@@ -20,7 +20,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 use crate::backend::{BackendController, BackendMsg};
-use crate::settings_code_review::CandidatePatch;
+use crate::settings_code_review::{CandidatePatch, RefreshDraftMode};
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsTab};
 use crate::ui_components::factory_stop::FactoryStopControl;
 
@@ -440,15 +440,21 @@ fn verify_code_review_settings_real_server_journey(
             cx,
             factory_stop,
             SettingsPaneCallbacks {
-                on_load_code_review_status: Arc::new(move |caps, pid, refresh| {
+                on_load_code_review_status: Arc::new(move |caps, pid, refresh, seq| {
+                    let _ = b_load.load_af_review_status_gated(
+                        caps.as_ref(),
+                        conn_gen,
+                        pid,
+                        refresh,
+                        Some(seq),
+                    );
+                }),
+                on_save_code_review_policy: Arc::new(move |caps, req, seq| {
+                    let _ = b_save.update_af_review_policy(caps.as_ref(), conn_gen, req, Some(seq));
+                }),
+                on_set_code_review_floor: Arc::new(move |caps, req, seq| {
                     let _ =
-                        b_load.load_af_review_status_gated(caps.as_ref(), conn_gen, pid, refresh);
-                }),
-                on_save_code_review_policy: Arc::new(move |caps, req| {
-                    let _ = b_save.update_af_review_policy(caps.as_ref(), conn_gen, req);
-                }),
-                on_set_code_review_floor: Arc::new(move |caps, req| {
-                    let _ = b_floor.set_af_review_floor_gated(caps.as_ref(), conn_gen, req);
+                        b_floor.set_af_review_floor_gated(caps.as_ref(), conn_gen, req, Some(seq));
                 }),
                 ..SettingsPaneCallbacks::default()
             },
@@ -486,15 +492,18 @@ fn verify_code_review_settings_real_server_journey(
         p.set_capabilities(Some(enabled_caps.clone()), cx);
     });
 
-    let loaded_status = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewStatusLoaded {
-            project_id: pid,
-            result,
-            ..
-        } if pid == project_id => Some(result),
-        _ => None,
-    })?
-    .map_err(|err| format!("initial review status load failed: {err}"))?;
+    let (loaded_seq, loaded_status) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewStatusLoaded {
+                project_id: pid,
+                request_seq,
+                result,
+                ..
+            } if pid == project_id => Some((request_seq, result)),
+            _ => None,
+        })?;
+    let loaded_status =
+        loaded_status.map_err(|err| format!("initial review status load failed: {err}"))?;
 
     if !loaded_status.supports_policy_config || loaded_status.revision.as_deref() != Some("rev-1") {
         return Err(format!(
@@ -504,7 +513,7 @@ fn verify_code_review_settings_real_server_journey(
     }
 
     let save_req = pane.update(cx, |p, cx| {
-        p.apply_code_review_status_result(&project_id, Ok(*loaded_status), cx);
+        p.apply_code_review_status_result(&project_id, loaded_seq, Ok(*loaded_status), cx);
         assert!(p.code_review.set_parallel(true));
         assert!(p.code_review.set_max_rounds(2));
         assert!(p.code_review.add_slot());
@@ -521,20 +530,23 @@ fn verify_code_review_settings_real_server_journey(
         ));
         p.code_review.begin_save_policy()
     });
-    let save_req = save_req.ok_or_else(|| "expected save policy request".to_string())?;
-    if !backend.update_af_review_policy(Some(&enabled_caps), conn_gen, save_req) {
+    let (save_req, save_seq) =
+        save_req.ok_or_else(|| "expected save policy request".to_string())?;
+    if !backend.update_af_review_policy(Some(&enabled_caps), conn_gen, save_req, Some(save_seq)) {
         return Err("update_af_review_policy unexpectedly blocked when Available".to_string());
     }
 
-    let saved_res = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewPolicySaved {
-            project_id: pid,
-            result,
-            ..
-        } if pid == project_id => Some(result),
-        _ => None,
-    })?
-    .map_err(|err| format!("save policy failed: {:?}", err))?;
+    let (saved_seq, saved_res) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewPolicySaved {
+                project_id: pid,
+                request_seq,
+                result,
+                ..
+            } if pid == project_id => Some((request_seq, result)),
+            _ => None,
+        })?;
+    let saved_res = saved_res.map_err(|err| format!("save policy failed: {:?}", err))?;
 
     if saved_res.status.revision.as_deref() != Some("rev-2") {
         return Err(format!(
@@ -543,7 +555,7 @@ fn verify_code_review_settings_real_server_journey(
         ));
     }
     pane.update(cx, |p, cx| {
-        p.apply_code_review_policy_saved(&project_id, Ok(*saved_res), cx);
+        p.apply_code_review_policy_saved(&project_id, saved_seq, Ok(*saved_res), cx);
     });
 
     server1.shutdown();
@@ -588,21 +600,50 @@ fn verify_code_review_settings_real_server_journey(
     show_val["policy"]["revision"] = json!("rev-3");
     fs::write(&af_show_path, show_val.to_string()).expect("write rev-3 show");
 
-    let conflict_req = pane
-        .update(cx, |p, _| {
-            assert!(p.code_review.set_max_rounds(1));
+    pane.update(cx, |p, _| {
+        assert!(p.code_review.set_max_rounds(1));
+        let (pid, refresh, seq) = p
+            .code_review
+            .begin_refresh(RefreshDraftMode::KeepRevision)
+            .expect("routine refresh");
+        backend.load_af_review_status_gated(Some(&enabled_caps), conn_gen, pid, refresh, Some(seq));
+    });
+    let (routine_seq, routine_reloaded) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewStatusLoaded {
+                project_id: pid,
+                request_seq,
+                result: Ok(st),
+                ..
+            } if pid == project_id => Some((request_seq, *st)),
+            _ => None,
+        })?;
+    let (conflict_req, conflict_seq) = pane
+        .update(cx, |p, cx| {
+            p.apply_code_review_status_result(&project_id, routine_seq, Ok(routine_reloaded), cx);
+            assert_eq!(
+                p.code_review.active_draft().unwrap().revision.as_deref(),
+                Some("rev-2")
+            );
             p.code_review.begin_save_policy()
         })
         .ok_or_else(|| "expected conflict save request".to_string())?;
-    backend.update_af_review_policy(Some(&enabled_caps), conn_gen, conflict_req);
-    let conflict_err = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewPolicySaved {
-            project_id: pid,
-            result: Err(err),
-            ..
-        } if pid == project_id => Some(err),
-        _ => None,
-    })?;
+    backend.update_af_review_policy(
+        Some(&enabled_caps),
+        conn_gen,
+        conflict_req,
+        Some(conflict_seq),
+    );
+    let (conflict_res_seq, conflict_err) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewPolicySaved {
+                project_id: pid,
+                request_seq,
+                result: Err(err),
+                ..
+            } if pid == project_id => Some((request_seq, err)),
+            _ => None,
+        })?;
     if conflict_err.code_str() != "review_revision_conflict" {
         return Err(format!(
             "expected review_revision_conflict, got {:?}",
@@ -611,29 +652,31 @@ fn verify_code_review_settings_real_server_journey(
     }
 
     pane.update(cx, |p, cx| {
-        p.apply_code_review_policy_saved(&project_id, Err(conflict_err), cx);
+        p.apply_code_review_policy_saved(&project_id, conflict_res_seq, Err(conflict_err), cx);
         let kept = p
             .code_review
             .active_draft()
             .expect("draft preserved on conflict");
         assert_eq!(kept.max_rounds, 1);
-        let (pid, refresh) = p
+        let (pid, refresh, seq) = p
             .code_review
-            .begin_refresh(false)
+            .begin_refresh(RefreshDraftMode::RebaseRevision)
             .expect("conflict keep-draft reload");
-        backend.load_af_review_status_gated(Some(&enabled_caps), conn_gen, pid, refresh);
+        backend.load_af_review_status_gated(Some(&enabled_caps), conn_gen, pid, refresh, Some(seq));
     });
-    let reloaded = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewStatusLoaded {
-            project_id: pid,
-            result: Ok(st),
-            ..
-        } if pid == project_id => Some(*st),
-        _ => None,
-    })?;
-    let retry_req = pane
+    let (reloaded_seq, reloaded) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewStatusLoaded {
+                project_id: pid,
+                request_seq,
+                result: Ok(st),
+                ..
+            } if pid == project_id => Some((request_seq, *st)),
+            _ => None,
+        })?;
+    let (retry_req, retry_seq) = pane
         .update(cx, |p, cx| {
-            p.apply_code_review_status_result(&project_id, Ok(reloaded), cx);
+            p.apply_code_review_status_result(&project_id, reloaded_seq, Ok(reloaded), cx);
             let kept = p
                 .code_review
                 .active_draft()
@@ -643,15 +686,17 @@ fn verify_code_review_settings_real_server_journey(
             p.code_review.begin_save_policy()
         })
         .ok_or_else(|| "expected retry save request after conflict reload".to_string())?;
-    backend.update_af_review_policy(Some(&enabled_caps), conn_gen, retry_req);
-    let retry_saved = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewPolicySaved {
-            project_id: pid,
-            result: Ok(res),
-            ..
-        } if pid == project_id => Some(*res),
-        _ => None,
-    })?;
+    backend.update_af_review_policy(Some(&enabled_caps), conn_gen, retry_req, Some(retry_seq));
+    let (retry_saved_seq, retry_saved) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewPolicySaved {
+                project_id: pid,
+                request_seq,
+                result: Ok(res),
+                ..
+            } if pid == project_id => Some((request_seq, *res)),
+            _ => None,
+        })?;
     if retry_saved.status.revision.as_deref() != Some("rev-4") {
         return Err(format!(
             "expected rev-4 after conflict retry save, got {:?}",
@@ -659,43 +704,62 @@ fn verify_code_review_settings_real_server_journey(
         ));
     }
     pane.update(cx, |p, cx| {
-        p.apply_code_review_policy_saved(&project_id, Ok(retry_saved), cx);
+        p.apply_code_review_policy_saved(&project_id, retry_saved_seq, Ok(retry_saved), cx);
     });
 
-    let floor_req = pane
+    let (floor_req, floor_seq) = pane
         .update(cx, |p, _| {
             assert!(p.code_review.begin_confirm_floor().is_none());
             assert!(p.code_review.request_floor_toggle());
             p.code_review.begin_confirm_floor()
         })
         .ok_or_else(|| "expected confirmed floor request".to_string())?;
-    backend.set_af_review_floor_gated(Some(&enabled_caps), conn_gen, floor_req);
-    let floor_res = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::AfReviewFloorSaved {
-            project_id: pid,
-            result: Ok(res),
-            ..
-        } if pid == project_id => Some(*res),
-        _ => None,
-    })?;
+    backend.set_af_review_floor_gated(Some(&enabled_caps), conn_gen, floor_req, Some(floor_seq));
+    let (floor_res_seq, floor_res) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewFloorSaved {
+                project_id: pid,
+                request_seq,
+                result: Ok(res),
+                ..
+            } if pid == project_id => Some((request_seq, *res)),
+            _ => None,
+        })?;
     if floor_res.status.floor != "single" {
         return Err(format!(
             "expected floor single after confirm, got {}",
             floor_res.status.floor
         ));
     }
+    pane.update(cx, |p, cx| {
+        p.apply_code_review_floor_saved(&project_id, floor_res_seq, Ok(floor_res), cx);
+    });
 
     write_kit_json(&repo_dir, &["afdesk/1", "afdesk/6"], &["claude", "codex"]);
-    let old_kit_status = rt
-        .block_on(client2.get_af_review_status(&project_id, true))
-        .map_err(|e| format!("old kit status: {e}"))?;
+    pane.update(cx, |p, _| {
+        let (pid, refresh, seq) = p
+            .code_review
+            .begin_refresh(RefreshDraftMode::KeepRevision)
+            .expect("old kit refresh");
+        backend.load_af_review_status_gated(Some(&enabled_caps), conn_gen, pid, refresh, Some(seq));
+    });
+    let (old_kit_seq, old_kit_status) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::AfReviewStatusLoaded {
+                project_id: pid,
+                request_seq,
+                result: Ok(st),
+                ..
+            } if pid == project_id => Some((request_seq, *st)),
+            _ => None,
+        })?;
     if old_kit_status.supports_policy_config {
         return Err(
             "old kit without afdesk/9 must report supports_policy_config=false".to_string(),
         );
     }
     pane.update(cx, |p, cx| {
-        p.apply_code_review_status_result(&project_id, Ok(old_kit_status), cx);
+        p.apply_code_review_status_result(&project_id, old_kit_seq, Ok(old_kit_status), cx);
         assert!(!p.code_review.can_edit_policy());
         assert!(!p.code_review.can_save());
         assert!(p.code_review.begin_save_policy().is_none());

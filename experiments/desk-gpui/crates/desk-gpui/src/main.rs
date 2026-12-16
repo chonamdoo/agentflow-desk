@@ -6911,20 +6911,30 @@ impl DeskApp {
                             select_id: None,
                         });
                     }),
-                    on_load_code_review_status: Arc::new(move |caps, project_id, refresh| {
+                    on_load_code_review_status: Arc::new(move |caps, project_id, refresh, seq| {
                         let _ = b_cr_load.load_af_review_status_gated(
                             caps.as_ref(),
                             connection,
                             project_id,
                             refresh,
+                            Some(seq),
                         );
                     }),
-                    on_save_code_review_policy: Arc::new(move |caps, req| {
-                        let _ = b_cr_save.update_af_review_policy(caps.as_ref(), connection, req);
+                    on_save_code_review_policy: Arc::new(move |caps, req, seq| {
+                        let _ = b_cr_save.update_af_review_policy(
+                            caps.as_ref(),
+                            connection,
+                            req,
+                            Some(seq),
+                        );
                     }),
-                    on_set_code_review_floor: Arc::new(move |caps, req| {
-                        let _ =
-                            b_cr_floor.set_af_review_floor_gated(caps.as_ref(), connection, req);
+                    on_set_code_review_floor: Arc::new(move |caps, req, seq| {
+                        let _ = b_cr_floor.set_af_review_floor_gated(
+                            caps.as_ref(),
+                            connection,
+                            req,
+                            Some(seq),
+                        );
                     }),
                     on_open_provider_accounts: Arc::new(move || {
                         let _ = b_cr_accounts.try_send(BackendMsg::NavigateSettingsModels);
@@ -10923,14 +10933,22 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::AfReviewStatusLoaded {
-                project_id, result, ..
+                project_id,
+                request_seq,
+                result,
+                ..
             } => {
                 let settings_result = match &result {
                     Ok(status) => Ok((**status).clone()),
                     Err(err) => Err(desk_protocol::AfReviewApiError::from_error_str(err)),
                 };
                 self.settings_pane.update(cx, |pane, cx| {
-                    pane.apply_code_review_status_result(&project_id, settings_result, cx);
+                    pane.apply_code_review_status_result(
+                        &project_id,
+                        request_seq,
+                        settings_result,
+                        cx,
+                    );
                 });
                 if let Ok(status) = &result {
                     let st = (**status).clone();
@@ -10950,9 +10968,14 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::AfReviewPolicySaved {
-                project_id, result, ..
+                project_id,
+                request_seq,
+                result,
+                ..
             } => {
-                if let Ok(mut_res) = &result {
+                if let Ok(mut_res) = &result
+                    && mut_res.ok
+                {
                     let st = mut_res.status.clone();
                     self.af_start_modal.update(cx, |modal, cx| {
                         if modal.state.project_id == project_id {
@@ -10968,14 +10991,21 @@ impl DeskApp {
                     });
                 }
                 self.settings_pane.update(cx, |pane, cx| {
-                    pane.apply_code_review_policy_saved(&project_id, result.map(|b| *b), cx);
+                    pane.apply_code_review_policy_saved(
+                        &project_id,
+                        request_seq,
+                        result.map(|b| *b),
+                        cx,
+                    );
                 });
                 cx.notify();
             }
             BackendMsg::AfReviewConfigSaved {
                 project_id, result, ..
             } => {
-                if let Ok(mut_res) = &result {
+                if let Ok(mut_res) = &result
+                    && mut_res.ok
+                {
                     let st = mut_res.status.clone();
                     self.af_start_modal.update(cx, |modal, cx| {
                         if modal.state.project_id == project_id {
@@ -10984,7 +11014,7 @@ impl DeskApp {
                         }
                     });
                     self.settings_pane.update(cx, |pane, cx| {
-                        pane.apply_code_review_status_result(&project_id, Ok(st), cx);
+                        pane.apply_code_review_status_result(&project_id, None, Ok(st), cx);
                     });
                 }
                 self.af_workflow_modal.update(cx, |modal, cx| {
@@ -10996,16 +11026,26 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::AfReviewFloorSaved {
-                project_id, result, ..
+                project_id,
+                request_seq,
+                result,
+                ..
             } => {
                 let settings_result = match &result {
                     Ok(mut_res) => Ok((**mut_res).clone()),
                     Err(err) => Err(desk_protocol::AfReviewApiError::from_error_str(err)),
                 };
                 self.settings_pane.update(cx, |pane, cx| {
-                    pane.apply_code_review_floor_saved(&project_id, settings_result, cx);
+                    pane.apply_code_review_floor_saved(
+                        &project_id,
+                        request_seq,
+                        settings_result,
+                        cx,
+                    );
                 });
-                if let Ok(mut_res) = &result {
+                if let Ok(mut_res) = &result
+                    && mut_res.ok
+                {
                     let st = mut_res.status.clone();
                     self.af_start_modal.update(cx, |modal, cx| {
                         if modal.state.project_id == project_id {

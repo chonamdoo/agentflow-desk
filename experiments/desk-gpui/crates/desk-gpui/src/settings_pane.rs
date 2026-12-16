@@ -143,11 +143,12 @@ pub struct SettingsPaneCallbacks {
     pub on_revoke_network_device: Arc<dyn Fn(String) + Send + Sync>,
     pub on_revoke_all_network_devices: Arc<dyn Fn() + Send + Sync>,
     pub on_open_af_workflow: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_load_code_review_status: Arc<dyn Fn(Option<Capabilities>, String, bool) + Send + Sync>,
+    pub on_load_code_review_status:
+        Arc<dyn Fn(Option<Capabilities>, String, bool, u64) + Send + Sync>,
     pub on_save_code_review_policy:
-        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest) + Send + Sync>,
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest, u64) + Send + Sync>,
     pub on_set_code_review_floor:
-        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest) + Send + Sync>,
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -180,9 +181,9 @@ impl Default for SettingsPaneCallbacks {
             on_revoke_network_device: Arc::new(|_| {}),
             on_revoke_all_network_devices: Arc::new(|| {}),
             on_open_af_workflow: Arc::new(|_| {}),
-            on_load_code_review_status: Arc::new(|_, _, _| {}),
-            on_save_code_review_policy: Arc::new(|_, _| {}),
-            on_set_code_review_floor: Arc::new(|_, _| {}),
+            on_load_code_review_status: Arc::new(|_, _, _, _| {}),
+            on_save_code_review_policy: Arc::new(|_, _, _| {}),
+            on_set_code_review_floor: Arc::new(|_, _, _| {}),
             on_open_provider_accounts: Arc::new(|| {}),
         }
     }
@@ -1258,30 +1259,36 @@ impl SettingsPane {
     pub fn apply_code_review_status_result(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewStatusResponse, AfReviewApiError>,
         cx: &mut Context<Self>,
     ) {
-        self.code_review.apply_status_result(project_id, result);
+        self.code_review
+            .apply_status_result(project_id, request_seq, result);
         cx.notify();
     }
 
     pub fn apply_code_review_policy_saved(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
         cx: &mut Context<Self>,
     ) {
-        self.code_review.apply_policy_saved(project_id, result);
+        self.code_review
+            .apply_policy_saved(project_id, request_seq, result);
         cx.notify();
     }
 
     pub fn apply_code_review_floor_saved(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
         cx: &mut Context<Self>,
     ) {
-        self.code_review.apply_floor_saved(project_id, result);
+        self.code_review
+            .apply_floor_saved(project_id, request_seq, result);
         cx.notify();
     }
 
@@ -1295,10 +1302,16 @@ impl SettingsPane {
         );
         self.code_review
             .reconcile_selected_project(&options, self.selected_project_id.as_deref());
-        let Some((project_id, refresh)) = self.code_review.begin_initial_load_if_needed() else {
+        let Some((project_id, refresh, seq)) = self.code_review.begin_initial_load_if_needed()
+        else {
             return false;
         };
-        (self.callbacks.on_load_code_review_status)(self.capabilities.clone(), project_id, refresh);
+        (self.callbacks.on_load_code_review_status)(
+            self.capabilities.clone(),
+            project_id,
+            refresh,
+            seq,
+        );
         true
     }
 
@@ -6545,6 +6558,7 @@ pub fn measure_settings_pane_layout_in_window(
         p.code_review.selected_project_id = "proj-1".to_string();
         p.code_review.apply_status_result(
             "proj-1",
+            None,
             Ok(AfReviewStatusResponse {
                 project_id: "proj-1".to_string(),
                 supports_review_config: true,

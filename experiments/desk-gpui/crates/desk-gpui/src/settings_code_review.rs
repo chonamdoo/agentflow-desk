@@ -97,21 +97,30 @@ pub struct CandidatePatch {
     pub effort: Option<Option<String>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RefreshDraftMode {
+    #[default]
+    KeepRevision,
+    RebaseRevision,
+    ClearDraft,
+}
+
 #[derive(Clone)]
 pub struct CodeReviewCallbacks {
-    pub on_load_status: Arc<dyn Fn(Option<Capabilities>, String, bool) + Send + Sync>,
+    pub on_load_status: Arc<dyn Fn(Option<Capabilities>, String, bool, u64) + Send + Sync>,
     pub on_save_policy:
-        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest) + Send + Sync>,
-    pub on_set_floor: Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest) + Send + Sync>,
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewPolicyRequest, u64) + Send + Sync>,
+    pub on_set_floor:
+        Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
     pub on_open_accounts: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for CodeReviewCallbacks {
     fn default() -> Self {
         Self {
-            on_load_status: Arc::new(|_, _, _| {}),
-            on_save_policy: Arc::new(|_, _| {}),
-            on_set_floor: Arc::new(|_, _| {}),
+            on_load_status: Arc::new(|_, _, _, _| {}),
+            on_save_policy: Arc::new(|_, _, _| {}),
+            on_set_floor: Arc::new(|_, _, _| {}),
             on_open_accounts: Arc::new(|| {}),
         }
     }
@@ -132,7 +141,11 @@ pub struct CodeReviewSettingsState {
     pub policy_error: Option<FormattedReviewPolicyError>,
     pub save_success_msg: Option<String>,
     pub pending_floor_confirm: Option<ReviewFloor>,
-    pub pending_refresh_clear_draft: bool,
+    pub pending_refresh_mode: RefreshDraftMode,
+    pub status_seq: u64,
+    pub active_status_seq: Option<u64>,
+    pub mutation_seq: u64,
+    pub active_mutation_seq: Option<u64>,
     pub loaded_project_id: Option<String>,
 }
 
@@ -210,7 +223,11 @@ impl CodeReviewSettingsState {
         self.policy_error = None;
         self.save_success_msg = None;
         self.pending_floor_confirm = None;
-        self.pending_refresh_clear_draft = false;
+        self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
+        self.status_seq = self.status_seq.wrapping_add(1);
+        self.active_status_seq = None;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.active_mutation_seq = None;
         self.loaded_project_id = None;
     }
 
@@ -262,19 +279,22 @@ impl CodeReviewSettingsState {
         self.is_dirty() || status.stack_conflict
     }
 
-    pub fn begin_refresh(&mut self, clear_draft: bool) -> Option<(String, bool)> {
-        if self.selected_project_id.is_empty() {
+    pub fn begin_refresh(&mut self, mode: RefreshDraftMode) -> Option<(String, bool, u64)> {
+        if self.selected_project_id.is_empty() || self.saving {
             return None;
         }
+        self.status_seq = self.status_seq.wrapping_add(1);
+        let seq = self.status_seq;
+        self.active_status_seq = Some(seq);
         self.loading = true;
         self.load_error = None;
         self.save_success_msg = None;
-        self.pending_refresh_clear_draft = clear_draft;
-        Some((self.selected_project_id.clone(), true))
+        self.pending_refresh_mode = mode;
+        Some((self.selected_project_id.clone(), true, seq))
     }
 
-    pub fn begin_initial_load_if_needed(&mut self) -> Option<(String, bool)> {
-        if self.selected_project_id.is_empty() || self.loading {
+    pub fn begin_initial_load_if_needed(&mut self) -> Option<(String, bool, u64)> {
+        if self.selected_project_id.is_empty() || self.loading || self.saving {
             return None;
         }
         if self.loaded_project_id.as_deref() == Some(self.selected_project_id.as_str())
@@ -282,22 +302,40 @@ impl CodeReviewSettingsState {
         {
             return None;
         }
+        self.status_seq = self.status_seq.wrapping_add(1);
+        let seq = self.status_seq;
+        self.active_status_seq = Some(seq);
         self.loading = true;
         self.load_error = None;
-        self.pending_refresh_clear_draft = false;
-        Some((self.selected_project_id.clone(), false))
+        self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
+        Some((self.selected_project_id.clone(), false, seq))
     }
 
     pub fn apply_status_result(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewStatusResponse, AfReviewApiError>,
     ) {
         if project_id != self.selected_project_id {
             return;
         }
-        self.loading = false;
-        let clear_draft = std::mem::take(&mut self.pending_refresh_clear_draft);
+        let mode = match request_seq {
+            Some(seq) => {
+                if self.active_status_seq != Some(seq) || seq != self.status_seq || self.saving {
+                    return;
+                }
+                self.active_status_seq = None;
+                self.loading = false;
+                std::mem::take(&mut self.pending_refresh_mode)
+            }
+            None => {
+                if self.saving || self.loading || self.status.is_some() {
+                    return;
+                }
+                RefreshDraftMode::KeepRevision
+            }
+        };
         match result {
             Ok(fresh) => {
                 self.loaded_project_id = Some(project_id.to_string());
@@ -306,22 +344,28 @@ impl CodeReviewSettingsState {
                     .revision
                     .clone()
                     .or_else(|| fresh.policy.as_ref().and_then(|p| p.revision.clone()));
-                if clear_draft {
-                    if self.draft_override_project_id.as_deref() == Some(project_id) {
-                        self.draft_override_project_id = None;
-                        self.draft_override = None;
-                    }
-                    self.policy_error = None;
-                } else if self.draft_override_project_id.as_deref() == Some(project_id)
-                    && let Some(draft) = self.draft_override.as_mut()
-                {
-                    let was_conflict = self.policy_error.as_ref().is_some_and(|e| e.is_conflict);
-                    draft.revision = fresh_rev;
-                    if was_conflict {
+                match mode {
+                    RefreshDraftMode::ClearDraft => {
+                        if self.draft_override_project_id.as_deref() == Some(project_id) {
+                            self.draft_override_project_id = None;
+                            self.draft_override = None;
+                        }
                         self.policy_error = None;
-                        self.save_success_msg =
-                            Some("최신 판을 불러왔으며 입력 중인 초안을 유지했습니다.".to_string());
                     }
+                    RefreshDraftMode::RebaseRevision => {
+                        if self.draft_override_project_id.as_deref() == Some(project_id)
+                            && let Some(draft) = self.draft_override.as_mut()
+                        {
+                            draft.revision = fresh_rev;
+                            self.policy_error = None;
+                            self.save_success_msg = Some(
+                                "최신 판을 불러왔으며 입력 중인 초안을 유지했습니다.".to_string(),
+                            );
+                        } else if self.policy_error.as_ref().is_some_and(|e| e.is_conflict) {
+                            self.policy_error = None;
+                        }
+                    }
+                    RefreshDraftMode::KeepRevision => {}
                 }
                 self.status = Some(fresh);
             }
@@ -329,7 +373,7 @@ impl CodeReviewSettingsState {
                 if self.status.is_none() {
                     self.load_error = Some(err.message.clone());
                 } else {
-                    self.policy_error = Some(format_review_policy_error(&err));
+                    self.policy_error = Some(format_review_refresh_error(&err));
                 }
             }
         }
@@ -652,7 +696,7 @@ impl CodeReviewSettingsState {
         let Some(status) = self.status.as_ref() else {
             return false;
         };
-        if !status.supports_review_config || self.saving {
+        if !status.supports_review_config || self.saving || self.loading {
             return false;
         }
         let target = if status.floor == ReviewFloor::Single.as_str() {
@@ -668,47 +712,86 @@ impl CodeReviewSettingsState {
         self.pending_floor_confirm = None;
     }
 
-    pub fn begin_confirm_floor(&mut self) -> Option<UpdateAfReviewFloorRequest> {
-        let target = self.pending_floor_confirm.take()?;
+    pub fn begin_confirm_floor(&mut self) -> Option<(UpdateAfReviewFloorRequest, u64)> {
         let status = self.status.as_ref()?;
-        if !status.supports_review_config || self.saving || self.selected_project_id.is_empty() {
+        if !status.supports_review_config
+            || self.saving
+            || self.loading
+            || self.selected_project_id.is_empty()
+        {
             return None;
         }
+        let target = self.pending_floor_confirm.take()?;
+        self.status_seq = self.status_seq.wrapping_add(1);
+        self.active_status_seq = None;
+        self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        let seq = self.mutation_seq;
+        self.active_mutation_seq = Some(seq);
         self.saving = true;
         self.policy_error = None;
         self.save_success_msg = None;
-        Some(UpdateAfReviewFloorRequest {
-            project_id: self.selected_project_id.clone(),
-            floor: target.as_str().to_string(),
-            confirm: true,
-        })
+        Some((
+            UpdateAfReviewFloorRequest {
+                project_id: self.selected_project_id.clone(),
+                floor: target.as_str().to_string(),
+                confirm: true,
+            },
+            seq,
+        ))
     }
 
-    pub fn begin_save_policy(&mut self) -> Option<UpdateAfReviewPolicyRequest> {
+    pub fn begin_save_policy(&mut self) -> Option<(UpdateAfReviewPolicyRequest, u64)> {
         if !self.can_save() || self.selected_project_id.is_empty() {
             return None;
         }
         let draft = self.active_draft()?;
         let req = build_update_policy_payload(&self.selected_project_id, &draft);
+        self.status_seq = self.status_seq.wrapping_add(1);
+        self.active_status_seq = None;
+        self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        let seq = self.mutation_seq;
+        self.active_mutation_seq = Some(seq);
         self.in_flight_saved_draft = Some((self.selected_project_id.clone(), draft));
         self.saving = true;
         self.policy_error = None;
         self.save_success_msg = None;
-        Some(req)
+        Some((req, seq))
     }
 
     pub fn apply_policy_saved(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
     ) {
         if project_id != self.selected_project_id {
             return;
         }
+        if let Some(seq) = request_seq
+            && (self.active_mutation_seq != Some(seq) || seq != self.mutation_seq)
+        {
+            return;
+        }
+        self.active_mutation_seq = None;
         self.saving = false;
         let saved_snapshot = self.in_flight_saved_draft.take();
         match result {
+            Ok(res) if !res.ok => {
+                self.policy_error = Some(FormattedReviewPolicyError {
+                    code: "mutation_refused".to_string(),
+                    title: "리뷰 정책을 저장하지 못했습니다".to_string(),
+                    detail: "서버가 변경 완료(ok=true)를 확인하지 않았습니다.".to_string(),
+                    is_conflict: false,
+                    is_kit_too_old: false,
+                });
+            }
             Ok(res) => {
+                self.status_seq = self.status_seq.wrapping_add(1);
+                self.active_status_seq = None;
+                self.loading = false;
+                self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
                 self.status = Some(res.status);
                 self.loaded_project_id = Some(project_id.to_string());
                 if let (Some((saved_pid, saved_draft)), Some(cur_pid), Some(cur_draft)) = (
@@ -734,25 +817,35 @@ impl CodeReviewSettingsState {
     pub fn apply_floor_saved(
         &mut self,
         project_id: &str,
+        request_seq: Option<u64>,
         result: Result<AfReviewMutationResponse, AfReviewApiError>,
     ) {
         if project_id != self.selected_project_id {
             return;
         }
+        if let Some(seq) = request_seq
+            && (self.active_mutation_seq != Some(seq) || seq != self.mutation_seq)
+        {
+            return;
+        }
+        self.active_mutation_seq = None;
         self.saving = false;
         self.pending_floor_confirm = None;
         match result {
+            Ok(res) if !res.ok => {
+                self.policy_error = Some(FormattedReviewPolicyError {
+                    code: "mutation_refused".to_string(),
+                    title: "독립 승인 하한을 변경하지 못했습니다".to_string(),
+                    detail: "서버가 하한 변경 완료(ok=true)를 확인하지 않았습니다.".to_string(),
+                    is_conflict: false,
+                    is_kit_too_old: false,
+                });
+            }
             Ok(res) => {
-                let fresh_rev = res
-                    .status
-                    .revision
-                    .clone()
-                    .or_else(|| res.status.policy.as_ref().and_then(|p| p.revision.clone()));
-                if self.draft_override_project_id.as_deref() == Some(project_id)
-                    && let Some(draft) = self.draft_override.as_mut()
-                {
-                    draft.revision = fresh_rev;
-                }
+                self.status_seq = self.status_seq.wrapping_add(1);
+                self.active_status_seq = None;
+                self.loading = false;
+                self.pending_refresh_mode = RefreshDraftMode::KeepRevision;
                 self.status = Some(res.status);
                 self.loaded_project_id = Some(project_id.to_string());
                 self.policy_error = None;
@@ -1674,6 +1767,36 @@ pub fn format_review_policy_error(err: &AfReviewApiError) -> FormattedReviewPoli
     }
 }
 
+pub fn format_review_refresh_error(err: &AfReviewApiError) -> FormattedReviewPolicyError {
+    let code = err.code_str().to_string();
+    let raw_message = err.message.clone();
+    match code.as_str() {
+        "kit_too_old" => FormattedReviewPolicyError {
+            code,
+            title: "구버전 kit에서 리뷰 상태를 확인할 수 없습니다".to_string(),
+            detail: format!("프로젝트 kit에 afdesk/9 지원이 필요합니다. ({raw_message})"),
+            is_conflict: false,
+            is_kit_too_old: true,
+        },
+        "stack_conflict" => FormattedReviewPolicyError {
+            code,
+            title: "스택별 리뷰 정책이 서로 다릅니다".to_string(),
+            detail: format!(
+                "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요. ({raw_message})"
+            ),
+            is_conflict: true,
+            is_kit_too_old: false,
+        },
+        _ => FormattedReviewPolicyError {
+            code,
+            title: "리뷰 상태를 다시 불러오지 못했습니다".to_string(),
+            detail: raw_message,
+            is_conflict: false,
+            is_kit_too_old: false,
+        },
+    }
+}
+
 fn section_card(title: &str, subtitle: &str, palette: &'static ThemePalette) -> Div {
     div()
         .w_full()
@@ -1928,8 +2051,8 @@ pub fn render_code_review_settings<T: 'static>(
                     }
                     let st = access_state(this);
                     st.select_project_local(next_id.clone());
-                    if let Some((pid, refresh)) = st.begin_initial_load_if_needed() {
-                        load_cb(cur_caps, pid, refresh);
+                    if let Some((pid, refresh, seq)) = st.begin_initial_load_if_needed() {
+                        load_cb(cur_caps, pid, refresh, seq);
                     }
                     cx.notify();
                 }))
@@ -1958,8 +2081,10 @@ pub fn render_code_review_settings<T: 'static>(
                     if !is_capability_available(cur_caps.as_ref(), CapabilityId::AfParallelReview) {
                         return;
                     }
-                    if let Some((pid, refresh)) = access_state(this).begin_refresh(false) {
-                        refresh_cb(cur_caps, pid, refresh);
+                    if let Some((pid, refresh, seq)) =
+                        access_state(this).begin_refresh(RefreshDraftMode::KeepRevision)
+                    {
+                        refresh_cb(cur_caps, pid, refresh, seq);
                     }
                     cx.notify();
                 }))
@@ -2200,10 +2325,10 @@ pub fn render_code_review_settings<T: 'static>(
                                 ) {
                                     return;
                                 }
-                                if let Some((pid, refresh)) =
-                                    access_state(this).begin_refresh(false)
+                                if let Some((pid, refresh, seq)) = access_state(this)
+                                    .begin_refresh(RefreshDraftMode::RebaseRevision)
                                 {
-                                    reload_keep_cb(cur_caps, pid, refresh);
+                                    reload_keep_cb(cur_caps, pid, refresh, seq);
                                 }
                                 cx.notify();
                             }))
@@ -2226,9 +2351,10 @@ pub fn render_code_review_settings<T: 'static>(
                                 ) {
                                     return;
                                 }
-                                if let Some((pid, refresh)) = access_state(this).begin_refresh(true)
+                                if let Some((pid, refresh, seq)) =
+                                    access_state(this).begin_refresh(RefreshDraftMode::ClearDraft)
                                 {
-                                    reload_overwrite_cb(cur_caps, pid, refresh);
+                                    reload_overwrite_cb(cur_caps, pid, refresh, seq);
                                 }
                                 cx.notify();
                             }))
@@ -2378,7 +2504,7 @@ pub fn render_code_review_settings<T: 'static>(
         .child(round_pills);
 
     let is_single_floor = status.floor == ReviewFloor::Single.as_str();
-    let floor_disabled = state.saving || !status.supports_review_config;
+    let floor_disabled = state.saving || state.loading || !status.supports_review_config;
     let floor_row = render_wrap_row_between()
         .child(
             render_fill_column_wide()
@@ -2474,8 +2600,8 @@ pub fn render_code_review_settings<T: 'static>(
                 if !is_capability_available(cur_caps.as_ref(), CapabilityId::AfParallelReview) {
                     return;
                 }
-                if let Some(req) = access_state(this).begin_confirm_floor() {
-                    floor_cb(cur_caps, req);
+                if let Some((req, seq)) = access_state(this).begin_confirm_floor() {
+                    floor_cb(cur_caps, req, seq);
                 }
                 cx.notify();
             }))
@@ -3099,8 +3225,8 @@ pub fn render_code_review_settings<T: 'static>(
                         ) {
                             return;
                         }
-                        if let Some(req) = access_state(this).begin_save_policy() {
-                            save_cb(cur_caps, req);
+                        if let Some((req, seq)) = access_state(this).begin_save_policy() {
+                            save_cb(cur_caps, req, seq);
                         }
                         cx.notify();
                     }))
@@ -3319,7 +3445,7 @@ mod tests {
             accounts,
             ..Default::default()
         };
-        state.apply_status_result("proj-961", Ok(status));
+        state.apply_status_result("proj-961", None, Ok(status));
         assert!(!state.is_dirty());
         assert!(!state.can_save());
 
@@ -3352,7 +3478,7 @@ mod tests {
         assert_eq!(state.active_draft().unwrap().slots[0].backups.len(), 1);
 
         assert!(state.can_save());
-        let req = state.begin_save_policy().expect("save request");
+        let (req, _save_seq) = state.begin_save_policy().expect("save request");
         assert_eq!(req.project_id, "proj-961");
         assert_eq!(req.revision.as_deref(), Some("rev-1"));
         assert_eq!(req.policy.max_rounds, 1);
@@ -3367,14 +3493,15 @@ mod tests {
             selected_project_id: "proj-961".to_string(),
             ..Default::default()
         };
-        state.apply_status_result("proj-961", Ok(status.clone()));
+        state.apply_status_result("proj-961", None, Ok(status.clone()));
         assert!(state.set_max_rounds(2));
         assert!(state.set_parallel(false));
-        let req = state.begin_save_policy().expect("begin save");
+        let (req, save_seq) = state.begin_save_policy().expect("begin save");
         assert_eq!(req.revision.as_deref(), Some("rev-1"));
 
         state.apply_policy_saved(
             "proj-961",
+            Some(save_seq),
             Err(AfReviewApiError {
                 code: Some("review_revision_conflict".to_string()),
                 status: Some(409),
@@ -3388,12 +3515,14 @@ mod tests {
         assert!(!preserved.parallel);
         assert_eq!(preserved.max_rounds, 2);
 
-        let _ = state.begin_refresh(false);
+        let (_, _, rebase_seq) = state
+            .begin_refresh(RefreshDraftMode::RebaseRevision)
+            .expect("conflict rebase refresh");
         status.revision = Some("rev-2".to_string());
         if let Some(p) = status.policy.as_mut() {
             p.revision = Some("rev-2".to_string());
         }
-        state.apply_status_result("proj-961", Ok(status));
+        state.apply_status_result("proj-961", Some(rebase_seq), Ok(status));
         assert!(state.policy_error.is_none());
         let rebased = state
             .active_draft()
@@ -3402,10 +3531,184 @@ mod tests {
         assert!(!rebased.parallel);
         assert_eq!(rebased.max_rounds, 2);
 
-        let retry_req = state.begin_save_policy().expect("retry save with rev-2");
+        let (retry_req, _) = state.begin_save_policy().expect("retry save with rev-2");
         assert_eq!(retry_req.revision.as_deref(), Some("rev-2"));
         assert!(!retry_req.policy.parallel);
         assert_eq!(retry_req.policy.max_rounds, 2);
+    }
+
+    #[test]
+    fn non_conflict_refresh_and_floor_save_preserve_original_draft_revision() {
+        let mut status = sample_v9_status();
+        let mut state = CodeReviewSettingsState {
+            selected_project_id: "proj-961".to_string(),
+            ..Default::default()
+        };
+        state.apply_status_result("proj-961", None, Ok(status.clone()));
+        assert!(state.set_max_rounds(2));
+        assert_eq!(
+            state.active_draft().unwrap().revision.as_deref(),
+            Some("rev-1")
+        );
+
+        let (_, _, refresh_seq) = state
+            .begin_refresh(RefreshDraftMode::KeepRevision)
+            .expect("routine refresh");
+        status.revision = Some("rev-2".to_string());
+        if let Some(p) = status.policy.as_mut() {
+            p.revision = Some("rev-2".to_string());
+        }
+        state.apply_status_result("proj-961", Some(refresh_seq), Ok(status.clone()));
+        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+        let draft_after_refresh = state.active_draft().expect("draft kept");
+        assert_eq!(draft_after_refresh.max_rounds, 2);
+        assert_eq!(draft_after_refresh.revision.as_deref(), Some("rev-1"));
+
+        assert!(state.request_floor_toggle());
+        let (_floor_req, floor_seq) = state.begin_confirm_floor().expect("floor confirm");
+        let mut floor_status = status.clone();
+        floor_status.floor = "single".to_string();
+        floor_status.revision = Some("rev-3".to_string());
+        if let Some(p) = floor_status.policy.as_mut() {
+            p.revision = Some("rev-3".to_string());
+        }
+        state.apply_floor_saved(
+            "proj-961",
+            Some(floor_seq),
+            Ok(AfReviewMutationResponse {
+                ok: true,
+                status: floor_status,
+            }),
+        );
+        let draft_after_floor = state.active_draft().expect("draft kept after floor");
+        assert_eq!(draft_after_floor.revision.as_deref(), Some("rev-1"));
+
+        let (save_req, _) = state.begin_save_policy().expect("save sends original rev-1");
+        assert_eq!(save_req.revision.as_deref(), Some("rev-1"));
+        assert_eq!(save_req.policy.revision.as_deref(), Some("rev-1"));
+    }
+
+    #[test]
+    fn mutation_response_with_ok_false_is_rejected_without_clearing_draft() {
+        let status = sample_v9_status();
+        let mut state = CodeReviewSettingsState {
+            selected_project_id: "proj-961".to_string(),
+            ..Default::default()
+        };
+        state.apply_status_result("proj-961", None, Ok(status.clone()));
+        assert!(state.set_max_rounds(2));
+        let (_req, save_seq) = state.begin_save_policy().expect("save req");
+
+        let mut unconfirmed = status.clone();
+        unconfirmed.revision = Some("rev-99".to_string());
+        state.apply_policy_saved(
+            "proj-961",
+            Some(save_seq),
+            Ok(AfReviewMutationResponse {
+                ok: false,
+                status: unconfirmed,
+            }),
+        );
+        assert!(state.save_success_msg.is_none());
+        assert_eq!(
+            state.policy_error.as_ref().map(|e| e.code.as_str()),
+            Some("mutation_refused")
+        );
+        assert_eq!(state.active_draft().unwrap().max_rounds, 2);
+        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-1"));
+
+        assert!(state.request_floor_toggle());
+        let (_floor_req, floor_seq) = state.begin_confirm_floor().expect("floor req");
+        let mut unconfirmed_floor = status;
+        unconfirmed_floor.floor = "single".to_string();
+        state.apply_floor_saved(
+            "proj-961",
+            Some(floor_seq),
+            Ok(AfReviewMutationResponse {
+                ok: false,
+                status: unconfirmed_floor,
+            }),
+        );
+        assert!(state.save_success_msg.is_none());
+        assert_eq!(
+            state.policy_error.as_ref().map(|e| e.code.as_str()),
+            Some("mutation_refused")
+        );
+        assert_eq!(state.status.as_ref().unwrap().floor, "cross_provider");
+    }
+
+    #[test]
+    fn stale_in_flight_status_load_cannot_revert_saved_status_or_consume_refresh_mode() {
+        let rev1_status = sample_v9_status();
+        let mut state = CodeReviewSettingsState {
+            selected_project_id: "proj-961".to_string(),
+            ..Default::default()
+        };
+        state.apply_status_result("proj-961", None, Ok(rev1_status.clone()));
+        assert!(state.set_max_rounds(2));
+
+        let (_, _, stale_load_seq) = state
+            .begin_refresh(RefreshDraftMode::ClearDraft)
+            .expect("refresh 1");
+        assert!(!state.can_save());
+
+        let (_, _, newer_load_seq) = state
+            .begin_refresh(RefreshDraftMode::KeepRevision)
+            .expect("refresh 2");
+        state.apply_status_result("proj-961", Some(stale_load_seq), Ok(rev1_status.clone()));
+        assert!(state.loading);
+        assert_eq!(state.active_status_seq, Some(newer_load_seq));
+        assert_eq!(state.active_draft().unwrap().max_rounds, 2);
+
+        state.apply_status_result("proj-961", Some(newer_load_seq), Ok(rev1_status.clone()));
+        assert!(!state.loading);
+        assert!(state.can_save());
+
+        let (_req, save_seq) = state.begin_save_policy().expect("save");
+        let mut rev2_status = rev1_status.clone();
+        rev2_status.revision = Some("rev-2".to_string());
+        if let Some(p) = rev2_status.policy.as_mut() {
+            p.revision = Some("rev-2".to_string());
+            p.max_rounds = 2;
+        }
+        state.apply_policy_saved(
+            "proj-961",
+            Some(save_seq),
+            Ok(AfReviewMutationResponse {
+                ok: true,
+                status: rev2_status,
+            }),
+        );
+        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+
+        state.apply_status_result("proj-961", Some(stale_load_seq), Ok(rev1_status.clone()));
+        state.apply_status_result("proj-961", None, Ok(rev1_status));
+        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+    }
+
+    #[test]
+    fn refresh_failure_uses_refresh_error_headline() {
+        let status = sample_v9_status();
+        let mut state = CodeReviewSettingsState {
+            selected_project_id: "proj-961".to_string(),
+            ..Default::default()
+        };
+        state.apply_status_result("proj-961", None, Ok(status));
+        let (_, _, seq) = state
+            .begin_refresh(RefreshDraftMode::KeepRevision)
+            .expect("refresh");
+        state.apply_status_result(
+            "proj-961",
+            Some(seq),
+            Err(AfReviewApiError {
+                code: None,
+                status: Some(503),
+                message: "gateway timeout".to_string(),
+            }),
+        );
+        let err = state.policy_error.as_ref().expect("refresh error shown");
+        assert_eq!(err.title, "리뷰 상태를 다시 불러오지 못했습니다");
+        assert!(err.detail.contains("gateway timeout"));
     }
 
     #[test]
@@ -3429,7 +3732,7 @@ mod tests {
             selected_project_id: "proj-961".to_string(),
             ..Default::default()
         };
-        state.apply_status_result("proj-961", Ok(old_kit));
+        state.apply_status_result("proj-961", None, Ok(old_kit));
         assert!(!state.can_edit_policy());
         assert!(!state.set_max_rounds(1));
         assert!(state.begin_save_policy().is_none());
@@ -3440,7 +3743,7 @@ mod tests {
             selected_project_id: "proj-961".to_string(),
             ..Default::default()
         };
-        blocked_state.apply_status_result("proj-961", Ok(empty_acc_status));
+        blocked_state.apply_status_result("proj-961", None, Ok(empty_acc_status));
         assert!(!blocked_state.account_blockers().is_empty());
         assert!(!blocked_state.can_save());
     }
@@ -3600,11 +3903,11 @@ mod tests {
             selected_project_id: "proj-961".to_string(),
             ..Default::default()
         };
-        state.apply_status_result("proj-961", Ok(status));
+        state.apply_status_result("proj-961", None, Ok(status));
         assert!(state.begin_confirm_floor().is_none());
         assert!(state.request_floor_toggle());
         assert_eq!(state.pending_floor_confirm, Some(ReviewFloor::Single));
-        let floor_req = state.begin_confirm_floor().expect("confirmed floor req");
+        let (floor_req, _) = state.begin_confirm_floor().expect("confirmed floor req");
         assert!(floor_req.confirm);
         assert_eq!(floor_req.floor, "single");
     }

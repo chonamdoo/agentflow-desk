@@ -2460,7 +2460,13 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        let res: AfReviewMutationResponse = decode_json_response(response).await?;
+        if !res.ok {
+            return Err(DeskError::Protocol(
+                "review policy mutation returned ok=false".to_string(),
+            ));
+        }
+        Ok(res)
     }
 
     /// Updates project review floor with explicit confirmation (`POST /api/af/review/floor`).
@@ -2477,7 +2483,13 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        let res: AfReviewMutationResponse = decode_json_response(response).await?;
+        if !res.ok {
+            return Err(DeskError::Protocol(
+                "review floor mutation returned ok=false".to_string(),
+            ));
+        }
+        Ok(res)
     }
 
     /// Sends a pinned abort request (`POST /api/af/abort-run` or `POST /api/af/abort`).
@@ -3891,5 +3903,75 @@ mod tests {
 
         let from_str = AfReviewApiError::from_error_str(&http_err.to_string());
         assert_eq!(from_str, parsed_err);
+    }
+
+    #[tokio::test]
+    async fn review_policy_and_floor_reject_ok_false_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = serde_json::json!({
+            "ok": false,
+            "status": {
+                "projectId": "proj-961",
+                "supportsReviewConfig": true,
+                "supportsPolicyConfig": false
+            }
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = DeskClient::new(
+            crate::DeskConfig::new(format!("http://127.0.0.1:{port}"), "tok-961").expect("cfg"),
+        )
+        .expect("client");
+
+        let policy_res = client
+            .update_af_review_policy(&UpdateAfReviewPolicyRequest {
+                project_id: "proj-961".to_string(),
+                revision: Some("rev-1".to_string()),
+                policy: ReviewPolicy {
+                    revision: Some("rev-1".to_string()),
+                    parallel: false,
+                    max_rounds: 2,
+                    slots: vec![af_protocol::review_policy::ReviewSlot {
+                        id: "slot-1".to_string(),
+                        primary: af_protocol::review_policy::ReviewCandidate {
+                            provider: "claude".to_string(),
+                            account_id: "acc-1".to_string(),
+                            model: None,
+                            effort: None,
+                        },
+                        backups: vec![],
+                    }],
+                },
+            })
+            .await;
+        assert!(matches!(policy_res, Err(DeskError::Protocol(_))));
+
+        let floor_res = client
+            .set_af_review_floor(&UpdateAfReviewFloorRequest {
+                project_id: "proj-961".to_string(),
+                floor: "single".to_string(),
+                confirm: true,
+            })
+            .await;
+        assert!(matches!(floor_res, Err(DeskError::Protocol(_))));
+
+        server.await.expect("server");
     }
 }
