@@ -52,6 +52,11 @@ import {
   snapshotReadGuard,
 } from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
+import {
+  applySwarmBatchFrame,
+  onSwarmBatchFrame,
+  refreshActiveSwarmBatches,
+} from "./swarm-batch-events";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
@@ -280,9 +285,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       resetBotChatProgressStore();
       void verifyDrafts();
       invalidateOtherQueries();
+    } else if (state === "open" && !stopped) {
+      refreshActiveSwarmBatches(queryClient);
     }
   });
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
+  const offSwarmBatch = onSwarmBatchFrame((frame) => {
+    if (stopped) return;
+    applySwarmBatchFrame(queryClient, frame);
+  });
 
   const apply = (raw: RawEventEnvelope) => {
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
@@ -383,8 +394,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     projectionRetryDelay = 500;
   };
 
-  const invalidateOtherQueries = () =>
-    void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "snapshot" });
+  const invalidateOtherQueries = () => {
+    void queryClient.invalidateQueries({
+      predicate: (q) => q.queryKey[0] !== "snapshot" && q.queryKey[0] !== "swarm-batches",
+    });
+    refreshActiveSwarmBatches(queryClient);
+  };
 
   const load = async () => {
     const requestedGeneration = generation;
@@ -592,6 +607,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearTimeout(retryTimer);
     resetProjectionRetry();
     stopHeartbeat();
+    offSwarmBatch();
     offState();
     unsubscribe?.();
     resetBotChatProgressStore();

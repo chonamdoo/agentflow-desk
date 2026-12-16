@@ -1,4 +1,5 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
+import { dispatchSwarmBatchFrame, parseSwarmBatchFrame } from "@/lib/swarm-batch-events";
 
 export type ConnectionState = "connecting" | "open" | "closed";
 
@@ -108,6 +109,11 @@ export class RealtimeSocket {
     try {
       raw = JSON.parse(String(data));
     } catch {
+      return;
+    }
+    const swarmBatch = parseSwarmBatchFrame(raw);
+    if (swarmBatch) {
+      dispatchSwarmBatchFrame(swarmBatch);
       return;
     }
     const parsed = UiServerMessage.safeParse(normalizeServerMessage(raw));
