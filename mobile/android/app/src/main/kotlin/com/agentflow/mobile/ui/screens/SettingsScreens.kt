@@ -49,6 +49,9 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -166,7 +169,7 @@ fun SettingsScreen(
         return
     }
     BackHandler { page = null }
-    ScreenList(modifier = modifier, spacing = 12.dp) {
+    ScreenList(modifier = modifier, spacing = AgentFlowSpacing.s3u) {
         item { BackHeader(onBack = { page = null }, label = "설정") }
         item { ScreenTitle(current.title, subtitle = current.detail) }
         if (current == SettingsPage.GENERAL) {
@@ -200,7 +203,7 @@ fun SettingsScreen(
         item { SectionLabel("이 기기") }
         item {
             DsCard(contentPadding = 0) {
-                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
                     SettingsRow(
                         title = "알림",
                         subtitle = "승인이 필요할 때만 보냅니다",
@@ -262,7 +265,7 @@ fun SettingsScreen(
         } else {
             item {
                 DsCard(contentPadding = 0) {
-                    Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
                         SettingsRow(
                             title = "호스트",
                             subtitle = "연결된 컴퓨터",
@@ -366,7 +369,7 @@ fun SettingsScreen(
         item { SectionLabel("읽기 전용 화면") }
         item {
             DsCard(contentPadding = 0) {
-                Column(modifier = Modifier.padding(horizontal = 15.dp)) {
+                Column(modifier = Modifier.padding(horizontal = AgentFlowLegacySpacing.dp15)) {
                     SettingsRow(title = "사용량", leading = DsIcons.Gauge, onClick = onOpenUsage)
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents)
@@ -453,7 +456,7 @@ fun SettingsScreen(
                     )
                 },
                 footer = {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                         listOf(
                             "capabilities" to "모바일 능력 경계",
                             "tabs" to "탭 네비게이션",
@@ -570,7 +573,7 @@ fun UsageScreen(
                     DsCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -628,7 +631,7 @@ fun UsageScreen(
                     DsCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -680,7 +683,7 @@ private fun ProgressBar(fraction: Float, color: androidx.compose.ui.graphics.Col
             .height(8.dp)
             .clip(shape)
             .background(tokens.sunk, shape)
-            .border(1.dp, tokens.line, shape),
+            .border(AgentFlowBorder.hairline, tokens.line, shape),
     ) {
         Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(8.dp).background(color, shape))
     }
@@ -691,13 +694,13 @@ private fun DailyBars(values: List<Double>, labels: List<String>) {
     val tokens = AgentFlowTokens.colors
     val max = (values.maxOrNull() ?: 0.0).coerceAtLeast(0.0001)
     DsCard {
-        Row(Modifier.fillMaxWidth().height(104.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.fillMaxWidth().height(104.dp), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u), verticalAlignment = Alignment.Bottom) {
             values.forEach { v ->
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight((v / max).toFloat().coerceIn(0.04f, 1f))
-                        .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                        .clip(RoundedCornerShape(topStart = AgentFlowLegacyRadius.dp3, topEnd = AgentFlowLegacyRadius.dp3))
                         .background(tokens.running),
                 )
             }
@@ -797,7 +800,7 @@ private fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(
                     "${connector.kind.labelKo} · ${connector.label}",
                     style = MaterialTheme.typography.titleMedium,

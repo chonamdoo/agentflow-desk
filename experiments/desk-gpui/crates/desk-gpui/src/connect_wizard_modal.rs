@@ -1,3 +1,8 @@
+use crate::theme::{border, component_size, dim};
+use crate::ui_components::{
+    render_fixed_row_between, render_fixed_wrap_row_tight, render_padded_section_column,
+    render_wrap_row,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -193,7 +198,8 @@ impl ConnectWizardState {
         self.error_message = None;
         self.verify_message = None;
         let default_label = format!("{} 연결", connector_kind_label(kind));
-        self.label_composer.replace_text_in_range(None, &default_label);
+        self.label_composer
+            .replace_text_in_range(None, &default_label);
     }
 
     pub fn clear_secrets(&mut self) {
@@ -302,8 +308,7 @@ impl ConnectWizardState {
             ExternalConnectorKind::Slack => {
                 if primary.is_empty() || secondary.is_empty() {
                     return Err(
-                        "Slack Bot 토큰(xoxb-)과 App 토큰(xapp-)을 모두 입력해 주세요."
-                            .to_string(),
+                        "Slack Bot 토큰(xoxb-)과 App 토큰(xapp-)을 모두 입력해 주세요.".to_string(),
                     );
                 }
                 serde_json::json!({ "botToken": primary, "appToken": secondary })
@@ -375,7 +380,11 @@ impl ConnectWizardState {
             kind: self.kind,
             label,
             transport_mode: self.default_transport_mode(),
-            account_label: if account.is_empty() { None } else { Some(account) },
+            account_label: if account.is_empty() {
+                None
+            } else {
+                Some(account)
+            },
             allowlist: Some(ChannelAllowlistRule {
                 allowlisted_senders: senders,
                 allowlisted_channels: Vec::new(),
@@ -452,7 +461,11 @@ impl ConnectWizardState {
                 state,
                 code,
                 redirect_url,
-                account_label: if account.is_empty() { None } else { Some(account) },
+                account_label: if account.is_empty() {
+                    None
+                } else {
+                    Some(account)
+                },
             },
         ))
     }
@@ -788,7 +801,7 @@ impl ConnectWizardModal {
     }
 
     fn render_kind_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(space::S1_5U));
+        let mut kind_row = render_fixed_wrap_row_tight();
         for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
             let active = self.state.kind == kind;
             let is_remote = self.is_remote;
@@ -921,7 +934,7 @@ impl ConnectWizardModal {
                         .child("버튼을 누르면 앱 안의 가짜 로그인 창이 아니라 시스템 브라우저가 열립니다. 비밀번호를 우리 화면에 치게 하지 않습니다."),
                 );
         } else {
-            let mut action_row = div().w_full().flex().flex_wrap().items_center().gap(px(space::S2U));
+            let mut action_row = render_wrap_row();
             action_row = action_row
                 .child(
                     div()
@@ -1025,12 +1038,7 @@ impl ConnectWizardModal {
                             .child(banner_text),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(
                                 div()
                                     .id("wizard-oauth-open-browser")
@@ -1102,8 +1110,8 @@ impl ConnectWizardModal {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .when(can_submit, |d| {
-                                d.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                d.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         match this.state.build_oauth_complete_request() {
                                             Ok((id, req)) => {
                                                 this.state.busy = true;
@@ -1117,8 +1125,7 @@ impl ConnectWizardModal {
                                                 cx.notify();
                                             }
                                         }
-                                    },
-                                ))
+                                    }))
                             })
                             .child("인증 완료"),
                     );
@@ -1175,12 +1182,7 @@ impl ConnectWizardModal {
                 .flex_col()
                 .gap(px(space::S2_5U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2U))
+                    render_wrap_row()
                         .child(
                             div()
                                 .id("wizard-oauth-mode-auto")
@@ -1372,8 +1374,8 @@ impl ConnectWizardModal {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .when(can_submit, |d| {
-                                d.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                d.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         match this.state.build_oauth_complete_request() {
                                             Ok((id, req)) => {
                                                 this.state.busy = true;
@@ -1387,8 +1389,7 @@ impl ConnectWizardModal {
                                                 cx.notify();
                                             }
                                         }
-                                    },
-                                ))
+                                    }))
                             })
                             .child("코드로 연결 완료"),
                     );
@@ -1485,10 +1486,10 @@ impl EntityInputHandler for ConnectWizardModal {
     ) -> Option<Bounds<Pixels>> {
         let ix = field_index(self.state.active_field);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(10.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S2_5U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(8.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S2U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1542,7 +1543,7 @@ impl gpui::Element for WizardFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(22.0).into();
+        style.size.height = px(space::legacy::PX22).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1577,7 +1578,7 @@ impl gpui::Element for WizardFieldInputHook {
                 background_color: Some(rgba(self.palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(self.palette.term_cursor).into()),
-                    thickness: px(2.0),
+                    thickness: px(border::THICK),
                     wavy: false,
                 }),
                 strikethrough: None,
@@ -1594,7 +1595,7 @@ impl gpui::Element for WizardFieldInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1629,7 +1630,7 @@ impl gpui::Element for WizardFieldInputHook {
         }
         if let Some(shaped) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let _ = shaped.paint(bounds.origin, px(18.0), window, cx);
+                let _ = shaped.paint(bounds.origin, px(type_scale::LH_UI), window, cx);
             });
         }
     }
@@ -1644,17 +1645,13 @@ impl Render for ConnectWizardModal {
         let on_close = self.callbacks.on_close.clone();
         let is_oauth = self.state.is_oauth_kind();
 
-        let mut header_left = div()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1U))
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("외부 채널 연결"),
-            );
+        let mut header_left = div().flex().flex_col().gap(px(space::S1U)).child(
+            div()
+                .text_size(px(type_scale::legacy::T16))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child("외부 채널 연결"),
+        );
 
         if !is_oauth {
             header_left = header_left.child(
@@ -1688,7 +1685,7 @@ impl Render for ConnectWizardModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .w_full()
-            .max_w(px(600.0))
+            .max_w(px(dim::legacy::D600))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -1701,31 +1698,28 @@ impl Render for ConnectWizardModal {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(header_left)
-                    .child(
-                        div()
-                            .id("wizard-close-btn")
-                            .flex_shrink_0()
-                            .size(px(28.0))
-                            .rounded_full()
-                            .bg(rgb(palette.s2))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.clear_secrets();
-                                cx.notify();
-                                on_close();
-                            }))
-                            .child(icon_svg(IconName::Close, 14.0, Hsla::from(rgb(palette.fg2)))),
-                    ),
+                render_fixed_row_between().child(header_left).child(
+                    div()
+                        .id("wizard-close-btn")
+                        .flex_shrink_0()
+                        .size(px(component_size::CONTROL_SM))
+                        .rounded_full()
+                        .bg(rgb(palette.s2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.clear_secrets();
+                            cx.notify();
+                            on_close();
+                        }))
+                        .child(icon_svg(
+                            IconName::Close,
+                            14.0,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                ),
             );
 
         if self.gate_blocked {
@@ -1744,12 +1738,7 @@ impl Render for ConnectWizardModal {
             );
         }
 
-        let mut content = div()
-            .w_full()
-            .py(px(space::S2U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut content = render_padded_section_column();
 
         if is_oauth {
             content = content
@@ -1765,12 +1754,9 @@ impl Render for ConnectWizardModal {
                             Some("App Token (xapp-)"),
                             Some("xapp-..."),
                         ),
-                        ExternalConnectorKind::Telegram | ExternalConnectorKind::Discord => (
-                            "Bot Token",
-                            "봇 토큰을 입력하세요",
-                            None,
-                            None,
-                        ),
+                        ExternalConnectorKind::Telegram | ExternalConnectorKind::Discord => {
+                            ("Bot Token", "봇 토큰을 입력하세요", None, None)
+                        }
                         ExternalConnectorKind::ImapSmtp => (
                             "앱 비밀번호",
                             "앱 전용 비밀번호",
@@ -1874,27 +1860,24 @@ impl Render for ConnectWizardModal {
                     }
 
                     content = content.child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id("wizard-step1-next")
-                                    .px(px(space::S3_5U))
-                                    .py(px(space::legacy::PX7))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .text_size(px(type_scale::legacy::T12))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.step = WizardStep::SafetyPolicy;
-                                        this.state.error_message = None;
-                                        cx.notify();
-                                    }))
-                                    .child("다음: 안전 정책 확인"),
-                            ),
+                        div().flex().justify_end().child(
+                            div()
+                                .id("wizard-step1-next")
+                                .px(px(space::S3_5U))
+                                .py(px(space::legacy::PX7))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .text_size(px(type_scale::legacy::T12))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.step = WizardStep::SafetyPolicy;
+                                    this.state.error_message = None;
+                                    cx.notify();
+                                }))
+                                .child("다음: 안전 정책 확인"),
+                        ),
                     );
                 }
                 WizardStep::SafetyPolicy => {
@@ -1936,12 +1919,7 @@ impl Render for ConnectWizardModal {
                             cx,
                         ))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S2U))
+                            render_wrap_row()
                                 .child(
                                     div()
                                         .id("wizard-owner-only-toggle")
@@ -2176,18 +2154,18 @@ impl Render for ConnectWizardModal {
     }
 }
 
-fn step_chip(
-    label: &'static str,
-    active: bool,
-    palette: &'static ThemePalette,
-) -> gpui::Div {
+fn step_chip(label: &'static str, active: bool, palette: &'static ThemePalette) -> gpui::Div {
     div()
         .flex_shrink_0()
         .whitespace_nowrap()
         .px(px(space::S2U))
         .py(px(space::legacy::PX2_5))
         .rounded_full()
-        .bg(if active { rgb(palette.s3) } else { rgb(palette.s2) })
+        .bg(if active {
+            rgb(palette.s3)
+        } else {
+            rgb(palette.s2)
+        })
         .border_1()
         .border_color(if active {
             palette.active_border()
@@ -2260,7 +2238,9 @@ mod tests {
         state
             .primary_secret_composer
             .replace_text_in_range(None, "client-id-test");
-        let (id, oauth_req) = state.build_oauth_start_request().expect("valid oauth start");
+        let (id, oauth_req) = state
+            .build_oauth_start_request()
+            .expect("valid oauth start");
         assert_eq!(id, "gmail-primary");
         assert_eq!(oauth_req.client_id.as_deref(), Some("client-id-test"));
         assert_eq!(oauth_req.mode, "paste_code");
@@ -2326,7 +2306,8 @@ mod tests {
         assert!(!state.is_oauth_preconfigured());
         assert!(state.build_oauth_start_request().is_err());
 
-        let json_payload = r#"{"installed":{"client_id":"cid-from-file","client_secret":"sec-from-file"}}"#;
+        let json_payload =
+            r#"{"installed":{"client_id":"cid-from-file","client_secret":"sec-from-file"}}"#;
         state
             .apply_credentials_json(Some("google-cred.json".to_string()), json_payload)
             .expect("apply credentials.json");
@@ -2339,10 +2320,7 @@ mod tests {
             .build_oauth_start_request()
             .expect("imported credentials start oauth");
         assert_eq!(imported_req.client_id.as_deref(), Some("cid-from-file"));
-        assert_eq!(
-            imported_req.client_secret.as_deref(),
-            Some("sec-from-file")
-        );
+        assert_eq!(imported_req.client_secret.as_deref(), Some("sec-from-file"));
         assert_eq!(imported_req.mode, "loopback");
     }
 

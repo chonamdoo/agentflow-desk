@@ -63,9 +63,12 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
@@ -167,8 +170,8 @@ fun HostModeBanner(
                         role = Role.Button,
                         onClick = onOpenDetail,
                     )
-                    .padding(15.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(AgentFlowLegacySpacing.dp15),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -176,7 +179,7 @@ fun HostModeBanner(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -237,7 +240,7 @@ fun HostModeBanner(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                             Text("데스크톱만 끊겼습니다", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                             Text(
                                 "VM · 폰 · QA 노드는 연결 유지 중입니다. 자세한 상태를 봅니다.",
@@ -301,11 +304,11 @@ fun HostModeDetailScreen(
                                 shape = shape,
                                 borderColor = tokens.needs.copy(alpha = 0.44f),
                             )
-                            .padding(15.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(AgentFlowLegacySpacing.dp15),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
@@ -344,7 +347,7 @@ fun HostModeDetailScreen(
                             if (idx > 0) HorizontalDivider(color = tokens.line)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(DsIcons.GlyphPaused, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(16.dp))
@@ -386,9 +389,9 @@ fun HostModeDetailScreen(
                 }
                 item {
                     DsCard {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u), verticalAlignment = Alignment.Top) {
                             Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(18.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                                 Text("오류가 아닙니다", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                                 Text(
                                     "재부팅하면 늘 여기로 옵니다. 복원한 디스크가 스스로 어제 일을 이어 하는 걸 막는 장치예요.",
@@ -454,10 +457,10 @@ fun RemoteAlivePanel(
 ) {
     val tokens = AgentFlowTokens.colors
     val summary = remember(qaNodeOnline) { RemoteAlivePolicy.build(qaNodeOnline) }
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         DsCard {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(DsIcons.Info, contentDescription = null, tint = tokens.fg4, modifier = Modifier.size(16.dp))
@@ -467,8 +470,8 @@ fun RemoteAlivePanel(
             summary.rows.forEachIndexed { idx, row ->
                 if (idx > 0) HorizontalDivider(color = tokens.line)
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
@@ -496,11 +499,11 @@ fun RemoteAlivePanel(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(DsIcons.Warning, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                                 Text("승인 대기 확인", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                                 Text("${pendingApprovalCount}건이 결정을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
                             }
@@ -519,11 +522,11 @@ fun RemoteAlivePanel(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(DsIcons.Shield, contentDescription = null, tint = tokens.needs, modifier = Modifier.size(18.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                                 Text("모바일 QA 승인 대기", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                                 Text("${pendingQaCount}건이 승인을 기다리고 있습니다", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
                             }
@@ -557,7 +560,7 @@ fun QaEntryCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text("모바일 QA", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
                     "승인 대기 요청과 플랫폼별 검증 결과·증거를 봅니다.",
@@ -628,7 +631,7 @@ fun QaListScreen(
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 QaListFilter.entries.forEach { filter ->
                     val count = when (filter) {
@@ -686,8 +689,8 @@ fun QaListScreen(
                     }
                     @OptIn(ExperimentalLayoutApi::class)
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                     ) {
                         node.simulators.forEach { sim ->
                             val active = sim.state.equals("booted", ignoreCase = true) ||
@@ -741,7 +744,7 @@ fun QaListScreen(
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -818,7 +821,7 @@ fun QaDetailScreen(
             is Loadable.Loaded -> {
                 val req = detail.value
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         ScreenTitle(
                             text = when {
                                 req.isDiscarded -> "${req.cardKey} 초안 버려짐"
@@ -949,12 +952,12 @@ fun QaDetailScreen(
                                 .clip(ovShape)
                                 .background(tokens.s1, ovShape)
                                 .innerTopHighlight(highlightColor = tokens.hl, shape = ovShape, borderColor = tokens.line)
-                                .padding(horizontal = 17.dp, vertical = 15.dp),
-                            horizontalArrangement = Arrangement.spacedBy(13.dp),
+                                .padding(horizontal = AgentFlowLegacySpacing.dp17, vertical = AgentFlowLegacySpacing.dp15),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp13),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             QaOverallBadge(req.overallVerdict)
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3)) {
                                 Text(
                                     req.overallVerdict.labelKo,
                                     style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
@@ -977,7 +980,7 @@ fun QaDetailScreen(
                         item {
                             Row(
                                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                             ) {
                                 attemptNumbers.forEach { num ->
                                     FilterPill(
@@ -1053,7 +1056,7 @@ fun QaDetailScreen(
                             StatusPill("수동 확인", StatusTone.NEEDS)
                         }
                         Text(manualRow.descriptionKo, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                             manualRow.requiredChecksKo.forEach { check -> MonoTag(check) }
                         }
                     }
@@ -1093,11 +1096,11 @@ private fun QaPlatformCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 13.dp),
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowLegacySpacing.dp13),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp11),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(platform.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 val deviceLine = attempt?.result?.let { res ->
                     listOf(res.deviceName, res.osVersion).filter { it.isNotBlank() }.joinToString(" · ")
@@ -1114,8 +1117,8 @@ private fun QaPlatformCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 13.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowLegacySpacing.dp13),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp9),
         ) {
             attempt?.cancelStatusLabel(nodeOnline = request.nodeOnline ?: false)?.let { cancelLabel ->
                 StatusPill(cancelLabel, if (attempt.state == QaJobState.CANCELLED) StatusTone.IDLE else StatusTone.NEEDS)
@@ -1183,9 +1186,9 @@ private fun QaBlockedReasonCard(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.refusal.copy(alpha = 0.10f), shape)
-            .border(1.dp, tokens.refusal.copy(alpha = 0.34f), shape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .border(AgentFlowBorder.hairline, tokens.refusal.copy(alpha = 0.34f), shape)
+            .padding(AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1223,9 +1226,9 @@ private fun QaBindingChainCard(chain: QaBindingChain) {
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.s2, shape)
-            .border(1.dp, borderColor, shape)
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .border(AgentFlowBorder.hairline, borderColor, shape)
+            .padding(AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1244,8 +1247,8 @@ private fun QaBindingChainCard(chain: QaBindingChain) {
         }
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             links.forEachIndexed { idx, link ->
                 val linkTone = if (link.ok) StatusTone.DONE else StatusTone.FAILED
@@ -1256,9 +1259,9 @@ private fun QaBindingChainCard(chain: QaBindingChain) {
                 Row(
                     modifier = Modifier
                         .background(linkBg, pillShape)
-                        .border(1.dp, linkBorder, pillShape)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .border(AgentFlowBorder.hairline, linkBorder, pillShape)
+                        .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -1324,8 +1327,8 @@ internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifi
         Row(
             modifier = modifier
                 .dashedBorder(tokens.fg.copy(alpha = 0.34f), AgentFlowRadius.pill)
-                .padding(horizontal = 10.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp3),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(icon, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(13.dp))
@@ -1338,9 +1341,9 @@ internal fun QaOverallBadge(status: QaOverallStatus, modifier: Modifier = Modifi
     Row(
         modifier = modifier
             .background(toneColor.copy(alpha = 0.16f), shape)
-            .border(1.dp, toneColor.copy(alpha = 0.40f), shape)
-            .padding(horizontal = 10.dp, vertical = 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .border(AgentFlowBorder.hairline, toneColor.copy(alpha = 0.40f), shape)
+            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp3),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, contentDescription = null, tint = textColor, modifier = Modifier.size(13.dp))
@@ -1369,8 +1372,8 @@ fun StopHandoffScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .dashedBorder(tokens.fg.copy(alpha = 0.30f), AgentFlowRadius.lg)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(AgentFlowSpacing.s4u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     Text(copy.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg2)
                     Text(copy.body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -1389,8 +1392,8 @@ fun StopHandoffScreen(
                             shape = warnShape,
                             borderColor = tokens.needs.copy(alpha = 0.46f),
                         )
-                        .padding(15.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(AgentFlowLegacySpacing.dp15),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     Text(
                         copy.title,
@@ -1409,9 +1412,9 @@ fun StopHandoffScreen(
                     .fillMaxWidth()
                     .clip(cmdShape)
                     .background(tokens.sunk, cmdShape)
-                    .border(1.dp, tokens.line2, cmdShape)
-                    .padding(horizontal = 14.dp, vertical = 13.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    .border(AgentFlowBorder.hairline, tokens.line2, cmdShape)
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowLegacySpacing.dp13),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("$", style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg4)

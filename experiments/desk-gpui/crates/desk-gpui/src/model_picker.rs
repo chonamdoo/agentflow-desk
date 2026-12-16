@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -430,15 +431,47 @@ pub fn render_model_picker_trigger(
     trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Div {
+    render_sized_model_picker_trigger(
+        id,
+        label,
+        open,
+        disabled,
+        palette,
+        trigger_bounds,
+        (None, on_click),
+    )
+}
+
+pub(crate) fn render_sized_model_picker_trigger(
+    id: impl Into<SharedString>,
+    label: String,
+    open: bool,
+    disabled: bool,
+    palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    (layout, on_click): (
+        Option<crate::composer::ComposerLayout>,
+        impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ),
+) -> Div {
     let id_shared: SharedString = id.into();
     let tb_canvas = trigger_bounds;
-    div().child(
+    let compact = layout.is_some_and(|l| !l.full);
+    let icon_only = layout.is_some_and(|l| !l.model);
+    div().min_w_0().max_w_full().child(
         div()
             .id(id_shared)
             .relative()
-            .h(px(30.0))
-            .pl(px(space::S2_5U))
-            .pr(px(space::S3U))
+            .h(px(layout.map_or(
+                crate::theme::component_size::CONTROL_SM + space::S0_5U,
+                |l| l.button(),
+            )))
+            .when(!compact, |d| d.pl(px(space::S2_5U)).pr(px(space::S3U)))
+            .when(compact && !icon_only, |d| d.px(px(space::S1_5U)))
+            .when(icon_only, |d| {
+                d.w(px(crate::theme::composer_layout::COMPACT_SEND))
+                    .justify_center()
+            })
             .rounded(px(radius::MD))
             .flex()
             .items_center()
@@ -454,6 +487,18 @@ pub fn render_model_picker_trigger(
                 palette.active_border()
             } else {
                 rgba(palette.line2)
+            })
+            .when(layout.is_some(), |d| {
+                d.bg(if open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s1)
+                })
+                .border_0()
+                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                    label.clone(),
+                    palette,
+                ))
             })
             .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
@@ -480,22 +525,39 @@ pub fn render_model_picker_trigger(
                 .absolute()
                 .inset_0(),
             )
-            .child(
-                div()
-                    .max_w(px(space::S8U
-                        + space::S8U
-                        + space::S8U
-                        + space::S8U
-                        + space::S4U
-                        + space::S0_5U))
-                    .truncate()
-                    .child(label),
-            )
-            .child(icon_svg(
-                IconName::ChevronDown,
-                12.0,
-                Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
-            )),
+            .when(icon_only, |d| {
+                d.child(icon_svg(
+                    IconName::Settings,
+                    crate::theme::component_size::ICON_LG,
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
+                ))
+            })
+            .when(!icon_only, |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(space::S8U
+                            + space::S8U
+                            + space::S8U
+                            + space::S8U
+                            + space::S4U
+                            + space::S0_5U))
+                        .when(compact, |d| {
+                            d.max_w(px(if layout.is_some_and(|l| l.percent) {
+                                space::S9U + space::S8U
+                            } else {
+                                space::S9U
+                            }))
+                        })
+                        .truncate()
+                        .child(label),
+                )
+                .child(icon_svg(
+                    IconName::ChevronDown,
+                    12.0,
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
+                ))
+            }),
     )
 }
 
@@ -649,8 +711,8 @@ pub fn render_model_picker_popover(
             }
             tab_close_cb(win, app);
         })
-        .w(px(330.0))
-        .max_w(px(370.0))
+        .w(px(dim::legacy::D330))
+        .max_w(px(dim::legacy::D370))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_popover))
         .border_1()
@@ -766,8 +828,7 @@ pub fn render_model_picker_popover(
                 div()
                     .id((id_prefix, 99usize))
                     .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .size(px(component_size::REFRESH_BUTTON_SIZE))
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
@@ -1029,7 +1090,7 @@ pub fn render_model_picker_popover(
                     .block()
                     .w_full()
                     .min_h_0()
-                    .max_h(px(280.0))
+                    .max_h(px(dim::legacy::D280))
                     .overflow_y_scroll()
                     .child(list_inner),
             );
@@ -1171,8 +1232,8 @@ pub fn render_model_picker_anchored_overlay(
     deferred(
         anchored()
             .anchor(Corner::BottomRight)
-            .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
-            .snap_to_window_with_margin(px(8.0))
+            .position(gpui::point(bounds.right(), bounds.top() - px(space::S1_5U)))
+            .snap_to_window_with_margin(px(space::S2U))
             .child(popover),
     )
     .with_priority(2)

@@ -696,7 +696,7 @@ evidence_normalized moved=<n> dropped_evidence=<n> dropped_claims=<n> recommenda
 ### 6.6 린트·기준선
 
 - 추가·수정하는 모든 줄에서 `gpui-direct-design-value` P1·P2·P3·P4가 0건이어야 한다(`ADR-0008` §3.2). 허용 예외는 E1~E5뿐이다.
-- `experiments/desk-gpui/design-token-baseline.json:26`의 `genui_view.rs` 기준선(`P1: 34, P2: 2, P3: 0, P4: 99`)은 `dc1-genui-fmt`에서 정확히 10건 줄고(`P1: 31, P2: 2, P3: 0, P4: 92`), `dc1-gpui`에서 절대 올라가면 안 된다.
+- `experiments/desk-gpui/design-token-baseline.json`의 `genui_view.rs` 기준선(`P1: 34, P2: 2, P3: 0, P4: 99`)은 `dc1-genui-fmt`에서 정확히 10건 줄고(`P1: 31, P2: 2, P3: 0, P4: 92`), `dc1-gpui`에서 절대 올라가면 안 된다.
 - 판정은 눈대중이 아니라 갤러리 실측(§8.4)이다.
 
 ### 6.7 GPUI `rustfmt` / Stage 2 블로커 결정 (`dc1-genui-fmt`, 안 A-1 사용자 승인 2026-12-06)

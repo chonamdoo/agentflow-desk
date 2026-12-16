@@ -1,3 +1,8 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_body_title_bold, render_fill_row, render_fixed_column_sm, render_fixed_row_between,
+    render_padded_section_column, render_wrap_row_between_fit,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -19,8 +24,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 
 use super::af_workflow_codec::{
@@ -1030,10 +1035,10 @@ impl EntityInputHandler for AfStartTaskModal {
             AfStartInputField::Task => (self.task_bounds, self.task_caret_x),
         };
         let base = base.unwrap_or(element_bounds);
-        let x = caret_x.unwrap_or_else(|| base.left() + px(10.0));
+        let x = caret_x.unwrap_or_else(|| base.left() + px(space::S2_5U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(8.0)),
-            size(px(12.0), px(18.0)),
+            gpui::point(x, base.top() + px(space::S2U)),
+            size(px(space::S3U), px(space::legacy::PX18)),
         ))
     }
 
@@ -1088,7 +1093,7 @@ impl gpui::Element for AfStartFieldHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(36.0).into();
+        style.size.height = px(space::legacy::PX36).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1138,7 +1143,7 @@ impl gpui::Element for AfStartFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1182,8 +1187,8 @@ impl gpui::Element for AfStartFieldHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+            .shape_line(display, px(type_scale::UI), &runs, None);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             AfStartInputField::Title => {
@@ -1218,8 +1223,11 @@ impl gpui::Element for AfStartFieldHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(9.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::legacy::PX9),
+                );
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -1228,7 +1236,10 @@ impl gpui::Element for AfStartFieldHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -1256,12 +1267,7 @@ impl Render for AfStartTaskModal {
         let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
         let project_id = self.state.project_id.clone();
 
-        let mut body_col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .py(px(space::S2U));
+        let mut body_col = render_padded_section_column();
 
         if let Some(err) = &self.state.validation_error_ko {
             body_col = body_col.child(
@@ -1418,12 +1424,7 @@ impl Render for AfStartTaskModal {
 
         body_col = body_col
             .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1466,12 +1467,7 @@ impl Render for AfStartTaskModal {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1748,12 +1744,7 @@ impl Render for AfStartTaskModal {
             }
         }
 
-        let provider_header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let provider_header = render_wrap_row_between_fit()
             .child(
                 div()
                     .text_size(px(type_scale::legacy::T11_5))
@@ -2063,7 +2054,7 @@ impl Render for AfStartTaskModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(600.0))
+            .max_w(px(dim::legacy::D600))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -2076,33 +2067,18 @@ impl Render for AfStartTaskModal {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_fill_row()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
+                                render_body_title_bold(palette)
                                     .child("새 작업 시작"),
                             )
                             .when(!self.state.project_name.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .flex_shrink_0()
-                                        .max_w(px(260.0))
+                                        .max_w(px(dim::legacy::D260))
                                         .truncate()
                                         .px(px(space::S2U))
                                         .py(px(space::legacy::PX2_5))

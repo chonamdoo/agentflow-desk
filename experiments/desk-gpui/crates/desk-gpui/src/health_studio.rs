@@ -1,3 +1,8 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_mono_caption, render_mono_value, render_row_between, render_wrap_row_between,
+    render_wrap_row_between_fit,
+};
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
@@ -826,7 +831,7 @@ impl HealthStudioPane {
     ) -> Stateful<Div> {
         card_surface_flat(palette)
             .id(id)
-            .min_w(px(140.0))
+            .min_w(px(dim::legacy::D140))
             .flex_1()
             .p(px(space::S3U))
             .flex()
@@ -854,7 +859,7 @@ impl HealthStudioPane {
             )
             .child(
                 div()
-                    .min_w(px(80.0))
+                    .min_w(px(dim::legacy::D80))
                     .text_size(px(type_scale::XS3))
                     .line_height(px(type_scale::LH_XS3))
                     .text_color(rgb(palette.fg4))
@@ -872,7 +877,7 @@ impl HealthStudioPane {
         let fill_width_pct = (clamped * 100.0).round() as u32;
         div()
             .w_full()
-            .h(px(6.0))
+            .h(px(space::S1_5U))
             .rounded(px(radius::PILL))
             .bg(rgb(palette.s2))
             .overflow_hidden()
@@ -895,16 +900,10 @@ impl HealthStudioPane {
             .flex_col()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -938,12 +937,7 @@ impl HealthStudioPane {
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_row_between()
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -952,21 +946,13 @@ impl HealthStudioPane {
                                     .text_color(rgb(palette.fg3))
                                     .child("완료율"),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!(
-                                        "{} ({} 완료 · {} 실패 · {} 진행 중)",
-                                        format_percent(bot.success_rate),
-                                        bot.done_count,
-                                        bot.failed_count,
-                                        bot.open_count
-                                    )),
-                            ),
+                            .child(render_mono_value(palette).child(format!(
+                                "{} ({} 완료 · {} 실패 · {} 진행 중)",
+                                format_percent(bot.success_rate),
+                                bot.done_count,
+                                bot.failed_count,
+                                bot.open_count
+                            ))),
                     )
                     .child(Self::render_progress_bar(palette, success_ratio, tone)),
             )
@@ -976,12 +962,7 @@ impl HealthStudioPane {
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_row_between()
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -991,12 +972,7 @@ impl HealthStudioPane {
                                     .child("캐시 적중률"),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg))
+                                render_mono_value(palette)
                                     .child(format_percent(bot.cache_hit_ratio)),
                             ),
                     )
@@ -1019,7 +995,7 @@ impl HealthStudioPane {
             .gap(px(space::S2U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -1071,13 +1047,7 @@ impl HealthStudioPane {
                 .child("최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다."),
         );
 
-        let mut filter_bar = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U));
+        let mut filter_bar = render_wrap_row_between();
 
         let mut window_row = div()
             .flex()
@@ -1310,7 +1280,7 @@ impl HealthStudioPane {
                 .child(icon_svg(IconName::Shield, 16.0, needs_fg))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .flex_1()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_UI))
@@ -1414,12 +1384,7 @@ impl HealthStudioPane {
             .child(self.probe_children("health-repro-surfaces", surface_row))
             .child(self.probe_children(
                 "health-repro-create-actions",
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(neutral_chip(palette, "HEAD~1 → main"))
                     .child(
                         div()
@@ -1587,7 +1552,7 @@ impl HealthStudioPane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(160.0))
+                            .min_w(px(dim::legacy::D160))
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -1863,7 +1828,7 @@ impl HealthStudioPane {
                             .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .flex_1()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1871,12 +1836,7 @@ impl HealthStudioPane {
                                     .child(format!("{}. {}", step.step_index, step.title)),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.fg3))
+                                render_mono_caption(palette)
                                     .child(format!("최대 {}초 · 읽기 전용", step.max_duration_sec)),
                             ),
                     )
@@ -1969,13 +1929,7 @@ impl HealthStudioPane {
             .child(
                 self.probe_children(
                     "health-hill-card-hdr",
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
+                    render_wrap_row_between()
                         .child(
                             div()
                                 .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
@@ -2028,12 +1982,7 @@ impl HealthStudioPane {
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_row_between()
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -2042,19 +1991,11 @@ impl HealthStudioPane {
                                     .text_color(rgb(palette.fg3))
                                     .child("기준 점수 → 최고 점수"),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg))
-                                    .child(format!(
-                                        "{} → {}",
-                                        format_percent(Some(run.baseline_score)),
-                                        format_percent(Some(run.best_score))
-                                    )),
-                            ),
+                            .child(render_mono_value(palette).child(format!(
+                                "{} → {}",
+                                format_percent(Some(run.baseline_score)),
+                                format_percent(Some(run.best_score))
+                            ))),
                     )
                     .child(Self::render_progress_bar(palette, run.best_score, tone)),
             );
@@ -2075,7 +2016,7 @@ impl HealthStudioPane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .flex_1()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
@@ -2089,20 +2030,12 @@ impl HealthStudioPane {
                             .flex()
                             .items_center()
                             .gap(px(space::S1_5U))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(format!(
-                                        "{} → {} ({})",
-                                        format_percent(Some(round.incumbent_score)),
-                                        format_percent(Some(round.candidate_score)),
-                                        format_lift_points(round.score_delta)
-                                    )),
-                            )
+                            .child(render_mono_caption(palette).child(format!(
+                                "{} → {} ({})",
+                                format_percent(Some(round.incumbent_score)),
+                                format_percent(Some(round.candidate_score)),
+                                format_lift_points(round.score_delta)
+                            )))
                             .child(status_pill(palette, r_glyph, r_label, r_tone)),
                     ),
             );
@@ -2264,12 +2197,7 @@ impl HealthStudioPane {
                 &self.hill_benchmark_path,
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2362,12 +2290,7 @@ impl HealthStudioPane {
         form.child(
             self.probe_children(
                 "health-hill-form-actions",
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(neutral_chip(
                         palette,
                         format!("유료 호출 0회 · 최대 {clamped_cap}회"),
@@ -2426,7 +2349,7 @@ impl HealthStudioPane {
                 .child(icon_svg(IconName::Shield, 16.0, run_fg))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .flex_1()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_UI))
@@ -2693,7 +2616,7 @@ impl Render for HealthStudioPane {
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .min_w(px(180.0))
+                    .min_w(px(dim::legacy::D180))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -2823,7 +2746,7 @@ impl Render for HealthStudioPane {
             .track_focus(&self.focus_handle)
             .size_full()
             .flex_1()
-            .min_w(px(320.0))
+            .min_w(px(dim::legacy::D320))
             .min_h_0()
             .flex()
             .flex_col()

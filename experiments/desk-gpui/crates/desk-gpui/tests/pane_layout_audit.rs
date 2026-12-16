@@ -2096,14 +2096,30 @@ fn measure_thread_work_items_bar(
             ));
         }
 
+        let composer = [
+            "thread-composer-hints",
+            "thread-composer-actions",
+            "thread-send-btn",
+        ];
+        let notice = ["thread-archive-notice"];
+        let (visible, absent) = if archived {
+            (notice.as_slice(), composer.as_slice())
+        } else {
+            (composer.as_slice(), notice.as_slice())
+        };
+        for &key in absent {
+            if map.contains_key(key) {
+                failures.push(format!("{scope}: unexpected pane_probe '{key}'"));
+            }
+        }
         for key in [
             "work-items-header-left",
             "work-items-header-actions",
             "thread-list",
-            "thread-composer-hints",
-            "thread-composer-actions",
-            "thread-send-btn",
-        ] {
+        ]
+        .into_iter()
+        .chain(visible.iter().copied())
+        {
             match map.get(key).copied() {
                 Some(b) => {
                     let w = px_f(b.size.width);

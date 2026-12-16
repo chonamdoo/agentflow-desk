@@ -40,7 +40,7 @@ struct KeyValueCard: View {
                 }
             }
         }
-        .padding(15)
+        .padding(AgentFlowLegacySpace.v15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
     }
@@ -96,7 +96,7 @@ struct NavRowLabel: View {
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                 .foregroundStyle(palette.fg4)
         }
         .padding(.horizontal, AgentFlowSpace.u3)

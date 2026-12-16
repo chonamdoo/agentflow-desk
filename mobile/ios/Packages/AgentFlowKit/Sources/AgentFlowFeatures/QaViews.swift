@@ -22,9 +22,9 @@ public struct QaVerdictBadge: View {
         let tint = palette.color(for: status.tone)
         let textColor = status.isOpenVerdict ? palette.fg3 : palette.badgeTextColor(for: status.tone, isDark: isDark)
 
-        HStack(spacing: 5) {
+        HStack(spacing: AgentFlowLegacySpace.v5) {
             Image(systemName: symbolName)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                 .foregroundStyle(status.isOpenVerdict ? palette.fg3 : tint)
             Text(status.labelKo)
                 .font(AgentFlowFont.xxxs.weight(.bold))
@@ -32,8 +32,8 @@ public struct QaVerdictBadge: View {
                 .lineLimit(1)
                 .fixedSize()
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 3)
+        .padding(.horizontal, AgentFlowLegacySpace.v9)
+        .padding(.vertical, AgentFlowLegacySpace.v3)
         .background {
             if !status.isOpenVerdict {
                 Capsule(style: .continuous).fill(tint.opacity(0.16))
@@ -45,7 +45,7 @@ public struct QaVerdictBadge: View {
                     .strokeBorder(palette.fg.opacity(0.34), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             } else {
                 Capsule(style: .continuous)
-                    .strokeBorder(tint.opacity(0.40), lineWidth: 1)
+                    .strokeBorder(tint.opacity(0.40), lineWidth: AgentFlowBorder.hairline)
             }
         }
         .accessibilityElement(children: .combine)
@@ -143,7 +143,7 @@ public struct QaRequestListView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                                     HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                                        VStack(alignment: .leading, spacing: 3) {
+                                        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                             Text(request.cardKey)
                                                 .font(AgentFlowFont.ui.weight(.semibold))
                                                 .foregroundStyle(palette.fg)
@@ -453,7 +453,7 @@ public struct QaResultDetailView: View {
         let verdict = request.overallVerdict
         return HStack(spacing: AgentFlowSpace.u3) {
             QaVerdictBadge(status: verdict)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                 Text(verdict.labelKo)
                     .font(AgentFlowFont.h2)
                     .foregroundStyle(palette.fg)
@@ -498,7 +498,7 @@ public struct QaResultDetailView: View {
                 QaVerdictBadge(status: displayed?.effectiveStatus ?? .queued)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, 13)
+            .padding(.vertical, AgentFlowLegacySpace.v13)
 
             Rectangle().fill(palette.line).frame(height: 1)
 
@@ -529,7 +529,7 @@ public struct QaResultDetailView: View {
                     }
 
                     if let blocked = displayed.blockedReasonDescription {
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                             Text(blocked.titleKo)
                                 .font(AgentFlowFont.xxs.weight(.bold))
                                 .foregroundStyle(palette.refusal)
@@ -541,7 +541,7 @@ public struct QaResultDetailView: View {
                         .padding(AgentFlowSpace.u2_5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.refusal.opacity(0.11)))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.refusal.opacity(0.32), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.refusal.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
                     }
 
                     if let chain = displayed.resolvedBindingChain(approvedCommitSha: request.commitSha) {
@@ -562,7 +562,7 @@ public struct QaResultDetailView: View {
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(palette.fg3)
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 9) {
+                                HStack(spacing: AgentFlowLegacySpace.v9) {
                                     ForEach(isolatedArtifacts) { artifact in
                                         QaArtifactCardView(
                                             requestId: request.requestId,
@@ -601,7 +601,7 @@ public struct QaResultDetailView: View {
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, 13)
+            .padding(.vertical, AgentFlowLegacySpace.v13)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -650,7 +650,7 @@ public struct QaResultDetailView: View {
                 ForEach(Array(checks.enumerated()), id: \.element.id) { index, check in
                     HStack(spacing: AgentFlowSpace.u2) {
                         Image(systemName: "hand.raised")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.needs)
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text(check.titleKo)
@@ -685,7 +685,7 @@ public struct QaNodeOfflineBanner: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
             Image(systemName: "wifi.slash")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                 .foregroundStyle(palette.fg3)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text("QA 노드 오프라인")
@@ -729,7 +729,7 @@ public struct QaBindingChainRowView: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: chain.matched ? "link.badge.plus" : "exclamationmark.triangle")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                     .foregroundStyle(chain.matched ? palette.done : palette.failed)
                 Text(headerTitle)
                     .font(AgentFlowFont.xxs.weight(.bold))
@@ -752,21 +752,21 @@ public struct QaBindingChainRowView: View {
                         .padding(.horizontal, AgentFlowSpace.u2)
                         .padding(.vertical, AgentFlowSpace.u1_5)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(tint.opacity(0.11)))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
 
                         if index < links.count - 1 {
                             Image(systemName: "arrow.right")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
                                 .foregroundStyle(palette.fg4)
                         }
                     }
                 }
             }
         }
-        .padding(11)
+        .padding(AgentFlowLegacySpace.v11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s2))
-        .overlay(shape.strokeBorder(chain.matched ? palette.line2 : palette.failed.opacity(0.38), lineWidth: 1))
+        .overlay(shape.strokeBorder(chain.matched ? palette.line2 : palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
     }
 
     private func linkColor(for status: QaBindingChain.LinkStatus, palette: AgentFlowPalette) -> Color {
@@ -790,7 +790,7 @@ private struct QaDenyNotice: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
         HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                 .foregroundStyle(palette.failed)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
@@ -803,11 +803,11 @@ private struct QaDenyNotice: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
+        .padding(.horizontal, AgentFlowLegacySpace.v13)
+        .padding(.vertical, AgentFlowLegacySpace.v11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.failed.opacity(0.11)))
-        .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -864,7 +864,7 @@ private struct QaArtifactCardView: View {
             }
             .background(frameShape.fill(palette.sunk))
             .clipShape(frameShape)
-            .overlay(frameShape.strokeBorder(frameStroke, lineWidth: 1))
+            .overlay(frameShape.strokeBorder(frameStroke, lineWidth: AgentFlowBorder.hairline))
 
             Text(artifact.artifactId)
                 .font(AgentFlowFont.monoXxs)

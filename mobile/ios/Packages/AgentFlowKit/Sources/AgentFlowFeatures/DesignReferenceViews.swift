@@ -72,7 +72,7 @@ public struct BotCharactersReferenceView: View {
             SectionHeading(text: "상태 \(BotCharacterState.allCases.count)종")
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: AgentFlowSpace.u3)], spacing: AgentFlowSpace.u3) {
                 ForEach(BotCharacterState.allCases, id: \.self) { state in
-                    VStack(spacing: 6) {
+                    VStack(spacing: AgentFlowSpace.u1_5) {
                         BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 56, groundColor: palette.bg)
                         Text(state.localizedLabelKo).font(AgentFlowFont.xxs).foregroundStyle(.secondary)
                             .lineLimit(1).minimumScaleFactor(0.7)
@@ -120,7 +120,7 @@ public struct TokensReferenceView: View {
         let device = Self.deviceMetrics
         return ReferenceScroll(title: DesignReference.tokens.title) {
                 SectionHeading(text: "바탕")
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 9) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: AgentFlowLegacySpace.v9) {
                     ForEach([
                         ("bg", palette.bg),
                         ("sunk", palette.sunk),
@@ -128,24 +128,24 @@ public struct TokensReferenceView: View {
                         ("s2", palette.s2),
                         ("s3", palette.s3)
                     ], id: \.0) { item in
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v5) {
                             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                                 .fill(item.1)
                                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
-                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                                 .frame(height: 38)
                             Text(item.0).font(AgentFlowFont.monoXxs).foregroundStyle(palette.fg4)
                         }
                     }
                 }
                 SectionHeading(text: "상태색")
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: 5), spacing: 9) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: AgentFlowLegacySpace.v9), count: 5), spacing: AgentFlowLegacySpace.v9) {
                     ForEach(StatusTone.allCases, id: \.self) { tone in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                                 .fill(palette.color(for: tone))
                                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl))
-                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                                 .frame(height: 30)
                             Text(tone.rawValue).font(AgentFlowFont.monoXxs).foregroundStyle(palette.fg4).lineLimit(1)
                         }
@@ -163,14 +163,14 @@ public struct TokensReferenceView: View {
                          ("u5", AgentFlowSpace.u5), ("u6", AgentFlowSpace.u6), ("u7", AgentFlowSpace.u7), ("u8", AgentFlowSpace.u8)], id: \.0) { item in
                     HStack(spacing: AgentFlowSpace.u3) {
                         Text(item.0).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3).frame(width: 28, alignment: .leading)
-                        RoundedRectangle(cornerRadius: 2).fill(palette.running).frame(width: item.1, height: 10)
+                        RoundedRectangle(cornerRadius: AgentFlowLegacyRadius.v2).fill(palette.running).frame(width: item.1, height: 10)
                         Text("\(Int(item.1)) pt").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
                     }
                 }
                 SectionHeading(text: "탭 타깃")
                 HStack(spacing: AgentFlowSpace.u3) {
                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .strokeBorder(palette.running, lineWidth: 1.5)
+                        .strokeBorder(palette.running, lineWidth: AgentFlowBorder.progressRing)
                         .frame(width: 44, height: 44)
                     Text("최소 44 × 44 pt. 칩·버튼·행은 이보다 작게 만들지 않습니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
@@ -178,7 +178,7 @@ public struct TokensReferenceView: View {
                 SectionHeading(text: "모서리")
                 FlowRow {
                     ForEach([("xs", AgentFlowRadius.xs), ("sm", AgentFlowRadius.sm), ("md", AgentFlowRadius.md), ("lg", AgentFlowRadius.lg), ("xl", AgentFlowRadius.xl), ("2xl", AgentFlowRadius.xl2)], id: \.0) { item in
-                        VStack(spacing: 4) {
+                        VStack(spacing: AgentFlowSpace.u1) {
                             RoundedRectangle(cornerRadius: item.1, style: .continuous).fill(palette.s3).frame(width: 44, height: 44)
                             Text("\(item.0) \(Int(item.1))").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
                         }

@@ -1,3 +1,8 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped,
+    render_wrap_row_tight,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -882,9 +887,11 @@ impl ProviderAccountsViewState {
                 };
             meters.push(build_account_meter(
                 &self.registry,
-                &a.id,
-                &a.provider_kind,
-                &a.label,
+                MeterAccount {
+                    id: &a.id,
+                    provider: &a.provider_kind,
+                    label: &a.label,
+                },
                 &raw,
                 now,
                 offset,
@@ -906,9 +913,11 @@ impl ProviderAccountsViewState {
                     });
                 meters.push(build_account_meter(
                     &self.registry,
-                    &account,
-                    provider,
-                    label,
+                    MeterAccount {
+                        id: &account,
+                        provider,
+                        label,
+                    },
                     &raw,
                     now,
                     offset,
@@ -1073,12 +1082,15 @@ fn build_status_bar_window(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Render one account with its observed windows and authentication fallback")]
+struct MeterAccount<'a> {
+    id: &'a str,
+    provider: &'a str,
+    label: &'a str,
+}
+
 fn build_account_meter(
     registry: &ProviderRegistry,
-    account: &str,
-    provider: &str,
-    label: &str,
+    account: MeterAccount<'_>,
     raw: &[&RateLimitWindow],
     now: i64,
     offset: Option<chrono::FixedOffset>,
@@ -1101,8 +1113,8 @@ fn build_account_meter(
             )
         })
         .cloned();
-    let name = display_provider_name(registry, provider);
-    let label = label.trim();
+    let name = display_provider_name(registry, account.provider);
+    let label = account.label.trim();
     let label = if label.is_empty() || label.eq_ignore_ascii_case(&name) {
         name
     } else if label.starts_with(&name) {
@@ -1111,8 +1123,8 @@ fn build_account_meter(
         format!("{name} · {label}")
     };
     StatusBarQuotaMeter {
-        account_key: account.to_string(),
-        provider_kind: provider.to_string(),
+        account_key: account.id.to_string(),
+        provider_kind: account.provider.to_string(),
         label,
         remaining_percent: primary_window.as_ref().and_then(|w| w.remaining_percent),
         status_label_ko: (primary_window.is_none()
@@ -1299,97 +1311,77 @@ fn render_provider_accounts_settings_observed_internal(
     let active_by_provider = state.active_account_ids_by_provider();
     let active_ids: HashSet<&str> = active_by_provider.values().map(String::as_str).collect();
 
-    let mut accounts_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(760.0))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S3U))
-                .child(
-                    div()
-                        .min_w(px(160.0))
-                        .max_w_full()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::legacy::PX3))
-                        .child(
+    let mut accounts_card = render_raised_settings_card(palette).child(
+        render_wrap_row_between_clamped()
+            .gap(px(space::S3U))
+            .child(
+                div()
+                    .min_w(px(dim::legacy::D160))
+                    .max_w_full()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::legacy::PX3))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T13_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child("프로바이더 및 계정"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .text_color(rgb(palette.text_tertiary))
+                            .child(if state.host_kind == HostDeploymentKind::CloudVm {
+                                "클라우드 호스트에서는 API 키 계정을 우선 권장합니다."
+                            } else {
+                                "계정마다 격리된 프로필 폴더와 별도 한도를 사용합니다."
+                            }),
+                    ),
+            )
+            .child({
+                let cb = on_action.clone();
+                let setup_cb = on_action.clone();
+                div()
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .when(state.busy, |row| {
+                        row.child(
                             div()
-                                .text_size(px(type_scale::legacy::T13_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.text_primary))
-                                .child("프로바이더 및 계정"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T11_5))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.text_tertiary))
-                                .child(if state.host_kind == HostDeploymentKind::CloudVm {
-                                    "클라우드 호스트에서는 API 키 계정을 우선 권장합니다."
-                                } else {
-                                    "계정마다 격리된 프로필 폴더와 별도 한도를 사용합니다."
-                                }),
-                        ),
-                )
-                .child({
-                    let cb = on_action.clone();
-                    let setup_cb = on_action.clone();
-                    div()
-                        .flex_shrink_0()
-                        .max_w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .when(state.busy, |row| {
-                            row.child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.text_tertiary))
-                                    .child("동기화 중…"),
-                            )
-                        })
-                        .child(small_btn(
-                            palette,
-                            "settings-open-cli-setup",
-                            "CLI 초기 설정",
-                            move || setup_cb(ProviderSettingsAction::OpenSetup),
-                        ))
-                        .child(
-                            div()
-                                .id("settings-add-account-btn")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(space::S3U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .cursor_pointer()
-                                .on_click(move |_, _, _| cb(ProviderSettingsAction::OpenAddAccount))
-                                .child("+ 계정 추가"),
+                                .child("동기화 중…"),
                         )
-                }),
-        );
+                    })
+                    .child(small_btn(
+                        palette,
+                        "settings-open-cli-setup",
+                        "CLI 초기 설정",
+                        move || setup_cb(ProviderSettingsAction::OpenSetup),
+                    ))
+                    .child(
+                        div()
+                            .id("settings-add-account-btn")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
+                            .rounded(px(radius::MD))
+                            .bg(action_bg)
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(action_fg)
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| cb(ProviderSettingsAction::OpenAddAccount))
+                            .child("+ 계정 추가"),
+                    )
+            }),
+    );
 
     if let Some(err) = &state.error_message {
         accounts_card = accounts_card.child(
@@ -1439,7 +1431,7 @@ fn render_provider_accounts_settings_observed_internal(
             })
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .flex()
                     .items_center()
@@ -1451,7 +1443,7 @@ fn render_provider_accounts_settings_observed_internal(
                     ))
                     .child(
                         div()
-                            .min_w(px(100.0))
+                            .min_w(px(dim::legacy::D100))
                             .flex_1()
                             .truncate()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1522,7 +1514,7 @@ fn render_provider_accounts_settings_observed_internal(
             .gap(px(space::S2U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
@@ -1589,7 +1581,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -1605,7 +1597,7 @@ fn render_provider_accounts_settings_observed_internal(
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(120.0))
+                                        .min_w(px(dim::legacy::D120))
                                         .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .line_height(px(type_scale::legacy::LH_17_5))
@@ -1839,13 +1831,7 @@ fn render_provider_accounts_settings_observed_internal(
                 })
             })
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .when_some(probe.clone(), |el, p| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = p.lock() {
@@ -1922,7 +1908,7 @@ fn render_provider_accounts_settings_observed_internal(
             .child(
                 div()
                     .w_full()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .px(px(space::S2U))
                     .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
@@ -1936,12 +1922,7 @@ fn render_provider_accounts_settings_observed_internal(
             );
 
         if !env_entries.is_empty() {
-            let mut env_row = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
+            let mut env_row = render_wrap_row_tight()
                 .when_some(probe.clone(), |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         const ENV_CHIP_KEYS: [&str; 4] = [
@@ -2046,20 +2027,7 @@ fn render_provider_accounts_settings_observed_internal(
 
     let now_ts = chrono::Utc::now().timestamp();
     let failover_windows = state.account_windows(now_ts);
-    let mut failover_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(760.0))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
+    let mut failover_card = render_raised_settings_card(palette)
         .child(
             div()
                 .w_full()
@@ -2346,20 +2314,7 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(760.0))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
+    let mut providers_card = render_raised_settings_card(palette)
         .child(
             div()
                 .flex()
@@ -2397,7 +2352,7 @@ fn render_provider_accounts_settings_observed_internal(
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .max_w_full()
                     .flex_1()
                     .flex()
@@ -2529,60 +2484,52 @@ fn render_provider_cli_update_row(
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
     let is_updating = status.state == ProviderCliUpdateState::Updating;
-    let mut header = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
-        .child({
-            let mut info = div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.text_secondary))
-                        .child("CLI 업데이트"),
-                );
-            if let Some(ref ver) = status.current_version {
-                info = info.child(
-                    div()
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(ver.clone()),
-                );
-            }
-            if status.latest_version.is_none() {
-                info = info.child(
-                    div()
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child("새 판 확인 불가"),
-                );
-            } else if let Some(ref latest) = status.latest_version {
-                info = info.child(
-                    div()
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(format!("최신: {latest}")),
-                );
-            }
-            if is_updating {
-                info = info.child(status_pill(palette, "●", "업데이트 중…", StatusTone::Idle));
-            } else if let Some(ref last) = status.last_update {
-                let (label, tone) = cli_update_outcome_label(last.outcome);
-                info = info.child(status_pill(palette, "●", label, tone));
-            }
-            info
-        });
+    let mut header = render_wrap_row_between_clamped().child({
+        let mut info = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_secondary))
+                    .child("CLI 업데이트"),
+            );
+        if let Some(ref ver) = status.current_version {
+            info = info.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(ver.clone()),
+            );
+        }
+        if status.latest_version.is_none() {
+            info = info.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child("새 판 확인 불가"),
+            );
+        } else if let Some(ref latest) = status.latest_version {
+            info = info.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.text_tertiary))
+                    .child(format!("최신: {latest}")),
+            );
+        }
+        if is_updating {
+            info = info.child(status_pill(palette, "●", "업데이트 중…", StatusTone::Idle));
+        } else if let Some(ref last) = status.last_update {
+            let (label, tone) = cli_update_outcome_label(last.outcome);
+            info = info.child(status_pill(palette, "●", label, tone));
+        }
+        info
+    });
 
     if !is_updating {
         let cb = on_action.clone();
@@ -2687,14 +2634,7 @@ fn render_provider_cli_update_row(
                         "재설치"
                     };
                     banner = banner.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_clamped()
                             .child(
                                 div()
                                     .min_w_0()

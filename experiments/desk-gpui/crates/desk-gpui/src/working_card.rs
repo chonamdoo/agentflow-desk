@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use crate::theme::{component_size, dim};
+use crate::ui_components::render_column_tight_clamped;
 use std::sync::Arc;
 
 use gpui::{
@@ -14,7 +16,7 @@ use crate::theme::{
     type_scale, with_alpha,
 };
 
-pub const WORKING_CARD_MAX_WIDTH_PX: f32 = 620.0;
+pub const WORKING_CARD_MAX_WIDTH_PX: f32 = dim::legacy::D620;
 pub const WORKING_BOT_AVATAR_SIZE_PX: f32 = 26.0;
 pub const WORKING_LATE_THRESHOLD_MS: u64 = 20_000;
 pub const WORKING_SKIPPED_STEP_OPACITY: f32 = 0.5;
@@ -303,7 +305,11 @@ pub struct WorkingStep {
 }
 
 impl WorkingStep {
-    pub fn running(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn running(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -321,7 +327,11 @@ impl WorkingStep {
         }
     }
 
-    pub fn skipped(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn skipped(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -672,7 +682,7 @@ fn render_calm_status_indicator(glyph: &'static str, size_px: f32, color_hex: u3
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(size_px - 1.5))
+        .text_size(px(size_px - type_scale::legacy::STEP_1_5))
         .line_height(px(size_px))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(color_hex))
@@ -681,8 +691,8 @@ fn render_calm_status_indicator(glyph: &'static str, size_px: f32, color_hex: u3
 
 fn render_stop_square(color: Hsla) -> Div {
     div()
-        .size(px(9.0))
-        .rounded(px(2.0))
+        .size(px(space::legacy::PX9))
+        .rounded(px(radius::legacy::R2))
         .flex_shrink_0()
         .bg(color)
 }
@@ -709,7 +719,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(bg)
@@ -745,7 +755,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
@@ -784,7 +794,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
@@ -931,7 +941,7 @@ fn render_step_row(
         .child(div().flex_shrink_0().child(leading))
         .child(
             div()
-                .min_w(px(80.0))
+                .min_w(px(dim::legacy::D80))
                 .max_w_full()
                 .truncate()
                 .text_size(px(type_scale::XS2))
@@ -979,7 +989,7 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         .child(
             div()
                 .flex_1()
-                .min_w(px(120.0))
+                .min_w(px(dim::legacy::D120))
                 .max_w_full()
                 .text_size(px(type_scale::BODY))
                 .line_height(px(type_scale::legacy::LH_24))
@@ -988,10 +998,10 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         )
         .child(
             div()
-                .w(px(2.0))
-                .h(px(15.0))
+                .w(px(space::S0_5U))
+                .h(px(space::legacy::PX15))
                 .mb(px(space::S1U))
-                .rounded(px(2.0))
+                .rounded(px(radius::legacy::R2))
                 .flex_shrink_0()
                 .bg(rgb(palette.ember)),
         )
@@ -1059,12 +1069,7 @@ fn render_note_bar(
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(
-            div()
-                .w_full()
-                .max_w_full()
-                .child(note.body.clone()),
-        );
+        text_col = text_col.child(div().w_full().max_w_full().child(note.body.clone()));
     }
 
     div()
@@ -1080,7 +1085,10 @@ fn render_note_bar(
         .child(text_col)
 }
 
-fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static ThemePalette) -> Div {
+fn render_detail_section_label(
+    text: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> Div {
     div()
         .text_size(px(type_scale::XS3))
         .line_height(px(type_scale::LH_XS3))
@@ -1107,12 +1115,7 @@ fn render_expanded_details(
         .py(px(space::S1U));
 
     if !details.commands.is_empty() {
-        let mut cmds_col = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
+        let mut cmds_col = render_column_tight_clamped()
             .child(render_detail_section_label("실행한 명령 — 전체", palette));
 
         for (ix, cmd) in details.commands.iter().enumerate() {
@@ -1145,7 +1148,7 @@ fn render_expanded_details(
                 cmd_box = cmd_box.child(
                     div()
                         .id(copy_id)
-                        .min_h(px(28.0))
+                        .min_h(px(component_size::CONTROL_SM))
                         .px(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
@@ -1175,16 +1178,10 @@ fn render_expanded_details(
     }
 
     if !details.files.is_empty() {
-        let mut files_col = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
-            .child(render_detail_section_label(
-                format!("읽은 파일 {}개", details.files.len()),
-                palette,
-            ));
+        let mut files_col = render_column_tight_clamped().child(render_detail_section_label(
+            format!("읽은 파일 {}개", details.files.len()),
+            palette,
+        ));
 
         for file in &details.files {
             let mut row = div()
@@ -1239,7 +1236,7 @@ fn render_expanded_details(
 
         let mut bar = div()
             .w_full()
-            .h(px(7.0))
+            .h(px(space::legacy::PX7))
             .rounded(px(radius::SM))
             .flex()
             .items_center()
@@ -1260,13 +1257,25 @@ fn render_expanded_details(
                 continue;
             }
             let ratio = (ms as f32 / total).max(0.04);
-            bar = bar.child(div().h_full().flex_grow().w(gpui::relative(ratio)).bg(color));
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .flex_grow()
+                    .w(gpui::relative(ratio))
+                    .bg(color),
+            );
             legend = legend.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(color))
+                    .child(
+                        div()
+                            .size(px(space::S2U))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(color),
+                    )
                     .child(format!("{label} {}", format_elapsed_ko(ms, true))),
             );
         }
@@ -1408,7 +1417,7 @@ pub fn render_working_room_observed(
         .gap(px(space::S2_5U))
         .px(px(space::S4U))
         .py(px(space::S3U))
-        .rounded_t(px(radius::XL - 1.0))
+        .rounded_t(px(radius::XL - border::HAIRLINE))
         .bg(rgb(palette.s1))
         .border_b_1()
         .border_color(rgba(palette.line))
@@ -1470,7 +1479,7 @@ pub fn render_working_room_observed(
                 .id(stop_all_id)
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .min_h(px(28.0))
+                .min_h(px(component_size::CONTROL_SM))
                 .px(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
@@ -1905,8 +1914,12 @@ mod tests {
             WorkingVisualState::Stopped.header_status_label(None),
             WorkingVisualState::Failed.header_status_label(None),
             WorkingVisualState::Done.header_status_label(format_done_summary(1, 3).as_deref()),
-            WorkingVisualState::Active.action_label_ko(false).to_string(),
-            WorkingVisualState::Stopped.action_label_ko(false).to_string(),
+            WorkingVisualState::Active
+                .action_label_ko(false)
+                .to_string(),
+            WorkingVisualState::Stopped
+                .action_label_ko(false)
+                .to_string(),
             WorkingVisualState::Done.action_label_ko(false).to_string(),
             WorkingVisualState::Done.action_label_ko(true).to_string(),
             room_count_label_ko(0),

@@ -1881,7 +1881,7 @@ async fn pair_mobile_token(fx: &ProviderPolicyFx, device_id: &str) -> String {
 }
 
 #[tokio::test]
-async fn direct_api_accounts_are_owner_only_and_closed_for_owner_writes() {
+async fn direct_api_accounts_are_owner_only_and_owner_writes_use_the_key_file() {
     let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
     let mobile = pair_mobile_token(&fx, "direct-owner-device").await;
     let secrets_path = fx.root.join("data/secrets.json");
@@ -1928,24 +1928,35 @@ async fn direct_api_accounts_are_owner_only_and_closed_for_owner_writes() {
     );
     assert!(db.get_provider_account(&id).is_ok());
 
-    let (st, closed) = fx
+    let (st, created) = fx
         .req(Method::POST, "/api/provider-accounts", Some(create))
         .await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
-    assert_eq!(closed["error"]["capability"], "providers.openai_responses");
-    let (st, closed) = fx.req(Method::PATCH, &path, Some(patch)).await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let new_id = created["account"]["id"].as_str().expect("id").to_string();
+    assert_eq!(created["account"]["providerKind"], "openai-responses");
     assert_eq!(
-        closed["error"]["capability"],
-        "providers.anthropic_messages"
+        created["account"]["vaultSecretRef"],
+        format!("vault:provider.{new_id}.apiKey")
     );
+    assert_eq!(created["status"]["authState"], "ready", "{created}");
+    let key_file = fs::read(fx.root.join("data/direct-api-keys.vault")).expect("key file");
+    assert!(!String::from_utf8_lossy(&key_file).contains("sk-new"));
     assert_eq!(
         fs::read(&secrets_path).expect("read secrets"),
         secrets_before
     );
+
+    let (st, renamed) = fx
+        .req(Method::PATCH, &path, Some(json!({"label": "Renamed"})))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["account"]["label"], "Renamed");
+    let (st, rejected) = fx.req(Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "invalid_request", "{rejected}");
     assert_eq!(
-        db.get_provider_account(&id).expect("account")["label"],
-        "Legacy direct"
+        fs::read(&secrets_path).expect("read secrets"),
+        secrets_before
     );
 
     let (st, deleted) = fx.req(Method::DELETE, &path, None).await;

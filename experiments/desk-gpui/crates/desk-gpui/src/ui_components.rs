@@ -25,9 +25,524 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, radius,
-    space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, dim,
+    radius, space, status_pill, type_scale,
 };
+
+pub fn render_wrap_chip_row() -> Div {
+    div()
+        .w_full()
+        .min_w(Pixels::ZERO)
+        .flex()
+        .flex_wrap()
+        .gap(px(space::S1U))
+}
+
+pub fn render_wrap_row_between() -> Div {
+    render_wrap_row().justify_between()
+}
+
+pub fn render_wrap_row_tight() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S1_5U))
+}
+
+pub fn render_wrap_row_between_fit() -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+}
+
+pub fn render_wrap_row() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S2U))
+}
+
+pub fn render_wrap_row_between_clamped() -> Div {
+    render_wrap_row_between().min_w(Pixels::ZERO)
+}
+
+pub fn render_fill_column_compact() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+}
+
+pub fn render_row_between() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+}
+
+pub fn render_sunk_section_card(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .p(px(space::S3U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+}
+
+pub fn render_fixed_row_between() -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+}
+
+pub fn render_fill_clip() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .overflow_hidden()
+}
+
+pub fn render_fixed_wrap_row_tight() -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(space::S1_5U))
+}
+
+pub fn render_row_between_clamped() -> Div {
+    render_row_between().min_w(Pixels::ZERO)
+}
+
+pub fn render_fill_column() -> Div {
+    div().flex_1().min_w_0().min_h_0().flex().flex_col()
+}
+
+pub fn render_fill_column_dense() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::legacy::PX3))
+}
+
+pub fn render_wrap_row_tight_clamped() -> Div {
+    render_wrap_row_tight().min_w(Pixels::ZERO)
+}
+
+pub fn render_fill_column_clip() -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+}
+
+pub fn render_wrap_row_between_tight_clamped() -> Div {
+    render_wrap_row_tight_clamped().justify_between()
+}
+
+pub fn render_fill_row() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U))
+}
+
+pub fn render_fill_column_sm() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+}
+
+pub fn render_section_stack() -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+}
+
+pub fn render_danger_notice(
+    danger_bg: impl Into<gpui::Fill>,
+    danger_border: impl Into<Hsla>,
+    danger_fg: impl Into<Hsla>,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::legacy::R8))
+        .bg(danger_bg)
+        .border_1()
+        .border_color(danger_border)
+        .text_size(px(type_scale::legacy::T12))
+        .text_color(danger_fg)
+}
+
+pub fn render_mono_caption(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS3))
+        .text_color(rgb(palette.fg3))
+}
+
+pub fn render_fill_row_clip() -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_row()
+        .overflow_hidden()
+}
+
+pub fn render_row_between_tight() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S1_5U))
+}
+
+pub fn render_column_tight_clamped() -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1_5U))
+}
+
+pub fn render_fixed_section_column() -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+}
+
+pub fn render_fill_column_wide() -> Div {
+    div()
+        .flex_1()
+        .min_w(px(dim::legacy::D200))
+        .flex()
+        .flex_col()
+        .gap(px(space::S0_5U))
+}
+
+pub fn render_padded_section_column() -> Div {
+    div()
+        .w_full()
+        .py(px(space::S2U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+}
+
+pub fn render_fixed_column_sm() -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+}
+
+pub fn render_fixed_column_md() -> Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+}
+
+pub fn render_settings_summary_card(palette: &ThemePalette) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
+        .flex_shrink_0()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .shadow(palette.lift_1())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S3U))
+}
+
+pub fn render_raised_card_column(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_shrink_0()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(space::S2_5U))
+}
+
+pub fn render_note_panel(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .px(px(space::S3_5U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(type_scale::legacy::T12))
+        .text_color(rgb(palette.fg3))
+}
+
+pub fn render_raised_settings_card(palette: &ThemePalette) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
+        .flex_shrink_0()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_1())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+}
+
+pub fn render_mono_value(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg))
+}
+
+pub fn render_sunk_section(palette: &ThemePalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+        .p(px(space::S3U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+}
+
+pub fn render_section_caption_bold(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .max_w_full()
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.fg3))
+}
+
+pub fn render_muted_note_panel(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(type_scale::legacy::T12))
+        .text_color(rgb(palette.fg3))
+}
+
+pub fn render_row_title_semibold(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(type_scale::BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+        .whitespace_nowrap()
+}
+
+pub fn render_surface_card_column(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .p(px(space::S3_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U))
+}
+
+pub fn render_ui_title_semibold(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_size(px(type_scale::UI))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+}
+
+pub fn render_sunk_chip_bar(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .px(px(space::S2_5U))
+        .py(px(space::legacy::PX7))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(space::S2_5U))
+}
+
+pub fn render_mono_label_strong(palette: &ThemePalette) -> Div {
+    div()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::legacy::T11_5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+        .whitespace_nowrap()
+}
+
+pub fn render_sunk_compact_card(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .p(px(space::S2_5U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .flex_col()
+        .gap(px(space::S1U))
+}
+
+pub fn render_truncated_ui_title(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(px(type_scale::UI))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg))
+}
+
+pub fn render_solid_button_frame(btn_bg: impl Into<gpui::Fill>, btn_fg: impl Into<Hsla>) -> Div {
+    div()
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
+        .rounded(px(radius::legacy::R6))
+        .bg(btn_bg)
+        .text_color(btn_fg)
+        .text_size(px(type_scale::legacy::T12))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+pub fn render_label_semibold_muted(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .text_size(px(type_scale::legacy::T12))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.fg2))
+}
+
+pub fn render_sunk_toggle_group(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S0_5U))
+        .p(px(space::S0_5U))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line))
+}
+
+pub fn render_empty_state_card(palette: &ThemePalette) -> Div {
+    div()
+        .w_full()
+        .p(px(space::S6U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .text_center()
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg3))
+}
+
+pub fn render_body_title_bold(palette: &ThemePalette) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(type_scale::BODY))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.fg))
+        .whitespace_nowrap()
+}
+
+pub fn render_truncated_body_title(palette: &ThemePalette) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(px(type_scale::BODY))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(palette.fg))
+}
 
 pub(crate) type ChildLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
 

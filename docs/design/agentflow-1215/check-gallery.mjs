@@ -35,7 +35,7 @@ try {
     assert.equal(await page.locator("#go").evaluate(b => getComputedStyle(b).backgroundColor), toRgb(palette.ring));
     const first = page.locator("#stage iframe").first();
     await first.contentFrame().frameLocator("#stage iframe").locator("#root button").first().waitFor({state:"attached"});
-    assert.match(await first.getAttribute("src"), /wireframes\.html\?embed.*#d-writing/);
+    assert.match(await first.getAttribute("src"), /wireframes\.html\?embed.*#d-start/);
     const preview = page.locator("#stage a.live").first();
     const href = await preview.evaluate(a => a.href);
     await preview.click();
@@ -70,7 +70,7 @@ try {
         await page.locator("#theme").selectOption(theme);
         const frame = page.locator("iframe").last();
         await frame.contentFrame().frameLocator("#stage iframe").locator("#root button").first().waitFor({state:"attached"});
-        assert.match(await frame.getAttribute("src"), new RegExp("wireframes.html\\?embed&device=" + platform + "&theme=" + theme + "#d-writing"));
+        assert.match(await frame.getAttribute("src"), new RegExp("wireframes.html\\?embed&device=" + platform + "&theme=" + theme + "#d-start"));
         const result = await frame.contentFrame().frameLocator("#stage iframe").locator("body").evaluate(body => {
           const computed = getComputedStyle(body);
           return [computed.backgroundColor, computed.getPropertyValue("--af-ring").trim(), document.documentElement.scrollWidth - innerWidth];

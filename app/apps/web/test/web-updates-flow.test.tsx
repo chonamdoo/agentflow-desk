@@ -549,15 +549,15 @@ describe("summarizeUnsavedWork raw whitespace, attachment, bot-draft, and scope 
       },
       [JSON.stringify(["https://desk.local|host-a", "acct-a", "bot:b2"])]: {
         text: "",
-        attachments: ["spec.md"],
+        attachments: [{ type: "file" as const, id: "spec.md", name: "spec.md", path: "spec.md" }],
       },
       [JSON.stringify(["https://desk.local|host-b", "acct-a", "bot:other-host"])]: {
         text: "foreign host secret",
-        attachments: ["x.ts"],
+        attachments: [{ type: "file" as const, id: "x.ts", name: "x.ts", path: "x.ts" }],
       },
       [JSON.stringify(["https://desk.local|host-a", "acct-b", "bot:other-acct"])]: {
         text: "foreign account secret",
-        attachments: ["y.ts"],
+        attachments: [{ type: "file" as const, id: "y.ts", name: "y.ts", path: "y.ts" }],
       },
       "malformed-key": {
         text: "bad key",

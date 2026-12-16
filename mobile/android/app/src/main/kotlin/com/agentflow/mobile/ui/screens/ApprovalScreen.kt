@@ -46,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -177,7 +178,7 @@ fun ApprovalPanel(
             enter = fadeIn(AgentFlowMotion.springSpec()) + expandVertically(AgentFlowMotion.springSpec()),
             exit = fadeOut(AgentFlowMotion.springSpec()) + shrinkVertically(AgentFlowMotion.springSpec()),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 OutlinedTextField(
                     value = inbox.rejectDraftById[item.approvalId].orEmpty(),
                     onValueChange = { dispatch(InboxUiIntent.UpdateRejectDraft(item.approvalId, it)) },
@@ -216,7 +217,7 @@ fun ApprovalPanel(
             )
         }
         refusal?.let {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 StatusPill(
                     text = if (it.exitCode == AfExitCode.BUSY) "잠시 바쁨 · 잠시 후 다시" else it.detail,
                     tone = StatusTone.REFUSAL,
@@ -260,7 +261,7 @@ fun OutboundSendPreviewCard(
             }
         },
         footer = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -274,8 +275,8 @@ fun OutboundSendPreviewCard(
                         .fillMaxWidth()
                         .clip(wellShape)
                         .background(tokens.sunk, wellShape)
-                        .border(1.dp, tokens.line, wellShape)
-                        .padding(12.dp),
+                        .border(AgentFlowBorder.hairline, tokens.line, wellShape)
+                        .padding(AgentFlowSpacing.s3u),
                 ) {
                     Text(
                         text = preview.bodyPreview,
@@ -462,9 +463,9 @@ fun ApprovalScreen(
                 subtitle = "서버 응답 코드 원문 보기",
                 entries = emptyList(),
                 footer = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                         AfExitCode.entries.forEach { code ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                                 Text(
                                     code.code.toString(),
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
