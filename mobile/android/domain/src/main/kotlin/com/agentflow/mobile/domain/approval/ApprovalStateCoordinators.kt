@@ -37,6 +37,21 @@ class ApprovalFeedStateStore @Inject constructor() {
         }
     }
 
+    fun recordFetchFailure(sessionKey: HostSessionKey, generation: Long, error: ApprovalFeedState.Error) {
+        synchronized(lock) {
+            val current = mutableState.value
+            if (current != null && current.sessionKey == sessionKey) {
+                if (generation < current.generation) return
+                if (generation == current.generation && current.feedState is ApprovalFeedState.Error) return
+            }
+            mutableState.value = ApprovalFeedEntry(
+                sessionKey = sessionKey,
+                generation = generation,
+                feedState = error,
+            )
+        }
+    }
+
     fun clearForSession(sessionKey: HostSessionKey) {
         synchronized(lock) {
             if (mutableState.value?.sessionKey == sessionKey) {
