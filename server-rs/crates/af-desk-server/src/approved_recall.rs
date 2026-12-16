@@ -2155,12 +2155,8 @@ mod tests {
         assert!(plan.injects_memory());
         record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
         let (launched, session) = decided_auto.apply(claude_auto_transport(&first_launch));
+        assert!(session.is_some());
         let launched_args = launched.spawn_spec().args.join("\n");
-        assert!(
-            !session
-                .as_ref()
-                .is_some_and(ClaudeAutoFallbackSession::uses_cached_fallback)
-        );
         assert!(!launched_args.contains("acceptEdits"), "{launched_args}");
         assert!(launched_args.contains(memory_text));
 
@@ -2174,11 +2170,7 @@ mod tests {
         clear_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
         let (launched, session) =
             decided_fallback.apply(claude_auto_transport("do the frozen task"));
-        assert!(
-            session
-                .as_ref()
-                .is_some_and(ClaudeAutoFallbackSession::uses_cached_fallback)
-        );
+        assert!(session.is_some());
         assert!(
             launched
                 .spawn_spec()

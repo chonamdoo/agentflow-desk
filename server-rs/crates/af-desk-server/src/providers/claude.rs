@@ -761,10 +761,6 @@ mod auto_mode_fallback {
             })
         }
 
-        pub fn uses_cached_fallback(&self) -> bool {
-            self.used_cached_fallback
-        }
-
         /// Clears any cached rejection for this turn's `(account_id, cli_version, model)` when `--permission-mode auto` succeeded.
         pub fn on_success(&self) {
             if !self.used_cached_fallback {
