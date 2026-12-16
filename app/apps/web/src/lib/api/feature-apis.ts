@@ -360,7 +360,7 @@ export interface OrchestrationApi {
     projectId: string,
     batchId: string,
     planSha: string,
-    sliceRefs?: string[],
+    sliceRefs: readonly string[],
   ): Promise<SwarmBatchRetryResponse>;
   /** Create the role session if it does not exist yet (the PM needs `projectId`). */
   ensure(role: OrchestrationRole, projectId: string | null): Promise<Session | null>;

@@ -308,11 +308,14 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
         (v) => SwarmBatchDecision.parse(v),
       ),
     retryBatch: (projectId, batchId, planSha, sliceRefs) => {
-      const cleanedRefs = sliceRefs?.map((ref) => ref.trim()).filter((ref) => ref.length > 0);
-      const body =
-        cleanedRefs && cleanedRefs.length > 0 ? { planSha, sliceRefs: cleanedRefs } : { planSha };
-      return post(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/retry`, body, (v) =>
-        SwarmBatchRetryResponseSchema.parse(v),
+      const cleanedRefs = sliceRefs.map((ref) => ref.trim());
+      if (cleanedRefs.length === 0 || cleanedRefs.some((ref) => ref.length === 0)) {
+        return Promise.reject(new Error("sliceRefs must list at least one non-empty slice ref"));
+      }
+      return post(
+        `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/retry`,
+        { planSha, sliceRefs: cleanedRefs },
+        (v) => SwarmBatchRetryResponseSchema.parse(v),
       );
     },
     ensure: (role, projectId) =>

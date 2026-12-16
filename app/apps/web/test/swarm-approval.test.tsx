@@ -1,5 +1,5 @@
 import { QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SwarmApproval } from "@/components/orchestration/swarm-approval";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -9,6 +9,7 @@ import type {
   SwarmBatchDetail,
   SwarmBatchListResponse,
   SwarmBatchRetryResponse,
+  SwarmBatchSliceDetail,
 } from "@/lib/api/feature-apis";
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi } from "@/lib/api/http-orchestration";
@@ -145,6 +146,31 @@ function makePartialFailureBatch(overrides: Partial<SwarmBatchDetail> = {}): Swa
   });
 }
 
+function makeSlice(
+  ref: string,
+  overrides: Partial<SwarmBatchSliceDetail> = {},
+): SwarmBatchSliceDetail {
+  return {
+    ref,
+    sliceId: `slice-${ref}`,
+    attemptCount: 1,
+    state: "submitted",
+    status: "running",
+    task: `Update ${ref} reporting`,
+    ownedPaths: [`${ref}.ts`],
+    acceptanceCommand: "pnpm test",
+    provider: "claude",
+    model: "claude-sonnet-4-5",
+    effort: null,
+    afRunId: `af-run-${ref}-1`,
+    retryable: false,
+    ...overrides,
+  };
+}
+
+type ListResult = Awaited<ReturnType<CodeDenClient["orchestration"]["listBatches"]>>;
+type DecideResult = Awaited<ReturnType<CodeDenClient["orchestration"]["decideBatch"]>>;
+
 function clientWithOrchestration(
   overrides: Partial<CodeDenClient["orchestration"]>,
 ): CodeDenClient {
@@ -170,7 +196,6 @@ afterEach(() => {
 
 describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and explicit retry", () => {
   it("executes approve only once on rapid double click and never auto-retries on error", async () => {
-    type DecideResult = Awaited<ReturnType<CodeDenClient["orchestration"]["decideBatch"]>>;
     const pendingDecisions: Array<{
       resolve: (value: DecideResult) => void;
       reject: (reason: Error) => void;
@@ -330,7 +355,7 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     fireEvent.click(retryAllBtn);
 
     await waitFor(() => expect(retryBatch).toHaveBeenCalledTimes(1));
-    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", undefined);
+    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["gamma"]);
     await waitFor(() =>
       expect(screen.getByTestId("swarm-slice-run-id-gamma").textContent).toContain(
         "af-run-gamma-2",
@@ -402,7 +427,6 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
   });
 
   it("refreshes only the project's batches on realtime invalidation and session update without an extra dispatch", async () => {
-    type ListResult = Awaited<ReturnType<CodeDenClient["orchestration"]["listBatches"]>>;
     const pendingLists: Array<(value: ListResult) => void> = [];
     let listCalls = 0;
     const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(() => {
@@ -455,6 +479,248 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     expect(decideBatch).not.toHaveBeenCalled();
   });
 
+  it("keeps approve and reject locked until the post-approval list refresh lands", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    let listCalls = 0;
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(() => {
+      listCalls += 1;
+      if (listCalls === 1) return Promise.resolve({ batches: [makeBatch()] });
+      return new Promise<ListResult>((resolve) => {
+        pendingLists.push(resolve);
+      });
+    });
+    const decideBatch = vi.fn<CodeDenClient["orchestration"]["decideBatch"]>(async () => ({
+      slices: [
+        { sliceId: "slice-alpha", state: "submitted", afRunId: "af-run-alpha-1" },
+        { sliceId: "slice-beta", state: "submitted", afRunId: "af-run-beta-1" },
+        { sliceId: "slice-gamma", state: "submitted", afRunId: "af-run-gamma-1" },
+      ],
+    }));
+    const retryBatch = vi.fn<CodeDenClient["orchestration"]["retryBatch"]>();
+    const approveButton = () => screen.getByTestId("swarm-batch-approve") as HTMLButtonElement;
+    const rejectButton = () => screen.getByTestId("swarm-batch-reject") as HTMLButtonElement;
+
+    renderWithClient(
+      <SwarmApproval projectId="p1" updatedAt="2026-12-16T01:00:00Z" />,
+      clientWithOrchestration({ listBatches, decideBatch, retryBatch }),
+    );
+
+    await screen.findByTestId("swarm-batch-approve");
+    fireEvent.click(approveButton());
+    await waitFor(() => expect(decideBatch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+    expect(approveButton().disabled).toBe(true);
+    expect(rejectButton().disabled).toBe(true);
+    fireEvent.click(approveButton());
+    fireEvent.click(rejectButton());
+    expect(decideBatch).toHaveBeenCalledTimes(1);
+
+    pendingLists[0]?.({
+      batches: [
+        makeBatch({
+          state: "active",
+          approvedAt: "2026-12-16T01:00:00Z",
+          slices: [makeSlice("alpha"), makeSlice("beta"), makeSlice("gamma")],
+        }),
+      ],
+    });
+    await waitFor(() => expect(screen.queryByTestId("swarm-batch-approve")).toBeNull());
+    expect(screen.getByTestId("swarm-slice-run-id-beta").textContent).toContain("af-run-beta-1");
+    expect(decideBatch).toHaveBeenCalledTimes(1);
+    expect(retryBatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps retry controls locked until the post-retry list refresh lands", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    let listCalls = 0;
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(() => {
+      listCalls += 1;
+      if (listCalls === 1) return Promise.resolve({ batches: [makePartialFailureBatch()] });
+      return new Promise<ListResult>((resolve) => {
+        pendingLists.push(resolve);
+      });
+    });
+    const retryBatch = vi.fn<CodeDenClient["orchestration"]["retryBatch"]>(async () => ({
+      slices: [{ sliceId: "slice-gamma-2", state: "submitted", afRunId: "af-run-gamma-2" }],
+      retried: [{ sliceId: "slice-gamma-2", state: "submitted", afRunId: "af-run-gamma-2" }],
+      preserved: [{ sliceId: "slice-alpha", state: "submitted", afRunId: "af-run-alpha-1" }],
+      unknown: [{ sliceId: "slice-beta", state: "unknown", afRunId: null }],
+      excludedCancelled: [],
+    }));
+    const bulkButton = () => screen.getByTestId("swarm-batch-retry-failed") as HTMLButtonElement;
+    const gammaButton = () => screen.getByTestId("swarm-slice-retry-gamma") as HTMLButtonElement;
+
+    renderWithClient(
+      <SwarmApproval projectId="p1" updatedAt="2026-12-16T01:00:00Z" />,
+      clientWithOrchestration({ listBatches, retryBatch }),
+    );
+
+    await screen.findByTestId("swarm-batch-retry-failed");
+    fireEvent.click(bulkButton());
+    await waitFor(() => expect(retryBatch).toHaveBeenCalledTimes(1));
+    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["gamma"]);
+    await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+    expect(bulkButton().disabled).toBe(true);
+    expect(gammaButton().disabled).toBe(true);
+    fireEvent.click(bulkButton());
+    fireEvent.click(gammaButton());
+    expect(retryBatch).toHaveBeenCalledTimes(1);
+
+    pendingLists[0]?.({
+      batches: [
+        makePartialFailureBatch({
+          state: "active",
+          slices: [
+            makeSlice("alpha"),
+            makeSlice("beta", { state: "unknown", status: "unknown", afRunId: null }),
+            makeSlice("gamma", {
+              sliceId: "slice-gamma-2",
+              attemptCount: 2,
+              afRunId: "af-run-gamma-2",
+            }),
+          ],
+        }),
+      ],
+    });
+    await waitFor(() => expect(screen.queryByTestId("swarm-batch-retry-failed")).toBeNull());
+    expect(screen.queryByTestId("swarm-slice-retry-gamma")).toBeNull();
+    expect(screen.getByTestId("swarm-slice-run-id-gamma").textContent).toContain("af-run-gamma-2");
+    expect(screen.getByTestId("swarm-slice-run-id-alpha").textContent).toContain("af-run-alpha-1");
+    expect(retryBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks every action after a failed refresh until a refresh succeeds", async () => {
+    let listCalls = 0;
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(() => {
+      listCalls += 1;
+      if (listCalls === 2) return Promise.reject(new Error("list failed"));
+      return Promise.resolve({ batches: [makePartialFailureBatch()] });
+    });
+    const retryBatch = vi.fn<CodeDenClient["orchestration"]["retryBatch"]>(async () => ({
+      slices: [],
+      retried: [],
+      preserved: [],
+      unknown: [],
+      excludedCancelled: [],
+    }));
+    const bulkButton = () => screen.getByTestId("swarm-batch-retry-failed") as HTMLButtonElement;
+    const gammaButton = () => screen.getByTestId("swarm-slice-retry-gamma") as HTMLButtonElement;
+    const refreshButton = () => screen.getByTestId("swarm-batch-refresh") as HTMLButtonElement;
+
+    renderWithClient(
+      <SwarmApproval projectId="p1" updatedAt="2026-12-16T01:00:00Z" />,
+      clientWithOrchestration({ listBatches, retryBatch }),
+    );
+
+    await screen.findByTestId("swarm-batch-retry-failed");
+    fireEvent.click(refreshButton());
+    await screen.findByTestId("swarm-load-error");
+    expect(listBatches).toHaveBeenCalledTimes(2);
+    expect(bulkButton().disabled).toBe(true);
+    expect(gammaButton().disabled).toBe(true);
+    fireEvent.click(bulkButton());
+    fireEvent.click(gammaButton());
+    expect(retryBatch).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(refreshButton().disabled).toBe(false));
+    fireEvent.click(refreshButton());
+    await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByTestId("swarm-load-error")).toBeNull());
+    await waitFor(() => expect(bulkButton().disabled).toBe(false));
+    fireEvent.click(bulkButton());
+    await waitFor(() => expect(retryBatch).toHaveBeenCalledTimes(1));
+    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["gamma"]);
+  });
+
+  it("bulk retry sends only retryable known failed refs and never unknown or non-failed slices", async () => {
+    const batch = makePartialFailureBatch({
+      slices: [
+        makeSlice("alpha"),
+        makeSlice("beta", { state: "unknown", status: "unknown", afRunId: null, retryable: true }),
+        makeSlice("gamma", { status: "failed", afRunId: null, retryable: true }),
+        makeSlice("delta", {
+          state: "withdrawn",
+          status: "withdrawn",
+          afRunId: null,
+          retryable: true,
+        }),
+        makeSlice("epsilon", { status: "failed", afRunId: null, retryable: false }),
+        makeSlice("zeta", { status: "cancelled", afRunId: null, retryable: false }),
+        makeSlice("eta", { status: "done", retryable: true }),
+      ],
+    });
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(async () => ({
+      batches: [batch],
+    }));
+    const retryBatch = vi.fn<CodeDenClient["orchestration"]["retryBatch"]>(async () => ({
+      slices: [],
+      retried: [],
+      preserved: [],
+      unknown: [],
+      excludedCancelled: [],
+    }));
+
+    renderWithClient(
+      <SwarmApproval projectId="p1" updatedAt="2026-12-16T01:00:00Z" />,
+      clientWithOrchestration({ listBatches, retryBatch }),
+    );
+
+    const bulk = await screen.findByTestId("swarm-batch-retry-failed");
+    expect(screen.getByTestId("swarm-slice-status-beta").textContent).toBe("미상");
+    expect(screen.getByTestId("swarm-slice-beta").getAttribute("data-slice-status")).toBe(
+      "unknown",
+    );
+    expect(screen.getByTestId("swarm-slice-retry-beta")).toBeTruthy();
+    expect(screen.queryByTestId("swarm-slice-retry-epsilon")).toBeNull();
+    expect(screen.queryByTestId("swarm-slice-retry-zeta")).toBeNull();
+    expect(screen.queryByTestId("swarm-slice-retry-alpha")).toBeNull();
+
+    fireEvent.click(bulk);
+    await waitFor(() => expect(retryBatch).toHaveBeenCalledTimes(1));
+    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["gamma", "delta"]);
+  });
+
+  it("hides bulk retry when only unknown slices are retryable and names per-slice retry by ref in both languages", async () => {
+    const batch = makePartialFailureBatch({
+      slices: [
+        makeSlice("alpha"),
+        makeSlice("beta", { state: "unknown", status: "unknown", afRunId: null, retryable: true }),
+      ],
+    });
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(async () => ({
+      batches: [batch],
+    }));
+    const retryBatch = vi.fn<CodeDenClient["orchestration"]["retryBatch"]>(async () => ({
+      slices: [],
+      retried: [],
+      preserved: [],
+      unknown: [],
+      excludedCancelled: [],
+    }));
+
+    renderWithClient(
+      <SwarmApproval projectId="p1" updatedAt="2026-12-16T01:00:00Z" />,
+      clientWithOrchestration({ listBatches, retryBatch }),
+    );
+
+    await screen.findByRole("button", { name: "다시 시도 beta" });
+    expect(screen.queryByTestId("swarm-batch-retry-failed")).toBeNull();
+    expect(screen.getByTestId("swarm-slice-status-beta").textContent).toBe("미상");
+
+    act(() => {
+      useLocaleStore.setState({ language: "en" });
+    });
+    const retryBeta = await screen.findByRole("button", { name: "Retry beta" });
+    expect(screen.queryByTestId("swarm-batch-retry-failed")).toBeNull();
+    expect(retryBatch).not.toHaveBeenCalled();
+
+    fireEvent.click(retryBeta);
+    await waitFor(() => expect(retryBatch).toHaveBeenCalledTimes(1));
+    expect(retryBatch).toHaveBeenCalledWith("p1", "batch-1", "sha-v1", ["beta"]);
+  });
+
   it("wires HTTP listBatches, inspectBatch, retryBatch and swarm_batch realtime frame parsing", async () => {
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -494,18 +760,26 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     const inspected = await api.inspectBatch("p1", "batch-1");
     expect(inspected.batchId).toBe("batch-1");
 
-    const retriedAll = await api.retryBatch("p1", "batch-1", "sha-v1");
+    const retriedAll = await api.retryBatch("p1", "batch-1", "sha-v1", ["gamma", "delta"]);
     expect(retriedAll.preserved[0]?.afRunId).toBe("af-run-alpha-1");
     expect(retriedAll.unknown).toHaveLength(1);
 
     await api.retryBatch("p1", "batch-1", "sha-v1", ["gamma"]);
+    await expect(api.retryBatch("p1", "batch-1", "sha-v1", [])).rejects.toThrow("sliceRefs");
+    await expect(api.retryBatch("p1", "batch-1", "sha-v1", ["   "])).rejects.toThrow("sliceRefs");
+    await expect(api.retryBatch("p1", "batch-1", "sha-v1", ["gamma", ""])).rejects.toThrow(
+      "sliceRefs",
+    );
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4318/api/projects/p1/swarm/batches?state=all",
       "GET http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1",
       "POST http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1/retry",
       "POST http://127.0.0.1:4318/api/projects/p1/swarm/batches/batch-1/retry",
     ]);
-    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({ planSha: "sha-v1" });
+    expect(JSON.parse(calls[2]?.body ?? "{}")).toEqual({
+      planSha: "sha-v1",
+      sliceRefs: ["gamma", "delta"],
+    });
     expect(JSON.parse(calls[3]?.body ?? "{}")).toEqual({
       planSha: "sha-v1",
       sliceRefs: ["gamma"],

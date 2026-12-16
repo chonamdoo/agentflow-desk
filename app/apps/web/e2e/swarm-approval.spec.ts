@@ -200,6 +200,7 @@ test("partial failure displays unknown status, requires explicit retry, and pres
     );
     await expect(page.getByTestId("swarm-slice-retry-beta")).toHaveCount(0);
     await expect(page.getByTestId("swarm-slice-retry-gamma")).toBeVisible();
+    await expect(page.getByRole("button", { name: /^(Retry|다시 시도) gamma$/ })).toBeVisible();
     await expect(page.getByTestId("swarm-batch-retry-failed")).toBeVisible();
 
     const alphaRunIdLocator = page.getByTestId("swarm-slice-run-id-alpha");
@@ -223,7 +224,10 @@ test("partial failure displays unknown status, requires explicit retry, and pres
     );
     await page.getByTestId("swarm-batch-retry-failed").click();
     const retryFailedResponse = await retryFailedPromise;
-    expect(retryFailedResponse.request().postDataJSON()).toEqual({ planSha: batch.planSha });
+    expect(retryFailedResponse.request().postDataJSON()).toEqual({
+      planSha: batch.planSha,
+      sliceRefs: ["gamma"],
+    });
     expect(retryFailedResponse.ok(), `HTTP ${retryFailedResponse.status()}`).toBeTruthy();
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(3);
 
@@ -258,12 +262,15 @@ test("partial failure displays unknown status, requires explicit retry, and pres
       "data-slice-status",
       "unknown",
     );
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toHaveCount(0);
+    const retryBetaButton = page.getByRole("button", { name: /^(Retry|다시 시도) beta$/ });
+    await expect(retryBetaButton).toBeEnabled();
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(3);
 
     const retryBetaPromise = page.waitForResponse((r) =>
       r.url().endsWith(`/batches/${batch.batchId}/retry`),
     );
-    await page.getByTestId("swarm-slice-retry-beta").click();
+    await retryBetaButton.click();
     const retryBetaResponse = await retryBetaPromise;
     expect(retryBetaResponse.request().postDataJSON()).toEqual({
       planSha: batch.planSha,
