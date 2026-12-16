@@ -44,8 +44,10 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.BotToolActivityKind
@@ -78,11 +80,11 @@ fun AuthoritySummaryCard(
                 shape = shape,
                 borderColor = tokens.fg.copy(alpha = 0.20f),
             )
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(AgentFlowSpacing.s3_5u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
@@ -95,7 +97,7 @@ fun AuthoritySummaryCard(
         entries.forEach { entry ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                 verticalAlignment = Alignment.Top,
             ) {
                 Text(
@@ -146,12 +148,12 @@ fun BotProseCard(
                     ),
                 )
             }
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(AgentFlowSpacing.s3_5u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -213,8 +215,8 @@ fun CopyTextButton(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
                 .border(AgentFlowBorder.hairline, if (copied) tokens.done.copy(alpha = AgentFlowOpacity.MUTED) else tokens.line, chipShape)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -270,8 +272,8 @@ fun BotToolActivityStrip(
     if (summarized.isEmpty()) return
     FlowRow(
         modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         summarized.forEach { entry ->
             BotToolActivityPill(entry = entry)
@@ -300,7 +302,7 @@ private fun BotToolActivityPill(
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .background(containerTone.copy(alpha = 0.14f), pillShape)
-            .border(1.dp, containerTone.copy(alpha = 0.28f), pillShape)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+            .border(AgentFlowBorder.hairline, containerTone.copy(alpha = 0.28f), pillShape)
+            .padding(horizontal = AgentFlowLegacySpacing.dp9, vertical = AgentFlowSpacing.s1u),
     )
 }

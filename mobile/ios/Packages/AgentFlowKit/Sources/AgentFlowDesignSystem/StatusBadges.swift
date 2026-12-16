@@ -18,7 +18,7 @@ public struct CardStateBadge: View {
         let isDark = colorScheme == .dark
         let tint = palette.color(for: state.tone)
         let textColor = palette.badgeTextColor(for: state.tone, isDark: isDark)
-        HStack(spacing: 5) {
+        HStack(spacing: AgentFlowLegacySpace.v5) {
             DsGlyphView(state.glyph, size: AgentFlowComponentSize.iconSm, color: tint)
             Text(rawLabel ?? state.localizedLabelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
@@ -26,9 +26,9 @@ public struct CardStateBadge: View {
                 .lineLimit(1)
                 .fixedSize()
         }
-        .padding(.leading, 7)
-        .padding(.trailing, 9)
-        .padding(.vertical, 3)
+        .padding(.leading, AgentFlowLegacySpace.v7)
+        .padding(.trailing, AgentFlowLegacySpace.v9)
+        .padding(.vertical, AgentFlowLegacySpace.v3)
         .background(Capsule(style: .continuous).fill(tint.opacity(AgentFlowOpacity.tintBg)))
         .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(AgentFlowOpacity.tintBorder), lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .combine)
@@ -56,8 +56,8 @@ public struct StatusPill: View {
             .foregroundStyle(textColor)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 9)
-            .padding(.vertical, 3)
+            .padding(.horizontal, AgentFlowLegacySpace.v9)
+            .padding(.vertical, AgentFlowLegacySpace.v3)
             .background(Capsule(style: .continuous).fill(tint.opacity(AgentFlowOpacity.tintBg)))
             .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(AgentFlowOpacity.tintBorder), lineWidth: AgentFlowBorder.hairline))
     }
@@ -79,7 +79,7 @@ public struct WaitingKindChip: View {
         let isDark = colorScheme == .dark
         let tint = palette.color(for: kind.tone)
         let textColor = palette.badgeTextColor(for: kind.tone, isDark: isDark)
-        HStack(spacing: 5) {
+        HStack(spacing: AgentFlowLegacySpace.v5) {
             DsGlyphView(kind.glyph, size: AgentFlowComponentSize.iconSm, color: tint)
             Text(kind.labelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
@@ -116,8 +116,8 @@ public struct KindTag: View {
         Text(text)
             .font(AgentFlowFont.monoXxs)
             .foregroundStyle(palette.fg2)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, AgentFlowLegacySpace.v9)
+            .padding(.vertical, AgentFlowLegacySpace.v5)
             .background(shape.fill(palette.sunk))
             .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
@@ -148,7 +148,7 @@ public struct FilterChip: View {
                 action()
             }
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: AgentFlowLegacySpace.v5) {
                 if let glyph {
                     DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm)
                 }
@@ -217,8 +217,8 @@ public struct RefusalNoticeBanner: View {
         HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
             Image(systemName: "exclamationmark.triangle")
                 .foregroundStyle(palette.failed)
-                .font(.system(size: 14, weight: .semibold))
-            VStack(alignment: .leading, spacing: 3) {
+                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
+            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -231,7 +231,7 @@ public struct RefusalNoticeBanner: View {
             if let onDismiss {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                         .foregroundStyle(palette.fg3)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -240,8 +240,8 @@ public struct RefusalNoticeBanner: View {
                 .accessibilityLabel("닫기")
             }
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
+        .padding(.horizontal, AgentFlowLegacySpace.v13)
+        .padding(.vertical, AgentFlowLegacySpace.v11)
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.11)))
         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
     }
@@ -267,7 +267,7 @@ public struct InlineNotice: View {
         let tint = palette.color(for: tone)
         HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                 .foregroundStyle(tint)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 Text(title)
@@ -282,8 +282,8 @@ public struct InlineNotice: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
+        .padding(.horizontal, AgentFlowLegacySpace.v13)
+        .padding(.vertical, AgentFlowLegacySpace.v11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(tint.opacity(0.11)))
         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
@@ -354,7 +354,7 @@ public struct ResultButton: View {
             if spinner {
                 ProgressView().controlSize(.small)
             } else if let icon {
-                Image(systemName: icon).font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
+                Image(systemName: icon).font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold)).foregroundStyle(tint)
             }
             Text(text)
                 .font(AgentFlowFont.ui.weight(.semibold))
@@ -400,23 +400,23 @@ public struct AgentFlowTabBar: View {
                         onSelect(tab)
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    VStack(spacing: AgentFlowLegacySpace.v3) {
                         ZStack(alignment: .topTrailing) {
                             DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.accentTintInk : palette.fg3)
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
                                     .foregroundStyle(palette.emberInk)
                                     .lineLimit(1)
                                     .fixedSize(horizontal: true, vertical: true)
-                                    .padding(.horizontal, 4.5)
-                                    .padding(.vertical, 1)
+                                    .padding(.horizontal, AgentFlowLegacySpace.v4_5)
+                                    .padding(.vertical, AgentFlowLegacySpace.v1)
                                     .background(Capsule(style: .continuous).fill(palette.needs))
                                     .offset(x: 11, y: -5)
                             }
                         }
                         Text(tab.title)
-                            .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? palette.accentTintInk : palette.fg3)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
@@ -509,7 +509,7 @@ public struct BotToolActivityStrip: View {
                     let textColor = palette.badgeTextColor(for: tone, isDark: isDark)
                     HStack(spacing: AgentFlowSpace.u1) {
                         Image(systemName: Self.symbolName(for: entry.activity.kind))
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
                             .foregroundStyle(tint)
                         Text(Self.pillText(for: entry))
                             .font(AgentFlowFont.monoXxs)
@@ -518,7 +518,7 @@ public struct BotToolActivityStrip: View {
                             .truncationMode(.tail)
                     }
                     .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: AgentFlowBorder.hairline))
                 }

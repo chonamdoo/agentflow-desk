@@ -88,7 +88,7 @@ public struct GenUiFrameView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "square.3.layers.3d")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                         .foregroundStyle(palette.fg4)
                     Text("\(block.agentName) 봇이 그린 화면")
                         .font(AgentFlowFont.xxs)
@@ -144,7 +144,7 @@ public struct GenUiFrameView: View {
             isSheetPresented = true
         } label: {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text(block.title)
                         .font(AgentFlowFont.title)
                         .foregroundStyle(palette.fg)
@@ -168,7 +168,7 @@ public struct GenUiFrameView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "square.3.layers.3d")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .medium))
                             .foregroundStyle(palette.fg3)
                         Text("\(block.agentName) 봇이 그린 화면")
                             .font(AgentFlowFont.xxs)
@@ -359,7 +359,7 @@ public struct GenUiFrameView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ForEach(block.progressItems) { item in
                     let done = item.fraction >= 1
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v5) {
                         HStack {
                             Text(item.label).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
                             Spacer(minLength: 0)

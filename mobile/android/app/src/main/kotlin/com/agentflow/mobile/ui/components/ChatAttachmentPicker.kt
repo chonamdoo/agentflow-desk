@@ -48,7 +48,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import java.io.ByteArrayOutputStream
@@ -219,14 +221,14 @@ internal fun ChatAttachmentSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             Text(
                 text = "첨부하기",
                 style = MaterialTheme.typography.titleMedium,
                 color = tokens.fg,
-                modifier = Modifier.padding(bottom = 4.dp),
+                modifier = Modifier.padding(bottom = AgentFlowSpacing.s1u),
             )
             AttachmentSheetOption(
                 icon = Icons.Rounded.PhotoCamera,
@@ -273,10 +275,10 @@ private fun AttachmentSheetOption(
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.s2, shape)
-            .border(1.dp, tokens.line, shape)
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
             .clickable(role = Role.Button, onClickLabel = title, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -285,7 +287,7 @@ private fun AttachmentSheetOption(
             tint = tokens.fg2,
             modifier = Modifier.size(22.dp),
         )
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,

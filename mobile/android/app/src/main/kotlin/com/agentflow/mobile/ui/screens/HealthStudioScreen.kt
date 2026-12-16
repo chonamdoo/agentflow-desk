@@ -45,7 +45,9 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotHealthEntry
 import com.agentflow.mobile.core.model.BotSkillHealthSummary
@@ -93,7 +95,7 @@ fun HealthStudioScreen(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    ScreenList(modifier = modifier.testTag("health-studio-screen"), spacing = 12.dp) {
+    ScreenList(modifier = modifier.testTag("health-studio-screen"), spacing = AgentFlowSpacing.s3u) {
         item(key = "header") {
             BackHeader(
                 onBack = onBack,
@@ -137,7 +139,7 @@ fun HealthStudioScreen(
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
                     .testTag("health-studio-tabs"),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 HealthStudioTab.entries.forEach { tab ->
                     val badgeSuffix = if (tab == HealthStudioTab.ONCALL_REPRO && state.awaitingApprovalCount > 0) {
@@ -209,7 +211,7 @@ private fun LazyListScope.botHealthTabItems(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .testTag("health-studio-window-chips"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             HealthWindowOption.entries.forEach { option ->
                 FilterPill(
@@ -258,11 +260,11 @@ private fun LazyListScope.botHealthTabItems(
             item(key = "health-kpis") {
                 Column(
                     modifier = Modifier.testTag("health-studio-bot-panel"),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         StudioStatCard(
                             label = "전체 봇",
@@ -279,7 +281,7 @@ private fun LazyListScope.botHealthTabItems(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         StudioStatCard(
                             label = "주의·실패",
@@ -296,7 +298,7 @@ private fun LazyListScope.botHealthTabItems(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         StudioStatCard(
                             label = "추정 비용",
@@ -328,7 +330,7 @@ private fun LazyListScope.botHealthTabItems(
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
                         .testTag("health-status-filters"),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     BotHealthFilter.entries.forEach { filter ->
                         FilterPill(
@@ -444,10 +446,10 @@ private fun LazyListScope.oncallReproTabItems(
     val loadedReport = (state.reproRuns as? Loadable.Loaded)?.value
     if (loadedReport != null) {
         item(key = "repro-kpis") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     StudioStatCard(
                         label = "전체 점검 계획",
@@ -464,7 +466,7 @@ private fun LazyListScope.oncallReproTabItems(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     StudioStatCard(
                         label = "승인 완료",
@@ -609,11 +611,11 @@ private fun LazyListScope.hillClimbTabItems(
             item(key = "hill-kpis") {
                 Column(
                     modifier = Modifier.testTag("health-studio-hill-climb-panel"),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         StudioStatCard(
                             label = "전체 시험",
@@ -630,7 +632,7 @@ private fun LazyListScope.hillClimbTabItems(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         StudioStatCard(
                             label = "직접 검토 필요",
@@ -761,7 +763,7 @@ private fun BotHealthCard(bot: BotHealthEntry) {
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = bot.displayName,
@@ -826,10 +828,10 @@ private fun SkillHealthCard(skill: SkillHealthEntry) {
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -897,7 +899,7 @@ private fun OncallReproDraftCard(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .testTag("oncall-repro-surface-selector"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             ReproSurface.entries.forEach { surface ->
                 FilterPill(
@@ -922,7 +924,7 @@ private fun OncallReproDraftCard(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             OutlinedTextField(
                 value = form.baselineRef,
@@ -1023,8 +1025,8 @@ private fun OncallReproRunCard(
     ) {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             StatusPill(
                 text = plan.approvalStatus.labelKo,
@@ -1094,7 +1096,7 @@ private fun OncallReproRunCard(
                     )
                 }
                 ReproApprovalStatus.APPROVED_FOR_SANDBOX, ReproApprovalStatus.REJECTED -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         plan.decisionActor?.let { KeyValueRow("처리 주체", it) }
                         plan.decisionReason?.let { KeyValueRow("결정 사유", it) }
                         plan.decidedAt?.let { KeyValueRow("처리 시각", it) }
@@ -1103,7 +1105,7 @@ private fun OncallReproRunCard(
             }
 
             if (plan.signals.hasAnySignal) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                     Text("추출된 장애 신호", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                     if (plan.signals.httpStatuses.isNotEmpty()) {
                         KeyValueRow("상태 코드", plan.signals.httpStatuses.joinToString(", "))
@@ -1139,7 +1141,7 @@ private fun OncallReproRunCard(
                 val hasMutatingStep = plan.steps.any { !it.readOnly }
                 Column(
                     modifier = Modifier.testTag("oncall-repro-steps"),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     Text(
                         text = if (hasMutatingStep) {
@@ -1167,12 +1169,12 @@ private fun OncallReproRunCard(
                                 .clip(RoundedCornerShape(AgentFlowRadius.md))
                                 .background(tokens.s2)
                                 .border(
-                                    1.dp,
+                                    AgentFlowBorder.hairline,
                                     if (step.readOnly) tokens.line else tokens.failed.copy(alpha = 0.45f),
                                     RoundedCornerShape(AgentFlowRadius.md),
                                 )
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                .padding(AgentFlowSpacing.s2_5u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1239,7 +1241,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = "${run.skillId} · ${formatSkillVersion(run.skillVersion)}",
@@ -1261,8 +1263,8 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
         }
 
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             StatusPill(
                 text = "향상폭 ${formatLiftPoints(run.skillLift)}",
@@ -1279,7 +1281,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
         )
 
         if (run.rounds.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                 Text("라운드별 점수 변화", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                 run.rounds.forEach { round ->
                     HillClimbRoundRow(round = round)
@@ -1320,9 +1322,9 @@ private fun HillClimbRoundRow(round: HillClimbRoundSummary) {
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.s2, shape)
-            .border(1.dp, tokens.line, shape)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .border(AgentFlowBorder.hairline, tokens.line, shape)
+            .padding(AgentFlowSpacing.s2_5u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1366,7 +1368,7 @@ private fun StudioMetricBar(
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.pill)
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1385,7 +1387,7 @@ private fun StudioMetricBar(
                 .height(8.dp)
                 .clip(shape)
                 .background(tokens.sunk, shape)
-                .border(1.dp, tokens.line, shape),
+                .border(AgentFlowBorder.hairline, tokens.line, shape),
         ) {
             Box(
                 modifier = Modifier

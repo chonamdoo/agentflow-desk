@@ -369,7 +369,7 @@ internal fun TranscriptSearchScreen(
             ScreenTitle("전체 대화 검색")
             SearchInput("제목 또는 대화 내용", query, { query = it })
             TextButton({ picking = true }) { Text(projects.find { it.projectId == projectId }?.name ?: "모든 프로젝트") }
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                 FilterPill("전체", provider == null, { provider = null })
                 providers.forEach { name -> FilterPill(name, provider == name, { provider = name }) }
             }

@@ -3,6 +3,30 @@ import AgentFlowDomain
 import SwiftUI
 
 enum ComposerModelFormatters {
+    static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
+        guard let selection else { return nil }
+        if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
+            let validEffort = selection.effort.flatMap { candidate in
+                matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
+                    ? candidate
+                    : nil
+            }
+            let hydrated = ComposerModel(
+                accountId: matched.accountId,
+                provider: matched.provider,
+                model: matched.model,
+                label: matched.label,
+                providerLabel: matched.providerLabel,
+                efforts: matched.efforts,
+                defaultEffort: matched.defaultEffort,
+                effort: validEffort,
+                clearEffort: selection.clearEffort
+            )
+            return hydrated.efforts.isEmpty ? nil : hydrated
+        }
+        return selection.efforts.isEmpty ? nil : selection
+    }
+
     static func providerDisplayName(_ provider: String, providerLabel: String? = nil) -> String {
         if let serverLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !serverLabel.isEmpty {
@@ -143,7 +167,7 @@ struct ComposerModelChipLabel: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
                 .foregroundStyle(palette.fg3)
                 .fixedSize()
                 .background(
@@ -176,11 +200,38 @@ struct ComposerModelChipLabel: View {
     }
 }
 
+struct ComposerModelControlLabel: View {
+    let title: String
+    let compact: Bool
+    let isDisabled: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if compact {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
+                .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                .opacity(isDisabled ? 0.55 : 1)
+                .frame(
+                    width: AgentFlowComponentSize.composerCompactButton,
+                    height: AgentFlowComponentSize.composerCompactButton
+                )
+                .contentShape(Rectangle())
+                .accessibilityLabel(title)
+        } else {
+            ComposerModelChipLabel(title: title, isDisabled: isDisabled)
+                .contentShape(Capsule(style: .continuous))
+        }
+    }
+}
+
 struct ComposerModelPicker: View {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget
     let currentModel: String?
     @Binding var selection: ComposerModel?
+    var compact = false
+    var showEffort = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -191,21 +242,21 @@ struct ComposerModelPicker: View {
 
     var body: some View {
         let chipTitle = selection?.label ?? currentModel ?? "기본 모델"
-        HStack(spacing: 6) {
+        HStack(spacing: AgentFlowSpace.u1_5) {
             Button {
                 models = nil
                 error = nil
                 presented = true
             } label: {
-                ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
-                    .contentShape(Capsule(style: .continuous))
+                ComposerModelControlLabel(title: chipTitle, compact: compact, isDisabled: !isEnabled)
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("대화 모델")
             .accessibilityValue(chipTitle)
+            .accessibilityHint(!showEffort && selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
             .accessibilityIdentifier("composer-model-chip")
 
-            if let activeSelection = selection, !activeSelection.efforts.isEmpty {
+            if showEffort, let activeSelection = selection, !activeSelection.efforts.isEmpty {
                 let effortTitle = ComposerModelFormatters.effortLabelKo(activeSelection.effort)
                 Button {
                     effortPresented = true
@@ -279,30 +330,6 @@ private struct ComposerModelSheet: View {
     let error: String?
     let onClose: () -> Void
 
-    private var activeModelWithEfforts: ComposerModel? {
-        guard let selection else { return nil }
-        if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
-            let validEffort = selection.effort.flatMap { candidate in
-                matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
-                    ? candidate
-                    : nil
-            }
-            let hydrated = ComposerModel(
-                accountId: matched.accountId,
-                provider: matched.provider,
-                model: matched.model,
-                label: matched.label,
-                providerLabel: matched.providerLabel,
-                efforts: matched.efforts,
-                defaultEffort: matched.defaultEffort,
-                effort: validEffort,
-                clearEffort: selection.clearEffort
-            )
-            return hydrated.efforts.isEmpty ? nil : hydrated
-        }
-        return selection.efforts.isEmpty ? nil : selection
-    }
-
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
@@ -313,7 +340,7 @@ private struct ComposerModelSheet: View {
                         RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
                     }
 
-                    if let active = activeModelWithEfforts {
+                    if let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models) {
                         effortSection(active: active, palette: palette)
                     }
 
@@ -395,7 +422,7 @@ private struct ComposerModelSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.fg2)
                     }
                     .accessibilityLabel("닫기")
@@ -415,7 +442,7 @@ private struct ComposerModelSheet: View {
                 .foregroundStyle(palette.fg4)
         }
         .padding(.top, AgentFlowSpace.u2)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, AgentFlowSpace.u1)
     }
 
     private func effortSection(active: ComposerModel, palette: AgentFlowPalette) -> some View {
@@ -426,7 +453,7 @@ private struct ComposerModelSheet: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg2)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: AgentFlowSpace.u2) {
                     ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
                         let isSelected: Bool = {
                             if let choice {
@@ -440,17 +467,17 @@ private struct ComposerModelSheet: View {
                             Text(ComposerModelFormatters.effortLabelKo(choice))
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(isSelected ? palette.actionInk : palette.fg2)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
+                                .padding(.horizontal, AgentFlowSpace.u3)
+                                .padding(.vertical, AgentFlowLegacySpace.v7)
                                 .background(
                                     Capsule(style: .continuous)
                                         .fill(isSelected ? palette.action : palette.s2)
                                 )
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: 1)
+                                        .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: AgentFlowBorder.hairline)
                                 )
-                                .frame(minHeight: 44)
+                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .contentShape(Capsule(style: .continuous))
                         }
                         .buttonStyle(TactilePillButtonStyle())
@@ -461,10 +488,10 @@ private struct ComposerModelSheet: View {
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
         .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.vertical, 12)
+        .padding(.vertical, AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s1))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
     private func optionCard(
@@ -477,7 +504,7 @@ private struct ComposerModelSheet: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         return Button(action: action) {
             HStack(spacing: AgentFlowSpace.u3) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text(title)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -490,16 +517,16 @@ private struct ComposerModelSheet: View {
                 Spacer(minLength: 0)
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                         .foregroundStyle(palette.action)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, 12)
+            .padding(.vertical, AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
             .background(shape.fill(palette.s1))
             .overlay(
-                shape.strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: isSelected ? 1.5 : 1)
+                shape.strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline)
             )
             .contentShape(shape)
         }
@@ -533,7 +560,7 @@ private struct ComposerEffortSheet: View {
                             onSelectEffort(choice)
                         } label: {
                             HStack(spacing: AgentFlowSpace.u3) {
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                     Text(ComposerModelFormatters.effortLabelKo(choice))
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -544,18 +571,18 @@ private struct ComposerEffortSheet: View {
                                 Spacer(minLength: 0)
                                 if isSelected {
                                     Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
+                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                                         .foregroundStyle(palette.action)
                                 }
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)
-                            .padding(.vertical, 12)
+                            .padding(.vertical, AgentFlowSpace.u3)
                             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                             .background(shape.fill(palette.s1))
                             .overlay(
                                 shape.strokeBorder(
                                     isSelected ? palette.action : palette.line2,
-                                    lineWidth: isSelected ? 1.5 : 1
+                                    lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline
                                 )
                             )
                             .contentShape(shape)
@@ -578,7 +605,7 @@ private struct ComposerEffortSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.fg2)
                     }
                     .accessibilityLabel("닫기")

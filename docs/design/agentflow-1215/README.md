@@ -33,5 +33,5 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - `node docs/design/agentflow-1215/check-preview-colors.mjs`로 업데이트 6개 상태를 네 플랫폼의 양쪽 테마에서 확인합니다. HTML을 HTTP로 제공할 때는 저장소 루트를 기준으로 `design/ui/agentflow/`와 `docs/design/agentflow-1215/`를 함께 제공합니다. 두 경로를 유지하면 파일을 직접 열어도 공통 토큰을 읽습니다.
 - `node docs/design/agentflow-1215/check-gallery.mjs`로 갤러리와 홈 D안의 실제 연결, 테마, 입력 후보를 확인합니다.
 - `node docs/design/agentflow-1215/check-wireframe-theme.mjs`로 화면 유형별 테마 전환과 로고를 확인합니다.
-- 홈 D안은 `design/ui/agentflow/supplements/project-home/`에서 `node build.cjs`로 다시 만듭니다. 갤러리와 비교 페이지가 같은 홈 파일을 엽니다. 과거 캡처는 변경 전 기록입니다.
+- 홈 D안은 `design/ui/agentflow/supplements/project-home/`에서 `node build.cjs`로 다시 만듭니다. 갤러리와 기기별 미리보기는 모두 `d-start`를 엽니다. 홈, 프로젝트, 봇, 그룹은 [공통 입력창](final-composer.js)을 사용합니다. `node docs/design/agentflow-1215/check-final-composer.mjs`로 폭과 제어 순서를 확인합니다. 과거 캡처는 변경 전 기록입니다.
 - `node docs/design/agentflow-1215/check-all-views.mjs`로 전체 지원 조합의 본문과 배경, 테마, 가로 넘침, 갤러리의 화면 ID와 크기를 대조합니다.

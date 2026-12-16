@@ -874,6 +874,18 @@ data class UsageTotalsDto(
 )
 
 @Serializable
+data class SessionUsageDto(val sessionId: String, val contextUsage: SessionContextDto? = null)
+
+@Serializable
+data class SessionContextDto(
+    val usageStatus: String,
+    val usedTokens: Long? = null,
+    val remainingTokens: Long? = null,
+    val contextWindowTokens: Long? = null,
+    val usedPercent: Double? = null,
+)
+
+@Serializable
 data class UsageReportDto(
     val timezone: String = "UTC",
     val days: List<String> = emptyList(),

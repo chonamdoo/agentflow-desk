@@ -1,5 +1,4 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
-import { Paperclip } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -12,8 +11,6 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { useComposerBounds } from "@/lib/toast-placement";
@@ -37,6 +34,7 @@ import {
   MAX_ATTACHMENT_MB,
   toInputAttachments,
 } from "./attachments";
+import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "./composer-frame";
 import { DictationStrip } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
@@ -211,7 +209,7 @@ export function ComposerBox({
             {pinnedBanner}
           </div>
         ) : null}
-        <fieldset
+        <ComposerFrame
           ref={box}
           disabled={locked}
           aria-label={t("composer.boxAria")}
@@ -222,7 +220,6 @@ export function ComposerBox({
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
           className={cn(
-            "message-box",
             pinnedBanner && "rounded-t-none border-t-0",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
@@ -282,7 +279,7 @@ export function ComposerBox({
             className="message-body keep"
           />
           <DictationStrip dictation={dictation} />
-          <div className="message-tools">
+          <ComposerToolbar>
             <input
               ref={fileInput}
               type="file"
@@ -294,33 +291,20 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="text-muted-foreground"
-                  onClick={() => fileInput.current?.click()}
-                  aria-label={t("composer.attachAria")}
-                >
-                  <Paperclip />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
-            </Tooltip>
+            <ComposerAttachButton onClick={() => fileInput.current?.click()} />
             {options}
             <div className="message-send">
               {actions}
               <VoiceButton dictation={dictation} />
               {children}
             </div>
-          </div>
+          </ComposerToolbar>
           {footer && (
             <div className="message-footer flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
               {footer}
             </div>
           )}
-        </fieldset>
+        </ComposerFrame>
       </div>
     </div>
   );

@@ -523,7 +523,7 @@ run_stage_10() {
 
   if ! cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-design-tokens \
-    --repo-root "$REPO_ROOT" --check; then
+    --repo-root "$REPO_ROOT" --check --strict-wiring; then
     echo "check-adr-ci.sh: Stage 10 failed (generated design tokens drifted; run af-desk-tools gen-design-tokens --write)" >&2
     exit 1
   fi

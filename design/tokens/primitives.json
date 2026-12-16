@@ -276,6 +276,36 @@
       "id": "avatar_md",
       "symbols": { "css": "--sz-avatar-md", "rust": "AVATAR_MD", "kotlin": "avatarMd", "swift": "avatarMd" },
       "values": { "web": 32, "gpui": 32, "android": 32, "ios": 34 }
+    },
+    {
+      "id": "composer_max_width",
+      "symbols": { "css": "--sz-composer-max-width", "rust": "COMPOSER_MAX_WIDTH", "kotlin": "composerMaxWidth", "swift": "composerMaxWidth" },
+      "values": { "web": 780, "gpui": 780, "android": 780, "ios": 780 }
+    },
+    {
+      "id": "composer_min_height",
+      "symbols": { "css": "--sz-composer-min-height", "rust": "COMPOSER_MIN_HEIGHT", "kotlin": "composerMinHeight", "swift": "composerMinHeight" },
+      "values": { "web": 108, "gpui": 108, "android": 108, "ios": 108 }
+    },
+    {
+      "id": "composer_radius",
+      "symbols": { "css": "--sz-composer-radius", "rust": "COMPOSER_RADIUS", "kotlin": "composerRadius", "swift": "composerRadius" },
+      "values": { "web": 16, "gpui": 16, "android": 16, "ios": 16 }
+    },
+    {
+      "id": "composer_button",
+      "symbols": { "css": "--sz-composer-button", "rust": "COMPOSER_BUTTON", "kotlin": "composerButton", "swift": "composerButton" },
+      "values": { "web": 36, "gpui": 36, "android": 44, "ios": 44 }
+    },
+    {
+      "id": "composer_compact_button",
+      "symbols": { "css": "--sz-composer-compact-button", "rust": "COMPOSER_COMPACT_BUTTON", "kotlin": "composerCompactButton", "swift": "composerCompactButton" },
+      "values": { "web": 40, "gpui": 40, "android": 44, "ios": 44 }
+    },
+    {
+      "id": "composer_panel",
+      "symbols": { "css": "--sz-composer-panel", "rust": "COMPOSER_PANEL", "kotlin": "composerPanel", "swift": "composerPanel" },
+      "values": { "web": 342, "gpui": 342, "android": 342, "ios": 342 }
     }
   ],
   "motion": {

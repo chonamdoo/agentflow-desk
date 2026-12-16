@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::theme::space;
 use std::borrow::Cow;
 
 use anyhow::Result;
@@ -228,8 +229,8 @@ pub fn bot_character_avatar(
         wrap = wrap.child(
             div()
                 .absolute()
-                .right(px(-1.0))
-                .bottom(px(-1.0))
+                .right(px(-space::legacy::PX1))
+                .bottom(px(-space::legacy::PX1))
                 .size(px(notch_size))
                 .rounded_full()
                 .bg(rgb(ground_hex))

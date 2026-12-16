@@ -70,11 +70,16 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowWorkingCardMetrics
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -415,8 +420,8 @@ fun WorkingCard(
                 }
                 FlowRow(
                     modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                     itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (model.isBotHeader && model.bot != null) {
@@ -559,7 +564,7 @@ fun WorkingRoomStack(
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.sunk, shape)
-            .border(1.dp, tokens.line, shape),
+            .border(AgentFlowBorder.hairline, tokens.line, shape),
     ) {
         Row(
             modifier = Modifier
@@ -567,7 +572,7 @@ fun WorkingRoomStack(
                 .background(tokens.s1)
                 .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             Text(
                 text = roomName,
@@ -581,10 +586,10 @@ fun WorkingRoomStack(
                 Row(
                     modifier = Modifier
                         .background(tokens.running.copy(alpha = 0.13f), pillShape)
-                        .border(1.dp, tokens.running.copy(alpha = 0.38f), pillShape)
-                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                        .border(AgentFlowBorder.hairline, tokens.running.copy(alpha = 0.38f), pillShape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp3),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     WorkingSpinnerRing(size = 12.dp)
                     Text(
@@ -611,7 +616,7 @@ fun WorkingRoomStack(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(AgentFlowSpacing.s4u),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u),
         ) {
             items.forEach { item ->
                 WorkingCard(
@@ -697,14 +702,14 @@ private fun WorkingCompactButton(
                 .background(bgColor, pillShape)
                 .let { base ->
                     if (danger) {
-                        base.border(1.dp, borderColor, pillShape)
+                        base.border(AgentFlowBorder.hairline, borderColor, pillShape)
                     } else {
                         base.innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = borderColor)
                     }
                 }
                 .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
         ) {
             Icon(
                 imageVector = icon,
@@ -812,14 +817,14 @@ private fun WorkingStreamingProse(text: String) {
                 modifier = Modifier
                     .width(2.dp)
                     .height(15.dp)
-                    .background(tokens.ember, RoundedCornerShape(2.dp)),
+                    .background(tokens.ember, RoundedCornerShape(AgentFlowLegacyRadius.dp2)),
             )
         },
     )
     Text(
         text = annotated,
         inlineContent = inlineContent,
-        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 24.sp),
+        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = AgentFlowLegacyTypeScale.lh24),
         color = tokens.fg2,
         modifier = Modifier
             .fillMaxWidth()
@@ -860,14 +865,14 @@ private fun WorkingNoteRow(note: WorkingNote) {
             tint = iconTint,
             modifier = Modifier
                 .testTag("working-note-icon")
-                .padding(top = 1.dp)
+                .padding(top = AgentFlowLegacySpacing.dp1)
                 .size(15.dp),
         )
         Text(
             text = text,
             style = MaterialTheme.typography.labelMedium.copy(
                 fontWeight = FontWeight.Normal,
-                lineHeight = 18.sp,
+                lineHeight = AgentFlowLegacyTypeScale.lh18,
             ),
             color = tokens.fg3,
             modifier = Modifier
@@ -892,7 +897,7 @@ private fun WorkingDetailDrawer(
         verticalArrangement = Arrangement.spacedBy(AgentFlowWorkingCardMetrics.detailVerticalInset),
     ) {
         details.fullCommand?.takeIf { it.isNotBlank() }?.let { command ->
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7)) {
                 WorkingDetailLabel(WorkingCopy.DETAIL_COMMAND_HEADER)
                 val cmdShape = RoundedCornerShape(AgentFlowRadius.md)
                 Row(
@@ -900,16 +905,16 @@ private fun WorkingDetailDrawer(
                         .fillMaxWidth()
                         .clip(cmdShape)
                         .background(tokens.sunk, cmdShape)
-                        .border(1.dp, tokens.line, cmdShape)
-                        .padding(horizontal = 13.dp, vertical = 11.dp),
+                        .border(AgentFlowBorder.hairline, tokens.line, cmdShape)
+                        .padding(horizontal = AgentFlowLegacySpacing.dp13, vertical = AgentFlowLegacySpacing.dp11),
                     verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                 ) {
                     Text(
                         text = command,
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
-                            lineHeight = 17.sp,
+                            lineHeight = AgentFlowTypeScale.xs2LineHeight,
                         ),
                         color = tokens.fg2,
                         modifier = Modifier.weight(1f),
@@ -925,14 +930,14 @@ private fun WorkingDetailDrawer(
         }
 
         if (details.readFiles.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7)) {
                 WorkingDetailLabel(WorkingCopy.readFilesHeader(details.readFiles.size))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                     details.readFiles.forEach { file ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp9),
                         ) {
                             Icon(
                                 imageVector = DsIcons.Folder,
@@ -964,7 +969,7 @@ private fun WorkingDetailDrawer(
         }
 
         details.timeSplit?.takeIf { it.hasAny }?.let { split ->
-            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7)) {
                 WorkingDetailLabel(WorkingCopy.timeSplitHeader(elapsedLabel))
                 val barShape = RoundedCornerShape(AgentFlowRadius.sm)
                 Row(
@@ -999,7 +1004,7 @@ private fun WorkingDetailDrawer(
                     }
                 }
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u),
                     verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     if (split.thinkingMs > 0L) {
@@ -1043,7 +1048,7 @@ private fun WorkingDetailLabel(text: String) {
 private fun WorkingLegendItem(color: Color, label: String) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Box(
             modifier = Modifier

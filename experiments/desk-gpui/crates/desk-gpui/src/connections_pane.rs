@@ -1,3 +1,7 @@
+use crate::theme::{dim, opacity};
+use crate::ui_components::{
+    render_fill_column_dense, render_fill_column_wide, render_fixed_column_md,
+};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -254,7 +258,7 @@ impl ConnectionsPane {
         Some(
             div()
                 .w_full()
-                .max_w(px(860.0))
+                .max_w(px(dim::legacy::D860))
                 .relative()
                 .rounded(px(radius::XL))
                 .bg(danger_bg)
@@ -347,12 +351,7 @@ impl ConnectionsPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
                                 div()
                                     .flex()
@@ -423,7 +422,7 @@ impl ConnectionsPane {
                                         d.cursor_pointer()
                                             .on_click(move |_, _, _| on_delete(id_delete.clone()))
                                     })
-                                    .when(!controls_enabled, |d| d.opacity(0.45))
+                                    .when(!controls_enabled, |d| d.opacity(opacity::MUTED))
                                     .child("해제"),
                             ),
                     ),
@@ -458,61 +457,50 @@ impl ConnectionsPane {
     ) -> gpui::Div {
         let on_add = self.callbacks.on_open_wizard.clone();
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
-        let mut section = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S3U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("conn-add-{title}")))
-                            .flex_shrink_0()
-                            .px(px(space::legacy::PX11))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .when(!gate_blocked && !self.busy, |d| {
-                                d.cursor_pointer()
-                                    .on_click(move |_, _, _| on_add(Some(default_kind)))
-                            })
-                            .child("+ 연결하기"),
-                    ),
-            );
+        let mut section = render_fixed_column_md().child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S3U))
+                .child(
+                    render_fill_column_wide()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .text_color(rgb(palette.fg3))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("conn-add-{title}")))
+                        .flex_shrink_0()
+                        .px(px(space::legacy::PX11))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::MD))
+                        .bg(action_bg)
+                        .shadow(palette.lift_1())
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(action_fg)
+                        .whitespace_nowrap()
+                        .when(!gate_blocked && !self.busy, |d| {
+                            d.cursor_pointer()
+                                .on_click(move |_, _, _| on_add(Some(default_kind)))
+                        })
+                        .child("+ 연결하기"),
+                ),
+        );
 
         if items.is_empty() {
             section = section.child(
@@ -562,7 +550,7 @@ fn render_action_pill(
         .when(enabled, |d| {
             d.cursor_pointer().on_click(move |_, _, _| on_click())
         })
-        .when(!enabled, |d| d.opacity(0.45))
+        .when(!enabled, |d| d.opacity(opacity::MUTED))
         .child(label)
 }
 
@@ -608,13 +596,13 @@ impl Render for ConnectionsPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(220.0))
+                        .min_w(px(dim::legacy::D220))
                         .flex()
                         .flex_col()
                         .gap(px(space::S1U))
                         .child(
                             div()
-                                .text_size(px(18.0))
+                                .text_size(px(type_scale::legacy::T18))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
                                 .child("연결 · 채널"),
@@ -661,7 +649,7 @@ impl Render for ConnectionsPane {
                                         this.reload_ops(cx);
                                     }))
                                 })
-                                .when(self.loading, |d| d.opacity(0.45))
+                                .when(self.loading, |d| d.opacity(opacity::MUTED))
                                 .child("새로고침"),
                         )
                         .child(
@@ -753,7 +741,7 @@ impl Render for ConnectionsPane {
 
         let mut body_col = div()
             .w_full()
-            .max_w(px(960.0))
+            .max_w(px(dim::legacy::D960))
             .px(px(space::S6U))
             .py(px(space::legacy::PX22))
             .flex()
@@ -795,7 +783,7 @@ impl Render for ConnectionsPane {
             body_col = body_col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
@@ -812,7 +800,7 @@ impl Render for ConnectionsPane {
             body_col = body_col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
@@ -946,7 +934,7 @@ impl Render for ConnectionsPane {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(220.0))
+                    .min_w(px(dim::legacy::D220))
                     .flex()
                     .flex_col()
                     .gap(px(space::legacy::PX3))

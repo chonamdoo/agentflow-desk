@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { useBotDraftStore } from "@/stores/bot-drafts";
 import { useConnectionStore } from "@/stores/connection";
 
+function file(name: string) {
+  return { type: "file" as const, id: name, path: name, name, data: "YWJj" };
+}
+
 function resetStores() {
   useConnectionStore.setState({
     auth: "ok",
@@ -25,14 +29,14 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
     expect(hA1).not.toBeNull();
     expect(hB).not.toBeNull();
 
-    useBotDraftStore.getState().writeDraft(hA1, "민감한 1:1 초안", 5, ["spec.md"]);
+    useBotDraftStore.getState().writeDraft(hA1, "민감한 1:1 초안", 5, [file("spec.md")]);
     useBotDraftStore.getState().writeFocus(hA1, true);
 
     expect(useBotDraftStore.getState().readDraft(hA1)).toMatchObject({
       text: "민감한 1:1 초안",
       caret: 5,
       wasFocused: true,
-      attachments: ["spec.md"],
+      attachments: [file("spec.md")],
     });
     expect(useBotDraftStore.getState().readDraft(hB)).toBeUndefined();
 
@@ -138,6 +142,7 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
       resetStores();
       const oldHandle = useBotDraftStore.getState().issueHandle("bot-a");
       useBotDraftStore.getState().writeDraft(oldHandle, `${scenario.name} 초안`);
+      useBotDraftStore.getState().writeAttachments(oldHandle, [file("scope.txt")]);
       useBotDraftStore.getState().writeFocus(oldHandle, true);
       useBotDraftStore.getState().beginComposition(oldHandle, `${scenario.name} 조합중`, 10);
       expect(useBotDraftStore.getState().hasPendingComposition()).toBe(true);
@@ -150,6 +155,7 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
       expect(useBotDraftStore.getState().flushComposition(oldHandle)).toBe(false);
       expect(useBotDraftStore.getState().endComposition(oldHandle, "늦은 조합", 5)).toBe(false);
       expect(useBotDraftStore.getState().writeDraft(oldHandle, "후속 입력")).toBe(0);
+      useBotDraftStore.getState().writeAttachments(oldHandle, [file("late.txt")]);
       useBotDraftStore.getState().writeCaret(oldHandle, 2);
       useBotDraftStore.getState().writeFocus(oldHandle, false);
       expect(useBotDraftStore.getState().clearDraftWithHandle(oldHandle)).toBe(0);
@@ -163,7 +169,7 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
   it("isolates stale submit failures by handle authEpoch and generation", () => {
     resetStores();
     const h1 = useBotDraftStore.getState().issueHandle("bot-a");
-    useBotDraftStore.getState().writeDraft(h1, "첫 요청 초안", 6, ["report.pdf"]);
+    useBotDraftStore.getState().writeDraft(h1, "첫 요청 초안", 6, [file("report.pdf")]);
     const token1 = useBotDraftStore.getState().beginSubmit(h1);
     expect(useBotDraftStore.getState().readDraft(h1)?.text).toBe("");
 
@@ -172,7 +178,7 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
     expect(useBotDraftStore.getState().readDraft(h1Detail)).toMatchObject({
       text: "첫 요청 초안",
       caret: 6,
-      attachments: ["report.pdf"],
+      attachments: [file("report.pdf")],
     });
 
     const token2 = useBotDraftStore.getState().beginSubmit(h1Detail);
@@ -204,14 +210,14 @@ describe("Option A handle-owned auth-scoped 1:1 bot draft store", () => {
     });
 
     const attTarget = useBotDraftStore.getState().issueHandle("bot-attachment");
-    useBotDraftStore.getState().writeDraft(attTarget, "", 0, ["brief.pdf"]);
+    useBotDraftStore.getState().writeDraft(attTarget, "", 0, [file("brief.pdf")]);
     const attRes = useBotDraftStore
       .getState()
       .prefillIfEmpty(caller, "bot-attachment", "추천 문구");
     expect(attRes).toEqual({ applied: false, existingNonEmpty: true });
     expect(useBotDraftStore.getState().readDraft(attTarget)).toMatchObject({
       text: "",
-      attachments: ["brief.pdf"],
+      attachments: [file("brief.pdf")],
     });
 
     const emptyTarget = useBotDraftStore.getState().issueHandle("bot-empty");

@@ -1,3 +1,8 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_danger_notice, render_fill_column_compact, render_fixed_row_between,
+    render_padded_section_column, render_truncated_body_title, render_wrap_row_tight_clamped,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -15,7 +20,8 @@ use serde_json::Value;
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
+    type_scale,
 };
 
 actions!(desk_workflow_modal, [WorkflowModalPaste]);
@@ -739,10 +745,10 @@ impl EntityInputHandler for WorkflowModal {
             WorkflowField::StepNote => (self.note_bounds, self.note_caret_x),
         };
         let base = bounds.unwrap_or(element_bounds);
-        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        let x = caret_x.unwrap_or_else(|| base.left() + px(space::S3U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(10.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S2_5U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -797,7 +803,7 @@ impl gpui::Element for WorkflowFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(38.0).into();
+        style.size.height = px(space::legacy::PX38).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -846,7 +852,7 @@ impl gpui::Element for WorkflowFieldInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -873,15 +879,16 @@ impl gpui::Element for WorkflowFieldInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(13.0), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T13), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             WorkflowField::Name => {
@@ -924,8 +931,11 @@ impl gpui::Element for WorkflowFieldInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(9.0));
-                let _ = line.paint(origin, px(20.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::legacy::PX9),
+                );
+                let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -934,7 +944,10 @@ impl gpui::Element for WorkflowFieldInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::legacy::PX18)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -1089,20 +1102,9 @@ impl Render for WorkflowModal {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_compact()
                             .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
+                                render_wrap_row_tight_clamped()
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1261,7 +1263,7 @@ impl Render for WorkflowModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(dim::legacy::D720))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -1274,26 +1276,12 @@ impl Render for WorkflowModal {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(if is_editing {
-                                "다단계 워크플로우 편집"
-                            } else {
-                                "새 다단계 워크플로우 만들기"
-                            }),
-                    )
+                render_fixed_row_between()
+                    .child(render_truncated_body_title(palette).child(if is_editing {
+                        "다단계 워크플로우 편집"
+                    } else {
+                        "새 다단계 워크플로우 만들기"
+                    }))
                     .child(
                         div()
                             .id("workflow-modal-close")
@@ -1314,12 +1302,7 @@ impl Render for WorkflowModal {
                     ),
             );
 
-        let mut form_scroll = div()
-            .w_full()
-            .py(px(space::S2U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut form_scroll = render_padded_section_column();
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {
@@ -1513,17 +1496,7 @@ impl Render for WorkflowModal {
 
         if let Some(err) = &self.state.error_message {
             form_scroll = form_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S3U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::legacy::R8))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
+                render_danger_notice(danger_bg, danger_border, danger_fg).child(err.clone()),
             );
         }
 
@@ -1544,7 +1517,7 @@ impl Render for WorkflowModal {
                 .pt(px(space::S1U))
                 .child(
                     div()
-                        .min_w(px(140.0))
+                        .min_w(px(dim::legacy::D140))
                         .max_w_full()
                         .flex_1()
                         .text_size(px(type_scale::legacy::T12))

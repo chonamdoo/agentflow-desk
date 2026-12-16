@@ -1,3 +1,7 @@
+use crate::theme::{border, component_size, dim, opacity};
+use crate::ui_components::{
+    render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -314,12 +318,7 @@ fn render_tickets_notice_well(
     }
     box_el
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
@@ -1454,7 +1453,7 @@ impl ChannelsOpsView {
         let click_key = key.clone();
         div()
             .flex_1()
-            .min_w(px(180.0))
+            .min_w(px(dim::legacy::D180))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -1470,7 +1469,7 @@ impl ChannelsOpsView {
                     .id(id)
                     .w_full()
                     .min_w_0()
-                    .h(px(34.0))
+                    .h(px(component_size::CONTROL_MD))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1565,18 +1564,12 @@ impl ChannelsOpsView {
             );
         }
 
-        let mut scope_chips = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .text_color(rgb(palette.fg3))
-                    .child("허용 스코프:"),
-            );
+        let mut scope_chips = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T11_5))
+                .text_color(rgb(palette.fg3))
+                .child("허용 스코프:"),
+        );
         for (ix, scope) in CHANNEL_SCOPES.iter().enumerate() {
             let active = self.pair_scopes.iter().any(|s| s == scope);
             let scope_owned = (*scope).to_string();
@@ -1756,7 +1749,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
+                                .min_w(px(dim::legacy::D200))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::legacy::PX3))
@@ -1873,7 +1866,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
+                                .min_w(px(dim::legacy::D200))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::S1U))
@@ -1967,22 +1960,16 @@ impl ChannelsOpsView {
             .and_then(|id| self.tickets.iter().find(|t| t.action_id == id))
             .or_else(|| self.tickets.first());
 
-        let mut queue_header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T13_5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(tickets_queue_heading(
-                        self.tickets().len(),
-                        self.tickets_load_state(),
-                    )),
-            );
+        let mut queue_header = render_wrap_row_between_fit().child(
+            div()
+                .text_size(px(type_scale::legacy::T13_5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child(tickets_queue_heading(
+                    self.tickets().len(),
+                    self.tickets_load_state(),
+                )),
+        );
         if self.is_capability_available(CapabilityId::MobileBiometric) {
             queue_header = queue_header.child(render_small_pill(
                 "ticket-biometric-btn",
@@ -2105,7 +2092,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(180.0))
+                                .min_w(px(dim::legacy::D180))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::legacy::PX3))
@@ -2151,12 +2138,7 @@ impl ChannelsOpsView {
                     .flex_col()
                     .gap(px(space::S2U))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -2213,12 +2195,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))
@@ -2335,13 +2312,7 @@ impl ChannelsOpsView {
                     }),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
@@ -2413,12 +2384,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))
@@ -2631,12 +2597,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))
@@ -2796,7 +2757,7 @@ impl ChannelsOpsView {
             col = col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
@@ -2813,7 +2774,7 @@ impl ChannelsOpsView {
             col = col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
@@ -2918,10 +2879,10 @@ impl EntityInputHandler for ChannelsOpsView {
             .active_field
             .as_ref()
             .and_then(|k| self.field_geometry.get(k).copied())
-            .unwrap_or((element_bounds, element_bounds.left() + px(10.0)));
+            .unwrap_or((element_bounds, element_bounds.left() + px(space::S2_5U)));
         Some(Bounds::new(
-            gpui::point(caret_x, bounds.top() + px(8.0)),
-            size(px(10.0), px(18.0)),
+            gpui::point(caret_x, bounds.top() + px(space::S2U)),
+            size(px(space::S2_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -2977,7 +2938,7 @@ fn render_small_pill(
         .whitespace_nowrap()
         .flex_shrink_0()
         .when(enabled, |d| d.cursor_pointer().on_click(on_click))
-        .when(!enabled, |d| d.opacity(0.45))
+        .when(!enabled, |d| d.opacity(opacity::MUTED))
         .child(label.to_string())
 }
 
@@ -3022,7 +2983,7 @@ impl gpui::Element for ChannelsTextInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -3071,7 +3032,7 @@ impl gpui::Element for ChannelsTextInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -3098,15 +3059,16 @@ impl gpui::Element for ChannelsTextInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if clean.is_empty() {
             0
         } else {
             floor_char_boundary(&clean, self.selected.end)
         };
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let key = self.key.clone();
         self.view.update(cx, |view, _| {
             view.field_geometry.insert(key, (bounds, caret_x));
@@ -3134,8 +3096,11 @@ impl gpui::Element for ChannelsTextInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::S2U),
+                );
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -3144,7 +3109,10 @@ impl gpui::Element for ChannelsTextInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }

@@ -6,10 +6,12 @@ import {
   type Usage,
   type UsageTotals,
 } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ComposerContext } from "@/components/composer/context-window";
 import { GeneralSettings } from "@/components/settings/sections-core";
+import { createHttpUsageApi, usageKeys } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { DetailsPanel } from "@/components/workbench/details-panel";
@@ -268,8 +270,8 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
     expect((await screen.findByTestId("session-cost")).textContent).toBe("$0.00·0 tok");
   });
 
-  it("hydrates observed positive tokens and compaction policy after model switch", async () => {
-    const parsed = SessionUsage.parse({
+  function observedUsage() {
+    return SessionUsage.parse({
       sessionId: ID,
       totals: {
         inputTokens: 140_000,
@@ -310,6 +312,120 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
         },
       },
     });
+  }
+
+  it("keeps only the observed context on a null reading and clears both warnings after recovery", async () => {
+    const initial = observedUsage();
+    const recovered = SessionUsage.parse({
+      ...initial,
+      contextUsage: {
+        ...initial.contextUsage,
+        usedTokens: 0,
+        remainingTokens: 200_000,
+        usedPercent: 0,
+      },
+    });
+    const ledgerOnly = {
+      ...initial,
+      totals: { ...initial.totals, turns: 3, costUsd: 1.25, totalTokens: 160_000 },
+      contextUsage: null,
+    };
+    const http = createHttpUsageApi("http://localhost");
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(initial))
+      .mockResolvedValueOnce(Response.json(ledgerOnly))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(Response.json(recovered));
+    vi.spyOn(mockUsageApi, "session").mockImplementation(http.session);
+    const { queryClient } = renderWithClient(<DetailsPanel session={session()} />, undefined, {
+      withRouter: true,
+    });
+    const refresh = () =>
+      act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(ID) }));
+    await contextWindow("150K / 200K tokens · 75%");
+    await refresh();
+    await screen.findByText("Showing the last reported context usage.");
+    expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+    expect(screen.getByTestId("details-cost").textContent).toContain("$1.25");
+    expect(screen.getByTestId("details-total-tokens").textContent).toBe("160k tok · 3 turns");
+    await refresh();
+    await screen.findByText("Could not refresh. Showing previous usage.");
+    expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+    await refresh();
+    await contextWindow("0 / 200K tokens · 0%");
+    expect(screen.queryByText(/Showing (the last reported context|previous) usage/)).toBeNull();
+  });
+
+  it.each(["bot:demo", "room:demo"] as const)(
+    "keeps the %s meter open on missing context and respects a fresh unknown reading",
+    async (sessionId) => {
+      const initial = { ...observedUsage(), sessionId };
+      const read = vi
+        .spyOn(mockUsageApi, "session")
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValue({ ...initial, contextUsage: undefined });
+      const { queryClient } = renderWithClient(
+        <ComposerContext usageSessionId={sessionId} refreshKey="ready" />,
+      );
+      const meter = await screen.findByRole("button", { name: /Context .*75%/ });
+      fireEvent.click(meter);
+      await screen.findByText("Showing the last reported context usage.");
+      expect(meter.title).toContain("Previous usage");
+      expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+      read.mockResolvedValue(
+        SessionUsage.parse({
+          ...initial,
+          contextUsage: {
+            ...initial.contextUsage,
+            usageStatus: "unknown",
+            usedTokens: null,
+            remainingTokens: null,
+            usedPercent: null,
+          },
+        }),
+      );
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await contextWindow("— / 200K tokens");
+      expect(meter.title).not.toContain("Previous usage");
+      expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+      read.mockResolvedValue({ ...initial, contextUsage: undefined });
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await screen.findByText("Showing the last reported context usage.");
+      expect(meter.title).toContain("Previous usage");
+      await contextWindow("— / 200K tokens");
+      read.mockResolvedValue(initial);
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await waitFor(() => expect(meter.title).not.toContain("Previous usage"));
+      expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+    },
+  );
+
+  it("never displays another conversation's reading or reuses its context on an empty response", async () => {
+    const a = observedUsage();
+    const b = { ...a, sessionId: "s-other", contextUsage: undefined };
+    const read = vi.spyOn(mockUsageApi, "session").mockResolvedValue(a);
+    const { queryClient } = renderWithClient(
+      <CompactionSwitchHarness sessionA={session()} sessionB={session({ id: b.sessionId })} />,
+      undefined,
+      { withRouter: true },
+    );
+    await contextWindow("150K / 200K tokens · 75%");
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    const queryKey = usageKeys.session(b.sessionId);
+    await waitFor(() => expect(queryClient.getQueryState(queryKey)?.status).toBe("error"));
+    expect(screen.getByTestId("context-window-reading").textContent).toBe("—");
+    expect(screen.queryByTestId("details-cost")).toBeNull();
+    read.mockResolvedValue(b);
+    await act(() => queryClient.refetchQueries({ queryKey }));
+    await screen.findByTestId("details-cost");
+    expect(screen.getByTestId("context-window-reading").textContent).toBe("—");
+    expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+    fireEvent.click(screen.getByTestId("switch-to-a"));
+    await contextWindow("150K / 200K tokens · 75%");
+  });
+
+  it("hydrates observed positive tokens and compaction policy after model switch", async () => {
+    const parsed = observedUsage();
     vi.spyOn(mockUsageApi, "session").mockResolvedValue(parsed);
     renderWithClient(
       <>
@@ -609,3 +725,19 @@ describe("manual compaction", () => {
     expect(compact).not.toHaveBeenCalled();
   });
 });
+
+it.each(["room:demo", "bot:demo"])(
+  "keeps the usage key and rejects unrelated data for %s",
+  async (id) => {
+    ledger({});
+    const data = await mockUsageApi.session(ID);
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(Response.json({ ...data, sessionId: id }));
+    const api = createHttpUsageApi("http://localhost");
+    await expect(api.session(id)).rejects.toThrow("session_usage_id_mismatch");
+    expect(fetcher.mock.calls[0]?.[0]).toBe(`http://localhost/api/usage/sessions/${id}`);
+    await expect(api.session(id)).resolves.toMatchObject({ sessionId: id });
+  },
+);

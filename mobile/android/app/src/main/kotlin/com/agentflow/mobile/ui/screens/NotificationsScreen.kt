@@ -19,6 +19,7 @@ import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationEntry
 import com.agentflow.mobile.core.model.NotificationFilter
@@ -59,7 +60,7 @@ fun NotificationsScreen(
             return@ScreenList
         }
         item {
-            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 view.chips.forEach { chip ->
                     FilterPill(
                         label = "${chip.filter.labelKo} ${chip.count}",
@@ -76,7 +77,7 @@ fun NotificationsScreen(
             val entry = view.entries[index]
             val unread = NotificationProjection.isUnread(entry, lastReadEpochMs)
             DsCard(onClick = { onOpenEntry(entry) }) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     Text(
                         entry.title,
                         style = MaterialTheme.typography.titleMedium,
@@ -89,7 +90,7 @@ fun NotificationsScreen(
                         color = tokens.fg3,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     CardStateBadge(entry.cardState)
                     MonoTag(entry.kindTag)
                 }
