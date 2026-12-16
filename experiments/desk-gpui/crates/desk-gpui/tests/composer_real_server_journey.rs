@@ -1,3 +1,4 @@
+use crate::backend::BackendMsg;
 use crate::bots_pane;
 
 use std::collections::BTreeMap;
@@ -1403,14 +1404,18 @@ fn verify_thread_recovery_dismiss_persistence(
 }
 
 fn isolated_workspace() -> (TempDirGuard, PathBuf, PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "af-gpui-l09-real-journey-{}-{nanos}",
+        "af-gpui-l09-real-journey-{}-{nanos}-{sequence}",
         std::process::id()
     ));
+    std::fs::create_dir(&root).expect("create isolated workspace");
     let data_dir = root.join("data");
     let fake_host_home = root.join("fake-host-home");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
@@ -1480,7 +1485,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 
 #[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
-    use crate::backend::{BackendController, BackendMsg};
+    use crate::backend::BackendController;
 
     let (root, data, home) = isolated_workspace();
     let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);

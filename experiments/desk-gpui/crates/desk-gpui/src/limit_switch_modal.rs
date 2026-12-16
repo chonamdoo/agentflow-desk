@@ -320,6 +320,10 @@ pub struct LimitSwitchModal {
 }
 
 impl LimitSwitchModal {
+    pub(crate) fn is_open(&self) -> bool {
+        self.inbox.active.is_some()
+    }
+
     pub fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
             connection: 0,
