@@ -1,5 +1,12 @@
 package com.agentflow.mobile.core.model
 
+data class ComposerUsage(
+    val used: Long?,
+    val remaining: Long?,
+    val capacity: Long?,
+    val percent: Double?,
+)
+
 enum class LimitLevel { OK, WARNING, LIMITED }
 
 data class LimitWindowRow(

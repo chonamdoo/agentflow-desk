@@ -1,3 +1,5 @@
+use crate::theme::component_size;
+use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -22,7 +24,7 @@ use crate::features::qa::state::OverallQaVerdict;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
-    badge_for_session_status, danger_pill_colors, kbd_chip, radius, sidebar_scroll, space,
+    badge_for_session_status, border, danger_pill_colors, kbd_chip, radius, sidebar_scroll, space,
     type_scale,
 };
 
@@ -1111,10 +1113,12 @@ impl EntityInputHandler for TaskListPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.filter_bounds.unwrap_or(element_bounds);
-        let x = self.filter_caret_x.unwrap_or_else(|| base.left() + px(6.0));
+        let x = self
+            .filter_caret_x
+            .unwrap_or_else(|| base.left() + px(space::S1_5U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(6.0)),
-            size(px(12.0), px(18.0)),
+            gpui::point(x, base.top() + px(space::S1_5U)),
+            size(px(space::S3U), px(space::legacy::PX18)),
         ))
     }
 
@@ -1167,7 +1171,7 @@ impl gpui::Element for SidebarFilterHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(28.0).into();
+        style.size.height = px(space::legacy::PX28).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1215,7 +1219,7 @@ impl gpui::Element for SidebarFilterHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1242,15 +1246,16 @@ impl gpui::Element for SidebarFilterHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(4.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S1U) + shaped.x_for_index(cursor_utf8);
         self.pane.update(cx, |pane, _| {
             pane.filter_bounds = Some(bounds);
             pane.filter_caret_x = Some(caret_x);
@@ -1277,8 +1282,11 @@ impl gpui::Element for SidebarFilterHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(4.0), bounds.top() + px(6.0));
-            let _ = line.paint(origin, px(16.0), window, cx);
+            let origin = gpui::point(
+                bounds.left() + px(space::S1U),
+                bounds.top() + px(space::S1_5U),
+            );
+            let _ = line.paint(origin, px(type_scale::legacy::LH_16), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1287,7 +1295,10 @@ impl gpui::Element for SidebarFilterHook {
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::legacy::PX1_5), px(space::legacy::PX15)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -1433,7 +1444,7 @@ impl Render for TaskListPane {
         };
         let brand_header = div()
             .id("sidebar-brand-header")
-            .h(px(52.0))
+            .h(px(space::legacy::PX52))
             .w_full()
             .flex_shrink_0()
             .pl(px(brand_header_pad_left))
@@ -1456,8 +1467,8 @@ impl Render for TaskListPane {
                     .child(
                         div()
                             .relative()
-                            .size(px(23.0))
-                            .rounded(px(6.5))
+                            .size(px(space::legacy::PX23))
+                            .rounded(px(radius::legacy::R6_5))
                             .bg(rgb(palette.brand_tile_bg))
                             .border_1()
                             .border_color(rgba(palette.line2))
@@ -1507,7 +1518,7 @@ impl Render for TaskListPane {
                         })
                         .id("tasks-filter-box")
                         .relative()
-                        .h(px(33.0))
+                        .h(px(space::legacy::PX33))
                         .min_w_0()
                         .w_full()
                         .flex()
@@ -1551,7 +1562,7 @@ impl Render for TaskListPane {
                             div()
                                 .id("tasks-filter-clear")
                                 .flex_shrink_0()
-                                .size(px(18.0))
+                                .size(px(space::legacy::PX18))
                                 .rounded(px(radius::legacy::R4))
                                 .flex()
                                 .items_center()
@@ -1836,7 +1847,11 @@ impl Render for TaskListPane {
             .flex_col()
             .gap(px(space::S0_5U))
             .px(px(space::S2U))
-            .pt(px(if density.compact_height { 4.0 } else { 6.0 }))
+            .pt(px(if density.compact_height {
+                space::S1U
+            } else {
+                space::S1_5U
+            }))
             .pb(px(space::S0_5U))
             .child(render_primary_sidebar_row(
                 "sidebar-nav-home",
@@ -1946,7 +1961,7 @@ impl Render for TaskListPane {
                     .child(
                         div()
                             .id("sidebar-add-project-btn")
-                            .size(px(22.0))
+                            .size(px(space::legacy::PX22))
                             .rounded(px(radius::legacy::R6))
                             .hover(|s| s.bg(rgb(palette.s2)))
                             .active(|s| s.bg(rgb(palette.s3)))
@@ -2383,24 +2398,16 @@ impl Render for TaskListPane {
             layout_probe: self.layout_probe.clone(),
         };
         let body = match body_layout {
-            SidebarBodyLayout::SplitScroll => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(nav_slot)
-                .child(
-                    render_sidebar_scroll_region(
-                        "flat-sidebar-scroll",
-                        &self.sidebar_scroll,
-                        flat_nav,
-                        palette,
-                        region_probe,
-                    )
-                    .min_h(px(sidebar_scroll::LIST_MIN_HEIGHT_PX)),
-                ),
+            SidebarBodyLayout::SplitScroll => render_fill_column_clip().child(nav_slot).child(
+                render_sidebar_scroll_region(
+                    "flat-sidebar-scroll",
+                    &self.sidebar_scroll,
+                    flat_nav,
+                    palette,
+                    region_probe,
+                )
+                .min_h(px(sidebar_scroll::LIST_MIN_HEIGHT_PX)),
+            ),
             SidebarBodyLayout::SingleScroll => render_sidebar_scroll_region(
                 "flat-sidebar-body-scroll",
                 &self.sidebar_scroll,
@@ -2607,7 +2614,7 @@ fn render_sidebar_footer_icon_btn(
     div()
         .id(id)
         .relative()
-        .size(px(26.0))
+        .size(px(space::legacy::PX26))
         .rounded(px(radius::SM))
         .flex()
         .items_center()
@@ -2712,7 +2719,7 @@ fn render_collapsible_section_header(
         .on_click(on_toggle)
         .child(
             div()
-                .size(px(18.0))
+                .size(px(space::legacy::PX18))
                 .flex_shrink_0()
                 .rounded(px(radius::XS))
                 .flex()
@@ -2780,7 +2787,7 @@ fn render_collapsible_section_header(
                 div()
                     .id(spec.action_id)
                     .flex_shrink_0()
-                    .size(px(22.0))
+                    .size(px(space::legacy::PX22))
                     .rounded(px(radius::legacy::R6))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .active(|s| s.bg(rgb(palette.s3)))
@@ -3132,7 +3139,7 @@ fn render_sidebar_bot_row(
     trailing = trailing.child(
         div()
             .id(params.delete_id)
-            .size(px(22.0))
+            .size(px(space::legacy::PX22))
             .flex_shrink_0()
             .rounded(px(radius::legacy::R6))
             .hover(|s| s.bg(danger_bg))
@@ -3234,7 +3241,7 @@ fn render_flat_entity_row(
                 .child(
                     div()
                         .id(toggle_id)
-                        .size(px(18.0))
+                        .size(px(space::legacy::PX18))
                         .flex_shrink_0()
                         .rounded(px(radius::XS))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -3295,7 +3302,7 @@ fn render_flat_entity_row(
 
     let delete_btn = div()
         .id(delete_id)
-        .size(px(22.0))
+        .size(px(space::legacy::PX22))
         .flex_shrink_0()
         .rounded(px(radius::legacy::R6))
         .hover(|s| s.bg(danger_bg))
@@ -3323,7 +3330,7 @@ fn render_flat_entity_row(
             .child(
                 div()
                     .id(new_task_id)
-                    .size(px(22.0))
+                    .size(px(space::legacy::PX22))
                     .flex_shrink_0()
                     .rounded(px(radius::legacy::R6))
                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -3417,7 +3424,7 @@ fn render_sidebar_project_task_row(
                 .gap(px(space::legacy::PX7))
                 .child(
                     div()
-                        .size(px(6.0))
+                        .size(px(space::S1_5U))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(rgb(dot_hex)),
@@ -3476,7 +3483,7 @@ fn render_sidebar_project_task_row(
             trailing = trailing.child(
                 div()
                     .id(delete_id)
-                    .size(px(18.0))
+                    .size(px(space::legacy::PX18))
                     .flex_shrink_0()
                     .rounded(px(radius::legacy::R4))
                     .hover(|s| s.bg(danger_bg))
@@ -3507,7 +3514,7 @@ fn render_sidebar_project_task_row(
             trailing = trailing.child(
                 div()
                     .id(delete_id)
-                    .size(px(18.0))
+                    .size(px(space::legacy::PX18))
                     .flex_shrink_0()
                     .rounded(px(radius::legacy::R4))
                     .hover(|s| s.bg(danger_bg))
@@ -3566,7 +3573,7 @@ fn render_empty_sidebar(
         .px(px(space::S5U))
         .child(
             div()
-                .size(px(34.0))
+                .size(px(component_size::CONTROL_MD))
                 .rounded_full()
                 .bg(rgb(palette.s1))
                 .border_1()
@@ -3796,7 +3803,7 @@ fn render_task_row(
             })
         })
         .id(("task-row-wrap", ix))
-        .h(px(48.0))
+        .h(px(space::S8U))
         .w_full()
         .pb(px(space::legacy::PX3))
         .child(
@@ -3841,7 +3848,7 @@ fn render_task_row(
                         .overflow_hidden()
                         .child(
                             div()
-                                .size(px(7.0))
+                                .size(px(space::legacy::PX7))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(rgb(status_hex)),

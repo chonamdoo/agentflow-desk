@@ -1,3 +1,8 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_fixed_row_between, render_fixed_wrap_row_tight, render_wrap_row_between_clamped,
+    render_wrap_row_between_fit,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -17,8 +22,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::mcp_marketplace_pane::{risk_tier_tone, trust_tier_badge};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
-    type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 
 actions!(desk_mcp_install, [McpInstallPaste]);
@@ -51,7 +56,9 @@ pub fn host_incompat_warning(preview: &McpMarketplacePreviewResponse) -> Option<
     if preview.host_compatible {
         return None;
     }
-    Some("현재 호스트 환경과 서버 권장 호스트(로컬/클라우드 VM)가 다릅니다. 동작 여부를 확인한 뒤 승인하세요.")
+    Some(
+        "현재 호스트 환경과 서버 권장 호스트(로컬/클라우드 VM)가 다릅니다. 동작 여부를 확인한 뒤 승인하세요.",
+    )
 }
 
 #[derive(Clone)]
@@ -208,7 +215,10 @@ impl McpInstallModalState {
                     .map(|b| b.text().trim())
                     .unwrap_or("");
                 if val.is_empty() {
-                    return Some(format!("필수 설정 항목이 비어 있습니다: {}", field.label_ko));
+                    return Some(format!(
+                        "필수 설정 항목이 비어 있습니다: {}",
+                        field.label_ko
+                    ));
                 }
             }
         }
@@ -250,10 +260,7 @@ impl McpInstallModalState {
         }
         Ok(McpMarketplacePreviewRequest {
             catalog_id: entry.id.clone(),
-            install_id: self
-                .existing_install
-                .as_ref()
-                .map(|i| i.install_id.clone()),
+            install_id: self.existing_install.as_ref().map(|i| i.install_id.clone()),
             config_values: self.collect_config_values(),
             target_providers: self.target_providers.clone(),
             target_bot_ids: self.target_bot_ids.clone(),
@@ -627,10 +634,10 @@ impl EntityInputHandler for McpInstallModal {
             .map(Self::field_storage_key);
         let (base, caret_x) = key
             .and_then(|k| self.field_bounds.get(&k).copied())
-            .unwrap_or((element_bounds, element_bounds.left() + px(12.0)));
+            .unwrap_or((element_bounds, element_bounds.left() + px(space::S3U)));
         Some(Bounds::new(
-            gpui::point(caret_x, base.top() + px(10.0)),
-            size(px(12.0), px(18.0)),
+            gpui::point(caret_x, base.top() + px(space::S2_5U)),
+            size(px(space::S3U), px(space::legacy::PX18)),
         ))
     }
 
@@ -686,7 +693,7 @@ impl gpui::Element for ModalInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(38.0).into();
+        style.size.height = px(space::legacy::PX38).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -740,7 +747,7 @@ impl gpui::Element for ModalInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -769,7 +776,7 @@ impl gpui::Element for ModalInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_idx = if self.text.is_empty() {
             0
         } else if self.is_secret {
@@ -777,7 +784,7 @@ impl gpui::Element for ModalInputHook {
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_idx);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_idx);
         let key = self.storage_key.clone();
         self.modal.update(cx, |m, _| {
             m.field_bounds.insert(key, (bounds, caret_x));
@@ -805,8 +812,11 @@ impl gpui::Element for ModalInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::S2_5U),
+                );
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_idx = if self.text.is_empty() {
                         0
@@ -817,7 +827,10 @@ impl gpui::Element for ModalInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_idx);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -846,8 +859,11 @@ impl Render for McpInstallModal {
             return div()
                 .id("mcp-install-modal-empty")
                 .w_full()
-                .max_w(px(640.0))
-                .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+                .max_w(px(dim::legacy::D640))
+                .max_h(
+                    (window.viewport_size().height - px(space::S8U))
+                        .clamp(px(dim::legacy::D240), px(dim::legacy::D680)),
+                )
                 .overflow_hidden()
                 .p(px(space::S5U))
                 .rounded(px(radius::XXL))
@@ -1015,12 +1031,7 @@ impl Render for McpInstallModal {
                     body = body.child(sec_col);
                 }
 
-                let mut providers_row = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(space::S1_5U));
+                let mut providers_row = render_fixed_wrap_row_tight();
                 for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
                     let active = self.state.target_providers.contains(target);
                     let chosen = *target;
@@ -1050,8 +1061,11 @@ impl Render for McpInstallModal {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(pos) =
-                                    this.state.target_providers.iter().position(|p| *p == chosen)
+                                if let Some(pos) = this
+                                    .state
+                                    .target_providers
+                                    .iter()
+                                    .position(|p| *p == chosen)
                                 {
                                     this.state.target_providers.remove(pos);
                                 } else {
@@ -1079,12 +1093,7 @@ impl Render for McpInstallModal {
                 );
 
                 if !self.state.bot_options.is_empty() {
-                    let mut bots_row = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(space::S1_5U));
+                    let mut bots_row = render_fixed_wrap_row_tight();
                     for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
                         let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
                         let id_clone = bot_id.clone();
@@ -1205,15 +1214,10 @@ impl Render for McpInstallModal {
                         .flex_col()
                         .gap(px(space::S2U))
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_wrap_row_between_fit()
                                 .child(
                                     div()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .flex_1()
                                         .text_size(px(type_scale::legacy::T12))
@@ -1288,17 +1292,10 @@ impl Render for McpInstallModal {
                     .flex_col()
                     .gap(px(space::S1_5U))
                     .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_clamped()
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .max_w_full()
                                     .flex_1()
                                     .text_size(px(type_scale::legacy::T11_5))
@@ -1534,8 +1531,10 @@ impl Render for McpInstallModal {
                             if can_install {
                                 this.submit_install(cx);
                             } else {
-                                this.state.error_message =
-                                    Some("실행 미리보기 확인과 소유자 승인 체크가 필요합니다.".to_string());
+                                this.state.error_message = Some(
+                                    "실행 미리보기 확인과 소유자 승인 체크가 필요합니다."
+                                        .to_string(),
+                                );
                                 cx.notify();
                             }
                         }))
@@ -1556,8 +1555,11 @@ impl Render for McpInstallModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(660.0))
-            .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+            .max_w(px(dim::legacy::D660))
+            .max_h(
+                (window.viewport_size().height - px(space::S8U))
+                    .clamp(px(dim::legacy::D240), px(dim::legacy::D680)),
+            )
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s3))
@@ -1569,12 +1571,7 @@ impl Render for McpInstallModal {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
                         div()
                             .flex_1()
@@ -1588,7 +1585,7 @@ impl Render for McpInstallModal {
                                     .flex_shrink_0()
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(px(15.0))
+                                    .text_size(px(type_scale::legacy::T15))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("{} 설치", entry.title_ko)),

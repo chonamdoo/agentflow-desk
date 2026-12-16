@@ -36,6 +36,23 @@ object AgentFlowSpacing {
     val s9u = GeneratedAgentFlowSpacing.s9u
 }
 
+object AgentFlowLegacySpacing {
+    val dp1 = 1.dp
+    val dp3 = 3.dp
+    val dp5 = 5.dp
+    val dp7 = 7.dp
+    val dp9 = 9.dp
+    val dp11 = 11.dp
+    val dp13 = 13.dp
+    val dp15 = 15.dp
+    val dp17 = 17.dp
+    val dp18 = 18.dp
+    val dp21 = 21.dp
+    val dp22 = 22.dp
+    val dp44 = 44.dp
+    val dp56 = 56.dp
+}
+
 object AgentFlowRadius {
     val xs = GeneratedAgentFlowRadius.xs
     val sm = GeneratedAgentFlowRadius.sm
@@ -49,10 +66,49 @@ object AgentFlowRadius {
     val pill = GeneratedAgentFlowRadius.pill
 }
 
+object AgentFlowLegacyRadius {
+    val dp2 = 2.dp
+    val dp3 = 3.dp
+    val dp10 = 10.dp
+    val dp18 = 18.dp
+}
+
 object AgentFlowBorder {
     val hairline = GeneratedAgentFlowBorder.hairline
     val focus = 1.5.dp
     val thick = GeneratedAgentFlowBorder.thick
+}
+
+object AgentFlowTypeScale {
+    val heroSize = GeneratedAgentFlowTypeScale.heroSize
+    val heroLineHeight = GeneratedAgentFlowTypeScale.heroLineHeight
+    val displaySize = GeneratedAgentFlowTypeScale.displaySize
+    val displayLineHeight = GeneratedAgentFlowTypeScale.displayLineHeight
+    val h2Size = GeneratedAgentFlowTypeScale.h2Size
+    val h2LineHeight = GeneratedAgentFlowTypeScale.h2LineHeight
+    val titleSize = GeneratedAgentFlowTypeScale.titleSize
+    val titleLineHeight = GeneratedAgentFlowTypeScale.titleLineHeight
+    val bodySize = GeneratedAgentFlowTypeScale.bodySize
+    val bodyLineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight
+    val uiSize = GeneratedAgentFlowTypeScale.uiSize
+    val uiLineHeight = GeneratedAgentFlowTypeScale.uiLineHeight
+    val xs2Size = GeneratedAgentFlowTypeScale.xs2Size
+    val xs2LineHeight = GeneratedAgentFlowTypeScale.xs2LineHeight
+    val xs3Size = GeneratedAgentFlowTypeScale.xs3Size
+    val xs3LineHeight = GeneratedAgentFlowTypeScale.xs3LineHeight
+}
+
+object AgentFlowLegacyTypeScale {
+    val lh14 = 14.sp
+    val lh18 = 18.sp
+    val lh22 = 22.sp
+    val lh23 = 23.sp
+    val lh24 = 24.sp
+    val lh28 = 28.sp
+    val size12_5 = 12.5.sp
+    val size18 = 18.sp
+    val size20 = 20.sp
+    val size28 = 28.sp
 }
 
 object AgentFlowOpacity {
@@ -72,6 +128,12 @@ object AgentFlowComponentSize {
     val controlLg = GeneratedAgentFlowComponentSize.controlLg
     val avatarSm = GeneratedAgentFlowComponentSize.avatarSm
     val avatarMd = GeneratedAgentFlowComponentSize.avatarMd
+    val composerMaxWidth = GeneratedAgentFlowComponentSize.composerMaxWidth
+    val composerMinHeight = GeneratedAgentFlowComponentSize.composerMinHeight
+    val composerRadius = GeneratedAgentFlowComponentSize.composerRadius
+    val composerButton = GeneratedAgentFlowComponentSize.composerButton
+    val composerCompactButton = GeneratedAgentFlowComponentSize.composerCompactButton
+    val composerPanel = GeneratedAgentFlowComponentSize.composerPanel
 }
 
 object AgentFlowDockMetrics {

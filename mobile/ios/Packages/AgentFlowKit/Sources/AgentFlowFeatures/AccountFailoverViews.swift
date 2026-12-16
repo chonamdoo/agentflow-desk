@@ -101,7 +101,7 @@ private struct ProviderFailoverCardContent: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             Toggle(isOn: Binding(get: { slice.autoSwitchOnLimit }, set: { onToggleAutoSwitch($0) })) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(slice.provider.displayName).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                     Text(slice.autoSwitchOnLimit ? "자동 전환 켜짐 · 백업 \(slice.backupAccounts.count)개" : "자동 전환 꺼짐 (기본값) · 한도 도달 시 확인")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
@@ -127,7 +127,7 @@ private struct ProviderFailoverCardContent: View {
                 Text("백업에 추가할 수 있는 계정").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg3)
                 ForEach(slice.availableAccounts) { account in
                     HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg2)
                             Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited)).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
                         }
@@ -156,7 +156,7 @@ struct BackupAccountRowView: View, Equatable {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack(spacing: AgentFlowSpace.u2) {
             Text("\(orderNumber).").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
                 Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
                     .font(AgentFlowFont.monoSmall).foregroundStyle(account.isLimited ? palette.failed : palette.fg3)
@@ -248,7 +248,7 @@ struct LimitReachedNoticeSheet: View {
                 Text(FailoverNoticeCopy.handoffNotice).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 if !notice.allBackupsLimited {
                     Toggle(isOn: $doNotAskAgain) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text(FailoverNoticeCopy.doNotAskAgainLabel(provider: providerDisplay)).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                             Text(FailoverNoticeCopy.doNotAskAgainNotice).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                         }

@@ -16,6 +16,13 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowTypeScale
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.GeneratedAgentFlowLightColors
+import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
@@ -61,6 +68,46 @@ class AgentFlowDesignTokensTest {
     }
 
     @Test
+    fun composerDimensionsAndTypographyUseTheGeneratedScale() {
+        assertEquals(GeneratedAgentFlowComponentSize.composerMaxWidth, AgentFlowComponentSize.composerMaxWidth)
+        assertEquals(GeneratedAgentFlowComponentSize.composerMinHeight, AgentFlowComponentSize.composerMinHeight)
+        assertEquals(GeneratedAgentFlowComponentSize.composerRadius, AgentFlowComponentSize.composerRadius)
+        assertEquals(GeneratedAgentFlowComponentSize.composerButton, AgentFlowComponentSize.composerButton)
+        assertEquals(GeneratedAgentFlowComponentSize.composerCompactButton, AgentFlowComponentSize.composerCompactButton)
+        assertEquals(GeneratedAgentFlowComponentSize.composerPanel, AgentFlowComponentSize.composerPanel)
+        assertEquals(GeneratedAgentFlowTypeScale.heroSize, AgentFlowTypeScale.heroSize)
+        assertEquals(GeneratedAgentFlowTypeScale.heroLineHeight, AgentFlowTypeScale.heroLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.displaySize, AgentFlowTypeScale.displaySize)
+        assertEquals(GeneratedAgentFlowTypeScale.displayLineHeight, AgentFlowTypeScale.displayLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.h2Size, AgentFlowTypeScale.h2Size)
+        assertEquals(GeneratedAgentFlowTypeScale.h2LineHeight, AgentFlowTypeScale.h2LineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.titleSize, AgentFlowTypeScale.titleSize)
+        assertEquals(GeneratedAgentFlowTypeScale.titleLineHeight, AgentFlowTypeScale.titleLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.bodySize, AgentFlowTypeScale.bodySize)
+        assertEquals(GeneratedAgentFlowTypeScale.bodyLineHeight, AgentFlowTypeScale.bodyLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.uiSize, AgentFlowTypeScale.uiSize)
+        assertEquals(GeneratedAgentFlowTypeScale.uiLineHeight, AgentFlowTypeScale.uiLineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.xs2Size, AgentFlowTypeScale.xs2Size)
+        assertEquals(GeneratedAgentFlowTypeScale.xs2LineHeight, AgentFlowTypeScale.xs2LineHeight)
+        assertEquals(GeneratedAgentFlowTypeScale.xs3Size, AgentFlowTypeScale.xs3Size)
+        assertEquals(GeneratedAgentFlowTypeScale.xs3LineHeight, AgentFlowTypeScale.xs3LineHeight)
+    }
+
+    @Test
+    fun agentHueSlotsUseTheirOwnPaletteInBothThemes() {
+        assertEquals(GeneratedAgentFlowDarkColors.agent3, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_3))
+        assertEquals(GeneratedAgentFlowDarkColors.agent4, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_4))
+        assertEquals(GeneratedAgentFlowDarkColors.agent5, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_5))
+        assertEquals(GeneratedAgentFlowDarkColors.agent6, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_6))
+        assertEquals(GeneratedAgentFlowDarkColors.agent7, AgentFlowDarkColors.agentHue(AgentHueSlot.SLOT_7))
+        assertEquals(GeneratedAgentFlowLightColors.agent3, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_3))
+        assertEquals(GeneratedAgentFlowLightColors.agent4, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_4))
+        assertEquals(GeneratedAgentFlowLightColors.agent5, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_5))
+        assertEquals(GeneratedAgentFlowLightColors.agent6, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_6))
+        assertEquals(GeneratedAgentFlowLightColors.agent7, AgentFlowLightColors.agentHue(AgentHueSlot.SLOT_7))
+    }
+
+    @Test
     fun matchesSharedDarkAndLightHexTokens() {
         assertEquals(Color(0xFF07090F), AgentFlowDarkColors.bg)
         assertEquals(Color(0xFF05060A), AgentFlowDarkColors.sunk)
@@ -79,12 +126,12 @@ class AgentFlowDesignTokensTest {
         assertEquals(Color(0xFFEFBC86), AgentFlowDarkColors.needs)
         assertEquals(Color(0xFF62D99B), AgentFlowDarkColors.done)
         assertEquals(Color(0xFFFF7B82), AgentFlowDarkColors.failed)
-        assertEquals(Color(0xFF9793A6), AgentFlowDarkColors.idle)
+        assertEquals(Color(0xFF9AA2AE), AgentFlowDarkColors.idle)
         assertEquals(Color(0xFFA6CAFD), AgentFlowDarkColors.refusal)
-        assertEquals(Color(0xFFC9AFFF), AgentFlowDarkColors.sealed)
+        assertEquals(Color(0xFF9DBAFF), AgentFlowDarkColors.sealed)
         assertEquals(Color(0xFF65CCDF), AgentFlowDarkColors.human)
-        assertEquals(Color(0xFFBB9AF9), AgentFlowDarkColors.merged)
-        assertEquals(Color(0xFFF29CE4), AgentFlowDarkColors.taint)
+        assertEquals(Color(0xFF73E2C8), AgentFlowDarkColors.merged)
+        assertEquals(Color(0xFFF290A6), AgentFlowDarkColors.taint)
         assertEquals(Color(0xFF161B22), AgentFlowDarkColors.tileBg)
         assertEquals(Color(0xFFA4C8FF), AgentFlowDarkColors.tileFg)
 
@@ -105,12 +152,12 @@ class AgentFlowDesignTokensTest {
         assertEquals(Color(0xFF9A5300), AgentFlowLightColors.needs)
         assertEquals(Color(0xFF007F43), AgentFlowLightColors.done)
         assertEquals(Color(0xFFC61D25), AgentFlowLightColors.failed)
-        assertEquals(Color(0xFF5F5A70), AgentFlowLightColors.idle)
+        assertEquals(Color(0xFF5D6573), AgentFlowLightColors.idle)
         assertEquals(Color(0xFF3F5A78), AgentFlowLightColors.refusal)
-        assertEquals(Color(0xFF5834A7), AgentFlowLightColors.sealed)
+        assertEquals(Color(0xFF2F55A8), AgentFlowLightColors.sealed)
         assertEquals(Color(0xFF007190), AgentFlowLightColors.human)
-        assertEquals(Color(0xFF6745BF), AgentFlowLightColors.merged)
-        assertEquals(Color(0xFF9E206F), AgentFlowLightColors.taint)
+        assertEquals(Color(0xFF006B68), AgentFlowLightColors.merged)
+        assertEquals(Color(0xFFB02450), AgentFlowLightColors.taint)
         assertEquals(Color(0xFFEDF0F5), AgentFlowLightColors.tileBg)
         assertEquals(Color(0xFF224B9B), AgentFlowLightColors.tileFg)
 

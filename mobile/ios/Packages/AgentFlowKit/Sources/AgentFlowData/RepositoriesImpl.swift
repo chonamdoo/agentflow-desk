@@ -197,7 +197,7 @@ public struct EmptyBody: Encodable, Sendable {
     public init() {}
 }
 
-public final class LiveAgentFlowRepository: ComposerModelRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
+public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     let apiClient: AgentFlowAPIClient
     let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
@@ -1075,6 +1075,45 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             bearerToken: token
         )
         return DtoMapper.mapDiffFiles(dto)
+    }
+
+    public func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage? {
+        struct UsageResponse: Decodable, Sendable {
+            let sessionId: String
+            let contextUsage: ComposerUsage?
+        }
+        let sessionID = scope.sessionID
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
+        let response: UsageResponse = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/usage/sessions/\(key)",
+            bearerToken: token
+        )
+        guard response.sessionId == sessionID else {
+            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
+        }
+        guard let active = await profileStore.activeProfile(),
+              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        guard let usage = response.contextUsage else { return nil }
+        let valid: Bool
+        switch usage.usageStatus {
+        case "observed":
+            valid = (usage.usedTokens ?? -1) >= 0 && (usage.remainingTokens ?? 0) >= 0 && (usage.usedPercent ?? 0) >= 0
+        case "unknown":
+            valid = usage.usedTokens == nil && usage.remainingTokens == nil && usage.usedPercent == nil
+        default:
+            valid = false
+        }
+        guard valid, (usage.contextWindowTokens ?? 0) >= 0 else {
+            throw DomainError.invalidInput("컨텍스트 사용량을 확인할 수 없어요.")
+        }
+        return usage
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {

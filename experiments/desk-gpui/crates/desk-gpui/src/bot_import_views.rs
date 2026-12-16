@@ -1,3 +1,7 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_fixed_wrap_row_tight, render_row_between_clamped, render_wrap_row_tight,
+};
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -235,12 +239,7 @@ pub fn render_gallery_tab(
         import_state.selected_category.clone()
     };
 
-    let mut cat_row = div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_wrap()
-        .gap(px(space::S1_5U));
+    let mut cat_row = render_fixed_wrap_row_tight();
     for (cat_id, label_ko) in categories {
         let active = current_cat == cat_id;
         let click_cat = cat_id.clone();
@@ -409,13 +408,7 @@ pub fn render_gallery_tab(
                         this.trigger_template_preview(tpl_id.clone(), tpl_version, cx);
                     }))
                     .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_row_between_clamped()
                             .child(
                                 div()
                                     .flex_1()
@@ -445,7 +438,7 @@ pub fn render_gallery_tab(
         .block()
         .flex_shrink_0()
         .min_h_0()
-        .max_h(px(230.0))
+        .max_h(px(dim::legacy::D230))
         .w_full()
         .overflow_y_scroll()
         .child(grid_body);
@@ -457,13 +450,7 @@ pub fn render_gallery_tab(
         .flex_col()
         .gap(px(space::S2_5U))
         .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            render_row_between_clamped()
                 .child(
                     div()
                         .flex_1()
@@ -514,12 +501,7 @@ pub fn render_import_tab(
     cx: &mut Context<AddBotModal>,
 ) -> Div {
     let import_state = &modal.state.import_state;
-    let mut mode_row = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(space::S1_5U));
+    let mut mode_row = render_wrap_row_tight();
     for mode in ImportInputMode::ALL {
         let active = import_state.import_mode == mode;
         mode_row = mode_row.child(
@@ -692,13 +674,7 @@ fn render_preview_inspection(
         .flex_col()
         .gap(px(space::S1_5U))
         .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            render_row_between_clamped()
                 .child(
                     div()
                         .flex_1()

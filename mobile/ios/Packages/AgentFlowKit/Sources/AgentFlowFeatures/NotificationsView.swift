@@ -46,9 +46,9 @@ public struct NotificationsView: View {
                                 size: 16,
                                 color: palette.color(for: item.kind.cardState.tone)
                             )
-                            .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 6) {
+                            .padding(.top, AgentFlowSpace.u0_5)
+                            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v5) {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
                                     if unread {
                                         Circle()
                                             .fill(palette.needs)
@@ -59,7 +59,7 @@ public struct NotificationsView: View {
                                         .foregroundStyle(palette.fg)
                                         .multilineTextAlignment(.leading)
                                 }
-                                HStack(spacing: 6) {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
                                     if let label = UserFacingCopy.boardKindLabelKo(item.rawKind) {
                                         KindTag(label)
                                     } else {
@@ -83,7 +83,7 @@ public struct NotificationsView: View {
                 }
 
                 SectionHeading(text: "푸시 본문")
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     Text("\"봇 이름: 종류 승인 필요\"")
                         .font(AgentFlowFont.mono.weight(.semibold)).foregroundStyle(palette.fg)
                     Text("고정 형식입니다. 금액·수신자·해시는 본문에 넣지 않습니다.")

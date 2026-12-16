@@ -240,7 +240,7 @@ fun ProjectSessionScreen(
                     val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
                     DsCard {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
@@ -284,7 +284,7 @@ fun ProjectSessionScreen(
                     }
                     DsCard {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
@@ -376,7 +376,7 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
                             shape = bubbleShape,
                             borderColor = tokens.line2,
                         )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(

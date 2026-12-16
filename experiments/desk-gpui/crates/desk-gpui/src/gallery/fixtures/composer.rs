@@ -14,8 +14,8 @@ const SOURCES: &[&str] = &["composer.rs"];
 const LONG_PROMPT: &str = "https://ci.internal.example.com/organizations/platform/runs/20261207/summary.json 첨부 파일과 함께 변경된 diff를 점검해 주세요.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ComposerAttachments, SOURCES;
-    "typical", Typical, typical, || sv(&["메시지 첨부 영역", "파일 추가", "spec.md"]), None;
-    "empty", Empty, empty, || sv(&["메시지 첨부 영역", "첨부된 파일이 없습니다.", "파일 추가"]), None;
+    "typical", Typical, typical, || sv(&["메시지 첨부 영역", "svg-button:gallery-composer-attach", "spec.md"]), None;
+    "empty", Empty, empty, || sv(&["메시지 첨부 영역", "첨부된 파일이 없습니다.", "svg-button:gallery-composer-attach"]), None;
     "dense", Dense, dense, || sv(&["메시지 첨부 영역", "IMG", "CODE", "DOC", "ZIP"]), None;
     "blocked", Blocked, blocked, || sv(&["메시지 첨부 영역", "응답 생성 중에는 첨부를 변경할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["메시지 첨부 영역", LONG_PROMPT]), None;
@@ -100,8 +100,15 @@ fn build_view(
             attachments.len(),
             buf.text().chars().count()
         );
-        let attach_btn =
-            render_attach_button("gallery-composer-attach", palette, disabled, |_, _| {});
+        let attach_btn = render_attach_button(
+            "gallery-composer-attach",
+            crate::composer::ComposerLayout::for_width(
+                crate::theme::thread_layout::READING_MAX_WIDTH_PX,
+            ),
+            palette,
+            disabled,
+            |_, _| {},
+        );
         let footer = div()
             .w_full()
             .flex()

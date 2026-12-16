@@ -294,21 +294,19 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     useBotDraftStore.getState().purgeAll();
   });
 
-  it("aligns ambient-bar, statusbar gap, starter flex-start, session 72px textarea, and mobile composer CSS layers", async () => {
+  it("aligns ambient-bar, statusbar gap, starter flex-start, shared textarea, and mobile composer CSS layers", async () => {
     const css = readFileSync(INDEX_CSS_PATH, "utf8");
     const threadViewSource = readFileSync(THREAD_VIEW_PATH, "utf8");
 
     expect(css).toContain('[data-e810-shell="true"] [data-testid="ambient-footer"].statusbar {');
     expect(css).toContain("gap: var(--s2u);");
     expect(css).toContain(".request-example {\n    justify-content: flex-start;");
-    expect(css).toContain(
-      '[data-composer-surface="session"] .message-body {\n    min-height: var(--s9u);',
-    );
+    expect(css).not.toContain('[data-composer-surface="session"] .message-body');
     expect(css).toContain(
       "padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));",
     );
     expect(css).toContain("border-radius: var(--r-composer);");
-    expect(css).toContain("min-height: var(--s8u);");
+    expect(css).toContain("--r-composer: var(--sz-composer-radius);");
 
     const utilityBlocks = extractLayerBlocks(css, "utilities");
     expect(utilityBlocks.length).toBeGreaterThan(0);

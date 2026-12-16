@@ -3317,7 +3317,7 @@
   --aqua: var(--running);
   --composer-bg: var(--s1);
   --composer-line: color-mix(in srgb, var(--fg4) 80%, var(--composer-bg));
-  --r-composer: var(--r-2xl);
+  --r-composer: var(--sz-composer-radius);
   --composer-shadow: var(--lift-1);
   --mobile-nav-bg: var(--s1);
   --mobile-nav-border: var(--line-2);
@@ -3400,22 +3400,32 @@
 
 @layer components {
   .message-dock {
-    width: min(100%, 828px);
+    --composer-width: var(--sz-composer-max-width);
+    --composer-gutter: var(--s6u);
+    width: min(100%, calc(var(--composer-width) + 2 * var(--composer-gutter)));
+    min-width: 0;
     margin-inline: auto;
-    padding: var(--s3u) var(--s6u) max(var(--s6u), env(safe-area-inset-bottom));
+    padding: var(--s3u) var(--composer-gutter) max(var(--s6u), env(safe-area-inset-bottom));
     container: writing / inline-size;
   }
 
+  form.message-dock {
+    --composer-gutter: 0px;
+    padding: 0;
+  }
+
   .message-box {
-    --box-inset: var(--s4u);
-    --box-inset-y: var(--box-inset);
+    --box-inset: var(--s3_5u);
+    --box-inset-y: var(--s3u);
     --box-stroke: var(--border-hairline);
-    --control-gap: var(--s2_5u);
+    --control-gap: var(--s1_5u);
+    --composer-control: var(--sz-composer-button);
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: var(--control-gap);
+    gap: var(--s2u);
     min-width: 0;
-    padding: calc(var(--box-inset-y) - var(--box-stroke)) var(--box-inset) var(--box-inset-y);
+    min-height: var(--sz-composer-min-height);
+    padding: var(--box-inset-y) var(--box-inset);
     border: var(--box-stroke) solid var(--composer-line);
     border-radius: var(--r-composer);
     background: var(--composer-bg);
@@ -3438,12 +3448,13 @@
   }
 
   .message-body {
+    display: block;
     field-sizing: content;
     width: 100%;
     min-width: 0;
-    min-height: calc(var(--s8u) + var(--s7u) - var(--s1u));
-    max-height: min(244px, 32dvh);
-    padding: var(--s0_5u) var(--s2u);
+    min-height: calc(var(--sz-control-md) + var(--s1u));
+    max-height: min(130px, 32dvh);
+    padding: var(--s0_5u);
     font-size: 16px;
     line-height: var(--s6u);
     resize: none;
@@ -3474,18 +3485,30 @@
     gap: var(--control-gap);
   }
 
-  @container writing (width <= 760px) {
+  @container writing (width <= 556px) {
     .message-box {
-      --box-inset: var(--s3u);
-      padding: var(--box-inset-y) var(--box-inset);
-      gap: var(--s2u);
+      --box-inset: var(--s2_5u);
+      --box-inset-y: var(--s2u);
+      --composer-control: var(--sz-composer-compact-button);
+      gap: var(--s1_5u);
+    }
+
+    .message-body {
+      min-height: var(--sz-control-lg);
+      padding-block: 0;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .message-box {
+      --composer-control: var(--sz-control-lg);
     }
   }
 }
 
 @layer utilities {
   @media (width < 48rem) and (max-height: 540px) {
-    [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-dock) {
+    [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-tools) {
       flex-wrap: nowrap;
       overflow-x: auto;
 
@@ -3496,11 +3519,11 @@
       }
     }
 
-    [data-testid="project-chat-view"] .message-dock .candidate-title {
+    [data-testid="project-chat-view"] .candidate-title {
       padding-block: var(--s0_5u);
     }
 
-    [data-testid="project-chat-view"] .message-dock [role="listbox"] {
+    [data-testid="project-chat-view"] .candidate-title + [role="listbox"] {
       max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
       scroll-padding-block: var(--s1u);
     }
@@ -3547,8 +3570,8 @@
   }
 
   .message-tools button[data-size] {
-    min-width: var(--sz-control-lg);
-    min-height: var(--sz-control-lg);
+    min-width: var(--composer-control);
+    min-height: var(--composer-control);
     height: auto;
     padding: 0 var(--s2u);
     gap: var(--s1_5u);
@@ -3565,7 +3588,7 @@
   }
 
   .message-tools button[data-composer-picker="model"] {
-    max-width: min(206px, 100%);
+    max-width: min(240px, 100%);
     gap: calc(var(--s2u) - var(--box-stroke));
     padding-inline: var(--control-gap) var(--s3u);
   }
@@ -3573,6 +3596,7 @@
   .message-role-options {
     flex: 1;
     flex-wrap: nowrap;
+    justify-content: flex-end;
     min-width: 0;
     container: role-model / inline-size;
   }
@@ -3591,26 +3615,78 @@
     font-weight: 590;
   }
 
-  .message-send button[data-composer-submit] {
+  .message-tools button.message-attach {
+    width: var(--composer-control);
+    height: var(--composer-control);
+    padding: 0;
+  }
+
+  .message-tools button[data-composer-stop],
+  .message-tools button[data-composer-submit] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: var(--composer-control);
+    height: var(--composer-control);
+    padding: 0;
+    background: var(--action);
     color: var(--action-ink);
     border-radius: var(--r-lg);
   }
 
-  .message-send button:has(.message-submit-label) {
-    width: auto;
-    padding-inline: var(--s4u);
-    gap: var(--s2u);
-    font-size: var(--t-body);
-    font-weight: 590;
+  .message-tools button[data-composer-submit]:disabled {
+    background: var(--s3);
+    color: var(--fg4);
+    opacity: 1;
   }
 
-  @media (width < 48rem) {
-    .message-send button:has(.message-submit-label) {
-      width: var(--sz-control-lg);
-      padding-inline: 0;
+  .message-tools button[data-composer-submit] svg {
+    width: var(--sz-icon-lg);
+    height: var(--sz-icon-lg);
+  }
+
+  .message-submit-label {
+    display: none;
+  }
+
+  @container writing (width <= 380px) {
+    .message-tools,
+    .message-role-options,
+    .message-send {
+      gap: var(--border-hairline);
     }
-    .message-submit-label {
+
+    .message-tools button[data-composer-picker="context"] span {
       display: none;
+    }
+  }
+
+  @container writing (width < 292px) {
+    .message-role-options {
+      flex-wrap: wrap;
+      min-width: calc(2 * var(--composer-control) + var(--border-hairline));
+    }
+  }
+
+  .model-compact-icon {
+    display: none;
+  }
+
+  @container role-model (width < 155px) {
+    .message-tools button[data-composer-picker="model"] {
+      padding: 0;
+      width: var(--composer-control);
+    }
+
+    .message-tools button[data-composer-picker="model"] > :not(.model-compact-icon) {
+      display: none;
+    }
+
+    .message-tools button[data-composer-picker="model"] .model-compact-icon {
+      display: block;
+      width: var(--sz-icon-lg);
+      height: var(--sz-icon-lg);
     }
   }
 }
@@ -3624,29 +3700,10 @@
     justify-content: flex-start;
   }
 
-  [data-composer-surface="session"] .message-body {
-    min-height: var(--s9u);
-  }
-
   @media (width < 48rem) {
     .message-dock {
+      --composer-gutter: var(--s3_5u);
       padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));
-    }
-
-    .message-box {
-      --box-inset: var(--s2_5u);
-      --box-inset-y: var(--s2u);
-      padding: var(--box-inset-y) var(--box-inset);
-      gap: var(--s1_5u);
-      border-radius: var(--r-composer);
-    }
-
-    .message-body,
-    [data-composer-surface="session"] .message-body {
-      min-height: var(--s8u);
-      max-height: calc(var(--s8u) * 2);
-      padding-block: 0;
-      line-height: var(--s6u);
     }
   }
 }

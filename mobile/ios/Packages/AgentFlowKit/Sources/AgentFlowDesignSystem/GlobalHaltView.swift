@@ -25,7 +25,7 @@ public struct GlobalHaltView: View {
                     activeBanner(palette: palette)
                     HStack {
                         Spacer()
-                        VStack(spacing: 12) {
+                        VStack(spacing: AgentFlowSpace.u3) {
                             BotCharacterView(seed: "global-halt", state: .estopped, size: 76, groundColor: palette.bg)
                             Text("캐릭터의 빈 눈이 정지 상태를 보여 줍니다.")
                                 .font(AgentFlowFont.xxs)
@@ -57,7 +57,7 @@ public struct GlobalHaltView: View {
 
                 if state.statusKnown {
                     DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                             Text("정지 상태: \(state.estop.active ? "활성" : "비활성")")
                                 .font(AgentFlowFont.monoSmall)
                                 .foregroundStyle(palette.fg2)
@@ -66,7 +66,7 @@ public struct GlobalHaltView: View {
                                 .foregroundStyle(palette.fg2)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 4)
+                        .padding(.top, AgentFlowSpace.u1)
                     } label: {
                         Text(UserFacingCopy.diagnosticsSectionTitle)
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -117,8 +117,8 @@ public struct GlobalHaltView: View {
     }
 
     private func activeBanner(palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: "exclamationmark.triangle.fill")
                 Text("멈춤 고정됨")
             }
@@ -136,7 +136,7 @@ public struct GlobalHaltView: View {
                     .foregroundStyle(palette.fg3)
             }
         }
-        .padding(15)
+        .padding(AgentFlowLegacySpace.v15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(
             cornerRadius: AgentFlowRadius.xl,
@@ -156,10 +156,10 @@ public struct GlobalHaltView: View {
                 .foregroundStyle(palette.fg2)
             TextField("사유 (선택)", text: $engageReason)
                 .textFieldStyle(.plain)
-                .padding(10)
+                .padding(AgentFlowSpace.u2_5)
                 .frame(minHeight: 44)
                 .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                 .foregroundStyle(palette.fg)
 
             Button {
@@ -187,9 +187,9 @@ public struct GlobalHaltView: View {
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(palette.fg)
             ForEach(["예약 루틴", "봇 복구 단계", "자동 알림 대기열"], id: \.self) { item in
-                HStack(spacing: 8) {
+                HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "checkmark.circle")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                         .foregroundStyle(palette.ember)
                     Text(item)
                         .font(AgentFlowFont.xxs)
@@ -199,7 +199,7 @@ public struct GlobalHaltView: View {
             Text("조회와 승인은 지금도 됩니다. 자동 실행만 멈춰 있습니다.")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
-                .padding(.top, 2)
+                .padding(.top, AgentFlowSpace.u0_5)
         }
         .padding(AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -227,7 +227,7 @@ public struct GlobalHaltView: View {
             Button {
                 onIntent(.confirmRelease)
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "faceid")
                     Text(state.isSubmitting ? "확인 중" : "2단계: Face ID로 전체 정지 해제")
                 }

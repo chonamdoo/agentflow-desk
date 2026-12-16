@@ -80,8 +80,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import java.util.Locale
 
@@ -648,7 +651,7 @@ internal fun VoiceMicButton(
                     if (isListening) {
                         Modifier
                     } else {
-                        Modifier.border(1.dp, tokens.line, CircleShape)
+                        Modifier.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
                     },
                 ),
             contentAlignment = Alignment.Center,
@@ -692,13 +695,13 @@ internal fun VoiceListeningStrip(
                 .fillMaxWidth()
                 .clip(stripShape)
                 .background(tokens.sunk, stripShape)
-                .border(1.dp, tokens.ember.copy(alpha = 0.38f), stripShape)
-                .padding(start = 10.dp, end = 2.dp),
+                .border(AgentFlowBorder.hairline, tokens.ember.copy(alpha = 0.38f), stripShape)
+                .padding(start = AgentFlowSpacing.s2_5u, end = AgentFlowSpacing.s0_5u),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
@@ -720,7 +723,7 @@ internal fun VoiceListeningStrip(
                     .heightIn(min = 44.dp)
                     .clip(RoundedCornerShape(AgentFlowRadius.sm))
                     .clickable(role = Role.Button, onClickLabel = "음성 입력 중지", onClick = onStop)
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = AgentFlowSpacing.s2_5u),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -764,13 +767,13 @@ internal fun VoiceStatusBanner(
                 .testTag("composer-voice-banner")
                 .clip(cardShape)
                 .background(tokens.s1, cardShape)
-                .border(1.dp, borderColor, cardShape)
-                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .border(AgentFlowBorder.hairline, borderColor, cardShape)
+                .padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s1_5u, top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s2u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -822,7 +825,7 @@ internal fun VoiceStatusBanner(
                             modifier = Modifier
                                 .clip(pillShape)
                                 .background(tokens.ember, pillShape)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowLegacySpacing.dp7),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(

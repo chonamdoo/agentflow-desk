@@ -454,7 +454,7 @@ private struct SettingsThisDeviceSectionContent: View {
                 .padding(.horizontal, AgentFlowSpace.u3)
                 Rectangle().fill(palette.line).frame(height: 1)
                 Toggle(isOn: $readAloud) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("읽어 주기").font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                         Text("턴이 끝나면 마지막 메시지를 읽습니다").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     }
@@ -465,7 +465,7 @@ private struct SettingsThisDeviceSectionContent: View {
                 .padding(.horizontal, AgentFlowSpace.u3)
                 Rectangle().fill(palette.line).frame(height: 1)
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("조용한 시간").font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                         Button { editingQuietHours = true } label: {
                             Text(QuietHours(startMinute: quietStart, endMinute: quietEnd).summary)
@@ -980,7 +980,7 @@ private struct ConnectorHealthRowContent: View {
         let textColor = palette.badgeTextColor(for: row.stateTone, isDark: colorScheme == .dark)
         VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(row.label)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg)
@@ -998,10 +998,10 @@ private struct ConnectorHealthRowContent: View {
                 Text(row.stateLabel)
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(textColor)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, AgentFlowSpace.u2)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: AgentFlowBorder.hairline))
             }
             .frame(minHeight: 52)
             .padding(.horizontal, AgentFlowSpace.u3)
@@ -1053,12 +1053,12 @@ private struct SettingsDesktopOnlySectionContent: View {
                     VStack(spacing: 0) {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: item.icon)
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .medium))
                                 .foregroundStyle(palette.fg4)
                                 .frame(width: 18)
                             Text(item.name).font(AgentFlowFont.ui).foregroundStyle(palette.fg4)
                             Spacer(minLength: 0)
-                            Image(systemName: "lock").font(.system(size: 13)).foregroundStyle(palette.fg4)
+                            Image(systemName: "lock").font(.system(size: AgentFlowTypeSize.xxs)).foregroundStyle(palette.fg4)
                         }
                         .frame(minHeight: 44)
                         .accessibilityLabel("\(item.name), 데스크톱에서만 바꿀 수 있습니다")
@@ -1178,7 +1178,7 @@ private struct SettingsAboutSectionContent: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "정보")
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
                     Text("AgentFlow Mobile")
                         .font(AgentFlowFont.ui.weight(.semibold))
@@ -1192,7 +1192,7 @@ private struct SettingsAboutSectionContent: View {
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
-            .padding(15)
+            .padding(AgentFlowLegacySpace.v15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
         }
@@ -1209,7 +1209,7 @@ private struct SettingsValueRow: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                 if let detail { Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3) }
             }
@@ -1220,10 +1220,10 @@ private struct SettingsValueRow: View {
                 Text(value)
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(textColor)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, AgentFlowLegacySpace.v9)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: AgentFlowBorder.hairline))
             } else {
                 Text(value).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
             }
@@ -1287,7 +1287,7 @@ public struct CapabilitiesView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     HStack(spacing: AgentFlowSpace.u3) {
                         Image(systemName: allowed ? "checkmark" : "xmark")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .bold))
                             .foregroundStyle(allowed ? palette.done : palette.failed)
                             .accessibilityHidden(true)
                         Text(row.0).font(AgentFlowFont.ui).foregroundStyle(palette.fg)

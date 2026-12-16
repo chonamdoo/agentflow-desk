@@ -216,7 +216,7 @@ fun BoardScreen(
                 DsCard(contentPadding = 18) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                     ) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
@@ -316,13 +316,13 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     val clickable = card.approvalId != null || card.runId != null
     DsCard(onClick = if (clickable) onClick else null) {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
+        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u), verticalAlignment = Alignment.Top) {
             BotAvatar(
                 seed = card.avatarSeed,
                 state = DeskMappers.mapCharacterState(card.cardState, estopped = false),
                 size = 44.dp,
             )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 Text(card.title, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = tokens.fg)
                 Text(
                     card.meta,
@@ -334,7 +334,7 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
         }
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CardStateBadge(card.cardState)
@@ -349,7 +349,7 @@ private fun BoardCardRow(card: BoardCard, nowMs: Long, onClick: () -> Unit) {
         card.parallelReview?.let { review ->
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MonoTag(review.quorumSummaryLabel())

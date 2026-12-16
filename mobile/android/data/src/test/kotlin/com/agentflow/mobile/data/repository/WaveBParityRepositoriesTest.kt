@@ -231,7 +231,7 @@ class WaveBParityRepositoriesTest {
         assertEquals(2, nodes[0].simulators.size)
         assertEquals("iPhone 16 Pro · Booted", nodes[0].simulators[0].displayLabel)
 
-        val usageRepo = UsageRepositoryImpl(hostRepo, api)
+        val usageRepo = UsageRepositoryImpl(hostRepo, api, com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry())
         val err = usageRepo.load().exceptionOrNull()
         assertTrue(err?.message?.contains("invalid_datetime") == true)
         assertTrue(err?.message?.contains("날짜 또는 시각이 올바르지 않습니다") == true)

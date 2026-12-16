@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -438,7 +439,7 @@ pub fn matches_chat_search(query: &str, haystack: &str) -> bool {
     haystack.to_lowercase().contains(&q.to_lowercase())
 }
 
-pub const CONTEXT_MENU_WIDTH_PX: f32 = 248.0;
+pub const CONTEXT_MENU_WIDTH_PX: f32 = dim::legacy::D248;
 
 pub fn context_menu_container(
     id: impl Into<ElementId>,
@@ -600,7 +601,7 @@ pub fn context_menu_toggle_item(
         })
         .child(
             div()
-                .w(px(16.0))
+                .w(px(component_size::ICON_MD))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -656,7 +657,7 @@ pub fn context_menu_human_item(
         })
         .child(
             div()
-                .w(px(16.0))
+                .w(px(component_size::ICON_MD))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1058,7 +1059,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
     }
 
     let bounds = layout.bounds();
-    let line_height = layout.line_height().max(px(1.0));
+    let line_height = layout.line_height().max(px(space::legacy::PX1));
     let Some(start_pos) = layout.position_for_index(start) else {
         return vec![bounds];
     };
@@ -1066,7 +1067,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
         return vec![Bounds::new(
             start_pos,
             size(
-                (bounds.right() - start_pos.x).max(px(2.0)),
+                (bounds.right() - start_pos.x).max(px(space::S0_5U)),
                 (bounds.bottom() - start_pos.y).max(line_height),
             ),
         )];
@@ -1075,7 +1076,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
     let same_line_eps = line_height * 0.5;
     if (end_pos.y - start_pos.y).abs() < same_line_eps {
         let x0 = start_pos.x.max(bounds.left());
-        let x1 = end_pos.x.min(bounds.right()).max(x0 + px(2.0));
+        let x1 = end_pos.x.min(bounds.right()).max(x0 + px(space::S0_5U));
         return vec![Bounds::new(
             point(x0, start_pos.y),
             size(x1 - x0, line_height),
@@ -1084,7 +1085,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
 
     let mut rects = Vec::new();
     let first_x0 = start_pos.x.max(bounds.left());
-    if bounds.right() > first_x0 + px(1.0) {
+    if bounds.right() > first_x0 + px(space::legacy::PX1) {
         rects.push(Bounds::new(
             point(first_x0, start_pos.y),
             size(bounds.right() - first_x0, line_height),
@@ -1095,7 +1096,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
     let max_lines = 2048usize;
     let mut guard = 0usize;
     while y + same_line_eps < end_pos.y && guard < max_lines {
-        if bounds.size.width > px(1.0) {
+        if bounds.size.width > px(space::legacy::PX1) {
             rects.push(Bounds::new(
                 point(bounds.left(), y),
                 size(bounds.size.width, line_height),
@@ -1106,7 +1107,7 @@ fn compute_selection_rects(layout: &TextLayout, range: Range<usize>) -> Vec<Boun
     }
 
     let last_x1 = end_pos.x.min(bounds.right());
-    if last_x1 > bounds.left() + px(1.0) {
+    if last_x1 > bounds.left() + px(space::legacy::PX1) {
         rects.push(Bounds::new(
             point(bounds.left(), end_pos.y),
             size(last_x1 - bounds.left(), line_height),

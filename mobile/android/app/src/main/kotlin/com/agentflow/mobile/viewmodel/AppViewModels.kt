@@ -3023,6 +3023,8 @@ class BriefingViewModel internal constructor(
 class UsageViewModel @Inject constructor(
     private val usageRepository: UsageRepository,
 ) : ViewModel() {
+    suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
+
     private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
     val state: StateFlow<Loadable<UsageSnapshot>> = mutableState.asStateFlow()
 

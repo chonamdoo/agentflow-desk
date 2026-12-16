@@ -93,11 +93,11 @@ const CATEGORY_LABELS: Record<StudioCategory, string> = {
 
 const STUDIO_PALETTE_CLASSES: Record<StudioPaletteKey, string> = {
   sunset: "from-rose-500/80 via-orange-500/70 to-amber-400/70",
-  ocean: "from-indigo-600/80 via-sky-500/70 to-cyan-400/70",
+  ocean: "from-blue-600/80 via-sky-500/70 to-cyan-400/70",
   forest: "from-emerald-600/80 via-teal-500/70 to-lime-400/70",
-  berry: "from-fuchsia-600/80 via-pink-500/70 to-amber-400/70",
+  berry: "from-rose-600/80 via-pink-500/70 to-amber-400/70",
   slate: "from-slate-700/85 via-blue-600/70 to-teal-500/70",
-  violet: "from-violet-600/80 via-blue-500/70 to-cyan-400/70",
+  violet: "from-blue-950/80 via-slate-600/70 to-blue-300/70",
   stone: "from-zinc-700/80 via-stone-600/70 to-amber-500/60",
 };
 
