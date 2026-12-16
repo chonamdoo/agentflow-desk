@@ -44,7 +44,8 @@ public final class AgentFlowAPIClient: Sendable {
         queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil,
         classifyApprovalRead: Bool = false,
-        classifyRecall: Bool = false
+        classifyRecall: Bool = false,
+        cachePolicy: URLRequest.CachePolicy? = nil
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -52,7 +53,8 @@ public final class AgentFlowAPIClient: Sendable {
             method: "GET",
             queryItems: queryItems,
             bearerToken: bearerToken,
-            bodyData: nil
+            bodyData: nil,
+            cachePolicy: cachePolicy
         )
         let result = try await sendRaw(
             request,
@@ -146,8 +148,8 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
-    func put<Body: Encodable & Sendable, Response: Decodable & Sendable>(
-        baseURL: URL, path: String, body: Body, bearerToken: String?
+    public func put<Body: Encodable & Sendable, Response: Decodable & Sendable>(
+        baseURL: URL, path: String, body: Body, bearerToken: String? = nil
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL, path: path, method: "PUT", queryItems: [],
@@ -159,17 +161,35 @@ public final class AgentFlowAPIClient: Sendable {
     public func delete(
         baseURL: URL,
         path: String,
+        queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil
     ) async throws {
         let request = try buildRequest(
             baseURL: baseURL,
             path: path,
             method: "DELETE",
-            queryItems: [],
+            queryItems: queryItems,
             bearerToken: bearerToken,
             bodyData: nil
         )
         _ = try await send(request)
+    }
+
+    public func delete<Response: Decodable & Sendable>(
+        baseURL: URL,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        bearerToken: String? = nil
+    ) async throws -> Response {
+        let request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "DELETE",
+            queryItems: queryItems,
+            bearerToken: bearerToken,
+            bodyData: nil
+        )
+        return try await execute(request)
     }
 
     private func buildRequest(
@@ -178,7 +198,8 @@ public final class AgentFlowAPIClient: Sendable {
         method: String,
         queryItems: [URLQueryItem],
         bearerToken: String?,
-        bodyData: Data?
+        bodyData: Data?,
+        cachePolicy: URLRequest.CachePolicy? = nil
     ) throws -> URLRequest {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true),
               let host = components.host,
@@ -201,6 +222,9 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.invalidInput("Unable to build request URL")
         }
         var request = URLRequest(url: url)
+        if let cachePolicy {
+            request.cachePolicy = cachePolicy
+        }
         request.httpMethod = method
         request.timeoutInterval = bodyData != nil ? 90 : 60
         request.setValue("application/json", forHTTPHeaderField: "Accept")

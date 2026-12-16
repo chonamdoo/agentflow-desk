@@ -426,18 +426,16 @@ public struct SessionWorkItemsSectionView: View {
                 }
 
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                    if canMutate {
-                        Button("항목 추가") {
-                            newTitle = ""
-                            newAssignee = ""
-                            newConstraint = ""
-                            viewModel.errorMessage = nil
-                            showingCreateSheet = true
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle())
-                        .disabled(viewModel.isMutating)
-                        .accessibilityIdentifier("session-work-items-add")
+                    Button("항목 추가") {
+                        newTitle = ""
+                        newAssignee = ""
+                        newConstraint = ""
+                        viewModel.errorMessage = nil
+                        showingCreateSheet = true
                     }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .disabled(!canMutate || viewModel.isMutating)
+                    .accessibilityIdentifier("session-work-items-add")
                     Button("새로고침") {
                         Task {
                             await viewModel.load(
@@ -686,7 +684,7 @@ public struct SessionWorkItemsSectionView: View {
                     .foregroundStyle(palette.done)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if canMutate && !item.status.isTerminal {
+            if !item.status.isTerminal {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                     if item.status != .inProgress {
                         actionButton("진행 중", palette: palette) {
@@ -703,12 +701,14 @@ public struct SessionWorkItemsSectionView: View {
                                 )
                             }
                         }
+                        .disabled(!canMutate || viewModel.isMutating)
                     }
                     actionButton("검증 완료", palette: palette) {
                         viewModel.errorMessage = nil
                         evidenceInput = item.evidenceRef ?? ""
                         pendingVerifyItem = item
                     }
+                    .disabled(!canMutate || viewModel.isMutating)
                     .accessibilityIdentifier("session-work-items-verify-\(item.id)")
                     actionButton("제외", palette: palette) {
                         Task {
@@ -724,6 +724,7 @@ public struct SessionWorkItemsSectionView: View {
                             )
                         }
                     }
+                    .disabled(!canMutate || viewModel.isMutating)
                 }
             }
         }

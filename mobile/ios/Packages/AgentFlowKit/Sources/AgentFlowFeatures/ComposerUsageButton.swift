@@ -5,6 +5,41 @@ import SwiftUI
 struct ComposerUsageSource: Sendable {
     let profile: RemoteHostProfile
     let repository: any ComposerUsageRepository
+    let compactionRepository: (any SessionCompactionPolicyRepository)?
+    let estopActive: Bool
+    let hostMode: HostMode?
+
+    init(
+        profile: RemoteHostProfile,
+        repository: any ComposerUsageRepository,
+        compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
+        estopActive: Bool = false,
+        hostMode: HostMode? = nil
+    ) {
+        self.profile = profile
+        self.repository = repository
+        self.compactionRepository = compactionRepository ?? (repository as? any SessionCompactionPolicyRepository)
+        self.estopActive = estopActive
+        self.hostMode = hostMode
+    }
+
+    var canMutateCompaction: Bool {
+        BotDashboardMemoryPolicy.canMutate(
+            scope: profile.scope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: true
+        )
+    }
+
+    var mutationDisabledReason: String? {
+        BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+            scope: profile.scope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: true
+        )
+    }
 
     static func sessionID(for target: ComposerModelTarget?, roomID: String?) -> String? {
         if let roomID { return roomID.isEmpty ? nil : "room:\(roomID)" }
@@ -27,15 +62,343 @@ extension EnvironmentValues {
     }
 }
 
+public struct ContextUsageDetailPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let scope: ComposerUsageScope
+    private let usage: ComposerUsage
+    private let isStale: Bool
+    private let busy: Bool
+    private let canMutate: Bool
+    private let mutationDisabledReason: String?
+    private let compactionRepository: (any SessionCompactionPolicyRepository)?
+    private let onRefreshUsage: () -> Void
+    @State private var actionController = ComposerCompactionActionController()
+    @State private var thresholdDraft: String
+    @State private var pendingCompactScope: ComposerUsageScope?
+
+    public init(
+        scope: ComposerUsageScope,
+        usage: ComposerUsage,
+        isStale: Bool = false,
+        busy: Bool = false,
+        canMutate: Bool = true,
+        mutationDisabledReason: String? = nil,
+        compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
+        onRefreshUsage: @escaping () -> Void = {}
+    ) {
+        self.scope = scope
+        self.usage = usage
+        self.isStale = isStale
+        self.busy = busy
+        self.canMutate = canMutate
+        self.mutationDisabledReason = mutationDisabledReason
+        self.compactionRepository = compactionRepository
+        self.onRefreshUsage = onRefreshUsage
+        let initialThreshold = usage.compaction?.thresholdPercent.map(String.init) ?? "70"
+        _thresholdDraft = State(initialValue: initialThreshold)
+    }
+
+    private var supportsSessionCompactionControls: Bool {
+        !scope.sessionID.hasPrefix("bot:") && !scope.sessionID.hasPrefix("room:")
+    }
+
+    private var parsedThresholdPercent: Int? {
+        let trimmed = thresholdDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber), let value = Int(trimmed), (1...100).contains(value) else {
+            return nil
+        }
+        return value
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let percentLabel = usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "미확인"
+        let usageBadgeText: String = {
+            if usage.isObservedZero { return "관측됨 · 0 토큰" }
+            if usage.isObserved { return "관측됨" }
+            return "사용량 미확인"
+        }()
+        let usageBadgeTone: StatusTone = usage.isObserved ? .done : .idle
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text("대화 문맥 · \(percentLabel)")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let model = usage.model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("모델: \(model)")
+                                .font(AgentFlowFont.monoXxs)
+                                .foregroundStyle(palette.fg2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("context-usage-model")
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    StatusPill(text: usageBadgeText, tone: usageBadgeTone)
+                        .accessibilityIdentifier("context-usage-status-pill")
+                }
+
+                if isStale {
+                    InlineNotice(
+                        tone: .needs,
+                        icon: "exclamationmark.triangle",
+                        title: "이전 사용량 표시 중",
+                        detail: "새로고침하지 못해 마지막으로 확인된 사용량을 표시합니다."
+                    )
+                }
+
+                if !usage.isObserved {
+                    InlineNotice(
+                        tone: .idle,
+                        icon: "questionmark.circle",
+                        title: "사용량 미확인",
+                        detail: "제공자가 현재 턴의 토큰 사용량을 아직 보고하지 않았습니다. 0 토큰과 구별됩니다."
+                    )
+                    .accessibilityIdentifier("context-usage-unknown-notice")
+                }
+
+                VStack(spacing: AgentFlowSpace.u2) {
+                    LabeledContent("사용한 토큰", value: usage.isObserved ? (usage.usedTokens?.formatted() ?? "—") : "미확인")
+                        .accessibilityIdentifier("context-usage-used-tokens")
+                    LabeledContent("남은 토큰", value: usage.isObserved ? (usage.remainingTokens?.formatted() ?? "—") : "미확인")
+                        .accessibilityIdentifier("context-usage-remaining-tokens")
+                    LabeledContent("전체 문맥 창", value: usage.contextWindowTokens?.formatted() ?? "미확인")
+                        .accessibilityIdentifier("context-usage-window-tokens")
+                }
+                .font(AgentFlowFont.xxs)
+                .padding(AgentFlowSpace.u3)
+                .agentFlowCard()
+
+                if let compaction = usage.compaction {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Text("조기 압축 정책")
+                                .font(AgentFlowFont.ui.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                            Spacer(minLength: 0)
+                            StatusPill(
+                                text: compaction.sourceLabelKo,
+                                tone: compaction.hasSessionOverride ? .running : .idle
+                            )
+                            .accessibilityIdentifier("context-compaction-source-pill")
+                        }
+
+                        LabeledContent("조기 압축 주체", value: compaction.ownerLabelKo)
+                            .font(AgentFlowFont.xxs)
+                            .accessibilityIdentifier("context-compaction-owner")
+
+                        if let inherited = compaction.inheritedFrom, !inherited.isEmpty {
+                            LabeledContent("상속 출처", value: inherited)
+                                .font(AgentFlowFont.xxs)
+                        }
+
+                        if let pct = compaction.thresholdPercent {
+                            let tokensDetail = compaction.thresholdTokens.map { " (\($0.formatted()) 토큰)" } ?? ""
+                            let triggerDetail = compaction.wouldTrigger == true ? " · 기준 도달" : ""
+                            LabeledContent("자동 압축 기준", value: "\(pct)%\(tokensDetail)\(triggerDetail)")
+                                .font(AgentFlowFont.xxs)
+                                .accessibilityIdentifier("context-compaction-threshold")
+                        } else {
+                            LabeledContent("자동 압축 기준", value: "제공자 기본 기준")
+                                .font(AgentFlowFont.xxs)
+                                .accessibilityIdentifier("context-compaction-threshold")
+                        }
+
+                        LabeledContent(
+                            "압축 호출 횟수",
+                            value: "자동 \(compaction.autoCompactCount) · 수동 \(compaction.manualCompactCount) · 합계 \(compaction.totalCompactCount)"
+                        )
+                        .font(AgentFlowFont.xxs)
+                        .accessibilityIdentifier("context-compaction-counts")
+
+                        if supportsSessionCompactionControls {
+                            let canEditControls = canMutate && compactionRepository != nil && !actionController.isMutating
+                            let canCompactControls = canEditControls && !busy
+
+                            Divider()
+
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                TextField("1~100", text: $thresholdDraft)
+                                    .font(AgentFlowFont.monoSmall)
+                                    .padding(.horizontal, AgentFlowSpace.u2_5)
+                                    .frame(minHeight: 44)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                            .fill(palette.s2)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
+                                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                                    )
+                                    .disabled(!canEditControls)
+                                    .accessibilityLabel("세션 자동 압축 임계값(%)")
+                                    .accessibilityIdentifier("context-compaction-threshold-field")
+
+                                Button("임계값 적용") {
+                                    guard let pct = parsedThresholdPercent else { return }
+                                    Task {
+                                        let ok = await actionController.updatePolicy(
+                                            scope: scope,
+                                            mode: .custom,
+                                            thresholdPercent: pct,
+                                            canMutate: canMutate,
+                                            disabledReason: mutationDisabledReason,
+                                            repository: compactionRepository
+                                        )
+                                        if ok { onRefreshUsage() }
+                                    }
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(!canEditControls || parsedThresholdPercent == nil)
+                                .accessibilityIdentifier("context-compaction-apply-button")
+                            }
+
+                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                                Button("제공자 위임") {
+                                    Task {
+                                        let ok = await actionController.updatePolicy(
+                                            scope: scope,
+                                            mode: .provider,
+                                            thresholdPercent: nil,
+                                            canMutate: canMutate,
+                                            disabledReason: mutationDisabledReason,
+                                            repository: compactionRepository
+                                        )
+                                        if ok { onRefreshUsage() }
+                                    }
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(!canEditControls || compaction.source == "session_provider_delegation")
+                                .accessibilityIdentifier("context-compaction-provider-button")
+
+                                Button("세션 설정 해제") {
+                                    Task {
+                                        let ok = await actionController.updatePolicy(
+                                            scope: scope,
+                                            mode: .inherit,
+                                            thresholdPercent: nil,
+                                            canMutate: canMutate,
+                                            disabledReason: mutationDisabledReason,
+                                            repository: compactionRepository
+                                        )
+                                        if ok { onRefreshUsage() }
+                                    }
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(!canEditControls || !compaction.hasSessionOverride)
+                                .accessibilityIdentifier("context-compaction-release-button")
+
+                                Button("지금 문맥 압축") {
+                                    pendingCompactScope = scope
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .disabled(!canCompactControls)
+                                .accessibilityIdentifier("context-compaction-compact-now-button")
+                            }
+
+                            if !canMutate {
+                                Text(mutationDisabledReason ?? "보기 전용 연결에서는 압축 설정과 수동 압축을 실행할 수 없습니다.")
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("context-compaction-readonly-reason")
+                            } else if busy {
+                                Text("답변이 진행 중일 때는 수동 문맥 압축을 실행할 수 없습니다.")
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        if let notice = actionController.noticeMessage {
+                            InlineNotice(tone: .done, icon: "checkmark.circle", title: "압축 정책 반영됨", detail: notice)
+                        }
+                        if let error = actionController.errorMessage {
+                            RefusalNoticeBanner(title: "압축 요청 실패", detail: error) {
+                                actionController.errorMessage = nil
+                            }
+                        }
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
+            }
+            .padding(AgentFlowSpace.u4)
+        }
+        .onChange(of: scope) { _, nextScope in
+            pendingCompactScope = nil
+            actionController.resetForConnectionChange(scope: nextScope)
+        }
+        .onChange(of: usage.compaction?.thresholdPercent) { _, nextPct in
+            if let nextPct {
+                thresholdDraft = String(nextPct)
+            }
+        }
+        .confirmationDialog(
+            "이 대화의 문맥을 압축할까요?",
+            isPresented: Binding(
+                get: { pendingCompactScope != nil },
+                set: { if !$0 { pendingCompactScope = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingCompactScope
+        ) { capturedScope in
+            Button("지금 압축") {
+                pendingCompactScope = nil
+                Task {
+                    let ok = await actionController.compactNow(
+                        scope: capturedScope,
+                        canMutate: canMutate,
+                        busy: busy,
+                        disabledReason: mutationDisabledReason,
+                        repository: compactionRepository
+                    )
+                    if ok { onRefreshUsage() }
+                }
+            }
+            Button("취소", role: .cancel) {
+                pendingCompactScope = nil
+            }
+        } message: { _ in
+            Text("다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요.")
+        }
+    }
+}
+
 struct ComposerUsageButton: View {
     let repository: any ComposerUsageRepository
+    let compactionRepository: (any SessionCompactionPolicyRepository)?
     let scope: ComposerUsageScope
     let busy: Bool
     let wide: Bool
+    let canMutate: Bool
+    let mutationDisabledReason: String?
     @Environment(\.colorScheme) private var colorScheme
     @State private var state = ComposerUsageState()
     @State private var expanded = false
     @State private var refresh = 0
+
+    init(
+        repository: any ComposerUsageRepository,
+        compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
+        scope: ComposerUsageScope,
+        busy: Bool,
+        wide: Bool,
+        canMutate: Bool = true,
+        mutationDisabledReason: String? = nil
+    ) {
+        self.repository = repository
+        self.compactionRepository = compactionRepository ?? (repository as? any SessionCompactionPolicyRepository)
+        self.scope = scope
+        self.busy = busy
+        self.wide = wide
+        self.canMutate = canMutate
+        self.mutationDisabledReason = mutationDisabledReason
+    }
 
     private struct RefreshTrigger: Equatable {
         let scope: ComposerUsageScope
@@ -80,20 +443,24 @@ struct ComposerUsageButton: View {
                 .accessibilityValue(reading.stale ? "이전 사용량 · \(label)" : label)
                 .accessibilityIdentifier("composer-usage")
                 .popover(isPresented: $expanded) {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        Text("컨텍스트 · \(label)").font(.headline)
-                        if reading.stale {
-                            Text("새로고침하지 못해 이전 사용량을 표시합니다.").font(.footnote)
-                        }
-                        LabeledContent("사용한 토큰", value: usage.usageStatus == "observed" ? usage.usedTokens?.formatted() ?? "—" : "—")
-                        LabeledContent("남은 토큰", value: usage.usageStatus == "observed" ? usage.remainingTokens?.formatted() ?? "—" : "—")
-                        LabeledContent("전체 토큰", value: usage.contextWindowTokens?.formatted() ?? "—")
-                    }
-                    .padding(AgentFlowSpace.u4)
-                    .frame(idealWidth: AgentFlowComponentSize.composerPanel)
-                    .presentationDetents([.medium])
+                    ContextUsageDetailPanel(
+                        scope: scope,
+                        usage: usage,
+                        isStale: reading.stale,
+                        busy: busy,
+                        canMutate: canMutate,
+                        mutationDisabledReason: mutationDisabledReason,
+                        compactionRepository: compactionRepository,
+                        onRefreshUsage: { refresh += 1 }
+                    )
+                    .frame(idealWidth: AgentFlowComponentSize.composerPanel, idealHeight: 420)
+                    .presentationDetents([.medium, .large])
                 }
             }
+        }
+        .onChange(of: scope) { _, _ in
+            expanded = false
+            state.resetForConnectionChange()
         }
         .task(id: RefreshTrigger(scope: scope, busy: busy, refresh: refresh)) {
             guard !busy || expanded || state.current(for: scope) == nil else { return }

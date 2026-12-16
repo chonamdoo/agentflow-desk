@@ -109,12 +109,138 @@ public struct ComposerUsageScope: Hashable, Sendable {
     }
 }
 
-public struct ComposerUsage: Decodable, Sendable {
+public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
+    public let owner: String
+    public let source: String
+    public let inheritedFrom: String?
+    public let thresholdPercent: Int?
+    public let thresholdTokens: Int?
+    public let wouldTrigger: Bool?
+    public let autoCompactCount: Int
+    public let manualCompactCount: Int
+    public let totalCompactCount: Int
+
+    public init(
+        owner: String = "provider",
+        source: String = "provider_default",
+        inheritedFrom: String? = nil,
+        thresholdPercent: Int? = nil,
+        thresholdTokens: Int? = nil,
+        wouldTrigger: Bool? = nil,
+        autoCompactCount: Int = 0,
+        manualCompactCount: Int = 0,
+        totalCompactCount: Int = 0
+    ) {
+        self.owner = owner
+        self.source = source
+        self.inheritedFrom = inheritedFrom
+        self.thresholdPercent = thresholdPercent
+        self.thresholdTokens = thresholdTokens
+        self.wouldTrigger = wouldTrigger
+        self.autoCompactCount = autoCompactCount
+        self.manualCompactCount = manualCompactCount
+        self.totalCompactCount = totalCompactCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case owner
+        case source
+        case inheritedFrom
+        case thresholdPercent
+        case thresholdTokens
+        case wouldTrigger
+        case autoCompactCount
+        case manualCompactCount
+        case totalCompactCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.owner = try container.decodeIfPresent(String.self, forKey: .owner) ?? "provider"
+        self.source = try container.decodeIfPresent(String.self, forKey: .source) ?? "provider_default"
+        self.inheritedFrom = try container.decodeIfPresent(String.self, forKey: .inheritedFrom)
+        self.thresholdPercent = try container.decodeIfPresent(Int.self, forKey: .thresholdPercent)
+        self.thresholdTokens = try container.decodeIfPresent(Int.self, forKey: .thresholdTokens)
+        self.wouldTrigger = try container.decodeIfPresent(Bool.self, forKey: .wouldTrigger)
+        self.autoCompactCount = try container.decodeIfPresent(Int.self, forKey: .autoCompactCount) ?? 0
+        self.manualCompactCount = try container.decodeIfPresent(Int.self, forKey: .manualCompactCount) ?? 0
+        self.totalCompactCount = try container.decodeIfPresent(Int.self, forKey: .totalCompactCount)
+            ?? (self.autoCompactCount + self.manualCompactCount)
+    }
+
+    public var hasSessionOverride: Bool {
+        source == "session_override" || source == "session_provider_delegation"
+    }
+
+    public var sourceLabelKo: String {
+        switch source {
+        case "session_override":
+            return "세션 설정"
+        case "session_provider_delegation":
+            return "세션 설정 · 제공자 위임"
+        case "user_setting":
+            return "전역 설정 상속"
+        case "provider_default":
+            return "제공자 기본 위임"
+        default:
+            return source
+        }
+    }
+
+    public var ownerLabelKo: String {
+        switch owner.lowercased() {
+        case "session":
+            return "이 세션"
+        case "user", "global", "desk":
+            return "전역 사용자 설정"
+        case "provider":
+            return "제공자 기본 정책"
+        default:
+            return owner
+        }
+    }
+}
+
+public enum SessionCompactionUpdateMode: String, Codable, Sendable, Equatable, Hashable {
+    case custom
+    case provider
+    case inherit
+}
+
+public struct ComposerUsage: Decodable, Equatable, Sendable {
+    public let model: String?
     public let usageStatus: String
     public let usedTokens: Int?
     public let remainingTokens: Int?
     public let contextWindowTokens: Int?
     public let usedPercent: Double?
+    public let compaction: SessionCompactionPolicy?
+
+    public init(
+        model: String? = nil,
+        usageStatus: String,
+        usedTokens: Int? = nil,
+        remainingTokens: Int? = nil,
+        contextWindowTokens: Int? = nil,
+        usedPercent: Double? = nil,
+        compaction: SessionCompactionPolicy? = nil
+    ) {
+        self.model = model
+        self.usageStatus = usageStatus
+        self.usedTokens = usedTokens
+        self.remainingTokens = remainingTokens
+        self.contextWindowTokens = contextWindowTokens
+        self.usedPercent = usedPercent
+        self.compaction = compaction
+    }
+
+    public var isObserved: Bool {
+        usageStatus == "observed"
+    }
+
+    public var isObservedZero: Bool {
+        usageStatus == "observed" && usedTokens == 0
+    }
 
     public var percent: Double? {
         guard usageStatus == "observed", let usedPercent, usedPercent.isFinite, usedPercent >= 0 else { return nil }
@@ -124,4 +250,13 @@ public struct ComposerUsage: Decodable, Sendable {
 
 public protocol ComposerUsageRepository: Sendable {
     func fetchContextUsage(for scope: ComposerUsageScope) async throws -> ComposerUsage?
+}
+
+public protocol SessionCompactionPolicyRepository: Sendable {
+    func updateCompactionPolicy(
+        for scope: ComposerUsageScope,
+        mode: SessionCompactionUpdateMode,
+        thresholdPercent: Int?
+    ) async throws
+    func compactSessionNow(for scope: ComposerUsageScope) async throws
 }

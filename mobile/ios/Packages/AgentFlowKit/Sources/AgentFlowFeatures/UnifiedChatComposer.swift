@@ -535,7 +535,15 @@ struct UnifiedChatComposer: View {
                     }
                     if let usageSource, let usageID, !usageID.isEmpty {
                         let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
-                        ComposerUsageButton(repository: usageSource.repository, scope: scope, busy: isRunning || isSending, wide: wide)
+                        ComposerUsageButton(
+                            repository: usageSource.repository,
+                            compactionRepository: usageSource.compactionRepository,
+                            scope: scope,
+                            busy: isRunning || isSending,
+                            wide: wide,
+                            canMutate: usageSource.canMutateCompaction,
+                            mutationDisabledReason: usageSource.mutationDisabledReason
+                        )
                             .id(scope)
                             .fixedSize(horizontal: true, vertical: false)
                             .layoutPriority(1)

@@ -233,19 +233,226 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     }
 }
 
+public enum SessionReportedTodoStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case pending
+    case inProgress = "in_progress"
+    case completed
+    case cancelled
+    case unknown
+
+    public init(rawOptional: String?) {
+        switch rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "pending", "open", "todo":
+            self = .pending
+        case "in_progress", "running", "active":
+            self = .inProgress
+        case "completed", "done":
+            self = .completed
+        case "cancelled", "canceled", "dropped":
+            self = .cancelled
+        default:
+            self = .unknown
+        }
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .pending:
+            return "대기"
+        case .inProgress:
+            return "진행 중"
+        case .completed:
+            return "완료"
+        case .cancelled:
+            return "취소"
+        case .unknown:
+            return "미확인"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .pending, .unknown:
+            return .idle
+        case .inProgress:
+            return .running
+        case .completed:
+            return .done
+        case .cancelled:
+            return .refusal
+        }
+    }
+}
+
+public struct SessionReportedTodoEntry: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let text: String
+    public let status: SessionReportedTodoStatus
+
+    public init(id: String, text: String, status: SessionReportedTodoStatus) {
+        self.id = id
+        self.text = text
+        self.status = status
+    }
+}
+
+public struct SessionReportedTodoList: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let turnId: String?
+    public let status: String
+    public let todos: [SessionReportedTodoEntry]
+
+    public init(
+        id: String,
+        turnId: String? = nil,
+        status: String = "in_progress",
+        todos: [SessionReportedTodoEntry] = []
+    ) {
+        self.id = id
+        self.turnId = turnId
+        self.status = status
+        self.todos = todos
+    }
+
+    public var completedCount: Int {
+        todos.filter { $0.status == .completed }.count
+    }
+
+    public var totalCount: Int {
+        todos.count
+    }
+}
+
+public enum SessionSubagentLifecycleStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
+    case queued
+    case running
+    case completed
+    case failed
+    case stopped
+    case interrupted
+    case disconnected
+    case unknown
+
+    public init(rawOptional: String?) {
+        switch rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "queued", "pending", "starting":
+            self = .queued
+        case "running", "in_progress", "active":
+            self = .running
+        case "completed", "done", "succeeded":
+            self = .completed
+        case "failed", "error":
+            self = .failed
+        case "stopped", "cancelled", "canceled":
+            self = .stopped
+        case "interrupted":
+            self = .interrupted
+        case "disconnected", "lost", "connection_lost":
+            self = .disconnected
+        default:
+            self = .unknown
+        }
+    }
+
+    public var labelKo: String {
+        switch self {
+        case .queued:
+            return "대기"
+        case .running:
+            return "실행 중"
+        case .completed:
+            return "종료(완료)"
+        case .failed:
+            return "실패"
+        case .stopped:
+            return "중단됨"
+        case .interrupted:
+            return "연결·실행 중단"
+        case .disconnected:
+            return "연결 단절"
+        case .unknown:
+            return "상태 미확인"
+        }
+    }
+
+    public var tone: StatusTone {
+        switch self {
+        case .queued, .unknown:
+            return .idle
+        case .running:
+            return .running
+        case .completed:
+            return .done
+        case .failed:
+            return .failed
+        case .stopped, .interrupted, .disconnected:
+            return .needs
+        }
+    }
+}
+
+public struct SessionSubagentStats: Codable, Sendable, Equatable, Hashable {
+    public let totalTokens: Int?
+    public let toolUses: Int?
+    public let durationMs: Int?
+
+    public init(totalTokens: Int? = nil, toolUses: Int? = nil, durationMs: Int? = nil) {
+        self.totalTokens = totalTokens
+        self.toolUses = toolUses
+        self.durationMs = durationMs
+    }
+}
+
+public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let turnId: String?
+    public let childThreadId: String
+    public let status: SessionSubagentLifecycleStatus
+    public let agentType: String?
+    public let description: String?
+    public let summary: String?
+    public let stats: SessionSubagentStats?
+
+    public init(
+        id: String,
+        turnId: String? = nil,
+        childThreadId: String,
+        status: SessionSubagentLifecycleStatus,
+        agentType: String? = nil,
+        description: String? = nil,
+        summary: String? = nil,
+        stats: SessionSubagentStats? = nil
+    ) {
+        self.id = id
+        self.turnId = turnId
+        self.childThreadId = childThreadId
+        self.status = status
+        self.agentType = agentType
+        self.description = description
+        self.summary = summary
+        self.stats = stats
+    }
+}
+
 public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let session: ProjectSessionSummary
     public let messages: [ProjectSessionMessage]
     public let hasResolvedCardState: Bool
+    public let reportedTodoLists: [SessionReportedTodoList]
+    public let observedSubagents: [SessionObservedSubagent]
 
     public init(
         session: ProjectSessionSummary,
         messages: [ProjectSessionMessage] = [],
-        hasResolvedCardState: Bool = false
+        hasResolvedCardState: Bool = false,
+        reportedTodoLists: [SessionReportedTodoList] = [],
+        observedSubagents: [SessionObservedSubagent] = []
     ) {
         self.session = session
         self.messages = messages
         self.hasResolvedCardState = hasResolvedCardState
+        self.reportedTodoLists = reportedTodoLists
+        self.observedSubagents = observedSubagents
     }
 }
 

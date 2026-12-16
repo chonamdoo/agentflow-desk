@@ -158,7 +158,13 @@ public struct RootView: View {
             }
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
-            ComposerUsageSource(profile: $0, repository: stores.composerModelRepository)
+            ComposerUsageSource(
+                profile: $0,
+                repository: stores.composerModelRepository,
+                compactionRepository: stores.composerModelRepository,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode
+            )
         })
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
@@ -556,6 +562,16 @@ public struct RootView: View {
                 },
                 onRefreshMessages: {
                     stores.bots.send(.loadBotMessages(botId: botId))
+                },
+                hostId: stores.connection.state.activeProfile?.id,
+                dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none")",
+                dashboardMemoryClient: stores.connection.state.workspace?.botDashboardMemoryClient(),
+                recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                onOpenSettings: {
+                    router.push(.settings)
+                },
+                onUnauthorized: {
+                    stores.connection.send(.sessionUnauthorized)
                 },
                 onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0, model: $1, attachments: $2, deepDrill: $3)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
