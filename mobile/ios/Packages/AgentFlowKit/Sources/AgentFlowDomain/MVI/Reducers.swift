@@ -3125,7 +3125,9 @@ public struct ProjectSessionReducer: MviReducer {
         case .sendMessageWithVerifiedQuotes(let verifiedQuoteRefs):
             let rawText = next.composerText
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(verifiedQuoteRefs)
+            let currentlyAttached = Set(next.attachedQuotes.map(\.ref))
+            let consentedQuotes = verifiedQuoteRefs.filter { currentlyAttached.contains($0) }
+            let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(consentedQuotes)
             guard !next.sessionId.isEmpty, (!trimmed.isEmpty || !next.attachments.isEmpty), !next.isSending else {
                 return ReduceResult(state: next)
             }

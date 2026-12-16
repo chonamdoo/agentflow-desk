@@ -1202,6 +1202,49 @@ final class ConversationRecallTests: XCTestCase {
             return
         }
         XCTAssertEqual(sentQuoteRefs, [verifiedSource.quoteRef])
+
+        let secondVerifiedSource = sampleSource(sessionId: "sess-3", itemId: "item-3")
+        var removedState = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "sess-target", projectName: "Alpha", cachedSession: nil)
+        ).state
+        removedState = reducer.reduce(
+            state: removedState,
+            intent: .attachQuote(AttachedQuoteDraft(source: verifiedSource, hostId: "desk-a"))
+        ).state
+        removedState = reducer.reduce(
+            state: removedState,
+            intent: .attachQuote(AttachedQuoteDraft(source: secondVerifiedSource, hostId: "desk-a"))
+        ).state
+        removedState = reducer.reduce(state: removedState, intent: .updateComposer("철회된 인용 제외")).state
+        removedState = reducer.reduce(
+            state: removedState,
+            intent: .removeQuote(sessionId: verifiedSource.sessionId, itemId: verifiedSource.itemId)
+        ).state
+        let partialSend = reducer.reduce(
+            state: removedState,
+            intent: .sendMessageWithVerifiedQuotes([verifiedSource.quoteRef, secondVerifiedSource.quoteRef])
+        )
+        guard case .postMessageWithRecall(_, _, _, _, _, _, let remainingQuoteRefs, _) = partialSend.effects.first else {
+            XCTFail("Expected postMessageWithRecall with only still-attached verified quote")
+            return
+        }
+        XCTAssertEqual(remainingQuoteRefs, [secondVerifiedSource.quoteRef])
+
+        let allRemovedState = reducer.reduce(
+            state: removedState,
+            intent: .removeQuote(sessionId: secondVerifiedSource.sessionId, itemId: secondVerifiedSource.itemId)
+        ).state
+        let plainSend = reducer.reduce(
+            state: allRemovedState,
+            intent: .sendMessageWithVerifiedQuotes([verifiedSource.quoteRef, secondVerifiedSource.quoteRef])
+        )
+        guard case .postMessage(let plainSessionId, let plainText, _, _, _) = plainSend.effects.first else {
+            XCTFail("Expected plain postMessage when all quotes were removed mid-verification")
+            return
+        }
+        XCTAssertEqual(plainSessionId, "sess-target")
+        XCTAssertEqual(plainText, "철회된 인용 제외")
     }
 
     @MainActor

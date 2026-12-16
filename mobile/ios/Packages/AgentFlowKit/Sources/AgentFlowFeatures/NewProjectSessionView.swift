@@ -1076,7 +1076,8 @@ public struct NewProjectSessionView: View {
                 }
                 switch verification {
                 case .success(let verified):
-                    verifiedQuoteRefs = verified.quoteRefs
+                    let currentlyAttached = Set(recallController.attachedQuotes.map(\.ref))
+                    verifiedQuoteRefs = verified.quoteRefs.filter { currentlyAttached.contains($0) }
                     verifiedExcludes = verified.excludeMemoryIds
                 case .failure(let reason):
                     viewModel.sendError = reason.userFacingMessageKo

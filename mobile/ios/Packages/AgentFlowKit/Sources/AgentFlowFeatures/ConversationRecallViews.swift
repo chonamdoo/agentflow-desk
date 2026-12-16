@@ -1177,6 +1177,7 @@ struct AttachedQuotesBannerView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .disabled(isVerifying)
                             .accessibilityLabel("인용 빼기")
                             .accessibilityIdentifier("recall-quote-remove-\(quote.ref.itemId)")
                         }
