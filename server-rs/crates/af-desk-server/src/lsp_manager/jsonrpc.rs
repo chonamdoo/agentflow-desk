@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -227,6 +227,8 @@ pub struct LspConnection {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingResponseMap,
     diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>>,
+    diagnostics_notify: Arc<Notify>,
+    push_diagnostics_wait: Duration,
     open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>>,
     next_id: AtomicU64,
     diagnostics_generation: Arc<AtomicU64>,
@@ -255,11 +257,13 @@ impl LspConnection {
         stdin: ChildStdin,
         stdout: ChildStdout,
         init_timeout: Duration,
+        push_diagnostics_wait: Duration,
     ) -> Result<Self, LspError> {
         let stdin = Arc::new(Mutex::new(stdin));
         let pending: PendingResponseMap = Arc::new(Mutex::new(HashMap::new()));
         let diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let diagnostics_notify = Arc::new(Notify::new());
         let open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics_generation = Arc::new(AtomicU64::new(0));
@@ -276,6 +280,7 @@ impl LspConnection {
                 worktree_root: worktree_root.clone(),
                 pending: Arc::clone(&pending),
                 diagnostics: Arc::clone(&diagnostics),
+                diagnostics_notify: Arc::clone(&diagnostics_notify),
                 open_documents: Arc::clone(&open_documents),
                 diagnostics_generation: Arc::clone(&diagnostics_generation),
                 discarded_late_responses: Arc::clone(&discarded_late_responses),
@@ -291,6 +296,8 @@ impl LspConnection {
             stdin,
             pending,
             diagnostics,
+            diagnostics_notify,
+            push_diagnostics_wait,
             open_documents,
             next_id: AtomicU64::new(1),
             diagnostics_generation,
@@ -631,10 +638,8 @@ impl LspConnection {
                 remaining_from(deadline),
             )
             .await?;
-        if let Some(stored) = self.diagnostics.lock().await.get(&uri).cloned()
-            && stored.document_version.is_none_or(|v| v == version)
-        {
-            return Ok((stored.generation, stored.document_version, stored.items));
+        if let Some(hit) = self.cached_diagnostics(&uri, version).await {
+            return Ok(hit);
         }
         if let Ok(pulled) = self
             .send_request(
@@ -668,17 +673,39 @@ impl LspConnection {
             );
             return Ok((gen_num, Some(version), normalized));
         }
-        let stored = self.diagnostics.lock().await.get(&uri).cloned();
-        if let Some(stored) = stored
-            && stored.document_version.is_none_or(|v| v == version)
-        {
-            return Ok((stored.generation, stored.document_version, stored.items));
+        let wait_deadline =
+            Instant::now() + remaining_from(deadline).min(self.push_diagnostics_wait);
+        loop {
+            let notified = self.diagnostics_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(hit) = self.cached_diagnostics(&uri, version).await {
+                return Ok(hit);
+            }
+            if tokio::time::timeout(remaining_from(wait_deadline), notified)
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
         Ok((
             self.diagnostics_generation.load(Ordering::Relaxed),
             Some(version),
             Vec::new(),
         ))
+    }
+
+    async fn cached_diagnostics(
+        &self,
+        uri: &str,
+        version: i64,
+    ) -> Option<(u64, Option<i64>, Vec<NormalizedDiagnostic>)> {
+        let stored = self.diagnostics.lock().await.get(uri).cloned()?;
+        stored
+            .document_version
+            .is_none_or(|v| v == version)
+            .then_some((stored.generation, stored.document_version, stored.items))
     }
 
     pub async fn send_request(
@@ -1117,6 +1144,7 @@ struct ReaderLoopContext {
     worktree_root: CanonicalWorktreeRoot,
     pending: PendingResponseMap,
     diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>>,
+    diagnostics_notify: Arc<Notify>,
     open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>>,
     diagnostics_generation: Arc<AtomicU64>,
     discarded_late_responses: Arc<AtomicU64>,
@@ -1250,6 +1278,7 @@ async fn handle_publish_diagnostics(ctx: &ReaderLoopContext, params: &Value) {
             items: normalized,
         },
     );
+    ctx.diagnostics_notify.notify_waiters();
 }
 
 fn extract_hover_text(raw: &Value) -> Option<String> {
