@@ -2534,6 +2534,39 @@ impl DeskDb {
         })
     }
 
+    pub fn qa_stale_lease_cancel_requested(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+    ) -> Result<bool, DbError> {
+        let Some(lease_id) = input
+            .get("leaseId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(false);
+        };
+        let node_id = input.get("nodeId").and_then(Value::as_str);
+        self.with_conn(|conn| {
+            sweep_expired_qa_leases_on_conn(conn, now_mono_ms())?;
+            let Some(row) =
+                find_attempt_for_lease_action(conn, request_id, platform, attempt, Some(lease_id))?
+            else {
+                return Ok(false);
+            };
+            let node_matches = match node_id {
+                Some(nid) => row.leased_by_node_id.as_deref() == Some(nid),
+                None => row.leased_by_node_id.is_some(),
+            };
+            Ok(row.state == "unknown"
+                && row.stop_requested_at.is_some()
+                && row.lease_id.as_deref() == Some(lease_id)
+                && node_matches)
+        })
+    }
+
     pub fn report_qa_attempt_with_evidence_files(
         &self,
         request_id: Option<&str>,

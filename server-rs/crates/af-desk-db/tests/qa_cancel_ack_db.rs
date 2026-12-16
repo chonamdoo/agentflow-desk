@@ -274,6 +274,20 @@ fn returning_node_report_on_cancel_requested_unknown_attempt_is_stale_and_stays_
     assert_eq!(pending["attempts"][0]["verdict"], "unknown");
     assert_eq!(pending["attempts"][0]["result"]["resultSha256"], "");
     assert!(pending["attempts"][0]["cancelRequestedAt"].is_string());
+    let probe = |body: &Value| {
+        db.qa_stale_lease_cancel_requested(
+            Some("req-cancel-restart"),
+            Some("android"),
+            Some(1),
+            body,
+        )
+        .expect("stale lease cancel probe")
+    };
+    assert!(probe(&recovery));
+    assert!(!probe(&foreign));
+    let mut other_node = recovery.clone();
+    other_node["nodeId"] = json!("node-other");
+    assert!(!probe(&other_node));
 
     let acked = db
         .cancel_ack_qa_job_lease(
@@ -399,6 +413,15 @@ fn report_whose_lease_expires_at_commit_is_stale_and_keeps_pending_cancel() {
     assert!(after["attempts"][0]["cancelRequestedAt"].is_string());
     assert_eq!(after["attempts"][0]["verdict"], "unknown");
     assert_eq!(after["attempts"][0]["result"]["resultSha256"], "");
+    assert!(
+        db.qa_stale_lease_cancel_requested(
+            Some("req-cancel-commit"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease_id, "nodeId": NODE }),
+        )
+        .expect("stale lease cancel probe")
+    );
 
     let acked = db
         .cancel_ack_qa_job_lease(
@@ -410,4 +433,67 @@ fn report_whose_lease_expires_at_commit_is_stale_and_keeps_pending_cancel() {
         .expect("cancel-ack after rejected report");
     assert_eq!(acked["state"], "cancelled");
     assert!(acked["verdict"].is_null());
+}
+
+#[test]
+fn late_report_without_cancel_request_is_stale_without_cancel_flag_and_stays_unknown() {
+    let db = open_mem();
+    register_node(&db);
+    let lease_id = start_running(&db, "req-late-no-cancel");
+    let body = json!({
+        "leaseId": lease_id,
+        "nodeId": NODE,
+        "verdict": "BLOCKED",
+        "code": "device_unavailable",
+        "reasonCode": "device_unavailable"
+    });
+    let late = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
+        Some("req-late-no-cancel"),
+        Some("android"),
+        Some(1),
+        &body,
+        now_mono_ms() + 100_000,
+    );
+    assert!(matches!(
+        late,
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+    assert!(
+        !db.qa_stale_lease_cancel_requested(
+            Some("req-late-no-cancel"),
+            Some("android"),
+            Some(1),
+            &body,
+        )
+        .expect("stale lease cancel probe")
+    );
+    let after = db.get_qa_request("req-late-no-cancel").expect("get after");
+    assert_eq!(after["attempts"][0]["state"], "unknown");
+    assert!(after["attempts"][0]["cancelRequestedAt"].is_null());
+}
+
+#[test]
+fn stale_lease_cancel_probe_is_false_while_running_lease_is_live() {
+    let db = open_mem();
+    register_node(&db);
+    let lease_id = start_running(&db, "req-live-cancel");
+    db.cancel_qa_attempt("req-live-cancel", "android", 1)
+        .expect("user cancel");
+    assert!(
+        !db.qa_stale_lease_cancel_requested(
+            Some("req-live-cancel"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease_id, "nodeId": NODE }),
+        )
+        .expect("stale lease cancel probe")
+    );
+    assert_eq!(
+        db.get_qa_request("req-live-cancel").expect("get")["attempts"][0]["state"],
+        "running"
+    );
 }

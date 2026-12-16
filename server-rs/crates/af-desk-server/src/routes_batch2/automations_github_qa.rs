@@ -3616,6 +3616,14 @@ async fn handle_qa(
                 {
                     return Some(*resp);
                 }
+                let stale_probe = matches!(action, "report" | "heartbeat").then(|| {
+                    (
+                        Some(rid.clone()),
+                        Some(plat.clone()),
+                        Some(att),
+                        body.clone(),
+                    )
+                });
                 let res = match action {
                     "heartbeat" => {
                         run_db(ctx.db, move |db| {
@@ -3658,7 +3666,7 @@ async fn handle_qa(
                 };
                 return Some(match res {
                     Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
-                    Err(err) => db_error_response(err, &b1),
+                    Err(err) => qa_lease_error_response(ctx.db, err, stale_probe, &b1).await,
                 });
             }
         }
@@ -3735,6 +3743,8 @@ async fn handle_qa(
             {
                 obj.insert("excludeOncallRepro".to_string(), Value::Bool(true));
             }
+            let stale_probe = matches!(rest, "report" | "heartbeat")
+                .then(|| (req_id.clone(), plat.clone(), att, body.clone()));
             let res = match rest {
                 "register" => run_db(ctx.db, move |db| db.register_qa_node(&body)).await,
                 "heartbeat" => run_db(ctx.db, move |db| db.heartbeat_qa_node(&body)).await,
@@ -3774,12 +3784,52 @@ async fn handle_qa(
             };
             return Some(match res {
                 Ok(val) => json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => qa_lease_error_response(ctx.db, err, stale_probe, &b1).await,
             });
         }
     }
 
     None
+}
+
+type QaStaleLeaseProbe = (Option<String>, Option<String>, Option<i64>, Value);
+
+async fn qa_lease_error_response(
+    db: &Arc<DeskDb>,
+    err: DbError,
+    probe: Option<QaStaleLeaseProbe>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (
+        DbError::Conflict {
+            code: "stale_lease",
+            message,
+        },
+        Some((rid, plat, att, body)),
+    ) = (&err, probe)
+    else {
+        return db_error_response(err, b1);
+    };
+    let cancel_requested = run_db(db, move |d| {
+        d.qa_stale_lease_cancel_requested(rid.as_deref(), plat.as_deref(), att, &body)
+    })
+    .await
+    .unwrap_or(false);
+    if !cancel_requested {
+        return db_error_response(err, b1);
+    }
+    json_response_opts(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "stale_lease",
+                "message": message,
+                "cancelRequested": true,
+            }
+        }),
+        b1.csp_host,
+        b1.skip_csp,
+    )
 }
 
 fn is_forbidden_ip(ip: IpAddr) -> bool {
