@@ -1164,6 +1164,18 @@ const AFFINITIES: &[SkillAffinity] = &[
         keywords: &["qa", "e2e", "smoke", "bug-bash"],
     },
     SkillAffinity {
+        id: "project-review",
+        stacks: &[],
+        primary_for: &[],
+        coding_core: false,
+        review_core: false,
+        review_boost: false,
+        niche: true,
+        skip_slug_segment_matching: true,
+        query_primary: true,
+        keywords: &["review_outcomes", "review_candidates"],
+    },
+    SkillAffinity {
         id: "qa-summary",
         stacks: &[],
         primary_for: &[],
