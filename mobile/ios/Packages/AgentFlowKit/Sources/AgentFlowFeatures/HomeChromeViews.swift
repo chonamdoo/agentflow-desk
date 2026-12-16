@@ -141,24 +141,26 @@ struct HomeStartSection: View {
     let idlePill: HomeConnectionPillState?
     let onTapPill: (HomeConnectionPillAction) -> Void
     let onSelectStarter: (HomeStarterItem) -> Void
+    var compactHeight = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
 
-        VStack(spacing: AgentFlowSpace.u4) {
-            VStack(spacing: AgentFlowSpace.u2) {
+        let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
+        VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
+            VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
                 RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                     .fill(palette.s2)
-                    .frame(width: 48, height: 48)
+                    .frame(width: emblem, height: emblem)
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
                     .overlay(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                             .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .overlay {
-                        BrandLogoView(size: 28, showTile: false)
+                        BrandLogoView(size: compactHeight ? AgentFlowComponentSize.iconLg : 28, showTile: false)
                     }
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
@@ -221,7 +223,7 @@ struct HomeStartSection: View {
             }
 
             if showStarters {
-                VStack(spacing: AgentFlowSpace.u3) {
+                VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
                     VStack(spacing: 0) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                             let iconTint = starterTintColor(for: item.iconTone, palette: palette)
@@ -250,7 +252,7 @@ struct HomeStartSection: View {
                                         .accessibilityHidden(true)
                                 }
                                 .padding(.horizontal, AgentFlowSpace.u4)
-                                .padding(.vertical, AgentFlowSpace.u3)
+                                .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
                                 .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                                 .contentShape(Rectangle())
                             }

@@ -124,7 +124,7 @@ public struct BriefingView: View {
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
                 } else if state.messages.isEmpty {
                     idleCanvas(
-                        minHeight: max(0, proxy.size.height),
+                        minHeight: max(0, proxy.size.height - proxy.safeAreaInsets.top - proxy.safeAreaInsets.bottom),
                         boardState: boardState,
                         orchestratorState: state,
                         isConnected: isConnected
@@ -460,15 +460,17 @@ public struct BriefingView: View {
             pendingConfirmations: boardState.titleCount
         )
 
-        return VStack(spacing: AgentFlowSpace.u3) {
-            Spacer(minLength: AgentFlowSpace.u7)
+        let compact = minHeight < AgentFlowLayout.homeStarterRegularHeight
+        return VStack(spacing: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
+            Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
 
             HomeStartSection(
                 items: HomeStarterItem.defaultItems,
                 showStarters: suggestions && !orchestratorState.isSending,
                 idlePill: idlePill,
                 onTapPill: handlePillAction,
-                onSelectStarter: handleStarterItem
+                onSelectStarter: handleStarterItem,
+                compactHeight: compact
             )
 
             if let appUpdates,

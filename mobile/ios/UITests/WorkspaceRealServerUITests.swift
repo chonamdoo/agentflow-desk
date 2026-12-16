@@ -19,6 +19,13 @@ final class WorkspaceRealServerUITests: XCTestCase {
         XCTAssertTrue(tools.isHittable)
         XCTAssertGreaterThanOrEqual(tools.frame.width, 44)
         XCTAssertGreaterThanOrEqual(tools.frame.height, 44)
+        let last = app.buttons["home-starter-continue-project"]
+        XCTAssertTrue(last.waitForExistence(timeout: 5))
+        XCTAssertTrue(last.isHittable)
+        let input = app.descendants(matching: .any)["home-composer-field"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(last.frame.maxY, input.frame.minY)
+        print("HOME_GEOMETRY width=\(app.frame.width) last=\(last.frame.maxY) input=\(input.frame.minY) plus=\(tools.frame.width)x\(tools.frame.height)")
         capture("home")
         tools.tap()
         let close = app.buttons["composer-tools-close"]
