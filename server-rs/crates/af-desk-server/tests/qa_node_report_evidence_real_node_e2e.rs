@@ -647,6 +647,7 @@ struct LateReportHook {
     seen: Vec<String>,
     report_responses: Vec<(u16, Value)>,
     heartbeat_responses: Vec<(&'static str, u16, Value)>,
+    mismatch_responses: Vec<(String, u16, &'static str, Value)>,
 }
 
 async fn send_upstream(
@@ -749,6 +750,113 @@ async fn cancel_and_expire_before_report(
             .heartbeat_responses
             .push((route, st, parsed));
     }
+    send_mismatch_probes(hook, upstream, &node_headers, request_id, &report).await;
+}
+
+async fn send_mismatch_probes(
+    hook: &Arc<Mutex<LateReportHook>>,
+    upstream: u16,
+    node_headers: &http::HeaderMap,
+    request_id: &str,
+    report: &Value,
+) {
+    let lease_id = report["leaseId"].as_str().expect("report leaseId");
+    let install_auth: http::HeaderValue = format!("Bearer {TEST_TOKEN}")
+        .parse()
+        .expect("install auth header");
+    let install_headers = json_headers(Some(&install_auth));
+    let jobs = format!("/api/qa-node/jobs/{request_id}/android/1");
+    let target = serde_json::json!({
+        "requestId": request_id,
+        "platform": "android",
+        "attempt": 1,
+    });
+    let cases = [
+        (
+            "foreign-lease",
+            node_headers,
+            "lease-not-held",
+            None,
+            "stale_lease",
+        ),
+        (
+            "bound-other-node",
+            node_headers,
+            lease_id,
+            Some("node-other"),
+            "qa_node_identity_mismatch",
+        ),
+        (
+            "install-other-node",
+            &install_headers,
+            lease_id,
+            Some("node-other"),
+            "lease_owner_mismatch",
+        ),
+    ];
+    for (case, headers, lid, node, want) in cases {
+        let mut report_body = report.clone();
+        report_body["leaseId"] = Value::from(lid);
+        let mut heartbeat_body = serde_json::json!({ "leaseId": lid });
+        if let Some(nid) = node {
+            report_body["nodeId"] = Value::from(nid);
+            heartbeat_body["nodeId"] = Value::from(nid);
+        }
+        let mut flat_report = report_body.clone();
+        let mut flat_heartbeat = heartbeat_body.clone();
+        for (key, value) in target.as_object().expect("target object") {
+            flat_report[key] = value.clone();
+            flat_heartbeat[key] = value.clone();
+        }
+        let probes = [
+            ("jobs-report", format!("{jobs}/report"), report_body),
+            (
+                "flat-report",
+                "/api/qa-node/report".to_string(),
+                flat_report,
+            ),
+            (
+                "jobs-heartbeat",
+                format!("{jobs}/heartbeat"),
+                heartbeat_body,
+            ),
+            (
+                "flat-heartbeat",
+                "/api/qa-node/heartbeat".to_string(),
+                flat_heartbeat,
+            ),
+        ];
+        for (route, path, body) in probes {
+            let (st, raw) = send_upstream(
+                upstream,
+                Method::POST,
+                &path,
+                headers,
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            hook.lock().expect("late hook").mismatch_responses.push((
+                format!("{case} {route}"),
+                st,
+                want,
+                parsed,
+            ));
+        }
+    }
+}
+
+fn assert_mismatch_probes_carry_no_cancel_flag(hook: &LateReportHook) {
+    assert_eq!(hook.mismatch_responses.len(), 12, "{:?}", hook.seen);
+    for (label, st, want, body) in &hook.mismatch_responses {
+        let want_status = if *want == "stale_lease" { 409 } else { 403 };
+        assert_eq!(*st, want_status, "{label}: {body}");
+        assert_eq!(body["error"]["code"], *want, "{label}: {body}");
+        assert!(
+            body["error"].get("cancelRequested").is_none(),
+            "{label}: {body}"
+        );
+    }
 }
 
 async fn spawn_late_report_proxy(hook: Arc<Mutex<LateReportHook>>) -> u16 {
@@ -844,6 +952,7 @@ async fn run_late_report(tag: &str, cancel_before_expiry: bool) -> LateReportRun
         seen: Vec::new(),
         report_responses: Vec::new(),
         heartbeat_responses: Vec::new(),
+        mismatch_responses: Vec::new(),
     }));
     let proxy_port = spawn_late_report_proxy(Arc::clone(&hook)).await;
     let repo_dir = server.root.join("late-repo");
@@ -979,6 +1088,7 @@ async fn real_node_acks_a_user_cancel_when_the_real_server_rejects_its_late_repo
         assert_eq!(body["error"]["cancelRequested"], true, "{route}: {body}");
     }
     assert_eq!(hook.heartbeat_responses.len(), 2);
+    assert_mismatch_probes_carry_no_cancel_flag(&hook);
     let report_idx = hook
         .seen
         .iter()
@@ -1048,6 +1158,7 @@ async fn real_node_leaves_a_late_report_unknown_when_no_cancel_was_requested() {
         );
     }
     assert_eq!(hook.heartbeat_responses.len(), 2);
+    assert_mismatch_probes_carry_no_cancel_flag(&hook);
     assert!(
         !hook.seen.iter().any(|r| r.ends_with("/cancel-ack")),
         "no cancel-ack without a cancel request: {:?}",
