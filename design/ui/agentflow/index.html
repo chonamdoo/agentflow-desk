@@ -3250,7 +3250,7 @@ const afUsageDemo={
  ].map(([id,provider,alias,a,b,c,d,tokens,cost])=>({id,provider,alias,tokens,cost,billing:'subscription',status:'ok',
    windows:provider==='AGY'?[]:[{label:'5시간',left:a,reset:b},{label:'주간',left:c,reset:d}]}))
 }
-function installPlanUsage(state){
+function installPlanUsage(state,desktop=false,previewMark=null){
  const norm=p=>p==='Antigravity'?'AGY':p
  const get=id=>state.accounts.find(a=>a.id===id)
  const group=p=>state.accounts.filter(a=>a.provider===norm(p))
@@ -3278,42 +3278,146 @@ function installPlanUsage(state){
   return periods(id).map(r=>r.label+' '+r.left+'% 남음').join(' · ')||'한도 정보 미제공'
  }
 
+ const subscriptions=()=>state.accounts.filter(x=>x.billing==='subscription')
+ const mark=previewMark||window.afMark
+ function services(active=account()){
+  const groups=new Map()
+  for(const x of subscriptions()){
+   const p=norm(x.provider)
+   if(!groups.has(p))groups.set(p,[])
+   groups.get(p).push(x)
+  }
+  return [...groups].map(([provider,accounts])=>{
+   const primary=accounts.find(x=>x.id===active)||accounts.find(x=>x.id===state.defaults[provider])||accounts[0]
+   const items=periods(primary.id).filter(w=>Number.isFinite(w.left))
+   const limit=items.find(w=>w.label==='5시간')||items[0]
+   const title=name(primary.id)+' · '+summary(primary.id)+' · 구독 계정 '+accounts.length+'개'
+   return {provider,accounts,primary,limit,title}
+  })
+ }
+ function logo(p,size){
+  return mark(p,'',size)||'<span class="aq-initial" aria-hidden="true">'+String(p).replace(/[^a-zA-Z0-9가-힣]/g,'').slice(0,1)+'</span>'
+ }
+ function ring(r,content='',fallback='–'){
+  const known=Number.isFinite(r?.left),value=known?Math.max(0,Math.min(100,r.left)):0
+  return `<span class="aq-dial" data-alert="${known&&warn(r)}" aria-hidden="true">
+    <svg width="42" height="42" viewBox="0 0 42 42" fill="none" stroke-width="3" focusable="false"><circle cx="21" cy="21" r="19" stroke="var(--af-stroke)" ${known?'':'stroke-dasharray="4 3"'}/>${value?'<circle cx="21" cy="21" r="19" pathLength="100" stroke="currentColor" stroke-linecap="round" stroke-dasharray="'+value+' 100" transform="rotate(-90 21 21)"/>':''}</svg>${content||'<b>'+(known?value+'%':fallback)+'</b>'}</span>`
+ }
  function compact(id=account()){
   if(!id)return ''
   const a=get(resolve(id)),rows=periods(a.id)
+  if(!a)return ''
   const r=rows.find(w=>w.label==='5시간')||rows[0]
   const hint=reason(a)||(r?r.label+' 남음':a.billing==='api'?'API':'한도 미제공')
-  const dial=r?`<span class="aq-dial" data-alert="${warn(r)}" aria-hidden="true">
-    <svg width="42" height="42" viewBox="0 0 42 42" fill="none" stroke-width="3" focusable="false"><circle cx="21" cy="21" r="19" stroke="var(--af-stroke)"/><circle cx="21" cy="21" r="19" pathLength="100" stroke="currentColor" stroke-linecap="${r.left?'round':'butt'}" stroke-dasharray="${r.left} 100" transform="rotate(-90 21 21)"/></svg><b>${r.left}%</b></span>`:'<span class="aq-more" aria-hidden="true">›</span>'
-  return `<span class="aq-glyph">${window.afMark(a.provider,'',23)}</span><span class="aq-who"><span><b>${a.provider}</b> · ${a.alias}</span><small>${hint}</small></span>${dial}`
+  const dial=r?ring(r):'<span class="aq-more" aria-hidden="true">›</span>'
+  if(desktop)return '<span class="aq-glyph">'+logo(a.provider,18)+'</span>'+(r?dial:'<b class="aq-type">'+(a.status==='expired'?'만료':a.billing==='api'?'API':'구독')+'</b>')
+  return `<span class="aq-glyph">${logo(a.provider,23)}</span><span class="aq-who"><span><b>${a.provider}</b> · ${a.alias}</span><small>${hint}</small></span>${dial}`
+ }
+ function face(g,small=false){
+  const glyph=logo(g.provider,small?15:18)
+  const expired=g.primary.status==='expired'
+  return small?ring(g.limit,glyph):'<span class="aq-glyph">'+glyph+'</span>'+ring(g.limit,'',expired?'!':'–')
+ }
+ function bundle(groups,small){
+  return groups.slice(0,3).map(g=>'<span class="aq-pair" title="'+g.title+'">'+face(g,small)+'</span>').join('')+(groups.length>3?'<b class="aq-plus">+'+(groups.length-3)+'</b>':'')
+ }
+ function rail(bind,show){
+  const groups=services()
+  if(!groups.length)return ''
+  const entries=groups.map(g=>{
+   const a=g.primary
+   const reset=g.limit?.reset?' · '+g.limit.label+' 한도 '+g.limit.reset+' 초기화':''
+   const label=g.title+reset+' · 구독 사용량 보기'
+   const attrs='aria-haspopup="dialog" data-sub-id="'+a.id+'"'
+   return bind(label,b=>show(b,a.id),'<span class="aq-pair">'+ring(g.limit,logo(g.provider,17))+'</span>','aq-service',false,attrs)
+  })
+  entries.push(bind('다른 구독 보기',b=>show(b,b.parentNode.querySelector('.aq-service[hidden]')?.dataset.subId),'','aq-overflow',false,'hidden aria-haspopup="dialog"'))
+  return '<div class="aq-strip" role="group" aria-label="구독 서비스별 남은 한도">'+entries.join('')+'</div>'
  }
  function button(id=account()){
-  return id?`<button type="button" class="aq-short" data-aq-open="${resolve(id)}" aria-haspopup="dialog" aria-label="${name(resolve(id))} · ${summary(id)} · 사용량 상세">${compact(id)}</button>`:''
+  if(!arguments.length&&id){
+   const groups=services()
+   if(groups.length)return '<button type="button" class="aq-bundle" data-aq-open="'+(groups.find(g=>g.primary.id===id)||groups[0]).primary.id+'" aria-haspopup="dialog" aria-label="'+groups.map(g=>g.title).join(', ')+' · 전체 구독 보기">'+bundle(groups,!desktop)+'</button>'
+  }
+  return id?`<button type="button" class="aq-short${desktop?' aq-mini':''}" data-aq-open="${resolve(id)}" aria-haspopup="dialog" aria-label="${name(resolve(id))} · ${summary(id)} · 사용량 상세" ${desktop?'title="'+name(resolve(id))+' · '+summary(id)+' · 전체 사용량 보기"':''}>${compact(id)}</button>`:''
  }
- function peek(anchor,id=account()){
-  const a=get(resolve(id)),rows=periods(a.id),key=anchor.closest('form')?'':window.afScopeKey?.()||''
+ function orderedGroups(id){
+  return services(state.origin||account()).map(g=>{
+   const first=g.accounts.find(x=>x.id===id)||g.primary
+   return {...g,primary:first,accounts:[first,...g.accounts.filter(x=>x.id!==first.id)]}
+  }).sort((x,y)=>Number(y.primary.id===id)-Number(x.primary.id===id))
+ }
+ function subscriptionList(a,period,selected,groups,single){
+  const renderAccount=x=>{
+   const times=periods(x.id)
+   const status=reason(x)||(x.billing==='api'?'API':'')
+   const detail=times.length?times.map(period).join(''):'<small>'+(x.status==='expired'?'다시 로그인해 주세요.':x.billing==='api'?apiText(x):'한도 정보 미제공')+'</small>'
+   const badge=x.id===a.id?selected:x.id===(state.origin||account())?'사용 중':state.defaults[x.provider]===x.id?'기본':''
+   return `<div class="aq-sub"><div class="aq-subhead"><b>${x.alias}</b>${badge?'<span class="aq-current">'+badge+'</span>':''}${status?'<span class="aq-status">'+status+'</span>':''}</div><div class="aq-limits">${detail}</div></div>`
+  }
+  return '<div class="aq-accounts" tabindex="0" role="region" aria-label="계정별 남은 한도">'+groups.map(g=>'<div class="aq-service-group">'+(single?'':'<div class="aq-provider">'+logo(g.provider,18)+'<strong>'+g.provider+'</strong><small>'+g.accounts.length+'개 계정</small></div>')+g.accounts.map(renderAccount).join('')+'</div>').join('')+'</div>'
+ }
+ function peek(anchor,id=account(),previewNavigate=null){
+  const strip=anchor.closest('.aq-strip')
+  const single=!!strip&&anchor.matches('.aq-service')
+  const fromRail=!!strip
+  const hiddenIds=strip?new Set([...strip.querySelectorAll('.aq-service[hidden]')].map(b=>b.dataset.subId)):null
+  const a=get(resolve(id)),rows=periods(a.id)
+  const reviewingOther=anchor.closest('.aq-strip,.aq-bundle')&&a.id!==account()
+  const key=anchor.closest('form')||reviewingOther||previewNavigate?'':window.afScopeKey?.()||''
   const label=key.startsWith('bot:')?'봇':'프로젝트'
   const scoped=state.scopes[key]===a.id
   const pop=document.createElement('dialog')
   pop.id='aq-floating'
   pop.setAttribute('aria-labelledby','aq-heading')
   const period=r=>`<div class="aq-cell" data-alert="${warn(r)}">
-    <div class="aq-value"><span>${r.label} 한도</span><b>${r.left}% 남음</b></div>
-    ${meter(r)}<small>${r.reset} 초기화</small></div>`
+    <div class="aq-value"><span>${r.label} 한도</span><b>${Number.isFinite(r.left)?r.left+'% 남음':'미제공'}</b></div>
+    ${Number.isFinite(r.left)?meter(r):''}${r.reset?'<small>'+r.reset+' 초기화</small>':''}</div>`
   const caption=reason(a)||(a.billing==='api'?'API':'구독')
-  pop.innerHTML=`<div class="aq-cap"><span class="aq-glyph">${window.afMark(a.provider,'',28)}</span>
+  pop.innerHTML=`<div class="aq-cap"><span class="aq-glyph">${logo(a.provider,24)}</span>
    <div><strong id="aq-heading">${name(a.id)}</strong><small>${caption} · 예시</small></div>
    <button type="button" aria-label="사용량 닫기" data-quota="close" autofocus><svg class="od-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"><path d="m6 6 12 12M6 18 18 6"/></svg></button></div>
    <div class="aq-values">${rows.length?rows.map(period).join(''):a.status==='expired'?'다시 로그인하면 사용량을 확인할 수 있어요.':a.billing==='api'?apiText(a)+'<small>누적 토큰과 예상 비용</small>':'한도 정보 미제공<small>이 계정은 잔여량과 초기화 시각을 제공하지 않아요.</small>'}</div>
    ${key&&!reason(a)?`<button type="button" data-quota="scope">${scoped?label+' 기본 계정 해제':'이 '+label+'의 기본 계정으로 설정'}</button><small role="status" class="aq-scope-note"></small>`:''}
    <button type="button" data-quota="report">사용량 리포트와 계정 관리<span aria-hidden="true">›</span></button>`
+  if(desktop){
+   const inReport=!!anchor.closest('.aq-overview')
+   pop.className='aq-desktop'
+   const cap=pop.querySelector('.aq-cap')
+   const candidates=orderedGroups(a.id)
+   if(a.billing==='api')candidates.unshift({provider:a.provider,accounts:[a],primary:a})
+   const groups=candidates.filter(g=>!fromRail||(single?g.primary.id===a.id:g.accounts.some(x=>hiddenIds.has(x.id))))
+   const shown=groups.flatMap(g=>g.accounts)
+   const apiCount=shown.filter(x=>x.billing==='api').length
+   const subscriptionCount=shown.filter(x=>x.billing==='subscription').length
+   if(!single)cap.querySelector('.aq-glyph').remove()
+   cap.querySelector('strong').textContent=single?a.provider:fromRail?'다른 구독':a.billing==='api'?'계정 사용량':'구독 사용량'
+   const counts=[]
+   if(!single&&subscriptionCount)counts.push('서비스 '+new Set(groups.map(g=>norm(g.provider))).size+'개')
+   if(apiCount)counts.push('API 계정 '+apiCount+'개')
+   if(subscriptionCount)counts.push('구독 계정 '+subscriptionCount+'개')
+   cap.querySelector('small').textContent=[...counts,'예시'].join(' · ')
+   const selected=inReport?(state.origin===a.id?'대화 중':'기본'):id===account()?'사용 중':state.defaults[a.provider]===id?'기본':'선택'
+   pop.querySelector('.aq-values').outerHTML=subscriptionList(a,period,selected,groups,single)
+   if(fromRail){
+    pop.classList.add('aq-from-strip')
+    const arrow='<span aria-hidden="true">›</span>'
+    pop.querySelector('[data-quota="report"]').outerHTML='<div class="aq-links"><button type="button" data-quota="all">전체 사용량 리포트'+arrow+'</button><button type="button" data-quota="report">계정 관리'+arrow+'</button></div>'
+   }
+   if(inReport)pop.querySelector('[data-quota="report"]').innerHTML='계정 관리<span aria-hidden="true">›</span>'
+  }
   const root=anchor.getRootNode()
-  document.body.append(pop)
+  const container=previewNavigate?root:document.body
+  container.append(pop)
   function place(){
-   const r=anchor.getBoundingClientRect(),w=pop.offsetWidth,h=pop.offsetHeight
+   const target=fromRail?root.querySelector('.aq-strip')||strip:anchor
+   const r=target.getBoundingClientRect()
+   if(fromRail&&r.top>180)pop.style.setProperty('max-height',Math.floor(r.top-20)+'px','important')
+   else pop.style.removeProperty('max-height')
+   const w=pop.offsetWidth,h=pop.offsetHeight
    const clamp=(v,m)=>Math.max(12,Math.min(v,m-12))
    const left=innerWidth<=520?(innerWidth-w)/2:r.left+w<innerWidth-12?r.left:r.right-w
-   const top=innerWidth<=520?innerHeight-h-16:r.top>=h+20?r.top-h-8:r.bottom+8+h<=innerHeight-12?r.bottom+8:(innerHeight-h)/2
+   const top=fromRail?r.top-h-8:innerWidth<=520?innerHeight-h-16:r.top>=h+20?r.top-h-8:r.bottom+8+h<=innerHeight-12?r.bottom+8:(innerHeight-h)/2
    pop.style.setProperty('left',clamp(left,innerWidth-w)+'px','important')
    pop.style.setProperty('top',clamp(top,innerHeight-h)+'px','important')
   }
@@ -3321,19 +3425,26 @@ function installPlanUsage(state){
    window.removeEventListener('resize',place)
    pop.remove()
    if(pop.returnValue!=='report'){
-    const target=anchor.isConnected?anchor:root.querySelector('.aq-short')
+    const target=anchor.isConnected&&!anchor.hidden?anchor:[...root.querySelectorAll('[data-sub-id]')].find(el=>!el.hidden&&el.dataset.subId===id)||root.querySelector('.aq-overflow:not([hidden]),.aq-service,.aq-short,.aq-bundle')
     target?.focus({preventScroll:true})
    }
   },{once:true})
   pop.addEventListener('click',e=>{
    e.stopPropagation()
    const b=e.target.closest('[data-quota]'),op=b?.dataset.quota
-   if(op==='report'){
+   if(op==='report'||op==='all'){
     pop.close('report')
+    if(previewNavigate){previewNavigate(op==='all'?'':a.id);return}
+    if(desktop&&anchor.closest('.aq-overview')){
+     const toggle=document.querySelector('[data-aq-manage]')
+     if(toggle?.getAttribute('aria-expanded')==='false')toggle.click()
+     document.querySelector('[data-aq-manage]')?.focus()
+     return
+    }
     const panel=anchor.closest('[popover]')
     if(panel?.matches(':popover-open'))panel.hidePopover()
     anchor.closest('dialog')?.close()
-    open(a.id);return
+    open(op==='all'?null:a.id);return
    }
    if(op==='scope'){
     const unset=state.scopes[key]===a.id
@@ -3349,7 +3460,7 @@ function installPlanUsage(state){
   window.addEventListener('resize',place)
  }
  function open(id=account()){
-  parent.postMessage({go:'usage-ok',quotaFor:resolve(id),quotaOrigin:window.afApplyAccount&&(window.afCanApplyAccount?.()??true)?account():null},'*')
+  parent.postMessage({go:'usage-ok',quotaFor:id===null?'':resolve(id),quotaOrigin:window.afApplyAccount&&(window.afCanApplyAccount?.()??true)?account():null},'*')
  }
  function publish(use=null){parent.postMessage({usageSelection:state,useAccount:use},'*')}
  function scope(key,id){
@@ -3371,7 +3482,14 @@ function installPlanUsage(state){
  }
  const options=(p,id,inherit=false)=>(inherit?'<option value="">기본 계정 따르기</option>':'')+(p?group(p):state.accounts).map(a=>`<option value="${a.id}" ${id===a.id?'selected':''} ${reason(a)?'disabled':''}>${p?a.alias:name(a.id)} · ${reason(a)||(a.billing==='api'?'API':'구독')}</option>`).join('')
  const field=(p,id,inherit=false)=>`<label class="aq-field">${inherit?'기본 계정':'계정'}<select name="aqAccount" data-aq-select>${options(p,id,inherit)}</select></label>`
- let filter='',expanded=state.inspect||'',message=''
+ let filter='',expanded=state.inspect||'',message='',managing=!!state.inspect
+ function reportBar(){
+  const current=get(state.origin)||get(state.active)||state.accounts[0]
+  const subs=subscriptions(),apis=state.accounts.length-subs.length
+  const count=[subs.length?'구독 계정 '+subs.length+'개':'',apis?'API '+apis+'개':''].filter(Boolean).join(' · ')
+  const groups=services(),logos=groups.slice(0,3).map(g=>logo(g.provider,18)).join('')+(groups.length>3?'+'+(groups.length-3):'')
+  return `<div class="aq-reportbar"><button type="button" data-aq-open="${current.id}" aria-haspopup="dialog" aria-label="${count} · 사용량 보기"><span class="aq-logos" aria-hidden="true">${logos}</span>${count}<span class="aq-link">사용량 보기</span></button><button type="button" data-aq-manage aria-controls="aq-management" aria-expanded="${managing}">계정 관리<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button></div>`
+ }
  function report(phase){
   const head=`<div class="aq-head"><h1>내 사용량</h1><small>12월 15일 14:00 기준 · 한국 시간</small></div>`
   if(['busy','error'].includes(phase))return head
@@ -3414,20 +3532,28 @@ function installPlanUsage(state){
     </div>
    </div>`
   }
+  const fold=desktop?state.accounts.length>0:subscriptions().length>0
   return head+`<section class="aq-overview" aria-label="계정별 사용량">
+   ${fold?reportBar()+'<div id="aq-management" '+(managing?'':'hidden')+'>':''}
    <div class="aq-summary"><div class="aq-filters" role="group" aria-label="서비스 필터">${tabs}</div><span>남은 한도 · 예시</span></div>
    ${(filter?group(filter):state.accounts).map(line).join('')}
    <div id="aq-feedback" role="status" ${message?'':'hidden'}>${message}</div>
    <div class="aq-bottom">
    <label class="aq-switch"><input type="checkbox" role="switch" id="aq-auto" ${state.auto?'checked':''}><span><b>한도 소진 시 계정 자동 전환</b><small>같은 서비스의 다른 구독 계정으로만 전환해요.</small></span></label>
    <details class="aq-threshold"><summary>한도 알림 · ${state.threshold}% 사용 시</summary><form class="line" id="threshold"><label>사용 비율 (%) <input aria-label="사용 비율 (%)" type="number" min="1" max="100" required value="${state.threshold}"></label><button>적용</button></form></details>
-   </div></section>`
+   </div>${fold?'</div>':''}</section>`
  }
  function wire(refresh){
   const redraw=target=>{refresh();const el=document.querySelector(target);el?.focus({preventScroll:true});el?.scrollIntoView({block:'nearest'})}
   document.addEventListener('click',e=>{
    const b=e.target.closest('button')
    if(!b)return
+   if(b.hasAttribute('data-aq-manage')){
+    managing=!managing
+    document.querySelector('#aq-management').hidden=!managing
+    b.setAttribute('aria-expanded',String(managing))
+    return
+   }
    const {aqDetail:id,aqAction:action,aqFilter:f}=b.dataset
    if(f!==undefined){filter=f;expanded='';message='';return redraw('[data-aq-filter="'+f+'"]')}
    if(id){expanded=expanded===id?'':id;message='';return redraw('[data-aq-detail="'+id+'"]')}
@@ -3453,7 +3579,18 @@ function installPlanUsage(state){
  }
 
  const css=`
- .aq-short,.aq-report,.aq-overview{--aq-notice:var(--af-warning,var(--af-danger));font-variant-numeric:tabular-nums}
+ .aq-pair,.aq-pair .aq-glyph,html body button.aq-bundle{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+ .aq-pair .aq-dial{display:grid;grid-template:100% / 100%;place-items:center;flex:none;width:32px;height:32px;color:var(--af-brand);margin:0}
+ .aq-pair .aq-dial[data-alert=true]{color:var(--aq-notice)}
+ .aq-pair .aq-dial>*{grid-area:1/1;min-width:0;min-height:0}
+ .aq-pair .aq-dial b{font:660 11px/1.1 -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:-.035em;color:var(--af-fg);font-variant-numeric:tabular-nums}
+ .aq-pair .aq-dial svg{width:100%!important;height:100%!important;max-width:none!important;transform:none!important;display:block!important}
+ .aq-pair .aq-glyph img{width:18px!important;height:18px!important;object-fit:contain}
+ .aq-initial,.aq-plus{font-size:12px;font-weight:650;color:var(--af-fg)}
+ html body button.aq-bundle{padding:4px 8px!important;max-width:100%;gap:12px;margin:4px auto;width:fit-content;height:auto;border-radius:10px;border:none;background:transparent;box-shadow:none;min-height:40px}
+ html body button.aq-bundle:hover{background:var(--af-hover)}
+ html body button.aq-bundle:focus-visible{outline:2px solid var(--af-ring);outline-offset:-2px}
+ .aq-bundle,.aq-short,.aq-report,.aq-overview{--aq-notice:var(--af-warning,var(--af-danger));font-variant-numeric:tabular-nums}
  .aq-overview{margin:16px 0 24px;padding:0!important;border:1px solid var(--af-stroke);border-radius:16px;background:var(--af-canvas);color:var(--af-fg);box-shadow:none;min-width:0}
  .aq-summary,.aq-bottom,.aq-use,.aq-filters,.aq-person,.aq-value,.aq-label,.aq-switch,.aq-top b{display:flex;gap:8px;align-items:center}
  .aq-summary,.aq-bottom,.aq-use,.aq-label,.aq-filters{flex-wrap:wrap}
@@ -3591,11 +3728,75 @@ function installPlanUsage(state){
   .aq-title small{font-size:12px}
   .aq-threshold summary{min-height:36px;line-height:32px}
  }
+ ${desktop?`
+ .frame footer:has(+.aq-strip){min-height:44px;padding-block:4px 2px;flex:none}
+ .frame .aq-strip{display:flex;align-items:center;flex:none;height:36px;gap:4px;padding:0 16px;box-sizing:border-box;margin:0 0 8px;--aq-notice:var(--af-warning,var(--af-danger))}
+ .frame .aq-strip button{padding:0;justify-content:center;flex:0 0 36px;min-height:36px;height:36px;gap:0;color:var(--af-fg);border-radius:50%}
+ .frame .aq-strip .aq-dial{width:28px;height:28px}
+ .frame .aq-strip button:hover{background:var(--af-hover)}
+ .frame .aq-overflow{font-weight:650;font-size:12px;font-variant-numeric:tabular-nums}
+ .frame .aq-strip .aq-dial[data-alert=true] svg{stroke-width:4}
+ html body button.aq-short.aq-mini,html body :is(#root,dialog,.af-panel,#view) button.aq-short.aq-mini{
+  box-sizing:border-box!important;display:inline-flex!important;align-items:center!important;justify-content:center!important;flex:none!important;align-self:center;width:max-content!important;min-width:0!important;max-width:100%!important;min-height:36px!important;height:36px!important;padding:2px 6px!important;margin:4px 0!important;gap:6px!important;background:transparent!important;border:0!important;border-radius:10px!important;box-shadow:none!important;vertical-align:middle;color:var(--af-fg)!important}
+ html body button.aq-short.aq-mini:hover,html body :is(#root,dialog,.af-panel,#view) button.aq-short.aq-mini:hover{background:var(--af-hover)!important}
+ button.aq-short.aq-mini .aq-dial,button.aq-short.aq-mini .aq-dial svg{width:32px!important;height:32px!important}
+ button.aq-short.aq-mini .aq-dial b,.aq-mini .aq-type{font-size:11px!important;font-weight:650;line-height:1.2;white-space:nowrap}
+ .aq-mini .aq-glyph img,.aq-subhead img,.aq-logos img{width:18px!important;height:18px!important;object-fit:contain;flex:none}
+ html body dialog#aq-floating.aq-desktop[open]{display:flex!important;flex-direction:column;width:min(396px,calc(100vw - 24px))!important;padding:0!important;overflow:hidden!important}
+ html body dialog#aq-floating.aq-from-strip[open],dialog#aq-floating.aq-from-strip[open]{width:min(352px,calc(100vw - 24px))!important;overflow-y:auto!important}
+ #aq-floating .aq-links{display:flex;flex-direction:column;flex:none;padding:4px 8px;border-top:1px solid var(--af-stroke)}
+ #aq-floating.aq-from-strip .aq-accounts{border-bottom:none;min-height:64px}
+ #aq-floating .aq-links button span{color:var(--af-soft)}
+ #aq-floating.aq-desktop .aq-cap{padding:12px 12px 12px 20px;flex:none;border-bottom:1px solid var(--af-stroke)}
+ #aq-floating .aq-accounts{overflow:auto;overscroll-behavior:contain;min-height:0;max-height:min(560px,60dvh);padding:0 20px;scrollbar-width:thin}
+ #aq-floating .aq-accounts:focus-visible{outline:2px solid var(--af-ring);outline-offset:-2px}
+ #aq-floating .aq-service-group{padding:12px 0}
+ #aq-floating .aq-service-group+.aq-service-group{border-top:1px solid var(--af-stroke)}
+ #aq-floating .aq-provider{display:flex;gap:8px;align-items:center;padding:2px 0 6px}
+ #aq-floating .aq-provider strong{font-size:15px}
+ #aq-floating .aq-provider small{margin-inline-start:auto;font-size:12px}
+ #aq-floating .aq-sub{display:block;margin:0;padding:8px 0;background:none;border:none;border-radius:0;box-shadow:none}
+ #aq-floating .aq-sub:last-child{padding-bottom:0}
+ #aq-floating .aq-subhead .aq-current{font-size:11px}
+ #aq-floating .aq-subhead b{font-size:13px}
+ #aq-floating .aq-sub+.aq-sub{border-top:1px dashed var(--af-stroke)}
+ #aq-floating .aq-subhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;line-height:1.45;font-size:14px}
+ #aq-floating .aq-subhead b{font-weight:640;overflow-wrap:anywhere}
+ #aq-floating .aq-status{font-size:12px;color:var(--aq-notice);margin-left:auto}
+ #aq-floating .aq-limits{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(136px,100%),1fr));gap:8px 16px;margin-top:8px}
+ #aq-floating .aq-limits .aq-cell{min-width:0;gap:4px}
+ #aq-floating .aq-limits small{font-size:12px}
+ #aq-floating .aq-limits .aq-value{font-size:13px;flex-wrap:wrap;gap:4px}
+ #aq-floating .aq-limits .aq-track{height:5px}
+ html body dialog#aq-floating.aq-desktop>button{flex:none;width:calc(100% - 16px);margin:4px 8px}
+ #aq-floating.aq-desktop .aq-accounts+button{margin-top:8px}
+ #aq-floating.aq-desktop .aq-accounts{border-bottom:1px solid var(--af-stroke)}
+ @media(max-height:360px){html body dialog#aq-floating.aq-desktop[open]{display:block!important;overflow:auto!important}#aq-floating .aq-accounts{max-height:none;overflow:visible}}
+ `:''}
+ .aq-reportbar,.aq-reportbar .aq-logos,.aq-overview .aq-reportbar button{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+ .aq-reportbar{padding:8px 12px;justify-content:space-between}
+ .aq-reportbar .aq-logos{gap:6px}
+ .aq-overview .aq-reportbar button{font:inherit;font-size:14px;font-weight:580;white-space:normal;color:var(--af-fg);border:none;border-radius:9px;min-height:36px;width:auto;background:transparent;padding:6px 8px;cursor:pointer}
+ .aq-overview .aq-reportbar button:hover{background:var(--af-hover)}
+ .aq-reportbar .aq-link{font-weight:500;color:var(--af-selectedInk);margin-inline-start:4px}
+ .aq-reportbar [aria-expanded=true] svg{transform:rotate(180deg)}
+ #aq-management[hidden]{display:none!important}
+ #aq-management{border-top:1px solid var(--af-stroke)}
+ html:not(.af-handheld) body #aq-management .aq-detail{padding:10px 16px}
+ .af-handheld .aq-reportbar{padding:4px 8px;gap:4px}
+ .af-handheld .aq-reportbar button{min-height:var(--mh-hit);font-size:13px;gap:4px;padding:4px}
+ .af-handheld .aq-reportbar .aq-link{display:none}
+ .af-handheld .aq-reportbar .aq-logos:empty{display:none}
+ .af-handheld .aq-reportbar button:first-child{flex:1;justify-content:flex-start;min-width:0}
+ .af-handheld .aq-reportbar .aq-logos{gap:4px}
+ .af-handheld .aq-reportbar .aq-logos img{width:16px!important;height:16px!important}
+
 `
+ if(previewMark)return {rail,peek,css:css.replaceAll('html body dialog#aq-floating','dialog#aq-floating')}
  const style=document.createElement('style')
  style.textContent=css
  document.head.append(style)
- window.afQuota={state,css,account,summary,compact,button,report,open,peek,publish,wire,get,def,preferred,resolve,group,name,reason,field,options,scope,beforeSend,norm}
+ window.afQuota={state,css,account,summary,compact,services,rail,bundle,orderedGroups,button,report,open,peek,publish,wire,get,def,preferred,resolve,group,name,reason,field,options,scope,beforeSend,norm}
  document.addEventListener('click',e=>{
   const target=e.target.closest('[data-aq-open]')
   if(!target)return
@@ -3607,8 +3808,10 @@ function installPlanUsage(state){
   Object.assign(state,e.data.usageSelection)
   if(get(e.data.applyAccount))window.afApplyAccount?.(e.data.applyAccount)
   window.dispatchEvent(new Event('af-accounts'))
+  document.querySelectorAll('button.aq-bundle').forEach(b=>b.outerHTML=button())
   document.querySelectorAll('button.aq-short[data-aq-open]').forEach(b=>{
    b.innerHTML=compact(b.dataset.aqOpen)
+   if(desktop)b.title=name(b.dataset.aqOpen)+' · '+summary(b.dataset.aqOpen)+' · 전체 사용량 보기'
    b.setAttribute('aria-label',name(b.dataset.aqOpen)+' · '+summary(b.dataset.aqOpen)+' · 사용량 상세')
   })
  })
@@ -3647,7 +3850,7 @@ function make(kind,param,d){const style='new'
  if(style!=='old')extra+="html body :is(.permission,.select-wrap,.select):has(select) svg{display:none!important}\nhtml body select:is(#mode,[aria-label=\"실행 권한\"]){width:auto!important;min-width:0!important;max-width:100%}\nhtml body select:is(#appSort,#appStatus,#appSource,#appCat){padding-inline-start:var(--af-s2u)!important}\n#view .page .finder select#appSort{min-width:96px}\nhtml body select#filter{min-width:111px!important}html body select#scale{min-width:130px}\nhtml body .preview.model{padding-inline-end:var(--af-s3u)!important}\nhtml body button.link:has(svg path:is([d^=\"m6 9 6 6\"],[d^=\"m9 6 6 6\"])),html body button.line:has(svg path[d^=\"m6 9 6 6\"]),html body summary:has(svg path[d^=\"m6 9 6 6\"]){padding-inline-end:var(--af-s3u)!important}\nhtml body summary:not(:has(svg)){padding-inline-start:var(--af-s3u)} @media(max-width:760px){#view .shell .toast{bottom:calc(92px + env(safe-area-inset-bottom,0px));pointer-events:none}}\n#view .bcompose .inputTools{gap:6px;display:flex;flex-wrap:wrap}\n#view .bcompose .inputTools button.xb,#view .extras button:is(.attach,.mention,.skills){color:var(--ink);background:var(--soft);border:1px solid color-mix(in srgb,var(--ink) 18%,var(--panel));border-radius:var(--af-r_md);min-height:var(--af-control_md);padding-inline:var(--af-s2_5u);gap:var(--af-s1_5u);font-weight:500;font-size:13px;white-space:nowrap}\n#view .bcompose .inputTools button.xb:hover,#view .extras button:is(.attach,.mention,.skills):hover{border-color:var(--accent);background:var(--wash)}\n#view .bcompose .inputTools kbd{font-size:11px;color:var(--muted);background:transparent;padding:0;border:none}\n#view .bcompose .between{flex-wrap:wrap;gap:7px}\n#view .bcompose .inputTools+.lineup{margin-inline-start:auto}\n#view .upnext .explain{padding:10px 14px 4px;color:var(--muted);line-height:1.55;font-size:13px}\n@media(max-width:760px){#view .bcompose .inputTools kbd{display:none}#view .bcompose .inputTools button.xb,#view .extras button:is(.attach,.mention,.skills){min-height:44px;padding-inline:8px}#view .bcompose .inputTools{gap:5px}#view .page .mobileFilters{grid-template-columns:repeat(auto-fit,minmax(min(100%,120px),1fr))!important}#view .page .mobileFilters select{min-width:0;width:100%}}\n"
  const seed=afUsageDemo.initial
  const tags='<meta http-equiv="Content-Security-Policy" content="default-src data: blob:; style-src * \'unsafe-inline\'; script-src \'unsafe-inline\'; connect-src \'none\'; form-action \'none\'"><script>window.afSeed='+JSON.stringify(seed||null)+';window.afBotProfiles='+JSON.stringify(afBotProfiles)+';window.afParams='+JSON.stringify('?'+params)+';window.afHash='+JSON.stringify(param)+';window.options=window.afParams;<\/script>'
- const quotaScript='<script>('+installPlanUsage.toString()+')('+JSON.stringify(afUsageDemo).replaceAll('<','\\u003c')+')<\/script>'
+ const quotaScript='<script>('+installPlanUsage.toString()+')('+JSON.stringify(afUsageDemo).replaceAll('<','\\u003c')+','+(d==='Mac'||d==='Web')+')<\/script>'
  s=s.replace(/<html[^>]*>/i,w=>w+tags+afMarkScript+quotaScript+afAccessScript+pmScript)
  const route='<script>('+(function navigation(){
  const targets={channels:'nav0',flows:'nav1',schedule:'calweek',operations:'nav3',settings:'macsettings',inbox:'approval',work:'tasks',qa:'qa',factory:'incidents',overview:'overview',config:'environment',connect:'gitLink',pm:'pm',archive:'archive',addBot:'newbot',addGroup:'group',diff:'nav4',changes:'diff1',browser:'diff2',git:'diff3',palette:'search',search:'search',workspace:'env',permissions:'pref2',session:'session',dest:'find'}
@@ -4459,8 +4662,27 @@ function mountAgentSidebar(kind, screenId, mac, avatars, glassOn, sampleHost, sa
   if(typeof a==='function')a(btn)
   else if(a)a.click()
  }
+ function fitSubscriptions(){
+  const bar=shadow?.querySelector('.aq-strip')
+  if(!bar)return
+  const buttons=Array.from(bar.querySelectorAll('.aq-service')),extra=bar.querySelector('.aq-overflow')
+  const css=getComputedStyle(bar),gap=parseFloat(css.columnGap)||4
+  const width=(bar.clientWidth||host.clientWidth||240)-(parseFloat(css.paddingLeft)||16)-(parseFloat(css.paddingRight)||16)
+  const capacity=Math.max(1,Math.floor((width+gap)/((buttons[0]?.offsetWidth||36)+gap)))
+  const show=buttons.length>capacity?capacity-1:buttons.length
+  buttons.forEach((b,i)=>b.hidden=i>=show)
+  extra.hidden=show===buttons.length
+  if(!extra.hidden){
+   extra.textContent='+'+(buttons.length-show)
+   extra.title='다른 구독 서비스 '+(buttons.length-show)+'개 보기'
+   extra.setAttribute('aria-label',extra.title)
+  }
+ }
+ const resizeRail=typeof ResizeObserver==='function'?new ResizeObserver(fitSubscriptions):null
  function attach(node){
+  resizeRail?.disconnect()
   host=node
+  resizeRail?.observe(host)
   host.dataset.afSide=kind
   shadow=host.shadowRoot||host.attachShadow({mode:'open'})
   shadow.addEventListener('click',handleClick)
@@ -4567,12 +4789,13 @@ function mountAgentSidebar(kind, screenId, mac, avatars, glassOn, sampleHost, sa
   const prefsSection=prefs?'<div class="prefs">'+line('작업으로 돌아가기','home',fallback(one('[data-x=leaveHub]'),'d-start'))+'<slot name="prefs"></slot></div>':''
   const notice=one('.rail-notice,.release-notice button,button.release-notice')
   const quota=sampleHost?null:window.afQuota
-  const quotaText=quota?.summary()
-  const quotaBtn=quotaText?bind(quota.name(quota.account())+' 사용량 예시 · '+quotaText+' · 상세 보기',b=>quota.peek(b),quota.compact(),'aq-short',false,'aria-haspopup="dialog"'):''
+  const presenter=sampleHost?installPlanUsage(afUsageDemo,true,afMark):quota
+  const goUsage=sampleHost?inspect=>{afUsageDemo.inspect=inspect;afUsageDemo.origin='';sampleRoute('usage-ok')}:null
+  const quotaRow=presenter?.rail(bind,(b,id)=>presenter.peek(b,id,goUsage))||''
   const utilities=[['전체 검색','search',key('ref_palette')||key('ref_search')||navigate('base-search')],['내 사용량','usage',quota?()=>quota.open():navigate('usage-ok')]]
   if(key('theme'))utilities.push(['테마 전환','theme',key('theme')])
   const dark=getComputedStyle(host).getPropertyValue('--af-character-mode').trim()==='night'
-  shadow.innerHTML=avatars.paint+'<style>'+css+(quota?.css||'')+'</style><div class="frame '+(dark?'dark ':'')+(glassOn?'liquid':'')+'">'+
+  shadow.innerHTML=avatars.paint+'<style>'+css+(presenter?.css||'')+'</style><div class="frame '+(dark?'dark ':'')+(glassOn?'liquid':'')+'">'+
    '<header><i aria-hidden="true"></i>AgentFlow'+(close&&!close.hidden&&innerWidth<=(kind==='task'?1090:980)?mini('메뉴 닫기','close',close):'')+'</header>'+
    '<div class="scroll"><label class="filter">'+svg('search',17)+'<input aria-label="목록 필터" type="search" placeholder="목록 필터"><kbd>'+(mac?'⌘1':'Ctrl 1')+'</kbd></label>'+
    '<nav aria-label="작업 공간">'+items.map(([label,icon,id],i)=>line(label,icon,sampleHost?()=>sampleRoute(id,i):fallback(local[i],id),selected===i,i===1?badge:'')).join('')+'</nav>'+
@@ -4584,9 +4807,10 @@ function mountAgentSidebar(kind, screenId, mac, avatars, glassOn, sampleHost, sa
    (one('.af-versions')?empty(textOf(one('.af-versions'))):'')+
    (textOf(one('.state')).includes('끊김')?empty('연결 끊김'):'')+
    '<div class="empty no-result" role="status" hidden>일치하는 항목이 없습니다.</div></div>'+
-   quotaBtn+'<footer>'+line('설정','settings',key('ref_settings')||one('[aria-label="설정"]')||navigate('base-macsettings'),!!prefs,'','settings')+
-   mini('최근 대화','history',key('history')||one('[data-path=find]')||navigate('base-find'))+more('추가 작업',group(utilities))+'</footer>'+
+   '<footer>'+line('설정','settings',key('ref_settings')||one('[aria-label="설정"]')||navigate('base-macsettings'),!!prefs,'','settings')+
+   mini('최근 대화','history',key('history')||one('[data-path=find]')||navigate('base-find'))+more('추가 작업',group(utilities))+'</footer>'+quotaRow+
    '<div class="menu" popover="auto"></div></div>'
+  fitSubscriptions()
   const input=one('.filter input',shadow)
   one('.frame',shadow).dataset.count=actions.length
   input.value=query
@@ -5154,6 +5378,748 @@ html body #root .workStrip button{white-space:nowrap}
  html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access span{display:inline!important}
 }
 `
+function mountMobileConversation(kind,platform,screenId){
+ const doc=document, root=doc.documentElement
+ root.classList.add('af-handheld')
+ root.style.setProperty('--mh-hit',platform==='Android'?'48px':'44px')
+ const find=(sel,base=doc)=>base.querySelector(sel)
+ const create=(tag,cls='',text='')=>{
+  const e=doc.createElement(tag); e.className=cls
+  if(text)e.textContent=text
+  return e
+ }
+ const glyph=(path)=>'<svg aria-hidden="true" class="od-icon" viewBox="0 0 24 24" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" fill="none"><path d="'+path+'"/></svg>'
+ const down=glyph('m7 10 5 5 5-5')
+ const button=(label,html,action,cls='')=>{
+  const b=create('button',cls)
+  b.type='button';b.setAttribute('aria-label',label);b.innerHTML=html
+  b.onclick=e=>{e.preventDefault();e.stopPropagation();action(b)}
+  return b
+ }
+ const qa=window.afQuota
+ const subscriptions=()=>qa?.state.accounts.filter(a=>a.billing==='subscription')||[]
+ const current=box=>{
+  if(!qa)return
+  const chosen=find('.modelToggle',box)
+  if(kind==='mob'&&/Opus|Sonnet|Haiku/i.test(chosen?.textContent||''))return qa.get(qa.def('Claude'))
+  return qa.get(chosen?.dataset.account)||qa.get(qa.account())
+ }
+ function sheet(title,origin,content){
+  const dialog=create('dialog','mh-sheet')
+  dialog.setAttribute('aria-label',title)
+  const cap=create('div','mh-cap')
+  const close=button('닫기',glyph('m6 6 12 12M6 18 18 6'),()=>dialog.close())
+  close.autofocus=true
+  cap.append(create('strong','',title),close)
+  dialog.append(cap,content)
+  const under=origin.closest('dialog[open]')||doc.body
+  under.append(dialog)
+  origin.setAttribute('aria-expanded','true')
+  dialog.addEventListener('close',()=>{
+   dialog.remove();origin.setAttribute('aria-expanded','false')
+   if(origin.isConnected&&dialog.returnValue!=='action')origin.focus({preventScroll:true})
+  },{once:true})
+  dialog.showModal()
+  close.focus({preventScroll:true})
+  return dialog
+ }
+ function quotas(origin,box,detail=null,service=null){
+  const inReport=!!origin.closest('.aq-overview')
+  const active=inReport?qa.get(qa.state.origin||qa.state.active):box?current(box):qa.get(qa.account())
+  const groups=detail?[{provider:detail.provider,accounts:[detail]}]:qa.orderedGroups(service?.primary.id||active?.id).filter(g=>!service||g.provider===service.provider)
+  const list=create('div','mh-accounts')
+  list.append(create('p','mh-guide',(detail?'':groups.length+'개 서비스 · '+groups.reduce((n,g)=>n+g.accounts.length,0)+'개 계정 · ')+'예시 데이터'))
+  const dlg=sheet(service?service.provider+' 사용량':'구독 사용량',origin,list)
+  if(service)dlg.addEventListener('click',e=>{
+   if(e.target===dlg&&e.clientY<dlg.getBoundingClientRect().top)dlg.close()
+  })
+  for(const g of groups){
+   const groupHead=create('div','mh-provider')
+   groupHead.innerHTML=window.afMark(g.provider,'',18)
+   groupHead.append(create('strong','',g.provider),create('small','',g.accounts.length+'개 계정'))
+   list.append(groupHead)
+   for(const a of g.accounts){
+   const card=create('section','mh-account')
+   const cap=create('div','mh-label')
+   cap.append(create('strong','',a.alias))
+   if(a.id===active?.id)cap.append(create('span','mh-current',inReport&&!qa.state.origin?'기본':'사용 중'))
+   else if(qa.state.defaults[a.provider]===a.id)cap.append(create('span','mh-current','기본'))
+   card.append(cap)
+   const reason=qa.reason(a), limits=a.status==='expired'?[]:a.windows||[]
+   if(reason||!limits.length)card.append(create('small','mh-note',reason||'한도 정보 미제공'))
+   const times=create('div','mh-times')
+   for(const r of limits){
+    const n=a.status==='exhausted'&&r.label==='5시간'?0:r.left
+    const group=create('div','mh-limit')
+    const line=create('div','mh-label')
+    line.append(create('span','',r.label),create('b','',Number.isFinite(n)?n+'%':'미제공'))
+    group.append(line)
+    if(Number.isFinite(n)){
+     const track=create('div','mh-track'),bar=create('div')
+     bar.style.width=Math.min(100,Math.max(0,n))+'%'
+     if(n<=100-qa.state.threshold)bar.className='mh-low'
+     track.append(bar);group.append(track)
+    }
+    if(r.reset)group.append(create('small','',r.reset+' 초기화'))
+    times.append(group)
+   }
+   card.append(times);list.append(card)
+   }
+  }
+  if(detail){
+   list.append(button('계정 관리','계정 관리'+glyph('m9 6 6 6-6 6'),()=>{
+    dlg.close('action')
+    passThrough=origin
+    try{origin.click()}finally{passThrough=null}
+   },'mh-report'))
+   return
+  }
+  if(inReport){
+   list.append(button('계정 관리','계정 관리'+glyph('m9 6 6 6-6 6'),()=>{
+    dlg.close('action')
+    const toggle=find('[data-aq-manage]')
+    if(toggle?.getAttribute('aria-expanded')==='false')toggle.click()
+    toggle?.focus()
+   },'mh-report'))
+   return
+  }
+  list.append(button('사용량 리포트와 계정 관리','사용량 리포트와 계정 관리'+glyph('m9 6 6 6-6 6'),()=>{
+   const drawer=origin.closest('.mh-drawer')
+   dlg.close('action')
+   const open=()=>qa.open(service?.primary.id||active?.id)
+   if(drawer)drawer.leave(open)
+   else open()
+  },'mh-report'))
+ }
+ function header(box){
+  const head=find('.surface>header,.workspace>header.bar,.app main>header.bar,.phone .head')
+  if(!head)return
+  head.classList.add('mh-head')
+  const project=find('[data-k="homeTo"]',box.closest('.dock')||box)||find('.af-home-context [data-do="chooseP"],.new .context [data-id="change"]')
+  const title=find(':scope>strong,:scope>b',head)
+  let switcher=find('.mh-project',head)
+  if(project&&title){
+   if(!switcher){
+    switcher=button('프로젝트 선택','<span></span>'+down,b=>b.targetProject?.click(),'mh-project')
+    title.after(switcher)
+   }
+   switcher.targetProject=project
+   const label=project.textContent.trim()||'프로젝트 선택'
+   if(switcher.firstChild.textContent!==label)switcher.firstChild.textContent=label
+   switcher.setAttribute('aria-label','프로젝트 선택 · '+label)
+   title.dataset.mhHide='';project.dataset.mhHide=''
+   if(project.closest('.space.context'))project.closest('.space.context').dataset.mhHide=''
+  }else if(switcher){switcher.remove();if(title)delete title.dataset.mhHide}
+ }
+ const drawerIcons={
+  menu:'M4 6h16M4 12h16M4 18h16',
+  group:'M14 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM3 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M17 5a3 3 0 0 1 0 6m1 3a5 5 0 0 1 3 5v1',
+  close:'M6 6l12 12M6 18 18 6',
+  compose:'M12 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M10 14l1-4 8-8 3 3-8 8-4 1Z',
+  search:'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5',
+  recent:'M3 4v5h5M3 9a9 9 0 1 1 .7 8M12 7v5l3 2',
+  review:'M5 4h14l3 11v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4L5 4ZM2 14h6l2 3h4l2-3h6M9 9l2 2 4-4',
+  flow:'M5 2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM16 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6.5 9v6a3 3 0 0 0 3 3H14M14 6h6m-3-3v6',
+  schedule:'M6 5h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3ZM8 3v4m8-4v4M3 11h18M8 15h3',
+  channels:'M9 15l6-6M7 11l-2 2a4.24 4.24 0 0 0 6 6l3-3a4 4 0 0 0 .5-5M17 13l2-2a4.24 4.24 0 1 0-6-6l-3 3a4 4 0 0 0-.5 5',
+  diff:'M7 7a2.5 2.5 0 1 1 0-.1M4.5 9v6M7 17a2.5 2.5 0 1 1 0-.1M12 6h4a3 3 0 0 1 3 3v6M15 3l-3 3 3 3M21.5 17a2.5 2.5 0 1 1 0-.1',
+  operations:'M2 12h5l3-8 4 16 3-8h5',
+  settings:'M10 2h4l.7 2.5 2 .9 2.4-1.1L22 9l-2 1.6v2.8l2 1.6-2.9 4.7-2.4-1.1-2 .9L14 22h-4l-.7-2.5-2-.9-2.4 1.1L2 15l2-1.6v-2.8L2 9l2.9-4.7 2.4 1.1 2-.9L10 2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
+  usage:'M4 20v-7m6 7V5m6 15V9m6 11H2',
+  next:'m9 6 6 6-6 6',
+  task:'M5 4h14v16H5zM9 12h6m-3-3v6'
+ }
+ const drawerIcon=k=>glyph(drawerIcons[k]||icons[k])
+ function prepareMenu(box){
+  const menuHeads=kind==='mob'?[find('.phone>.head')].filter(Boolean):doc.querySelectorAll('.surface>header,.workspace>header.bar,.app main>header.bar,.phone-head')
+  for(const head of menuHeads){
+   const old=find(':scope>[data-k=rail],:scope>[data-do=menu],:scope>[data-act=menu],:scope>[data-id=go-projects],:scope>.icon-circle[aria-label="프로젝트 목록"]',head)
+   let trigger=find('.mh-hamburger',head)
+   if(!trigger){
+    if(!old&&kind!=='mob')continue
+    if(kind==='mob')head.classList.add('mh-menu-head')
+    trigger=button('메뉴 열기',drawerIcon('menu'),openDrawer,'mh-hamburger')
+    trigger.setAttribute('aria-haspopup','dialog')
+    trigger.setAttribute('aria-expanded','false')
+    if(old){
+     old.classList.add('mh-old-menu')
+     old.before(trigger)
+    }else head.prepend(trigger)
+   }
+   trigger.box=box
+  }
+ }
+ function openDrawer(origin){
+  if(find('.mh-drawer[open]'))return
+  const panel=create('dialog','mh-drawer')
+  panel.setAttribute('aria-label','AgentFlow 메뉴')
+  const box=origin.box
+  const source=kind==='base'?doc.body:origin.closest('.phone,.workspace,.surface,.app')||doc.body
+  const dispatch=(attr,key)=>{
+   const proxy=create('button')
+   proxy.type='button';proxy.hidden=true;proxy.dataset[attr]=key
+   source.append(proxy)
+   try{proxy.click()}finally{proxy.remove()}
+  }
+  const jump=id=>parent.postMessage({jump:id},'*')
+  const top=create('div','mh-drawer-top')
+  const brand=create('div','mh-brand')
+  brand.append(create('i'),create('strong','','AgentFlow'))
+  const close=button('메뉴 닫기',drawerIcon('close'),()=>leave(),'mh-close')
+  close.autofocus=true
+  top.append(brand,close)
+  const body=create('div','mh-drawer-body')
+  const foot=create('div','mh-drawer-foot')
+  const main=create('div','mh-shortcuts')
+  const tools=create('div','mh-shortcuts')
+  const start=create('div','mh-drawer-actions')
+  const area=create('div','mh-drawer-label','작업 도구')
+  body.append(start,main,area,tools)
+  panel.append(top,body,foot)
+  const add=(group,key,label,target,cls='')=>{
+   const run=()=>typeof target==='function'?target():jump(target)
+   const b=button(label,drawerIcon(key),()=>leave(run),'mh-shortcut '+cls)
+   if(cls!=='mh-search')b.append(create('span','',label))
+   if(typeof target==='string'){
+    b.dataset.route=target
+    if(target===screenId)b.setAttribute('aria-current','page')
+   }
+   group.append(b)
+   return b
+  }
+  const local=(selector,otherwise)=>{
+   const target=find(selector,source)
+   return target?()=>target.click():otherwise
+  }
+  add(start,'compose','새 대화',kind==='new'?()=>dispatch('k','new'):kind==='project-flow'?local('aside [data-act=new]','d-start'):local('[data-do=fresh]','d-start'),'mh-compose')
+  add(start,'search','전체 검색','base-search','mh-search')
+  if(kind==='new'||kind==='mob')add(main,'recent','최근 대화',()=>kind==='new'?dispatch('k','history'):dispatch('id','history'))
+  add(main,'folder','프로젝트',local('[data-k=projects],[data-do=mobileProjects],[data-id=go-projects]','flow-projects'))
+  add(main,'bot','내 봇과 그룹',()=>directory(origin))
+  add(main,'review','확인함',local('[data-k=inbox],[data-do=mobileReview],[data-id=tab-review]','base-approval'))
+  if(kind==='project-flow'){
+   add(main,'group','그룹 대화','group-flow')
+   const recent=find('aside [data-act=art]')
+   if(recent)add(main,'recent',recent.textContent.trim(),()=>recent.click())
+   const direct=find('aside [data-act=bot]')
+   if(direct)add(main,'bot',direct.textContent.replace(/^[◉\s]+/,'').trim(),()=>direct.click())
+  }
+  add(tools,'flow','작업 흐름','base-nav1')
+  add(tools,'schedule','일정','base-calweek')
+  add(tools,'channels','연결 · 채널','base-nav0')
+  add(tools,'diff','Diff · PR','base-nav4')
+  add(tools,'operations','운영 점검','base-nav3')
+  add(tools,'task','새 작업',local('aside [data-do=task]','base-newtask'))
+  add(foot,'settings','설정','base-macsettings').insertAdjacentHTML('beforeend',drawerIcon('next'))
+  const usage=create('div','mh-drawer-usage')
+  const rail=create('div','mh-drawer-subs')
+  rail.setAttribute('role','group')
+  rail.setAttribute('aria-label','구독 서비스별 남은 한도')
+  const account=box?current(box):qa?.get(qa.account())
+  const groups=qa?.services(account?.id)||[]
+  for(const g of groups){
+   const chip=button(g.title+' · 구독 사용량 보기',qa.bundle([g],true),b=>quotas(b,box,null,g),'mh-service')
+   chip.dataset.provider=g.provider
+   chip.setAttribute('aria-haspopup','dialog')
+   rail.append(chip)
+  }
+  if(groups.length)usage.append(rail)
+  const report=add(usage,'usage','내 사용량',()=>qa?qa.open(null):jump('usage-ok'),'mh-usage-link')
+  report.insertAdjacentHTML('beforeend',drawerIcon('next'))
+  foot.append(usage)
+  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  let exiting=false,swipe=null
+  function leave(action){
+   if(exiting)return
+   exiting=true
+   const finish=()=>{
+    if(!panel.open)return
+    panel.close(action?'action':'')
+    panel.remove()
+    origin.setAttribute('aria-expanded','false')
+    if(origin.isConnected)origin.focus({preventScroll:true})
+    action?.()
+   }
+   if(reduced||!panel.animate){finish();return}
+   panel.classList.add('mh-exit')
+   const offset=getComputedStyle(panel).translate
+   const motion=panel.animate([{translate:offset&&offset!=='none'?offset:'0 0'},{translate:'-100% 0'}],{duration:160,easing:'ease-in',fill:'forwards'})
+   motion.finished.then(finish,finish)
+  }
+  panel.leave=leave
+  panel.addEventListener('click',e=>{
+   if(e.target!==panel)return
+   const r=panel.getBoundingClientRect()
+   if(e.clientX>r.right||e.clientX<r.left)leave()
+  })
+  panel.addEventListener('cancel',e=>{if(e.target===panel){e.preventDefault();leave()}})
+  panel.addEventListener('keydown',e=>{
+   if(e.key==='Escape'&&!find('.mh-sheet[open]',panel)){e.stopPropagation();e.preventDefault();leave()}
+  })
+  panel.addEventListener('touchstart',e=>{
+   swipe=e.touches.length===1&&!e.target.closest('.mh-sheet,.mh-drawer-subs')?e.touches[0]:null
+  },{passive:true})
+  panel.addEventListener('touchend',e=>{
+   if(!swipe)return
+   const end=e.changedTouches[0],dx=swipe.clientX-end.clientX,dy=Math.abs(swipe.clientY-end.clientY)
+   swipe=null
+   if(dx>64&&dx>dy*1.65)leave()
+  },{passive:true})
+  panel.addEventListener('close',()=>{
+   if(!exiting){panel.remove();origin.setAttribute('aria-expanded','false')}
+  },{once:true})
+  origin.setAttribute('aria-expanded','true')
+  doc.body.append(panel)
+  panel.showModal()
+  close.focus({preventScroll:true})
+  if(!reduced)panel.animate?.([{translate:'-100% 0'},{translate:'0 0'}],{duration:240,easing:'cubic-bezier(.2,.8,.2,1)'})
+ }
+ const styles=create('style')
+ styles.textContent=`
+ @layer mobileFlow{
+ .af-handheld .aq-overview .aq-unit button.mh-brief{display:grid!important;grid-template-columns:minmax(0,1fr) auto 16px!important;gap:8px!important;min-height:var(--mh-hit)!important;padding:10px 12px!important;align-items:center!important}
+ .mh-brief .aq-bars{display:none!important}
+ .mh-brief .aq-person{gap:8px!important}
+ .mh-brief .aq-mark{width:28px!important;height:28px!important;background:transparent!important;border:0!important}
+ .mh-brief .aq-mark img{width:22px!important;height:22px!important}
+ .mh-brief .aq-label b{font-size:14px!important}
+ .mh-brief .aq-person small{font-size:12px!important;margin-top:2px!important}
+ .mh-brief>svg{grid-area:1/3!important;align-self:center!important}
+ .mh-overview{grid-area:1/2;display:grid;text-align:end;font-variant-numeric:tabular-nums;font-size:14px;color:var(--mh-text)}
+ .mh-overview small{font-size:12px!important;color:var(--mh-muted)!important}
+ .af-handheld .aq-filters{flex-wrap:wrap!important}
+ .af-handheld .aq-filters button{min-height:var(--mh-hit)!important}
+ .af-handheld button.aq-short{width:auto!important;max-width:100%!important;min-height:var(--mh-hit)!important;padding:4px 8px!important;gap:8px!important}
+ .af-handheld .aq-short .aq-who small{display:none!important}
+ .af-handheld button.aq-short .aq-dial,.af-handheld button.aq-short .aq-dial svg{width:36px!important;height:36px!important}
+ .af-handheld .aq-short .aq-who{font-size:13px!important}
+ .af-handheld{--mh-text:var(--af-fg,#192333);--mh-paper:var(--af-s1,#fff);--mh-muted:var(--af-fg2,#495977);--mh-accent:var(--af-brand,#2757d9);--mh-tint:var(--af-quiet,#ecf2fa);--mh-gap:8px}
+ .af-handheld [data-mh-hide]{display:none!important}
+ .mh-head{display:flex!important;align-items:center!important;gap:8px!important;padding:4px 12px!important;box-sizing:border-box!important;min-height:calc(var(--mh-hit) + 8px)!important;height:auto!important}
+ .mh-head>:is(strong,b,h2,.name,.mh-project){min-width:0!important;flex:1 1 auto!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .mh-head>.device:has(svg){width:var(--mh-hit)!important;gap:0!important;font-size:0!important;padding:0!important}
+ .mh-head>.device:has(svg) svg{width:20px!important;height:20px!important}
+ .mh-head>button,.mh-sheet button,.mh-sheet select{min-width:var(--mh-hit)!important;min-height:var(--mh-hit)!important;box-sizing:border-box!important;cursor:pointer}
+ .mh-head .mh-project,.mh-sheet button{display:flex!important;align-items:center!important;justify-content:center!important;gap:4px!important;padding:0!important;background:transparent!important;border:0!important;box-shadow:none!important;color:var(--mh-text)!important}
+ .mh-head .mh-project{font-weight:650!important;font-size:16px!important}
+ .mh-project span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .mh-project svg{width:16px!important;height:16px!important;flex:none}
+ .af-handheld button.aq-bundle{gap:3px!important}
+ .af-handheld .aq-bundle .aq-dial{width:32px!important;height:32px!important;display:grid!important;place-items:center!important;color:var(--mh-accent)}
+ .af-handheld .aq-bundle .aq-dial{width:26px!important;height:26px!important}
+ .af-handheld .aq-bundle .aq-dial>*{grid-area:1/1}
+ .af-handheld .aq-bundle .aq-dial img{width:15px!important;height:15px!important;object-fit:contain}
+ .af-handheld .aq-bundle .aq-dial svg{width:100%!important;height:100%!important;max-width:none!important;transform:none!important}
+ .mh-note{color:var(--af-warning,var(--mh-text))}
+ @media(max-width:360px){
+  .mh-head{gap:4px!important;padding-inline:8px!important}
+ }
+ .af-handheld .mh-old-menu{display:none!important}
+ .af-handheld .mh-menu-head:not(.mh-head){display:flex!important;align-items:center!important;gap:4px!important;padding-inline:8px!important;height:auto!important;min-height:calc(var(--mh-hit) + 8px)!important}
+ .mh-menu-head>.name{min-width:0!important;flex:1!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .af-handheld body:has(.mh-drawer[open]){overflow:hidden!important}
+ .af-handheld dialog.mh-drawer[open]{
+  display:flex!important;flex-direction:column!important;align-items:stretch!important;justify-content:flex-start!important;
+  position:fixed!important;inset:0 auto auto 0!important;box-sizing:border-box!important;margin:0!important;gap:0!important;
+  width:min(336px,calc(100vw - 40px))!important;max-width:none!important;min-width:0!important;
+  height:100dvh!important;max-height:none!important;min-height:0!important;
+  padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)!important;
+  color:var(--mh-text)!important;background:var(--af-sidebar,var(--mh-paper))!important;
+  font:inherit!important;text-align:left!important;border:none!important;border-radius:0 22px 22px 0!important;
+  overflow:hidden!important;overscroll-behavior:contain;box-shadow:6px 0 42px #06173122!important;
+  animation:none!important;transform:none!important;transition:none!important
+ }
+ .mh-drawer::backdrop{background:var(--af-scrim,rgba(16,27,46,.36))!important;animation:mh-shade 200ms ease-out}
+ .mh-drawer.mh-exit::backdrop{animation:mh-shade 160ms ease-in reverse forwards}
+ @keyframes mh-shade{from{opacity:0}to{opacity:1}}
+ @media(prefers-reduced-motion:reduce){.mh-drawer::backdrop,.mh-drawer.mh-exit::backdrop{animation:none!important}}
+ .mh-drawer-top,.mh-brand,.mh-drawer-actions,.mh-drawer-usage,.mh-drawer-subs{display:flex;align-items:center;gap:8px}
+ .mh-drawer-top{flex:none;justify-content:space-between;padding:10px 12px 6px 21px}
+ .mh-brand{gap:10px}
+ .mh-brand i{display:block;width:32px;height:32px;background:var(--af-logo) center/contain no-repeat}
+ .mh-brand strong{font-size:19px!important;font-weight:700;letter-spacing:-.035em;color:var(--mh-text)}
+ .mh-drawer-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:6px 12px 14px;scrollbar-width:thin}
+ .mh-drawer-actions{margin:0 0 12px}
+ .mh-drawer-label{border-top:1px solid var(--af-stroke,var(--af-line,#8994a433));margin:12px 10px 4px;padding:18px 2px 4px;font-size:12px;line-height:18px;color:var(--mh-muted);font-weight:600}
+ .mh-drawer-foot{flex:none;border-top:1px solid var(--af-stroke,var(--af-line,#8994a433));padding:5px 12px 9px}
+ .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service){
+  cursor:pointer!important;appearance:none!important;position:static!important;display:flex!important;align-items:center!important;justify-content:center!important;
+  flex:0 0 auto!important;box-sizing:border-box!important;border:0!important;border-radius:12px!important;
+  margin:0!important;padding:0!important;width:var(--mh-hit)!important;min-width:0!important;height:auto!important;min-height:var(--mh-hit)!important;
+  font-family:inherit!important;font-size:15px!important;line-height:1.4!important;font-weight:500!important;letter-spacing:-.02em!important;
+  color:var(--mh-text)!important;background:transparent!important;box-shadow:none!important;transition:background-color .14s ease!important
+ }
+ .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut)>svg{width:21px!important;height:21px!important;flex:none!important;fill:none!important;stroke:currentColor!important;stroke-width:1.8!important;transform:none!important}
+ .af-handheld button.mh-shortcut:not(.mh-search){width:100%!important;padding:8px 12px!important;gap:13px!important;justify-content:flex-start!important;text-align:start!important}
+ .mh-shortcut span{min-width:0;overflow-wrap:anywhere}
+ .af-handheld .mh-drawer-actions button.mh-compose{flex:1 1 auto!important;width:auto!important;font-weight:600!important}
+ .af-handheld .mh-drawer-actions button,.af-handheld .mh-shortcut[aria-current=page]{background:var(--af-selected,var(--mh-tint))!important;color:var(--af-selectedInk,var(--mh-accent))!important}
+ .af-handheld .mh-drawer-foot .mh-shortcut>svg:last-child{width:16px!important;height:16px!important;margin-left:auto;color:var(--mh-muted)}
+ .mh-drawer-usage{justify-content:space-between;gap:2px}
+ .mh-drawer-subs{gap:0;min-width:0;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none}
+ .mh-drawer-subs::-webkit-scrollbar{display:none}
+ .af-handheld .mh-drawer-usage button.mh-usage-link{flex:0 0 auto!important;width:auto!important;gap:4px!important;padding:4px 8px!important;color:var(--mh-muted)!important;font-size:13px!important}
+ .mh-drawer-subs+.mh-usage-link>svg:first-child{display:none!important}
+ .mh-service .aq-dial{width:30px!important;height:30px!important;display:grid!important;grid-template:100% / 100%;place-items:center!important;color:var(--mh-accent)!important}
+ .mh-service .aq-dial>*{grid-area:1/1}
+ .mh-service .aq-dial svg{display:block!important;width:100%!important;height:100%!important;max-width:none!important;transform:none!important}
+ .mh-service .aq-dial img{width:17px!important;height:17px!important;object-fit:contain}
+ .mh-service .aq-dial[data-alert=true]{color:var(--af-warning,var(--mh-text))!important}
+ .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service):is(:hover,:active){background:var(--af-hover,var(--mh-tint))!important}
+ .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service):focus-visible{outline:2px solid var(--af-ring,var(--mh-accent))!important;outline-offset:-2px!important}
+ .mh-sheet .mh-provider{display:flex!important;align-items:center!important;gap:8px!important;font-size:15px!important;background:var(--mh-tint)!important;color:var(--mh-text)!important;padding:8px!important;border-radius:10px!important}
+ .mh-sheet .mh-provider small{font-size:12px!important;margin-inline-start:auto!important;color:var(--mh-muted)!important}
+ .mh-sheet .mh-provider+.mh-account{border-top:none!important}
+ .af-handheld dialog.mh-sheet[open]{position:fixed!important;display:flex!important;flex-direction:column!important;inset:auto 0 0!important;margin:0 auto!important;
+ width:min(480px,100%)!important;max-width:100%!important;box-sizing:border-box!important;max-height:88dvh!important;height:auto!important;
+ background:var(--mh-paper)!important;color:var(--mh-text)!important;border:1px solid var(--af-line)!important;
+ border-radius:24px 24px 0 0!important;overflow:hidden!important;box-shadow:0 -8px 32px #07193716!important;
+ padding:8px 16px max(16px,env(safe-area-inset-bottom))!important;gap:0!important;animation:mh-rise 200ms ease-out!important}
+ .mh-sheet::backdrop{background:var(--af-scrim,rgba(16,27,46,.36))!important}
+ .mh-sheet>div:last-child{min-height:0;overflow-y:auto;overscroll-behavior:contain}
+ .mh-cap,.mh-label{display:flex;align-items:center;gap:8px}
+ .mh-cap{justify-content:space-between;flex:none;padding-left:4px;font-size:18px}
+ .mh-cap button{width:var(--mh-hit)!important}
+ .mh-sheet button svg{height:20px!important;width:20px!important;flex:none}
+ .mh-label strong{overflow-wrap:anywhere;font-size:15px}
+ .mh-label b,.mh-current{margin-inline-start:auto;white-space:nowrap}
+ .mh-current{font-size:12px;padding:2px 8px;color:var(--mh-text);background:var(--mh-tint);border-radius:8px}
+ .mh-sheet .mh-guide{font-size:13px!important;color:var(--mh-muted)!important;margin:0 4px 12px!important}
+ .mh-sheet .mh-account{padding:12px 4px!important;border:0!important;border-top:1px solid var(--af-line)!important;border-radius:0!important;background:none!important;margin:0!important;display:block!important}
+ .mh-times{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,116px),1fr));gap:16px;font-size:13px;margin-top:8px}
+ .mh-times:empty{display:none}
+ .mh-limit small,.mh-note{display:block;font-size:12px!important;line-height:1.5!important;color:var(--mh-muted)!important;margin-top:4px}
+ .mh-track{height:5px;background:var(--af-stroke,#8996a740);border-radius:5px;overflow:hidden;margin-top:6px}
+ .mh-track div{height:100%;border-radius:5px;background:var(--mh-accent)}
+ .mh-track .mh-low{background:var(--af-warning,var(--mh-accent))}
+ .mh-sheet button.mh-report{background:var(--mh-tint)!important;width:100%!important;border-radius:12px!important;font-size:15px!important;margin-top:8px!important}
+ .mh-head button:focus-visible,.mh-sheet button:focus-visible,.mh-box button:focus-visible{outline:2px solid var(--af-ring)!important;outline-offset:-2px!important}
+ @keyframes mh-rise{from{opacity:.2;transform:translateY(16px)}to{opacity:1;transform:none}}
+ @media(prefers-reduced-motion:reduce){.af-handheld dialog.mh-sheet[open]{animation:none!important}}
+ .mh-box.af-entry{width:100%!important;min-width:0!important;min-height:0!important;height:auto!important;
+  box-sizing:border-box!important;display:flex!important;flex-direction:column!important;align-items:stretch!important;
+  padding:8px!important;gap:4px!important;border:1px solid var(--af-outline)!important;
+  border-radius:18px!important;background:var(--mh-paper)!important;box-shadow:none!important}
+ .mh-box.af-entry>textarea{min-width:0!important;width:100%!important;min-height:var(--mh-hit)!important;box-sizing:border-box!important;
+  max-height:clamp(var(--mh-hit),20dvh,120px)!important;overflow:auto!important;resize:none!important;
+  margin:0!important;padding:10px 8px!important;background:none!important;border:0!important;
+  font-size:16px!important;line-height:24px!important;color:var(--mh-text)!important;outline:0!important}
+ .mh-box>textarea::placeholder{color:var(--mh-muted)!important;opacity:1}
+ .mh-box:focus-within{border-color:var(--af-ring)!important;box-shadow:inset 0 0 0 1px var(--af-ring)!important}
+ .mh-box>.af-invoke,.mh-box .mh-bar>:not(.mh-add,.mh-model,.mh-go,.mh-pass),
+ .mh-box .mh-pass>:not(.mh-model,.mh-go){display:none!important}
+ .mh-box .mh-bar{display:flex!important;flex-flow:row nowrap!important;align-items:center!important;justify-content:flex-start!important;
+  gap:var(--mh-gap)!important;padding:0!important;margin:0!important;border:0!important;
+  width:100%!important;min-width:0!important;max-width:100%!important;height:auto!important;min-height:0!important}
+ .mh-box .mh-bar .mh-pass{display:contents!important}
+ .mh-box .mh-bar :is(.mh-add,.mh-model,.mh-go){
+  display:inline-flex!important;align-items:center!important;justify-content:center!important;
+  gap:6px!important;padding:0!important;margin:0!important;box-sizing:border-box!important;
+  width:var(--mh-hit)!important;height:var(--mh-hit)!important;min-height:var(--mh-hit)!important;
+  min-width:var(--mh-hit)!important;max-width:none!important;flex:0 0 auto!important;position:static!important;
+  border-radius:50%!important;box-shadow:none!important;border:0!important;
+  background:var(--mh-tint)!important;color:var(--mh-text)!important;cursor:pointer;transition:background-color 160ms}
+ .mh-box .mh-bar .mh-add{order:-1}
+ .mh-box .mh-bar .mh-go{margin-inline-start:auto!important;order:4;background:var(--mh-accent)!important;color:var(--af-brandInk,#fff)!important}
+ .mh-box .mh-bar .mh-go:is(.stop-circle,.btn-stop){width:auto!important;padding-inline:10px!important;border-radius:14px!important;background:var(--mh-tint)!important;color:var(--mh-text)!important;white-space:nowrap!important}
+ .mh-box .mh-bar .mh-go:disabled{background:var(--mh-tint)!important;color:var(--mh-muted)!important;opacity:.65!important;cursor:default}
+ .mh-box .mh-bar .mh-model{flex:0 1 auto!important;width:auto!important;max-width:100%!important;overflow:hidden!important;text-overflow:ellipsis!important;
+  border-radius:12px!important;background:transparent!important;padding:0 6px!important;font-size:14px!important;font-weight:550!important;white-space:nowrap!important}
+ .mh-box .mh-model span{display:block!important;min-width:0!important;overflow:hidden!important;white-space:nowrap!important;text-overflow:ellipsis!important}
+ .mh-box .mh-model :is(.af-options,em),.mh-box .mh-model:after,.mh-go .send-caption{display:none!important}
+ .mh-box .mh-model svg{width:16px!important;height:16px!important;flex:none}
+ html body .mh-box .mh-bar button.mh-model>svg:last-child{display:block!important;flex:none!important}
+ .mh-box .mh-model img{vertical-align:middle;flex:none}
+ .mh-box .mh-bar .mh-model#model{display:block!important;text-align:left!important}
+ .mh-box :is(.mh-go,.mh-add) svg{width:20px!important;height:20px!important;flex:none}
+ .mh-box :is(.fileRow,.af-files,.path-file,#extra){max-height:min(15dvh,100px)!important;overflow:auto!important;max-width:100%;overflow-wrap:anywhere}
+ .mh-box .fileRow:empty{display:none!important}
+ .mh-box .fileRow{display:flex;flex-wrap:wrap;gap:8px}
+ .mh-box :is(.fileRow,.af-files,.path-file) button{min-height:var(--mh-hit)!important;max-width:100%!important;min-width:0!important;white-space:normal!important;overflow-wrap:anywhere}
+ .mh-box .mh-risk{font-size:13px;font-weight:600;line-height:1.5;text-align:start;padding:4px 8px;color:var(--mh-text);overflow-wrap:anywhere}
+ .mh-details summary{min-height:var(--mh-hit);line-height:var(--mh-hit);cursor:pointer;padding-inline:12px;font-weight:600;font-size:14px;text-align:start}
+ .mh-group{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+ .mh-group+.mh-group{border-top:1px solid var(--af-line);margin-top:12px;padding-top:12px}
+ .mh-sheet .mh-group button{justify-content:flex-start!important;gap:12px!important;padding:0 12px!important;width:100%!important;
+  height:auto!important;font-size:16px!important;font-weight:500!important;line-height:1.5;text-align:start!important;white-space:normal!important;overflow-wrap:anywhere;border-radius:12px!important}
+ .mh-sheet button:active,.mh-box .mh-bar button.mh-model:active,.mh-head .mh-project:active{background:var(--mh-tint)!important}
+ .mh-sheet .mh-group small{margin-inline-start:auto;color:var(--mh-muted);font-size:13px;overflow-wrap:anywhere;min-width:0;text-align:end}
+ .mh-sheet .mh-group label{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-inline:12px;font-size:15px}
+ .mh-sheet .mh-group select{max-width:60%!important;background:var(--mh-paper);color:var(--mh-text)}
+ .af-handheld .mh-tabs{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+ .af-handheld .mh-tabs>button{min-width:0!important;flex:1 1 0!important;width:auto!important;min-height:var(--mh-hit)!important}
+ .af-handheld .mh-tabs>button[data-mh-home]{background:var(--af-selected,var(--mh-tint))!important;color:var(--af-selectedInk,var(--mh-accent))!important}
+ .af-handheld button.mh-directory{display:inline-flex!important;flex:none!important;align-items:center!important;justify-content:center!important;gap:8px!important;
+  margin:4px auto 0!important;padding:0 12px!important;height:auto!important;min-height:var(--mh-hit)!important;max-width:100%!important;width:fit-content!important;
+  border:0!important;box-shadow:none!important;background:transparent!important;color:var(--af-selectedInk,var(--mh-accent))!important;
+  font:inherit!important;font-size:14px!important;font-weight:600!important;line-height:1.4!important;border-radius:12px!important}
+ .af-handheld .mh-directory svg{display:block!important;width:18px!important;height:18px!important;flex:none!important;color:inherit!important}
+ .af-handheld .mh-directory svg:last-child{width:14px!important;height:14px!important}
+ .af-handheld button.mh-directory:active{background:var(--mh-tint)!important}
+ .af-handheld button.mh-directory:focus-visible{outline:2px solid var(--af-ring)!important;outline-offset:-2px}
+ .af-handheld body:has(.mh-box textarea:focus) .mh-directory{display:none!important}
+ .af-handheld body:has(.mh-box textarea:focus) :is(.appTabs,.phone-nav,.surface>nav,.mHello){display:none!important}
+ .af-handheld body:has(.mh-box) :is(.appTabs,.phone-nav,.surface>nav) button{min-height:var(--mh-hit)!important}
+ .af-handheld .dock:has(.mh-box){max-height:62dvh!important;overflow-y:auto!important;overscroll-behavior:contain}
+ .af-handheld .af-access-panel[open]{max-height:calc(100dvh - 32px)!important;overflow:auto!important}
+ .af-handheld .compose:has(.mh-box)>.row{flex-wrap:wrap;gap:4px}
+ .af-handheld .compose:has(.mh-box textarea:focus)>.row small{display:none!important}
+ .af-handheld .mh-head>:is(.diff,.hotkey,.botqa,.action,.fresh,.inbox){display:none!important}
+ .af-handheld .mh-head>.spacer{display:none!important}
+ .af-handheld .mh-head>[data-mh-hide]{display:none!important}
+ @media(max-height:500px){
+  .af-handheld body:has(.mh-box) :is(.surface>nav,.appTabs,.phone-nav,.mHello){display:none!important}
+  .mh-box.af-entry>textarea{max-height:76px!important}
+ }
+
+ }`
+ doc.head.append(styles)
+ const icons={
+  add:'M5 12h14M12 5v14',file:'M19 11 10 20a5 5 0 0 1-7-7L13 3a4 4 0 0 1 6 6L9 19a2 2 0 0 1-3-3l9-9',
+  bot:'M12 3v4M5 7h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2M9 12v3m6-3v3',
+  skill:'M13 2 4 14h7l-1 8 10-13h-8l1-7',
+  mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8',
+  shield:'M12 3 4 6v5q0 7 8 10 8-3 8-10V6ZM9 12l2 2 4-4',
+  context:'M3 12a9 9 0 1 0 9-9v9Z M16 3q4 1 5 5h-5Z',
+  image:'M3 4h18v16H3zM3 17l5-5 4 4 4-6 5 6M8 8h.01',
+  folder:'M3 6V4h6l3 3h9v13H3ZM3 10h18',
+  option:'M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M13 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0'
+ }
+ function directory(source){
+  const scope=source.closest('.surface,.workspace,.phone')||doc
+  if(scope!==doc&&(kind==='new'||kind==='mob')){
+   const trigger=create('button')
+   trigger.type='button'
+   trigger.hidden=true
+   if(kind==='mob')trigger.dataset.id='go-bots'
+   else trigger.dataset.k='bots'
+   scope.append(trigger)
+   try{trigger.click()}finally{trigger.remove()}
+   return
+  }
+  parent.postMessage({jump:'flow-bots'},'*')
+ }
+ function mobileTabs(){
+  for(const nav of doc.querySelectorAll('.surface>nav,.workspace>.appTabs,.phone .bottom,.phone-nav')){
+   const tabs=Array.from(nav.querySelectorAll(':scope>button'))
+   const last=tabs.at(-1)
+   if(tabs.length===4&&last.textContent.trim()==='봇'&&tabs[0].textContent.trim()==='홈'){
+    nav.classList.add('mh-tabs')
+    if(nav.tagName!=='NAV')nav.setAttribute('role','navigation')
+    nav.setAttribute('aria-label','하단 메뉴')
+    last.remove()
+   }
+   if(!nav.classList.contains('mh-tabs'))continue
+   const home=tabs[0]
+   if(!home)continue
+   const active=Array.from(nav.children).some(el=>!el.hasAttribute('data-mh-home')&&el.matches('.on,.sel,[aria-current]'))
+   if(!active){
+    home.setAttribute('data-mh-home','')
+    home.setAttribute('aria-current','page')
+   }else if(home.hasAttribute('data-mh-home')){
+    home.removeAttribute('data-mh-home')
+    home.removeAttribute('aria-current')
+   }
+   const area=nav.closest('.surface,.workspace,.phone')
+   const welcome=area&&find('.center.home>.welcome,.welcome .mHello,.dashboard>.welcome',area)
+   if(!welcome||find('.mh-directory',welcome))continue
+   const entry=button('내 봇과 그룹',glyph(icons.bot)+'<span>내 봇과 그룹</span>'+glyph('m9 6 6 6-6 6'),directory,'mh-directory')
+   if(kind==='new')find(':scope>p',welcome)?.setAttribute('data-mh-hide','')
+   welcome.append(entry)
+  }
+ }
+ function tools(origin,box,field){
+  const local=sel=>find(sel,box)
+  const list=create('div','mh-tools')
+  let group=create('div','mh-group')
+  list.append(group)
+  const dlg=sheet('입력 도구',origin,list)
+  const action=(icon,title,target,hint='')=>{
+   if(!target)return
+   const b=button(title,glyph(icons[icon]),()=>{
+    dlg.close('action')
+    origin.focus({preventScroll:true})
+    if(typeof target==='function')target()
+    else target.click()
+   })
+   b.append(create('span','',title))
+   if(hint)b.append(create('small','',hint))
+   b.disabled=!!target.disabled
+   group.append(b)
+  }
+  function dispatch(key,value){
+   const proxy=create('button');proxy.type='button';proxy.dataset[key]=value;proxy.hidden=true
+   box.append(proxy);proxy.click();proxy.remove()
+  }
+  const isHome=field.id==='draft'&&field.tagName==='TEXTAREA'
+  const file=local('[data-act="attach"],[data-x="attach"],[data-path="file"],[data-action="add-att"]')
+  if(file)action('file','파일 추가',file)
+  else if(isHome)action('file','파일 추가',()=>dispatch('x','attach'))
+  else if(kind==='new')action('file','파일 추가',()=>dispatch('k','attach'))
+  else if(kind==='mob'){
+   action('file','파일 추가',()=>{
+    const input=create('input');input.type='file';input.multiple=true;input.hidden=true
+    box.after(input);input.oncancel=()=>input.remove();input.click()
+   })
+  }
+  for(const [key,icon,title] of [['@','bot','봇 · 파일 멘션'],['/','skill','스킬 호출']]){
+   const trigger=local('[data-af-trigger="'+key+'"]')
+   if(trigger)action(icon,title,trigger,key)
+  }
+  const mic=local('[data-act="mic"],[data-id="mic"],[data-action="toggle-voice"],[data-k="mic"],[aria-label="음성으로 입력"]')
+  action('mic',mic?.getAttribute('aria-pressed')==='true'?'음성 입력 중지':'음성 입력',mic)
+  if(kind==='project-flow')action('image','이미지 만들기',()=>dispatch('act','image'))
+  const more=create('div','mh-group');group=more
+  action('bot','내 봇과 그룹',()=>directory(box))
+  if(kind==='base')action('bot','봇 고르기 · 만들기',()=>dispatch('do','mobileBots'))
+  if(kind==='new'){
+   action('folder','프로젝트에서 시작',()=>dispatch('k','projects'))
+   action('file','예시 파일 · note.txt',()=>dispatch('k','file'))
+  }
+  const recipient=local('.af-recipient')
+  if(recipient&&!recipient.classList.contains('mh-model'))action('bot','답장할 봇',recipient,recipient.textContent.trim())
+  const rights=local('.af-access')
+  if(rights)action('shield','실행 권한',rights,rights.textContent.trim())
+  const select=isHome&&find('.af-home-context select#mode')
+  if(select){
+   const label=create('label','','파일 변경 권한')
+   const mirror=select.cloneNode(true);mirror.removeAttribute('id');mirror.value=select.value
+   mirror.addEventListener('change',()=>{
+    select.value=mirror.value;select.dispatchEvent(new Event('change',{bubbles:true}));updateRisk(box)
+   })
+   label.append(mirror);group.append(label)
+  }
+  const meter=local('button.af-usage,[data-act="context"]')
+  action('context','컨텍스트',meter,meter?.textContent.trim()||'')
+  const a=current(box)
+  if(a)action('option','계정과 사용량',()=>qa.peek(origin,a.id),qa.name(a.id))
+  for(const b of box.querySelectorAll('.mh-extra')){
+   action('option',b.getAttribute('aria-label')||b.textContent.trim()||'추가 도구',b)
+  }
+  if(more.childElementCount)list.append(more)
+  const secondary=Array.from(doc.querySelectorAll('.mh-head>:is(.diff,.hotkey,.botqa,.action,.fresh,.inbox)'))
+  if(secondary.length){
+   const extra=create('details','mh-details')
+   extra.append(create('summary','','추가 작업'))
+   group=create('div','mh-group')
+   for(const b of secondary)action('option',b.getAttribute('aria-label')||b.textContent.trim(),b)
+   extra.append(group);list.append(extra)
+  }
+ }
+ function updateRisk(box){
+  const access=find('.af-access',box),level=Number(access?.dataset.level)
+  const who=find('.af-recipient:not(.mh-model)',box)
+  const text=[who?.textContent.trim(),level===3?'전체 접근 · 추가 승인 없음':level===2?'편집 허용':''].filter(Boolean).join(' · ')
+  let el=find('.mh-risk',box)
+  if(!text){el?.remove();return}
+  if(!el){el=create('div','mh-risk');el.setAttribute('role','status');box.prepend(el)}
+  if(el.textContent!==text)el.textContent=text
+ }
+ function mountBox(box,field){
+  const bar=find('.af-bar',box)
+  if(!bar)return
+  const model=find('.modelToggle,.mod,[data-action="open-model"],[data-id="chooseModel"]',bar)||find('.af-recipient',bar)
+  const send=find('.send,.stop-circle,.btn-stop,[data-action="composer-stop"],[data-do="submit"]',bar)
+  let add=find('.mh-add',bar)
+  if(!add){
+   box.classList.add('mh-box');bar.classList.add('mh-bar')
+   add=button('입력 도구',glyph(icons.add),b=>tools(b,box,field),'mh-add')
+   add.setAttribute('aria-haspopup','dialog');add.setAttribute('aria-expanded','false')
+   bar.prepend(add)
+   if(field.tagName==='TEXTAREA'){
+    field.rows=1
+    const fit=()=>{
+     field.style.height='auto'
+     field.style.height=Math.max(44,field.scrollHeight)+'px'
+    }
+    field.addEventListener('input',fit)
+    field.addEventListener('focus',fit)
+    requestAnimationFrame(fit)
+   }
+  }
+  for(const [b,cls] of [[model,'mh-model'],[send,'mh-go']]){
+   if(!b)continue
+   b.classList.add(cls)
+   if(b.parentElement!==bar)b.parentElement.classList.add('mh-pass')
+  }
+  const disabled=field.disabled||field.readOnly||!!find('.af-file:disabled',bar)
+  if(add.disabled!==disabled)add.disabled=disabled
+  for(const b of box.querySelectorAll('.af-bar button,[hidden] button[data-k]')){
+   if(!b.matches('.mh-add,.mh-model,.mh-go,.af-file,.af-access,.af-fold-tools,.af-usage,.af-recipient,[data-af-trigger],[data-k="tools"],[data-k="homeTo"],[data-k="mic"],[data-act="mic"],[data-id="mic"],[data-action="toggle-voice"],[data-do="preview"],[data-do="plusMenu"],[data-act="context"]'))b.classList.add('mh-extra')
+  }
+  if(box.classList.contains('af-mobile-home')){
+   const targets=find('.af-home-context')
+   if(targets&&find('[data-do="chooseP"]',targets))targets.dataset.mhHide=''
+   else if(targets&&find('select',targets))find('select',targets).dataset.mhHide=''
+  }
+  updateRisk(box)
+ }
+
+ let passThrough=null
+ function accountRows(){
+  if(!qa)return
+  for(const row of doc.querySelectorAll('.aq-unit>button[data-aq-detail]')){
+   const account=qa.get(row.dataset.aqDetail)
+   if(!account||account.billing!=='subscription')continue
+   if(find('.mh-overview',row))continue
+   row.classList.add('mh-brief')
+   const brief=create('span','mh-overview')
+   const label=find('.aq-value',row)
+   if(label){
+    const period=find('span',label)?.textContent
+    brief.append(create('small','',period),create('b','',find('b',label)?.textContent))
+   }else brief.textContent=account.status==='expired'?'만료':'미제공'
+   row.append(brief)
+   if(row.getAttribute('aria-expanded')!=='true')row.setAttribute('aria-haspopup','dialog')
+  }
+ }
+ window.addEventListener('click',e=>{
+  const all=e.target.closest?.('button.aq-bundle,.aq-reportbar [data-aq-open]')
+  if(all&&subscriptions().length){
+   e.preventDefault();e.stopImmediatePropagation()
+   quotas(all,null)
+   return
+  }
+  const row=e.target.closest?.('button.mh-brief')
+  if(!row||row===passThrough||row.getAttribute('aria-expanded')==='true')return
+  const a=qa.get(row.dataset.aqDetail)
+  if(!a)return
+  e.preventDefault();e.stopImmediatePropagation()
+  quotas(row,null,a)
+ },true)
+
+ function syncMobile(){
+  mobileTabs()
+  accountRows()
+  const fields=doc.querySelectorAll('.af-entry>textarea,.af-entry>input#draft')
+  let mainBox
+  for(const field of fields){
+   const box=field.closest('.af-entry')
+   if(!mainBox&&!box.closest('dialog'))mainBox=box
+   mountBox(box,field)
+  }
+  if(mainBox)header(mainBox)
+  else for(const h of doc.querySelectorAll('.mh-head')){
+   h.classList.remove('mh-head')
+   h.querySelectorAll('.mh-project').forEach(b=>b.remove())
+   h.querySelectorAll('[data-mh-hide]').forEach(b=>delete b.dataset.mhHide)
+  }
+  prepareMenu(mainBox)
+ }
+ new MutationObserver(syncMobile).observe(doc.body,{childList:true,subtree:true,attributes:true,attributeFilter:['data-level','disabled','readonly']})
+ window.addEventListener('af-accounts',syncMobile)
+ window.addEventListener('af-scope',syncMobile)
+ syncMobile()
+}
+
+function preparePhoneDocument(doc,kind){
+ if(kind!=='new')return doc
+ return doc.replace("(mobile&&k!=='pickModel')","(mobile&&!/^(attach|dropFile[0-9]+|pickModel)$/.test(k))")
+ .replace("(x.file?btn('file',ic('Paperclip')+'note.txt'+ic('X'),'file','첨부 제거'):'')",
+  "(x.files?.length?'<div class=\"fileRow\">'+x.files.map((f,j)=>btn('dropFile'+j,ic('Paperclip')+'<span>'+esc(f)+'</span>'+ic('X'),'act attachment','첨부 제거')).join('')+'</div>':x.file?btn('file',ic('Paperclip')+'note.txt'+ic('X'),'file','첨부 제거'):'')")
+ .replace('const id=quota.account()', 'const id=choice(st()).accountId')
+ .replace('id=quota.account()', 'id=choice(st()).accountId')
+}
 function openScreen(id,remember=true,railTarget=null){
  const to=lookup(id);if(!to)return
  if(!id.startsWith('usage-')){afUsageDemo.inspect='';afUsageDemo.origin=''}
@@ -5212,7 +6178,7 @@ function openScreen(id,remember=true,railTarget=null){
  if(['new','mob','project-flow','group-flow','delivery','supp','approve'].includes(kind)||kind==='base'&&/chat|room|session|project|group|starter|bot|home/.test(id))
    main.querySelector('.screenwork').dataset.room=key
  const fallback=extraCases.includes(item)
- let doc=fallback?extraDoc(kind):make(kind,param,d)
+ let doc=fallback?extraDoc(kind,d):make(kind,param,d)
  if(!glass)doc=doc.replace(/<html\b/i,'<html data-flat-overlay')
  const withRail=!mobile&&['base','new','task','approve','supp','states','project-flow'].includes(kind)
  const navArgs=withRail?JSON.stringify([kind,id,d==='Mac',afBotProfiles,glass,null,null,0,railTarget]).replaceAll('<','\\u003c'):''
@@ -5220,8 +6186,10 @@ function openScreen(id,remember=true,railTarget=null){
  const candidateArgs=fallback?JSON.stringify(afBotProfiles.shapes).replaceAll('<','\\u003c'):''
  const picker='<script>('+mountComposerCandidates.toString()+')('+candidateArgs+')<\/script>'
  const startScript=setup?'<script>('+mountFirstRun.toString()+')(...'+JSON.stringify([setup,logoImage(),glyphs,firstStyles]).replaceAll('<','\\u003c')+')<\/script>':''
+ if(mobile)doc=preparePhoneDocument(doc,kind)
  if(kind==='mob')doc=doc.replace('<div id="wrap">', opening=>'<body>'+picker+opening)
- const endStyle=afBotProfiles.paint+'<style id="af-screen-skin">'+screenSkin(glass,kind)+afFluidCSS+'</style>'+railScript+(kind==='mob'?'':picker)+'<script>('+mountDeskUI.toString()+')('+JSON.stringify(kind)+')<\/script>'+startScript
+ const mobileUI=mobile?'<script>('+mountMobileConversation.toString()+')('+JSON.stringify(kind)+','+JSON.stringify(d)+','+JSON.stringify(id)+')<\/script>':''
+ const endStyle=afBotProfiles.paint+'<style id="af-screen-skin">'+screenSkin(glass,kind)+afFluidCSS+'</style>'+railScript+picker+'<script>('+mountDeskUI.toString()+')('+JSON.stringify(kind)+')<\/script>'+startScript+mobileUI
  doc=doc.includes('</body>')?doc.replace('</body>',()=>endStyle+'</body>'):doc+endStyle
  holder=$('#viewport .mount');frame=document.createElement('iframe')
  frame.setAttribute('sandbox','allow-scripts allow-forms allow-downloads')
@@ -5259,7 +6227,7 @@ function fit(){
  frame.style.transform='scale('+scale+')'
  $('#scale').textContent=dev.value+' · '+width+' × '+height+(scale<1?' · '+Math.round(scale*100)+'%':'')
 }
-function extraDoc(k){
+function extraDoc(k,d){
  let s=new TextDecoder().decode(Uint8Array.from(atob(extras[k]),c=>c.charCodeAt(0))).replaceAll('final/bookstore.jpg',()=>photo)
   .replace('<h1><b>A</b>AgentFlow</h1>',()=>'<h1><img data-af-logo src="'+agentFlowIcon+'" width="30" height="30" alt="">AgentFlow</h1>')
  if(k==='group-flow'){
@@ -5283,7 +6251,7 @@ function extraDoc(k){
  new MutationObserver(()=>parent.postMessage({frameTheme:selectedHost.classList.contains('light')?'light':'dark'},'*')).observe(selectedHost,{attributes:true,attributeFilter:['class']})
  document.addEventListener('click',e=>{let a=e.target.closest('a');if(!a)return;let url=a.getAttribute('href');if(url.startsWith('?afView=')){e.preventDefault();let [to,hash]=url.slice(8).split('#');parent.postMessage({go:hash||(to==='wireframes'?'d-start':to)},'*')}else if(url.startsWith('data:image')){e.preventDefault();let modal=document.createElement('dialog');modal.style='padding:8px;border:none;border-radius:18px;max-width:min(90vw,80vh)';modal.innerHTML='<button style="display:block;margin-left:auto;margin-bottom:6px">닫기</button><img alt="서점" style="display:block;width:100%;height:auto">';modal.querySelector('img').src=url;document.body.append(modal);modal.showModal();modal.onclick=()=>modal.close();modal.onclose=()=>modal.remove()}})
  <\/script>`
- return (k==='project-flow'?s.replace(/<body[^>]*>/i,opening=>opening+afMarkScript+'<script>('+installPlanUsage.toString()+')('+JSON.stringify(afUsageDemo).replaceAll('<','\\u003c')+')<\/script>'+afAccessScript+pmScript):s)+init
+ return (k==='project-flow'?s.replace(/<body[^>]*>/i,opening=>opening+afMarkScript+'<script>('+installPlanUsage.toString()+')('+JSON.stringify(afUsageDemo).replaceAll('<','\\u003c')+','+(d==='Mac'||d==='Web')+')<\/script>'+afAccessScript+pmScript):s)+init
 }
 window.addEventListener('message',e=>{
  if(tab!==0||!frame||frame.contentWindow!==e.source)return
