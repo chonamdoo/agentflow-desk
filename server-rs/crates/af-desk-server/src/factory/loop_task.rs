@@ -42,6 +42,7 @@ use crate::factory::ports::{
 use crate::factory::vision::{
     DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError,
     evaluate_project_diff_gates_with_manifest, resolve_project_effective_limits,
+    resolve_start_protected_paths,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
 use crate::features::read_api::registry::Registry;
@@ -3249,6 +3250,17 @@ impl FactorySupervisor {
         else {
             return Ok(StartCallResult::Continued);
         };
+        let protected_paths = match resolve_start_protected_paths(
+            Path::new(&ctx.project.path),
+            &ctx.project.vision_path,
+            ctx.limits,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                return Ok(StartCallResult::StopStartingMore);
+            }
+        };
         let issue_body = match self
             .resolve_issue_body_before_start(ctx, &row.state.issue.repo, row.state.issue.number)
             .await?
@@ -3288,6 +3300,7 @@ impl FactorySupervisor {
             issue_body,
             provider: af_coding_provider(ctx.project.default_provider.as_deref()),
             composition: None,
+            protected_paths,
         };
         self.invoke_af_start_for_initiated_row(ctx, row, req).await
     }
