@@ -173,6 +173,8 @@ pub struct Batch2State {
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
+    pub(crate) direct_api_lock: Arc<tokio::sync::Mutex<()>>,
+    direct_api_keystore: Mutex<Option<Arc<dyn af_vault::keystore::MasterKeyStore>>>,
     pub mcp_install_intents: crate::mcp_marketplace_runtime::McpInstallIntentStore,
     pub mcp_remote_catalog: crate::mcp_marketplace_runtime::McpRemoteCatalogCache,
     pub claude_sdk: Mutex<smalls::ClaudeSdkRuntimeState>,
@@ -182,7 +184,36 @@ pub struct Batch2State {
     material_ref_guard_disabled: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> {
+    Arc::new(af_vault::keystore::InMemoryKeyStore::new())
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> {
+    Arc::new(af_vault::os_keystore::OsKeyringMasterKeyStore::new())
+}
+
 impl Batch2State {
+    pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
+        let mut slot = self
+            .direct_api_keystore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(slot.get_or_insert_with(|| default_direct_api_keystore()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_direct_api_keystore(
+        &self,
+        keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
+    ) {
+        *self
+            .direct_api_keystore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(keystore);
+    }
+
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
         let id = new_uuid();
         let now = Instant::now();
