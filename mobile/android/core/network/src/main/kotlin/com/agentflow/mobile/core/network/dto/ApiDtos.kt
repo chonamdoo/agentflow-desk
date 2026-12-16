@@ -815,16 +815,29 @@ data class SendMessageInputDto(
 )
 
 @Serializable
+data class QuoteRefDto(
+    val sessionId: String,
+    val itemId: String,
+    val contentRevision: Long,
+    val contentSha256: String,
+)
+
+@Serializable
 data class SendMessageRequestDto(
     val input: SendMessageInputDto,
     val whenBusy: String = "queue",
     val modelSelection: ChatModelSelectionDto? = null,
+    val quoteRefs: List<QuoteRefDto>? = null,
+    val excludeMemoryIds: List<String>? = null,
+    val clientMessageId: String? = null,
 )
 
 @Serializable
 data class SendMessageResponseDto(
     val status: String = "sent",
     val sessionId: String? = null,
+    val plannedMemoryIds: List<String>? = null,
+    val duplicate: Boolean? = null,
 )
 
 @Serializable

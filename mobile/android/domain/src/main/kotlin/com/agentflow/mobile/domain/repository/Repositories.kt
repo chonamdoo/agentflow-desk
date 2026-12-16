@@ -279,6 +279,15 @@ interface ProjectSessionRepository {
         selection: ChatModelOption? = null,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<String> = sendMessage(sessionId, text, selection)
+    suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<String> = sendMessage(sessionId, text, selection, attachments)
     suspend fun interruptSession(sessionId: String): Result<String> =
         Result.failure(UnsupportedOperationException("중단 기능을 지원하지 않습니다"))
 }

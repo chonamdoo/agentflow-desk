@@ -456,8 +456,38 @@ class ProjectSessionRepositoryImpl @Inject constructor(
         text: String,
         selection: ChatModelOption?,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<String> = sendMessage(
+        sessionId = sessionId,
+        text = text,
+        selection = selection,
+        attachments = attachments,
+        quoteRefs = emptyList(),
+        excludeMemoryIds = emptyList(),
+        clientMessageId = null,
+    )
+
+    override suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
     ): Result<String> = runSuspendCatching {
-        dispatchSessionTurn(hostRepository, text, selection, attachments) { request ->
+        val validatedQuotes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateQuoteRefsForSend(quoteRefs)
+        val validatedExcludes = com.agentflow.mobile.core.model.ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
+        val usesRecall = validatedQuotes.isNotEmpty() || validatedExcludes.isNotEmpty()
+        dispatchSessionTurn(
+            hostRepository = hostRepository,
+            text = text,
+            selection = selection,
+            attachments = attachments,
+            quoteRefs = validatedQuotes,
+            excludeMemoryIds = validatedExcludes,
+            clientMessageId = clientMessageId,
+            classifyRecallSend = usesRecall,
+        ) { request ->
             api.sendSessionMessage(sessionId, request)
         }.status
     }
@@ -594,6 +624,10 @@ private suspend fun dispatchSessionTurn(
     text: String,
     selection: ChatModelOption?,
     attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft> = emptyList(),
+    quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef> = emptyList(),
+    excludeMemoryIds: List<String> = emptyList(),
+    clientMessageId: String? = null,
+    classifyRecallSend: Boolean = false,
     call: suspend (SendMessageRequestDto) -> retrofit2.Response<SendMessageResponseDto>,
 ): SendMessageResponseDto {
     requireWritableHost(hostRepository)
@@ -608,15 +642,44 @@ private suspend fun dispatchSessionTurn(
                 dataBase64 = it.dataBase64,
             )
         }
+    val quoteRefDtos = quoteRefs
+        .takeIf { it.isNotEmpty() }
+        ?.map {
+            com.agentflow.mobile.core.network.dto.QuoteRefDto(
+                sessionId = it.sessionId,
+                itemId = it.itemId,
+                contentRevision = it.contentRevision,
+                contentSha256 = it.contentSha256,
+            )
+        }
+    val cleanExcludes = excludeMemoryIds.takeIf { it.isNotEmpty() }
+    val cleanClientMessageId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
     val response = call(
         SendMessageRequestDto(
-            SendMessageInputDto(trimmed, uploadAttachments),
+            input = SendMessageInputDto(trimmed, uploadAttachments),
             modelSelection = selection?.toSelectionDto(),
+            quoteRefs = quoteRefDtos,
+            excludeMemoryIds = cleanExcludes,
+            clientMessageId = cleanClientMessageId,
         ),
     )
     if (response.code() == 401) throw UnauthorizedSessionException()
     if (!response.isSuccessful) {
         val err = parseApiError(response.errorBody()?.string())
+        if (classifyRecallSend &&
+            com.agentflow.mobile.core.model.ConversationRecallPolicy.isRecallSpecificErrorCode(
+                code = err?.code,
+                capability = err?.capability,
+            )
+        ) {
+            throw com.agentflow.mobile.core.model.ConversationRecallApiException(
+                statusCode = response.code(),
+                code = err?.code?.takeIf { it.isNotBlank() } ?: "http_${response.code()}",
+                serverMessage = err?.message?.takeIf { it.isNotBlank() } ?: "HTTP ${response.code()}",
+                capability = err?.capability?.takeIf { it.isNotBlank() },
+                reason = err?.reason?.takeIf { it.isNotBlank() },
+            )
+        }
         if (response.code() == 403) {
             throw IllegalStateException(
                 err?.message?.takeIf { it.isNotBlank() }
