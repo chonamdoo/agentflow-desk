@@ -610,6 +610,7 @@ pub enum BackendMsg {
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
+    BotPromptResult(Result<(), String>),
     OpenMcpMarketplaceInstall {
         entry: Box<McpCatalogEntry>,
         existing: Option<Box<McpMarketplaceInstallView>>,
@@ -883,6 +884,7 @@ impl BackendMsg {
                 | Self::BotBindingsLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
+                | Self::BotPromptResult(_)
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
         )
@@ -5394,10 +5396,6 @@ impl BackendController {
         });
     }
 
-    pub fn run_bot_prompt(&self, bot_id: String, prompt: String) {
-        self.run_bot_prompt_with_options(bot_id, prompt, None);
-    }
-
     pub fn run_bot_prompt_with_options(
         &self,
         bot_id: String,
@@ -5414,11 +5412,36 @@ impl BackendController {
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
     ) {
+        self.spawn_bot_prompt(
+            bot_id,
+            prompt,
+            deep_drill,
+            attachments,
+            BackendMsg::BotsActionResult,
+        );
+    }
+
+    pub fn run_bot_inline_prompt(&self, bot_id: String, prompt: String) {
+        self.spawn_bot_prompt(
+            bot_id,
+            prompt,
+            None,
+            Vec::new(),
+            BackendMsg::BotPromptResult,
+        );
+    }
+
+    fn spawn_bot_prompt(
+        &self,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+        finish: fn(Result<(), String>) -> BackendMsg,
+    ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
-            )));
+            let _ = tx.try_send(finish(Err("Not connected to Desk server".to_string())));
             return;
         };
         *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
@@ -5435,12 +5458,12 @@ impl BackendController {
                 {
                     Ok(Ok(encoded)) => encoded,
                     Ok(Err(err)) => {
-                        let _ = tx.send(BackendMsg::BotsActionResult(Err(err))).await;
+                        let _ = tx.send(finish(Err(err))).await;
                         return;
                     }
                     Err(err) => {
                         let _ = tx
-                            .send(BackendMsg::BotsActionResult(Err(format!(
+                            .send(finish(Err(format!(
                                 "첨부 파일 인코딩에 실패했습니다: {err}"
                             ))))
                             .await;
@@ -5484,7 +5507,7 @@ impl BackendController {
                 }
                 Err(err) => Err(err.to_string()),
             };
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+            let _ = tx.send(finish(result)).await;
         });
     }
 
@@ -15331,6 +15354,7 @@ Idle: 2
             },
             BackendMsg::BotApprovalCardsLoaded(Vec::new()),
             BackendMsg::BotsActionResult(old_result()),
+            BackendMsg::BotPromptResult(old_result()),
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
         ]
@@ -15367,6 +15391,7 @@ Idle: 2
             "workflow-1".to_string(),
             PatchBotWorkflowRequest::default(),
         );
+        backend.run_bot_inline_prompt("bot-1".to_string(), "old choice".to_string());
         let producers = [
             "BotDeleted",
             "BotsActionResult",
@@ -15375,6 +15400,7 @@ Idle: 2
             "BotImportCommitted",
             "RoutineSaved",
             "WorkflowSaved",
+            "BotPromptResult",
         ];
 
         let client =
@@ -15387,7 +15413,11 @@ Idle: 2
         let mut produced = Vec::new();
         let mut delivered = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            let BackendMsg::Scoped { connection, msg: inner } = &msg else {
+            let BackendMsg::Scoped {
+                connection,
+                msg: inner,
+            } = &msg
+            else {
                 panic!("unscoped result from the replaced connection");
             };
             assert_eq!(*connection, old_connection);
@@ -15407,7 +15437,9 @@ Idle: 2
         }
         let mut fresh = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            let unwrapped = msg.for_connection(current).expect("current connection result");
+            let unwrapped = msg
+                .for_connection(current)
+                .expect("current connection result");
             assert!(!matches!(unwrapped, BackendMsg::Scoped { .. }));
             fresh.push(backend_msg_name(&unwrapped));
         }
@@ -15426,6 +15458,7 @@ Idle: 2
             BackendMsg::BotImportCommitted(_) => "BotImportCommitted",
             BackendMsg::RoutineSaved(_) => "RoutineSaved",
             BackendMsg::WorkflowSaved(_) => "WorkflowSaved",
+            BackendMsg::BotPromptResult(_) => "BotPromptResult",
             _ => "other",
         }
     }
