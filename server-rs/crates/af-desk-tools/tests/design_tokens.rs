@@ -1035,7 +1035,28 @@ fn mobile_type_wrappers_and_material_roles_are_checked_independently() {
         "complete type wiring must pass: {clean:?}"
     );
 
+    let reordered = android.replacen(
+        "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, letterSpacing = (-0.3).sp)",
+        "bodyLarge = TextStyle(letterSpacing = (-0.32).sp, fontWeight = FontWeight(500), lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, fontSize = GeneratedAgentFlowTypeScale.bodySize)",
+        1,
+    );
+    assert_ne!(reordered, android, "reorder mutation applied");
+    let reordered_drift = run(&reordered, &ios);
+    assert!(
+        reordered_drift.is_empty(),
+        "nested arguments before fontSize must pass: {reordered_drift:?}"
+    );
+
     let cases = [
+        (
+            android.replacen(
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize,",
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize * 2,",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypography.bodyLarge",
+        ),
         (
             android.replacen(
                 "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize",

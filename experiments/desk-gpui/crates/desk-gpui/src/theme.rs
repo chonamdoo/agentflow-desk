@@ -524,7 +524,6 @@ pub mod type_scale {
         pub const T20: f32 = 20.0;
         pub const T22: f32 = 22.0;
         pub const T26: f32 = 26.0;
-        pub const LH_15: f32 = 15.0;
         pub const STEP_1_5: f32 = 1.5;
     }
 }
@@ -1513,8 +1512,21 @@ mod tests {
             type_scale::legacy::T12,
             type_scale::legacy::T13,
             type_scale::legacy::T13_5,
+            type_scale::legacy::T14_5,
+            type_scale::legacy::T15,
+            type_scale::legacy::T16,
+            type_scale::legacy::T16_5,
+            type_scale::legacy::T18,
+            type_scale::legacy::T20,
+            type_scale::legacy::T22,
+            type_scale::legacy::T26,
         ];
-        assert_eq!(type_legacy, [9.5, 10.5, 11.5, 12.0, 13.0, 13.5]);
+        assert_eq!(
+            type_legacy,
+            [
+                9.5, 10.5, 11.5, 12.0, 13.0, 13.5, 14.5, 15.0, 16.0, 16.5, 18.0, 20.0, 22.0, 26.0
+            ]
+        );
         assert!(
             type_legacy
                 .iter()

@@ -1337,7 +1337,7 @@ impl Element for ProviderAccountSearchHook {
                     bounds.left() + px(space::S2U),
                     bounds.top() + px(space::legacy::PX3),
                 );
-                let _ = line.paint(origin, px(type_scale::legacy::LH_15), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_XS2), window, cx);
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {

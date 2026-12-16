@@ -2701,7 +2701,6 @@ fn check_android_material_typography(
         }
         return;
     };
-    let norm = normalize_ws(block);
     for token in &bundle.primitives.typography {
         let k = token.symbols.kotlin.as_str();
         let Some((_, role)) = ANDROID_MATERIAL_TYPE_ROLES
@@ -2713,18 +2712,28 @@ fn check_android_material_typography(
             )));
             continue;
         };
-        let marker = format!("{role} = TextStyle(");
-        let style = norm
-            .find(&marker)
-            .map(|at| &norm[at + marker.len()..])
-            .map(|rest| rest.split(')').next().unwrap_or(rest));
-        let size_ref = format!("fontSize = GeneratedAgentFlowTypeScale.{k}Size");
-        let lh_ref = format!("lineHeight = GeneratedAgentFlowTypeScale.{k}LineHeight");
-        match style {
-            Some(style) if style.contains(&size_ref) && style.contains(&lh_ref) => {}
-            _ => drift.push(android_drift(format!(
-                "AgentFlowTypography.{role} must use GeneratedAgentFlowTypeScale.{k}Size and {k}LineHeight"
-            ))),
+        let args = extract_equals_arg_rhs(block, role)
+            .map(str::trim)
+            .filter(|rhs| rhs.starts_with("TextStyle"))
+            .and_then(|rhs| extract_paren_block(rhs, "TextStyle"));
+        let arg_is = |args: &str, field: &str, expected: String| {
+            extract_equals_arg_rhs(args, field).map(normalize_ws) == Some(expected)
+        };
+        let wired = args.is_some_and(|args| {
+            arg_is(
+                args,
+                "fontSize",
+                format!("GeneratedAgentFlowTypeScale.{k}Size"),
+            ) && arg_is(
+                args,
+                "lineHeight",
+                format!("GeneratedAgentFlowTypeScale.{k}LineHeight"),
+            )
+        });
+        if !wired {
+            drift.push(android_drift(format!(
+                "AgentFlowTypography.{role} must use exactly GeneratedAgentFlowTypeScale.{k}Size and {k}LineHeight"
+            )));
         }
     }
 }

@@ -728,7 +728,7 @@ public struct RoomDetailView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: onOpenConnection) {
                         Image(systemName: "laptopcomputer")
-                            .font(.system(size: AgentFlowTypeSize.body, weight: .medium))
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                             .foregroundStyle(palette.fg)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Circle())

@@ -128,7 +128,7 @@ public struct EvidenceListView: View {
                         if activeSelection == nil, projects != nil {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 Image(systemName: "list.bullet")
-                                    .font(.system(size: AgentFlowTypeSize.body, weight: .medium))
+                                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                     .foregroundStyle(palette.fg3)
                                 TextField("프로젝트 또는 대화 제목", text: $searchQuery)
                                     .font(AgentFlowFont.body)

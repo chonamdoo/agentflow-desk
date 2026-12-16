@@ -162,7 +162,7 @@ fun AppUpdateHomeNoticeBanner(
             text = "새 버전 $versionName",
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontSize = AgentFlowTypeScale.uiSize,
-                lineHeight = AgentFlowLegacyTypeScale.lh21,
+                lineHeight = AgentFlowTypeScale.titleLineHeight,
                 fontWeight = FontWeight.SemiBold,
             ),
             color = tokens.tileFg,
@@ -503,7 +503,7 @@ fun AppReleaseUpdateCard(
                     text = statusTitle,
                     style = MaterialTheme.typography.headlineSmall.copy(
                         fontSize = AgentFlowLegacyTypeScale.size18,
-                        lineHeight = AgentFlowLegacyTypeScale.lh25,
+                        lineHeight = AgentFlowTypeScale.bodyLineHeight,
                         fontWeight = FontWeight.Bold,
                     ),
                     color = tokens.fg,
@@ -775,7 +775,7 @@ private fun ReleaseActionButton(
             text = label,
             style = MaterialTheme.typography.bodyMedium.copy(
                 fontSize = AgentFlowTypeScale.uiSize,
-                lineHeight = AgentFlowLegacyTypeScale.lh21,
+                lineHeight = AgentFlowTypeScale.titleLineHeight,
                 fontWeight = FontWeight.SemiBold,
             ),
             color = if (isPrimary) tokens.actionInk else tokens.fg3,

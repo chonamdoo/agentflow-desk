@@ -73,6 +73,19 @@ it("reads every ANSI slot from terminal tokens with readable colors and cursor i
       for (const slot of FOREGROUND_SLOTS) {
         expect(contrast(palette[slot], palette.background)).toBeGreaterThanOrEqual(4.5);
       }
+      expect(palette.foreground).toBe(srgbToHex(color(style.getPropertyValue("--fg"))));
+      expect(contrast(palette.foreground, palette.background)).toBeGreaterThanOrEqual(4.5);
+      for (const [normal, bright] of [
+        ["red", "brightRed"],
+        ["green", "brightGreen"],
+        ["yellow", "brightYellow"],
+        ["blue", "brightBlue"],
+        ["magenta", "brightMagenta"],
+        ["cyan", "brightCyan"],
+      ] as const) {
+        expect(contrast(palette[normal], palette[bright])).toBeGreaterThanOrEqual(1.15);
+      }
+      expect(contrast(palette.white, palette.brightBlack)).toBeGreaterThanOrEqual(1.5);
       expect(contrast(palette.white, palette.black)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(palette.white, palette.brightWhite)).toBeGreaterThanOrEqual(1.5);
       expect(contrast(palette.cursor, palette.cursorAccent)).toBeGreaterThanOrEqual(4.5);

@@ -117,7 +117,7 @@ public struct ThreadsView: View {
                     } else {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: "list.bullet")
-                                .font(.system(size: AgentFlowTypeSize.body, weight: .medium))
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                 .foregroundStyle(palette.fg3)
                             TextField("봇 또는 그룹 이름", text: $searchQuery)
                                 .font(AgentFlowFont.body)

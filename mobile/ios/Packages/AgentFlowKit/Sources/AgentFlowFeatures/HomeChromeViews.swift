@@ -217,7 +217,7 @@ struct HomeStartSection: View {
                                         .frame(width: 36, height: 36)
                                         .overlay {
                                             Image(systemName: item.systemImage)
-                                                .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                                                 .foregroundStyle(iconTint)
                                         }
                                         .accessibilityHidden(true)
