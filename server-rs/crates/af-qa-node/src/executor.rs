@@ -131,6 +131,7 @@ pub struct ExecutionHandle {
     pub process_identity: Option<ProcessIdentity>,
     cancel_fn: Option<Box<dyn FnOnce() -> CancelFuture + Send>>,
     gate: Option<SpawnGate>,
+    gate_failure: Option<&'static str>,
     pub result: ResultFuture,
 }
 
@@ -146,6 +147,7 @@ impl ExecutionHandle {
             process_identity,
             cancel_fn: Some(Box::new(cancel_fn)),
             gate: None,
+            gate_failure: None,
             result,
         }
     }
@@ -177,6 +179,11 @@ impl ExecutionHandle {
         } else {
             None
         };
+        self.gate_failure = match (gate_ready, &self.process_identity) {
+            (false, _) => Some("spawn_gate_not_ready"),
+            (true, None) => Some("process_identity_unavailable"),
+            (true, Some(_)) => None,
+        };
         self.process_identity.clone()
     }
 
@@ -187,7 +194,21 @@ impl ExecutionHandle {
         if self.process_identity.is_some() {
             let _ = go.write_all(b"go\n").await;
             let _ = go.flush().await;
+            return;
         }
+        drop(go);
+        let failed_step = self
+            .gate_failure
+            .take()
+            .unwrap_or("process_identity_unavailable");
+        let withheld = std::mem::replace(&mut self.result, Box::pin(std::future::pending()));
+        self.result = Box::pin(async move {
+            let mut output = withheld.await;
+            output.verdict = QaVerdict::Blocked;
+            output.code = Some("infra_error".to_string());
+            output.failed_step = Some(failed_step.to_string());
+            output
+        });
     }
 
     pub async fn cancel(&mut self) {
@@ -571,16 +592,23 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
     let report_attached = artifacts
         .iter()
         .any(|a| a.rel_path.starts_with(REPORT_ARTIFACT_PREFIX) && !a.bytes.is_empty());
-    let (verdict, code, failed_step) =
-        if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail) && !report_attached {
-            (
-                QaVerdict::Blocked,
-                Some("no_report".to_string()),
-                Some("report_artifact_missing".to_string()),
-            )
-        } else {
-            (verdict, code, failed_step)
-        };
+    let binding_chain_matches = built_commit_sha
+        .as_deref()
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(job.commit_sha.trim()))
+        && app_qa_run_id.as_deref() == Some(job.app_qa_run_id.as_str())
+        && device_id.is_some();
+    let (verdict, code, failed_step) = if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail)
+        && binding_chain_matches
+        && !report_attached
+    {
+        (
+            QaVerdict::Blocked,
+            Some("no_report".to_string()),
+            Some("report_artifact_missing".to_string()),
+        )
+    } else {
+        (verdict, code, failed_step)
+    };
 
     ExecutionOutput {
         verdict,

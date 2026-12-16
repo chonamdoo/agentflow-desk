@@ -1457,6 +1457,24 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
         }
     }
 
+    for (label, built_sha, run_id) in [
+        ("other_commit", "cafef00d", "dq-req-v1-android-1"),
+        ("other_run_id", "deadbeef", "dq-other-android-1"),
+    ] {
+        let out = parse_app_qa_summary_v2(
+            &format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"{run_id}","qaStatus":"FAIL","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"{built_sha}","checkoutSha":"{built_sha}","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
+            ),
+            &job,
+        );
+        assert_eq!(
+            out.verdict,
+            QaVerdict::Fail,
+            "{label}: a broken binding chain is left for the server to record as binding_mismatch"
+        );
+        assert_ne!(out.code.as_deref(), Some("no_report"), "{label}");
+    }
+
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -2187,7 +2205,10 @@ async fn release_without_a_journaled_process_identity_never_runs_app_qa() {
 
     let mut handle =
         AppQaCliExecutor::new(&script).start(gate_job_context(&root, "req-gate-no-identity"));
-    let _ = handle.wait_ready().await;
+    assert!(
+        handle.wait_ready().await.is_some(),
+        "the gated child reports ready"
+    );
     handle.process_identity = None;
     handle.release().await;
     let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
@@ -2198,7 +2219,11 @@ async fn release_without_a_journaled_process_identity_never_runs_app_qa() {
         "app-qa must not run when restart recovery could not reap it"
     );
     assert_eq!(output.verdict, QaVerdict::Blocked);
-    assert_eq!(output.code.as_deref(), Some("no_report"));
+    assert_eq!(output.code.as_deref(), Some("infra_error"));
+    assert_eq!(
+        output.failed_step.as_deref(),
+        Some("process_identity_unavailable")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -16,6 +16,8 @@ use serde_json::Value;
 const NODE_ID: &str = "node-evidence";
 const PROJECT_ID: &str = "proj-evidence";
 const PLAN_ID: &str = "plan-evidence";
+const OTHER_PLAN_ID: &str = "plan-evidence-other-build";
+const OTHER_COMMIT_SHA: &str = "fedcba0987654321fedcba0987654321fedcba09";
 const COMMIT_SHA: &str = "1234567890abcdef1234567890abcdef12345678";
 const DEVICE: &str = "emulator-5554";
 const ARTIFACT_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -76,23 +78,6 @@ impl NodeHost {
         write_executable(&fake_bin.join("gh"), "#!/bin/sh\nexit 1\n");
         write_executable(&fake_bin.join("ssh-add"), "#!/bin/sh\nexit 1\n");
         let summary = dir.join("summary.json");
-        fs::write(
-            &summary,
-            serde_json::json!({
-                "$schema": "app-qa/summary/v2",
-                "runId": format!("dq-oncall-{PLAN_ID}-android-1"),
-                "qaStatus": "FAIL",
-                "deviceId": DEVICE,
-                "devices": [{ "platform": "android", "id": DEVICE }],
-                "builtCommitSha": COMMIT_SHA,
-                "checkoutSha": COMMIT_SHA,
-                "artifactSha256": ARTIFACT_SHA,
-                "installedSha256": ARTIFACT_SHA,
-                "tests": [{ "id": "repro", "qaStatus": "FAIL", "deviceId": DEVICE }]
-            })
-            .to_string(),
-        )
-        .expect("write summary");
         write_executable(
             &dir.join("app-qa"),
             &format!(
@@ -101,11 +86,33 @@ impl NodeHost {
             ),
         );
         let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
-        Self {
+        let host = Self {
             bin: qa_node_bin(),
             dir,
             path_env,
-        }
+        };
+        host.write_fail_summary(PLAN_ID, COMMIT_SHA);
+        host
+    }
+
+    fn write_fail_summary(&self, plan_id: &str, built_sha: &str) {
+        fs::write(
+            self.dir.join("summary.json"),
+            serde_json::json!({
+                "$schema": "app-qa/summary/v2",
+                "runId": format!("dq-oncall-{plan_id}-android-1"),
+                "qaStatus": "FAIL",
+                "deviceId": DEVICE,
+                "devices": [{ "platform": "android", "id": DEVICE }],
+                "builtCommitSha": built_sha,
+                "checkoutSha": built_sha,
+                "artifactSha256": ARTIFACT_SHA,
+                "installedSha256": ARTIFACT_SHA,
+                "tests": [{ "id": "repro", "qaStatus": "FAIL", "deviceId": DEVICE }]
+            })
+            .to_string(),
+        )
+        .expect("write summary");
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
@@ -207,5 +214,29 @@ async fn real_node_downgrades_a_fail_without_report_evidence_and_the_real_server
         follow_up.status.success(),
         "the node keeps polling after the downgraded report: {}",
         describe(&follow_up)
+    );
+
+    node.write_fail_summary(OTHER_PLAN_ID, OTHER_COMMIT_SHA);
+    server.dispatch_oncall_repro(OTHER_PLAN_ID, PROJECT_ID, NODE_ID);
+    let other_build = node.run_once();
+    assert!(
+        other_build.status.success(),
+        "a FAIL from another build is reported, not refused: {}",
+        describe(&other_build)
+    );
+    let (st, request) = server
+        .send(
+            Method::GET,
+            &format!("/api/qa/requests/oncall-{OTHER_PLAN_ID}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "request: {request}");
+    let attempt = &request["attempts"][0];
+    assert_eq!(attempt["verdict"], "BLOCKED", "attempt: {attempt}");
+    assert_eq!(
+        attempt["code"], "binding_mismatch",
+        "a broken binding chain must stay visible instead of no_report: {attempt}"
     );
 }
