@@ -1661,12 +1661,25 @@ async fn dropping_the_connection_mid_delete_still_restores_the_key_after_a_db_fa
             .expect("hold write lock");
     });
     held_rx.recv().expect("write lock held");
-    let dropped = tokio::time::timeout(
-        std::time::Duration::from_millis(600),
-        srv.send("DELETE", "/api/provider-accounts/dropped", None),
-    )
-    .await;
-    assert!(dropped.is_err(), "request should still be waiting");
+    {
+        let request = srv.send("DELETE", "/api/provider-accounts/dropped", None);
+        tokio::pin!(request);
+        let mut key_removed = false;
+        for _ in 0..100 {
+            tokio::select! {
+                _ = &mut request => panic!("the request must still be waiting on the database"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+            if stored_key(&srv, "dropped").is_none() {
+                key_removed = true;
+                break;
+            }
+        }
+        assert!(
+            key_removed,
+            "the key must be removed before the client leaves"
+        );
+    }
     release_tx.send(()).expect("release write lock");
     blocker.join().expect("blocker thread");
     let mut restored = false;
@@ -1680,6 +1693,79 @@ async fn dropping_the_connection_mid_delete_still_restores_the_key_after_a_db_fa
     assert!(restored, "key must be restored even though the client left");
     assert!(db_of(&srv).get_provider_account("dropped").is_ok());
     assert_eq!(generation(&srv, "dropped"), 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn deleting_without_a_key_file_still_needs_a_usable_keychain() {
+    let srv = TestServer::start("direct-delete-nofile", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "nofile", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    fs::remove_file(srv.data_dir.join("direct-api-keys.vault")).expect("drop key file");
+    srv.keystore
+        .set_read_failure(Some(KeyStoreError::AccessFailed(
+            "synthetic keychain failure".to_string(),
+        )));
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/nofile", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    assert!(db_of(&srv).get_provider_account("nofile").is_ok());
+    assert_eq!(generation(&srv, "nofile"), 1);
+    srv.keystore.set_read_failure(None);
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/nofile", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn key_files_in_the_plain_string_format_can_be_rekeyed_and_deleted() {
+    let srv = TestServer::start("direct-legacy-file", |_| {}).await;
+    for id in ["old-a", "old-b"] {
+        let (status, resp) = create_direct(&srv, id, DIRECT_KEY_A).await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+    }
+    let master = af_vault::keystore::MasterKeyStore::load_master_key(
+        srv.keystore.as_ref(),
+        af_vault::VAULT_KEYCHAIN_SERVICE,
+        af_vault::keychain_file::KEY_FILE_KEYCHAIN_ACCOUNT,
+    )
+    .expect("load master key")
+    .expect("master key");
+    let legacy = serde_json::to_vec(&json!({
+        "provider.old-a.apiKey": DIRECT_KEY_A,
+        "provider.old-b.apiKey": DIRECT_KEY_A,
+    }))
+    .expect("encode");
+    let envelope = af_vault::aead::encrypt_envelope(&master, "desk.direct-api-keys.v1", &legacy)
+        .expect("encrypt");
+    fs::write(
+        srv.data_dir.join("direct-api-keys.vault"),
+        serde_json::to_vec(&envelope).expect("envelope"),
+    )
+    .expect("write legacy file");
+
+    assert_eq!(listed_auth_state(&srv, "old-a").await, "missing_key");
+    assert_eq!(listed_auth_state(&srv, "old-b").await, "missing_key");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/old-a",
+            Some(&json!({"apiKey": DIRECT_KEY_B})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert_eq!(stored_key(&srv, "old-a").as_deref(), Some(DIRECT_KEY_B));
+    assert_eq!(listed_auth_state(&srv, "old-b").await, "missing_key");
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/old-b", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(stored_key(&srv, "old-b"), None);
     srv.shutdown();
 }
 

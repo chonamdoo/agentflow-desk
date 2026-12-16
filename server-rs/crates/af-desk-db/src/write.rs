@@ -924,7 +924,7 @@ impl DeskDb {
                 "SELECT g.account_id, g.registration_id
                  FROM provider_account_key_generations g
                  JOIN provider_accounts a ON a.id = g.account_id
-                 WHERE g.registration_id <> ''",
+                 WHERE g.registration_id IS NOT NULL",
             )?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -4592,7 +4592,7 @@ fn bump_provider_account_key_generation_on_conn(
         )?,
         None => conn.execute(
             "INSERT INTO provider_account_key_generations (account_id, generation) VALUES (?1, ?2)
-             ON CONFLICT(account_id) DO UPDATE SET generation = excluded.generation",
+             ON CONFLICT(account_id) DO UPDATE SET generation = excluded.generation, registration_id = NULL",
             params![account_id, previous + 1],
         )?,
     };

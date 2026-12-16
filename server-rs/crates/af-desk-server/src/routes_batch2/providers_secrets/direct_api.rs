@@ -119,13 +119,17 @@ impl Env {
 }
 
 pub(super) async fn ready_account_ids(ctx: &Batch2Context<'_>) -> HashSet<String> {
-    let registrations = run_db(ctx.db, |db| db.provider_account_key_registrations())
+    ready_ids(&Env::from_ctx(ctx)).await
+}
+
+async fn ready_ids(env: &Env) -> HashSet<String> {
+    let registrations = run_db(&env.db, |db| db.provider_account_key_registrations())
         .await
         .unwrap_or_default();
     if registrations.is_empty() {
         return HashSet::new();
     }
-    let stored = Env::from_ctx(ctx)
+    let stored = env
         .key_op(|file| file.registrations())
         .await
         .unwrap_or_default();
@@ -143,9 +147,10 @@ enum Failure {
     Exists,
 }
 
-async fn detach<F>(work: F) -> Result<Value, Failure>
+async fn detach<T, F>(work: F) -> Result<T, Failure>
 where
-    F: Future<Output = Result<Value, Failure>> + Send + 'static,
+    T: Send + 'static,
+    F: Future<Output = Result<T, Failure>> + Send + 'static,
 {
     tokio::spawn(work)
         .await
@@ -200,12 +205,27 @@ fn failure_response(
     }
 }
 
+async fn settle(env: &Env, account: Value) -> (Value, bool) {
+    let ready = match account["id"].as_str() {
+        Some(id) => ready_ids(env).await.contains(id),
+        None => false,
+    };
+    (account, ready)
+}
+
 async fn account_response(
     ctx: &Batch2Context<'_>,
     status: StatusCode,
-    account: Value,
+    settled: (Value, bool),
 ) -> Response<Full<Bytes>> {
-    let status_ctx = load_account_status_context(ctx).await;
+    let (account, ready) = settled;
+    let mut status_ctx = load_account_status_context(ctx).await;
+    status_ctx.direct_ready = account["id"]
+        .as_str()
+        .filter(|_| ready)
+        .map(ToString::to_string)
+        .into_iter()
+        .collect();
     let wrapped = wrap_provider_account_with_status(account, &status_ctx);
     json_response_opts(status, &wrapped, ctx.csp_host, ctx.skip_csp)
 }
@@ -287,7 +307,7 @@ pub(super) async fn create(
         })
         .await
         {
-            Ok(account) => Ok(account),
+            Ok(account) => Ok(settle(&env, account).await),
             Err(err) => Err(undo_key_change(&env, name, previous, err).await),
         }
     })
@@ -344,7 +364,7 @@ pub(super) async fn patch(
     let outcome = detach(async move {
         let _guard = guard;
         let Some(key_value) = api_key else {
-            return run_db(&env.db, move |db| {
+            let account = run_db(&env.db, move |db| {
                 db.update_provider_account_for_actor(
                     &work_id,
                     &body,
@@ -352,7 +372,8 @@ pub(super) async fn patch(
                 )
             })
             .await
-            .map_err(Failure::Db);
+            .map_err(Failure::Db)?;
+            return Ok(settle(&env, account).await);
         };
         let name = key_name(&work_id);
         let registration_lookup = work_id.clone();
@@ -379,7 +400,7 @@ pub(super) async fn patch(
         })
         .await
         {
-            Ok(account) => Ok(account),
+            Ok(account) => Ok(settle(&env, account).await),
             Err(err) => Err(undo_key_change(&env, name, previous, err).await),
         }
     })
