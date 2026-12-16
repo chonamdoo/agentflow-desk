@@ -21,14 +21,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -62,6 +66,7 @@ import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 
@@ -122,6 +127,8 @@ fun ProjectSessionScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
+    starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
+    onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -140,6 +147,19 @@ fun ProjectSessionScreen(
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
+    val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
+    var lastFocusedRevision by rememberSaveable(state.sessionId) {
+        mutableIntStateOf(state.starter.cursorToEndRevision)
+    }
+    LaunchedEffect(state.sessionId, state.starter.cursorToEndRevision, lockReason) {
+        val currentRevision = state.starter.cursorToEndRevision
+        if (currentRevision > lastFocusedRevision && lockReason == null) {
+            lastFocusedRevision = currentRevision
+            runCatching { composerFocusRequester.requestFocus() }
+        } else if (currentRevision < lastFocusedRevision) {
+            lastFocusedRevision = currentRevision
+        }
+    }
 
     Column(
         modifier = modifier
@@ -208,11 +228,28 @@ fun ProjectSessionScreen(
                     )
                 }
             } else if (state.messages.isEmpty() && state.errorMessage == null) {
-                item {
-                    EmptyStateCard(
-                        title = "아직 대화 내용이 없습니다",
-                        body = "아래 입력창에서 메시지를 보내 대화를 이어갈 수 있습니다.",
-                    )
+                if (session?.isArchived == true) {
+                    item(key = "archived-empty-state") {
+                        EmptyStateCard(
+                            title = "보관된 대화입니다",
+                            body = "보관된 대화에서는 새 시작 카드를 사용할 수 없습니다.",
+                        )
+                    }
+                } else {
+                    item(key = "project-session-starter") {
+                        ProjectSessionStarterSection(
+                            sessionId = state.sessionId,
+                            projectName = state.projectName,
+                            starter = state.starter,
+                            hasActiveDraftOrAttachment = state.inputText.isNotBlank() || state.attachments.isNotEmpty(),
+                            isSending = state.isSending,
+                            lockReason = lockReason,
+                            isOffline = effectiveOffline,
+                            authExpired = authExpired,
+                            actions = starterActions,
+                            onOpenExistingSession = onOpenExistingSession,
+                        )
+                    }
                 }
             }
             items(state.messages.size, key = { state.messages[it].messageId }) { index ->
@@ -309,6 +346,17 @@ fun ProjectSessionScreen(
                     .background(tokens.s1)
                     .navigationBarsPadding(),
             ) {
+                val lockedSendBlock = state.starter.sendBlockNotice
+                if (lockedSendBlock != null) {
+                    NoticeBox(
+                        title = "이슈 확인 후 전송을 멈췄어요",
+                        body = lockedSendBlock,
+                        tone = NoticeTone.WARN,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
+                            .testTag("starter_send_block_notice"),
+                    )
+                }
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 Text(
                     text = projectSessionLockNoticeText(lockReason),
@@ -323,11 +371,36 @@ fun ProjectSessionScreen(
                 onAttachmentReady = onAddAttachment,
                 onError = onAttachmentError,
             )
+            val composerBusy = state.isSending || state.starter.isRevalidatingForSend
+            val selectedIssueRef = state.starter.selectedIssueRef
+            val starterNoticeBanner: (@Composable () -> Unit)? = when {
+                state.starter.sendBlockNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "이슈 확인 후 전송을 멈췄어요",
+                            body = state.starter.sendBlockNotice,
+                            tone = NoticeTone.WARN,
+                            modifier = Modifier.testTag("starter_send_block_notice"),
+                        )
+                    }
+                }
+                state.starter.draftNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "초안 보호",
+                            body = state.starter.draftNotice,
+                            tone = NoticeTone.INFO,
+                            modifier = Modifier.testTag("starter_draft_notice"),
+                        )
+                    }
+                }
+                else -> null
+            }
             UnifiedChatComposer(
                 value = state.inputText,
                 placeholder = "프로젝트 대화에 메시지 보내기",
-                canSend = !state.isSending && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
-                isSending = state.isSending,
+                canSend = !composerBusy && (state.inputText.trim().isNotEmpty() || state.attachments.isNotEmpty()),
+                isSending = composerBusy,
                 onEdit = onEditInput,
                 onSend = onSendMessage,
                 isRunning = isTurnActive,
@@ -338,11 +411,23 @@ fun ProjectSessionScreen(
                 currentModel = session?.model,
                 selectedModel = state.selectedModel,
                 showModelPicker = true,
-                modelEnabled = !state.isSending && state.sessionId.isNotBlank(),
+                modelEnabled = !composerBusy && state.sessionId.isNotBlank(),
                 onLoadModels = onLoadModels,
                 onSelectModel = onSelectModel,
                 attachments = state.attachments,
                 onRemoveAttachment = onRemoveAttachment,
+                errorBanner = starterNoticeBanner,
+                focusRequester = composerFocusRequester,
+                cursorToEndRevision = state.starter.cursorToEndRevision,
+                headerContextSlot = selectedIssueRef?.let { ref ->
+                    {
+                        SelectedStarterIssueBanner(
+                            ref = ref,
+                            onClear = starterActions.onClearSelectedIssue,
+                        )
+                    }
+                },
+                onImeComposingChanged = starterActions.onImeComposingChanged,
             )
             if (showAttachmentSheet) {
                 ChatAttachmentSheet(

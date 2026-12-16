@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -16,6 +17,14 @@ import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
 import com.agentflow.mobile.core.model.SessionWorkItemStatus
 import com.agentflow.mobile.core.model.SessionWorkItemsSnapshot
+import com.agentflow.mobile.core.model.StarterIssueConflictKind
+import com.agentflow.mobile.core.model.StarterIssueForbiddenKind
+import com.agentflow.mobile.core.model.StarterIssueItem
+import com.agentflow.mobile.core.model.StarterIssueRef
+import com.agentflow.mobile.core.model.StarterIssueRevalidationResult
+import com.agentflow.mobile.core.model.StarterIssueRevalidationStatus
+import com.agentflow.mobile.core.model.StarterIssuesListResult
+import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
@@ -24,7 +33,14 @@ import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.starter.StarterDraftComposerState
+import com.agentflow.mobile.domain.starter.StarterDraftInsertionOutcome
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
+import com.agentflow.mobile.domain.starter.StarterIssuesRepository
+import com.agentflow.mobile.domain.starter.StarterIssuesRequestGuard
+import com.agentflow.mobile.domain.starter.StarterPreSendOutcome
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import com.agentflow.mobile.ui.screens.ProjectSessionStarterCopy
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.IOException
 import java.security.MessageDigest
@@ -74,6 +90,43 @@ data class SessionWorkItemsActions(
 )
 
 @Immutable
+data class ProjectSessionStarterUiState(
+    val isLoading: Boolean = false,
+    val isLoadedOnce: Boolean = false,
+    val loadedProjectId: String? = null,
+    val status: StarterIssuesStatus? = null,
+    val repo: String? = null,
+    val syncedAt: String? = null,
+    val items: ImmutableList<StarterIssueItem> = persistentListOf(),
+    val selectedIssueRef: StarterIssueRef? = null,
+    val detailIssue: StarterIssueItem? = null,
+    val isGuideOpen: Boolean = false,
+    val isHidden: Boolean = false,
+    val isImeComposing: Boolean = false,
+    val isRevalidatingForSend: Boolean = false,
+    val draftNotice: String? = null,
+    val sendBlockStatus: StarterIssueRevalidationStatus? = null,
+    val sendBlockNotice: String? = null,
+    val errorCode: String? = null,
+    val forbiddenKind: StarterIssueForbiddenKind? = null,
+    val conflictKind: StarterIssueConflictKind? = null,
+    val cursorToEndRevision: Int = 0,
+)
+
+@Immutable
+data class ProjectSessionStarterActions(
+    val onSelectUsageExample: (String) -> Unit = {},
+    val onSelectIssueForDraft: (StarterIssueItem) -> Unit = {},
+    val onOpenIssueDetail: (StarterIssueItem?) -> Unit = {},
+    val onClearSelectedIssue: () -> Unit = {},
+    val onToggleGuide: (Boolean) -> Unit = {},
+    val onSetHidden: (Boolean) -> Unit = {},
+    val onRefreshIssues: () -> Unit = {},
+    val onDismissNotice: () -> Unit = {},
+    val onImeComposingChanged: (Boolean) -> Unit = {},
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -93,6 +146,7 @@ data class ProjectSessionUiState(
     val isConnectionLost: Boolean = false,
     val submittedChoiceMessageId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
+    val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -110,6 +164,7 @@ class ProjectSessionViewModel internal constructor(
     private val workItemsRepository: SessionWorkItemsRepository? = null,
     private val hostRepository: HostConnectionRepository? = null,
     private val sessionExpiry: SessionExpiry? = null,
+    private val starterIssuesRepository: StarterIssuesRepository? = null,
     private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
@@ -123,12 +178,14 @@ class ProjectSessionViewModel internal constructor(
         workItemsRepository: SessionWorkItemsRepository,
         hostRepository: HostConnectionRepository,
         sessionExpiry: SessionExpiry,
+        starterIssuesRepository: StarterIssuesRepository,
     ) : this(
         repository = repository,
         realtimeRepository = realtimeRepository,
         workItemsRepository = workItemsRepository,
         hostRepository = hostRepository,
         sessionExpiry = sessionExpiry,
+        starterIssuesRepository = starterIssuesRepository,
         activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
@@ -169,6 +226,9 @@ class ProjectSessionViewModel internal constructor(
     private var workItemsJob: Job? = null
     private var workItemsMutationJob: Job? = null
     private var workItemsHistoryJob: Job? = null
+    private var starterIssuesJob: Job? = null
+    private var starterRevalidationJob: Job? = null
+    private val starterRequestGuard = StarterIssuesRequestGuard()
     private var workItemsGeneration: Long = 0L
     private var workItemsHistoryGeneration: Long = 0L
     private var workItemsSessionEpoch: Long = 0L
@@ -182,6 +242,17 @@ class ProjectSessionViewModel internal constructor(
         onTransitionItem = ::transitionWorkItem,
         onToggleHistory = ::toggleWorkItemHistory,
         onDismissNotice = ::dismissWorkItemsNotice,
+    )
+    val starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(
+        onSelectUsageExample = ::selectUsageExample,
+        onSelectIssueForDraft = ::selectStarterIssueForDraft,
+        onOpenIssueDetail = ::openStarterIssueDetail,
+        onClearSelectedIssue = ::clearSelectedStarterIssue,
+        onToggleGuide = ::toggleStarterGuide,
+        onSetHidden = ::setStartersHidden,
+        onRefreshIssues = ::refreshStarterIssues,
+        onDismissNotice = ::dismissStarterNotice,
+        onImeComposingChanged = ::setImeComposing,
     )
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
@@ -213,6 +284,11 @@ class ProjectSessionViewModel internal constructor(
         workItemsMutationJob = null
         workItemsHistoryJob?.cancel()
         workItemsHistoryJob = null
+        starterIssuesJob?.cancel()
+        starterIssuesJob = null
+        starterRevalidationJob?.cancel()
+        starterRevalidationJob = null
+        starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
         workItemsSessionEpoch += 1L
@@ -269,6 +345,11 @@ class ProjectSessionViewModel internal constructor(
             workItemsMutationJob = null
             workItemsHistoryJob?.cancel()
             workItemsHistoryJob = null
+            starterIssuesJob?.cancel()
+            starterIssuesJob = null
+            starterRevalidationJob?.cancel()
+            starterRevalidationJob = null
+            starterRequestGuard.invalidate()
             workItemsGeneration += 1L
             workItemsHistoryGeneration += 1L
             workItemsSessionEpoch += 1L
@@ -310,6 +391,11 @@ class ProjectSessionViewModel internal constructor(
         workItemsMutationJob = null
         workItemsHistoryJob?.cancel()
         workItemsHistoryJob = null
+        starterIssuesJob?.cancel()
+        starterIssuesJob = null
+        starterRevalidationJob?.cancel()
+        starterRevalidationJob = null
+        starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
         workItemsSessionEpoch += 1L
@@ -333,16 +419,25 @@ class ProjectSessionViewModel internal constructor(
                 workItemsMutationJob = null
                 workItemsHistoryJob?.cancel()
                 workItemsHistoryJob = null
+                starterIssuesJob?.cancel()
+                starterIssuesJob = null
+                starterRevalidationJob?.cancel()
+                starterRevalidationJob = null
+                starterRequestGuard.invalidate()
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
                 val current = mutableState.value
-                if (current.sessionId == sessionId && (current.workItems.isMutating || current.workItems.isLoading || current.workItems.isLoadingHistory)) {
+                if (current.sessionId == sessionId && (current.workItems.isMutating || current.workItems.isLoading || current.workItems.isLoadingHistory || current.starter.isLoading || current.starter.isRevalidatingForSend)) {
                     mutableState.value = current.copy(
                         workItems = current.workItems.copy(
                             isMutating = false,
                             isLoading = false,
                             isLoadingHistory = false,
+                        ),
+                        starter = current.starter.copy(
+                            isLoading = false,
+                            isRevalidatingForSend = false,
                         ),
                     )
                 }
@@ -448,6 +543,10 @@ class ProjectSessionViewModel internal constructor(
                         if (mutableState.value.workItems.showHistory) {
                             loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
                         }
+                        val currentProjectId = mutableState.value.session?.projectId?.trim().orEmpty()
+                        if (mutableState.value.messages.isEmpty() && currentProjectId.isNotEmpty() && mutableState.value.session?.isArchived != true) {
+                            loadStarterIssuesInternal(sessionId, currentProjectId)
+                        }
                     }
                     else -> Unit
                 }
@@ -474,7 +573,18 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun editInput(text: String) {
-        mutableState.value = mutableState.value.copy(inputText = text, errorMessage = null)
+        val current = mutableState.value
+        val nextStarter = current.starter.copy(
+            selectedIssueRef = if (text.isBlank()) null else current.starter.selectedIssueRef,
+            draftNotice = null,
+            sendBlockStatus = null,
+            sendBlockNotice = null,
+        )
+        mutableState.value = current.copy(
+            inputText = text,
+            errorMessage = null,
+            starter = nextStarter,
+        )
         saveCurrentSessionDraft()
     }
 
@@ -510,10 +620,251 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun refresh() {
-        val sid = mutableState.value.sessionId
+        val current = mutableState.value
+        val sid = current.sessionId
         if (sid.isBlank()) return
         loadInternal(sid, suppressFailureUi = false)
         loadWorkItemsInternal(sid, preserveError = false)
+        val projectId = current.session?.projectId?.trim().orEmpty()
+        if (current.messages.isEmpty() && projectId.isNotEmpty() && current.session?.isArchived != true) {
+            loadStarterIssuesInternal(sid, projectId)
+        }
+    }
+
+    fun refreshStarterIssues() {
+        val current = mutableState.value
+        val sid = current.sessionId
+        val projectId = current.session?.projectId?.trim().orEmpty()
+        if (sid.isBlank() || projectId.isEmpty() || current.messages.isNotEmpty() || current.session?.isArchived == true) {
+            return
+        }
+        loadStarterIssuesInternal(sid, projectId)
+    }
+
+    fun selectUsageExample(exampleDraft: String) {
+        val current = mutableState.value
+        if (current.messages.isNotEmpty() || current.session?.isArchived == true) return
+        val composerState = buildStarterComposerState(current)
+        when (val outcome = StarterIssuesDraftPolicy.fillFromUsageExample(composerState, exampleDraft)) {
+            is StarterDraftInsertionOutcome.Filled -> {
+                mutableState.value = current.copy(
+                    inputText = outcome.nextState.draftText,
+                    errorMessage = null,
+                    starter = current.starter.copy(
+                        selectedIssueRef = null,
+                        draftNotice = null,
+                        sendBlockStatus = null,
+                        sendBlockNotice = null,
+                        cursorToEndRevision = current.starter.cursorToEndRevision + 1,
+                    ),
+                )
+                saveCurrentSessionDraft()
+            }
+            is StarterDraftInsertionOutcome.PreservedExisting -> {
+                mutableState.value = current.copy(
+                    starter = current.starter.copy(
+                        draftNotice = ProjectSessionStarterCopy.preservationNotice(outcome.reason),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun selectStarterIssueForDraft(item: StarterIssueItem) {
+        val current = mutableState.value
+        if (current.messages.isNotEmpty() || current.session?.isArchived == true) return
+        val projectId = current.session?.projectId?.trim().orEmpty()
+        val composerState = buildStarterComposerState(current)
+        when (val outcome = StarterIssuesDraftPolicy.fillFromStarterIssue(composerState, projectId, item)) {
+            is StarterDraftInsertionOutcome.Filled -> {
+                mutableState.value = current.copy(
+                    inputText = outcome.nextState.draftText,
+                    errorMessage = null,
+                    starter = current.starter.copy(
+                        selectedIssueRef = outcome.nextState.selectedIssueRef,
+                        detailIssue = null,
+                        draftNotice = null,
+                        sendBlockStatus = null,
+                        sendBlockNotice = null,
+                        cursorToEndRevision = current.starter.cursorToEndRevision + 1,
+                    ),
+                )
+                saveCurrentSessionDraft()
+            }
+            is StarterDraftInsertionOutcome.PreservedExisting -> {
+                mutableState.value = current.copy(
+                    starter = current.starter.copy(
+                        detailIssue = null,
+                        draftNotice = ProjectSessionStarterCopy.preservationNotice(outcome.reason),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun openStarterIssueDetail(item: StarterIssueItem?) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            starter = current.starter.copy(detailIssue = item),
+        )
+    }
+
+    fun clearSelectedStarterIssue() {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            starter = current.starter.copy(
+                selectedIssueRef = null,
+                sendBlockStatus = null,
+                sendBlockNotice = null,
+            ),
+        )
+    }
+
+    fun toggleStarterGuide(open: Boolean) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            starter = current.starter.copy(isGuideOpen = open),
+        )
+    }
+
+    fun setStartersHidden(hidden: Boolean) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            starter = current.starter.copy(
+                isHidden = hidden,
+                isGuideOpen = if (hidden) false else current.starter.isGuideOpen,
+            ),
+        )
+    }
+
+    fun dismissStarterNotice() {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            starter = current.starter.copy(
+                draftNotice = null,
+                sendBlockStatus = null,
+                sendBlockNotice = null,
+            ),
+        )
+    }
+
+    fun setImeComposing(composing: Boolean) {
+        val current = mutableState.value
+        if (current.starter.isImeComposing == composing) return
+        mutableState.value = current.copy(
+            starter = current.starter.copy(isImeComposing = composing),
+        )
+    }
+
+    private fun currentHostSessionKey(sessionId: String): String {
+        val host = hostRepository?.activeProfile?.value
+        val hostKey = host?.let { "${it.id}:${it.baseUrl}:${it.scope}" } ?: "no-host"
+        return "$hostKey|$sessionId"
+    }
+
+    private fun buildStarterComposerState(uiState: ProjectSessionUiState): StarterDraftComposerState {
+        val isReadOnly = hostRepository?.activeProfile?.value?.scope?.let { !MobileScope.isMobileOwner(it) } ?: false
+        return StarterDraftComposerState(
+            draftText = uiState.inputText,
+            hasAttachments = uiState.attachments.isNotEmpty(),
+            isImeComposing = uiState.starter.isImeComposing,
+            hasConflict = false,
+            isSending = uiState.isSending || uiState.starter.isRevalidatingForSend,
+            isRestoring = uiState.isLoading,
+            selectedIssueRef = uiState.starter.selectedIssueRef,
+            isReadOnlyScope = isReadOnly,
+            activeProjectId = uiState.session?.projectId,
+            hostSessionKey = currentHostSessionKey(uiState.sessionId),
+        )
+    }
+
+    private fun loadStarterIssuesInternal(sessionId: String, projectId: String) {
+        val repo = starterIssuesRepository ?: return
+        val cleanProjectId = projectId.trim()
+        if (cleanProjectId.isEmpty()) return
+        val hostSessionKey = currentHostSessionKey(sessionId)
+        starterIssuesJob?.cancel()
+        val token = starterRequestGuard.beginRequest(cleanProjectId, hostSessionKey)
+        val before = mutableState.value
+        val shouldShowLoading = before.starter.items.isEmpty() || before.starter.loadedProjectId != cleanProjectId
+        if (before.sessionId == sessionId) {
+            mutableState.value = before.copy(
+                starter = before.starter.copy(
+                    isLoading = shouldShowLoading,
+                    loadedProjectId = cleanProjectId,
+                ),
+            )
+        }
+        starterIssuesJob = viewModelScope.launch {
+            val result = try {
+                repo.listStarterIssues(
+                    projectId = cleanProjectId,
+                    limit = StarterIssuesListResult.DEFAULT_LIMIT,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                StarterIssuesListResult(
+                    status = StarterIssuesStatus.SYNC_FAILED,
+                    items = emptyList(),
+                    errorCode = "unexpected_error",
+                )
+            }
+            val currentKey = currentHostSessionKey(sessionId)
+            if (!starterRequestGuard.isCurrent(token, cleanProjectId, currentKey) ||
+                visibleSessionId != sessionId ||
+                mutableState.value.sessionId != sessionId
+            ) {
+                if (currentKey != hostSessionKey &&
+                    starterRequestGuard.isCurrent(token, cleanProjectId, hostSessionKey) &&
+                    mutableState.value.sessionId == sessionId
+                ) {
+                    val staleLatest = mutableState.value
+                    mutableState.value = staleLatest.copy(
+                        starter = staleLatest.starter.copy(
+                            isLoading = false,
+                            items = persistentListOf(),
+                            detailIssue = null,
+                            selectedIssueRef = null,
+                        ),
+                    )
+                }
+                return@launch
+            }
+            val latest = mutableState.value
+            if (latest.messages.isNotEmpty() ||
+                latest.session?.isArchived == true ||
+                latest.session?.projectId?.trim() != cleanProjectId
+            ) {
+                return@launch
+            }
+            if (result.status == StarterIssuesStatus.UNAUTHORIZED) {
+                hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+            }
+            val safeItems = result.safeItems.toImmutableList()
+            val keptDetail = latest.starter.detailIssue?.takeIf { existing ->
+                safeItems.any { it.number == existing.number && it.repo.equals(existing.repo, ignoreCase = true) }
+            }
+            val keptRef = latest.starter.selectedIssueRef?.takeIf {
+                result.status != StarterIssuesStatus.UNAUTHORIZED && result.status != StarterIssuesStatus.UNLINKED
+            }
+            mutableState.value = latest.copy(
+                starter = latest.starter.copy(
+                    isLoading = false,
+                    isLoadedOnce = true,
+                    loadedProjectId = cleanProjectId,
+                    status = result.status,
+                    repo = result.repo,
+                    syncedAt = result.syncedAt,
+                    items = safeItems,
+                    detailIssue = keptDetail,
+                    selectedIssueRef = keptRef,
+                    errorCode = result.errorCode,
+                    forbiddenKind = result.forbiddenKind,
+                    conflictKind = result.conflictKind,
+                ),
+            )
+        }
     }
 
     fun refreshWorkItems() {
@@ -935,7 +1286,144 @@ class ProjectSessionViewModel internal constructor(
 
     fun sendMessage() {
         val current = mutableState.value
-        send(current.inputText.trim(), current.attachments)
+        val sentText = current.inputText.trim()
+        val sentAttachments = current.attachments
+        if (current.sessionId.isBlank() ||
+            (sentText.isEmpty() && sentAttachments.isEmpty()) ||
+            current.isSending ||
+            current.starter.isRevalidatingForSend
+        ) {
+            return
+        }
+        val selectedRef = current.starter.selectedIssueRef
+        if (selectedRef == null) {
+            send(sentText, sentAttachments)
+            return
+        }
+        revalidateSelectedIssueAndSend(current, selectedRef)
+    }
+
+    private fun revalidateSelectedIssueAndSend(
+        snapshot: ProjectSessionUiState,
+        selectedRef: StarterIssueRef,
+    ) {
+        val sessionId = snapshot.sessionId
+        val hostSessionKey = currentHostSessionKey(sessionId)
+        val repo = starterIssuesRepository
+        if (repo == null) {
+            val unavailable = StarterIssueRevalidationResult(
+                valid = false,
+                status = StarterIssueRevalidationStatus.UNSUPPORTED,
+                number = selectedRef.number,
+                errorCode = "starter_issues_unavailable",
+            )
+            applyBlockedPreSendOutcome(snapshot, unavailable)
+            return
+        }
+        mutableState.value = snapshot.copy(
+            starter = snapshot.starter.copy(
+                isRevalidatingForSend = true,
+                sendBlockStatus = null,
+                sendBlockNotice = null,
+                draftNotice = null,
+            ),
+            errorMessage = null,
+        )
+        starterRevalidationJob?.cancel()
+        starterRevalidationJob = viewModelScope.launch {
+            val revalidation = try {
+                repo.revalidateStarterIssue(
+                    projectId = selectedRef.projectId,
+                    number = selectedRef.number,
+                    expectedRepo = selectedRef.repo,
+                    forSend = true,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Throwable) {
+                StarterIssueRevalidationResult(
+                    valid = false,
+                    status = StarterIssueRevalidationStatus.SYNC_FAILED,
+                    number = selectedRef.number,
+                    errorCode = "revalidation_failed",
+                )
+            }
+            if (visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) {
+                return@launch
+            }
+            val latest = mutableState.value
+            if (currentHostSessionKey(sessionId) != hostSessionKey) {
+                mutableState.value = latest.copy(
+                    starter = latest.starter.copy(
+                        isRevalidatingForSend = false,
+                        selectedIssueRef = null,
+                        sendBlockStatus = StarterIssueRevalidationStatus.OFFLINE,
+                        sendBlockNotice = ProjectSessionStarterCopy.sendBlockedMessage(
+                            status = StarterIssueRevalidationStatus.OFFLINE,
+                            conflictKind = null,
+                            forbiddenKind = null,
+                        ),
+                    ),
+                )
+                return@launch
+            }
+            val latestTrimmed = latest.inputText.trim()
+            if (latest.starter.selectedIssueRef != selectedRef ||
+                (latestTrimmed.isEmpty() && latest.attachments.isEmpty())
+            ) {
+                mutableState.value = latest.copy(
+                    starter = latest.starter.copy(isRevalidatingForSend = false),
+                )
+                return@launch
+            }
+            val composerState = buildStarterComposerState(
+                latest.copy(starter = latest.starter.copy(isRevalidatingForSend = false)),
+            )
+            when (val outcome = StarterIssuesDraftPolicy.applyPreSendRevalidation(composerState, revalidation)) {
+                is StarterPreSendOutcome.Allowed -> {
+                    mutableState.value = latest.copy(
+                        starter = latest.starter.copy(
+                            isRevalidatingForSend = false,
+                            sendBlockStatus = null,
+                            sendBlockNotice = null,
+                        ),
+                    )
+                    send(latestTrimmed, latest.attachments)
+                }
+                is StarterPreSendOutcome.BlockedPreservingDraft -> {
+                    applyBlockedPreSendOutcome(latest, revalidation, outcome)
+                }
+            }
+        }
+    }
+
+    private fun applyBlockedPreSendOutcome(
+        current: ProjectSessionUiState,
+        revalidation: StarterIssueRevalidationResult,
+        outcome: StarterPreSendOutcome.BlockedPreservingDraft? = null,
+    ) {
+        val resolvedOutcome = outcome ?: (
+            StarterIssuesDraftPolicy.applyPreSendRevalidation(
+                buildStarterComposerState(current.copy(starter = current.starter.copy(isRevalidatingForSend = false))),
+                revalidation,
+            ) as StarterPreSendOutcome.BlockedPreservingDraft
+            )
+        if (resolvedOutcome.status == StarterIssueRevalidationStatus.UNAUTHORIZED) {
+            hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+        }
+        val notice = ProjectSessionStarterCopy.sendBlockedMessage(
+            status = resolvedOutcome.status,
+            conflictKind = revalidation.conflictKind,
+            forbiddenKind = revalidation.forbiddenKind,
+        )
+        mutableState.value = current.copy(
+            starter = current.starter.copy(
+                isRevalidatingForSend = false,
+                selectedIssueRef = resolvedOutcome.nextState.selectedIssueRef,
+                sendBlockStatus = resolvedOutcome.status,
+                sendBlockNotice = notice,
+            ),
+        )
     }
 
     fun submitChoice(optionText: String) {
@@ -982,6 +1470,17 @@ class ProjectSessionViewModel internal constructor(
                             scrollToLatestSignal = latest.scrollToLatestSignal + 1,
                             errorMessage = null,
                             isConnectionLost = false,
+                            starter = if (pending.preservesDraft) {
+                                latest.starter
+                            } else {
+                                latest.starter.copy(
+                                    selectedIssueRef = null,
+                                    detailIssue = null,
+                                    draftNotice = null,
+                                    sendBlockStatus = null,
+                                    sendBlockNotice = null,
+                                )
+                            },
                         )
                         saveCurrentSessionDraft()
                         if (visibleSessionId == pending.sessionId) {
@@ -1136,6 +1635,21 @@ class ProjectSessionViewModel internal constructor(
         } else {
             null
         }
+        val shouldClearStarters = detail.messages.isNotEmpty() || mergedSession.isArchived
+        val nextStarter = if (shouldClearStarters) {
+            starterIssuesJob?.cancel()
+            starterIssuesJob = null
+            starterRequestGuard.invalidate()
+            current.starter.copy(
+                isLoading = false,
+                items = persistentListOf(),
+                detailIssue = null,
+                selectedIssueRef = null,
+                draftNotice = null,
+            )
+        } else {
+            current.starter
+        }
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
@@ -1145,7 +1659,18 @@ class ProjectSessionViewModel internal constructor(
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,
             isConnectionLost = false,
+            starter = nextStarter,
         )
+        if (!shouldClearStarters) {
+            val projectId = mergedSession.projectId.trim()
+            val activeSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
+            if (projectId.isNotEmpty() &&
+                (!nextStarter.isLoadedOnce || nextStarter.loadedProjectId != projectId) &&
+                starterIssuesJob?.isActive != true
+            ) {
+                loadStarterIssuesInternal(activeSessionId, projectId)
+            }
+        }
     }
 
     private fun ensurePolling(sessionId: String, forceActive: Boolean = false) {
@@ -1225,6 +1750,9 @@ class ProjectSessionViewModel internal constructor(
         workItemsJob?.cancel()
         workItemsMutationJob?.cancel()
         workItemsHistoryJob?.cancel()
+        starterIssuesJob?.cancel()
+        starterRevalidationJob?.cancel()
+        starterRequestGuard.invalidate()
         super.onCleared()
     }
 
