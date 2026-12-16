@@ -206,6 +206,87 @@ async fn wait_for_session_idle(port: u16, session_id: &str, min_turns_completed:
 }
 
 #[tokio::test]
+async fn codex_shell_output_is_reported_only_on_the_issuing_turn() {
+    let root = unique_temp_dir("shell-evidence");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("unrelated.txt"), "before").unwrap();
+    let provider = root.join("offline-provider");
+    write_executable(
+        &provider,
+        r#"#!/bin/sh
+set -eu
+if [ ! -e c882.txt ]; then
+  printf private > c882.txt
+  cat c882.txt > "$0.actual"
+  cat <<'EOF'
+{"type":"item.completed","item":{"id":"w","type":"command_execution","status":"completed","exit_code":0,"command":"/bin/zsh -lc 'printf private > c882.txt'"}}
+{"type":"item.completed","item":{"id":"no","type":"command_execution","status":"failed","exit_code":1,"command":"echo bad > failed.txt"}}
+{"type":"item.completed","item":{"id":"literal","type":"command_execution","status":"completed","exit_code":0,"command":"echo 'a > fake.txt'"}}
+{"type":"item.completed","item":{"id":"conditional","type":"command_execution","status":"completed","exit_code":0,"command":"true || printf ignored > ignored.txt"}}
+EOF
+fi
+printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"reply"}}'
+"#,
+    );
+    let server = spawn_server_subprocess(&root, &provider).await;
+    let (st, project) = http_req(
+        server.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name":"Turn files","path":repo.display().to_string()
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, created) = http_req(server.port, Method::POST, "/api/sessions", Some(json!({
+        "projectId":project["project"]["id"],"provider":"codex","cwd":repo.display().to_string(),
+        "input":{"text":"edit"}
+    }))).await.unwrap();
+    assert_eq!(st, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap();
+    let snap = wait_for_session_idle(server.port, sid, 1).await;
+    let record = &snap["items"][1];
+    assert_eq!(record["item"]["kind"], "assistant_message");
+    assert_eq!(record["turnId"], snap["turns"][0]["id"]);
+    assert_eq!(
+        fs::read_to_string(provider.with_extension("actual")).unwrap(),
+        "private"
+    );
+    let evidence = &record["item"]["fileEvidence"];
+    assert_eq!(
+        evidence["files"],
+        json!([{"path":"c882.txt","action":"edit","state":"reported","patchTruncated":false}])
+    );
+    let (st, _) = http_req(
+        server.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({"input": {"text": "status"}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let next = wait_for_session_idle(server.port, sid, 2).await;
+    assert_eq!(next["items"][3]["item"]["kind"], "assistant_message");
+    assert!(next["items"][3]["item"].get("fileEvidence").is_none());
+    let (st, diff) = http_req(
+        server.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/diff"),
+        Some(json!({"kind":"turn","turnId":record["turnId"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&diff["fileEvidence"], evidence);
+    drop(server);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn turn_diff_snapshot_keeps_all_files_from_provider_output_after_restart() {
     let root = unique_temp_dir("turn-files");
     let repo = root.join("repo");
