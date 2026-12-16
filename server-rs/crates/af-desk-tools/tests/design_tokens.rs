@@ -590,6 +590,9 @@ fn build_valid_gpui_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBu
             ));
         }
         out.push_str(&format!(
+            "    ansi_16: generated_tokens::palette::{gen_ref}.ansi,\n"
+        ));
+        out.push_str(&format!(
             "    agents: generated_tokens::palette::{gen_ref}.agents,\n}};\n"
         ));
     }
@@ -862,4 +865,116 @@ fn strict_wiring_accepts_complete_delegation_and_md_card_and_rejects_color_or_si
             "expected component_size WiringDrift for {rel}, got: {size_drift:?}"
         );
     }
+}
+
+#[test]
+fn terminal_palette_is_desktop_only_ordered_and_rejects_raw_gpui_ansi() {
+    let root = repo_root();
+    let tmp = TempDir::new().expect("tempdir");
+    let (colors_raw, _) = seed_sources(&root, tmp.path());
+    let bundle = load_bundle(
+        &tmp.path().join(COLORS_SOURCE_REL),
+        &tmp.path().join(PRIMITIVES_SOURCE_REL),
+    )
+    .expect("load bundle");
+    assert_eq!(bundle.colors.terminal.len(), 16);
+
+    let outputs = render_all(&bundle).expect("render all");
+    let text_of = |target: TokenTarget| {
+        outputs
+            .get(target.rel_path())
+            .cloned()
+            .expect("rendered target")
+    };
+    let web = text_of(TokenTarget::Web);
+    assert!(web.contains("--term-blue:") && web.contains("--term-bright-white:"));
+    let gpui = text_of(TokenTarget::Gpui);
+    assert!(gpui.contains("pub ansi: [u32; 16],"));
+    assert!(!text_of(TokenTarget::Android).contains("termBlue"));
+    assert!(!text_of(TokenTarget::Ios).contains("termBlue"));
+
+    let primitives_path = tmp.path().join(PRIMITIVES_SOURCE_REL);
+    let bad_path = tmp.path().join("bad-terminal.json");
+    let reject = |mutate: &dyn Fn(&mut serde_json::Value), needle: &str| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&colors_raw).expect("parse colors json");
+        mutate(&mut json);
+        fs::write(
+            &bad_path,
+            serde_json::to_string_pretty(&json).expect("serialize"),
+        )
+        .expect("write bad terminal");
+        let err = load_bundle(&bad_path, &primitives_path).expect_err(needle);
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+    };
+    let terminal = |json: &mut serde_json::Value| -> Vec<serde_json::Value> {
+        json.get("terminal")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .expect("terminal array")
+    };
+    reject(
+        &|json| {
+            json.as_object_mut().expect("object").remove("terminal");
+        },
+        "terminal",
+    );
+    reject(
+        &|json| {
+            json["terminal"] = serde_json::Value::Array(Vec::new());
+        },
+        "terminal colors must be",
+    );
+    reject(
+        &|json| {
+            let mut entries = terminal(json);
+            entries.swap(4, 6);
+            json["terminal"] = serde_json::Value::Array(entries);
+        },
+        "terminal colors must be",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["css"] = serde_json::Value::String("--term-cyan".to_string());
+        },
+        "css must be",
+    );
+    reject(
+        &|json| {
+            json["terminal"][4]["dark"]["gpui"] =
+                serde_json::Value::String("#9dbaff80".to_string());
+        },
+        "without alpha",
+    );
+
+    write_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL).expect("write all");
+    let valid_gpui = build_valid_gpui_wiring(&bundle);
+    let gpui_path = tmp.path().join(GPUI_WIRING_REL);
+    fs::create_dir_all(gpui_path.parent().expect("parent")).expect("mkdir");
+    let opts = CheckOptions {
+        strict_wiring: true,
+        check_wiring: true,
+    };
+    fs::write(&gpui_path, &valid_gpui).expect("write gpui wiring");
+    let clean = check_design_tokens(tmp.path(), &bundle, &[TokenTarget::Gpui], opts)
+        .expect("check clean gpui");
+    assert!(clean.is_empty(), "delegated ansi_16 must pass: {clean:?}");
+
+    fs::write(
+        &gpui_path,
+        valid_gpui.replacen(
+            "ansi_16: generated_tokens::palette::DARK.ansi,",
+            "ansi_16: [0x23272e; 16],",
+            1,
+        ),
+    )
+    .expect("override gpui ansi");
+    let drift = check_design_tokens(tmp.path(), &bundle, &[TokenTarget::Gpui], opts)
+        .expect("check gpui ansi override");
+    assert!(
+        drift
+            .iter()
+            .any(|d| d.kind == TokenDriftKind::WiringDrift && d.detail.contains("ansi_16")),
+        "raw ansi_16 must be rejected: {drift:?}"
+    );
 }

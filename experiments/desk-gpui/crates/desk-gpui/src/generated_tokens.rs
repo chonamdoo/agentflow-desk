@@ -121,6 +121,7 @@ pub mod palette {
         pub diff_add: u32,
         pub diff_del: u32,
         pub agents: [u32; 7],
+        pub ansi: [u32; 16],
     }
 
     pub const DARK: GeneratedPaletteColors = GeneratedPaletteColors {
@@ -159,6 +160,10 @@ pub mod palette {
         agents: [
             0xb69af8, 0x70cfe8, 0xdaa1d4, 0xc5adff, 0xff909d, 0x5cd9a3, 0xf6bf7a,
         ],
+        ansi: [
+            0x23272e, 0xff8a7a, 0x5cd9a3, 0xf6bf7a, 0x9dbaff, 0xf290a6, 0x70cfe8, 0xb0b8c5,
+            0x767e8d, 0xffb3a6, 0x7ee6b7, 0xfad29e, 0xbfd2ff, 0xf7aebf, 0x98e3f4, 0xf2f4fa,
+        ],
     };
 
     pub const LIGHT: GeneratedPaletteColors = GeneratedPaletteColors {
@@ -196,6 +201,10 @@ pub mod palette {
         diff_del: 0xad344e,
         agents: [
             0x6745bf, 0x1f6f8b, 0x8462dd, 0x6442ba, 0xad344e, 0x147c57, 0x96540a,
+        ],
+        ansi: [
+            0x000000, 0xb3261e, 0x0f6a4a, 0x96540a, 0x2f55a8, 0xa8455e, 0x0d6873, 0x6f7682,
+            0x4b525e, 0xc4382f, 0x168660, 0xa86214, 0x3d68c0, 0xb85470, 0x147999, 0x181c23,
         ],
     };
 }

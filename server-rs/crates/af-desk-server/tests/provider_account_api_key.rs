@@ -7,8 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_vault::keychain_file::KeychainOnlyFile;
+use af_vault::keystore::{InMemoryKeyStore, KeyStoreError};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -38,6 +41,7 @@ struct TestServer {
     data_dir: PathBuf,
     root_dir: PathBuf,
     state: Arc<ServerState>,
+    keystore: Arc<InMemoryKeyStore>,
     srv_task: tokio::task::JoinHandle<()>,
 }
 
@@ -76,6 +80,10 @@ impl TestServer {
                 .await
                 .expect("from_config"),
         );
+        let keystore = Arc::new(InMemoryKeyStore::new());
+        state
+            .batch2_state
+            .set_test_direct_api_keystore(keystore.clone());
         let signals = ShutdownSignals::register().expect("signals");
         let srv_state = Arc::clone(&state);
         let srv_task = tokio::spawn(async move {
@@ -87,6 +95,7 @@ impl TestServer {
             data_dir,
             root_dir,
             state,
+            keystore,
             srv_task,
         }
     }
@@ -986,72 +995,787 @@ async fn account_rows(srv: &TestServer) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test]
-async fn post_provider_account_for_direct_api_kind_is_closed_without_writes() {
-    let srv = TestServer::start("direct-post", |_| {}).await;
-    let before = account_rows(&srv).await;
-    let secrets_before = secrets_snapshot(&srv.data_dir);
-    for (kind, capability) in DIRECT_API_KINDS {
-        for auth_mode in ["api_key", "subscription_cli"] {
-            let (status, resp) = srv
-                .send(
-                    "POST",
-                    "/api/provider-accounts",
-                    Some(&json!({
-                        "providerKind": kind,
-                        "label": "Direct API",
-                        "authMode": auth_mode,
-                        "apiKey": "sk-test-direct-api-closed-003",
-                    })),
-                )
-                .await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {resp}");
-            assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
-            assert_eq!(resp["error"]["capability"], capability, "{resp}");
-            assert_eq!(resp["error"]["reason"], "disabled", "{resp}");
-            assert!(!resp.to_string().contains("sk-test-direct-api-closed-003"));
-        }
+const DIRECT_KEY_A: &str = "sk-test-direct-file-key-a-7301";
+const DIRECT_KEY_B: &str = "sk-test-direct-file-key-b-7302";
+
+fn key_file_of(srv: &TestServer) -> KeychainOnlyFile {
+    KeychainOnlyFile::new(&srv.data_dir, srv.keystore.clone())
+}
+
+fn db_of(srv: &TestServer) -> DeskDb {
+    DeskDb::open(
+        &srv.data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db")
+}
+
+fn generation(srv: &TestServer, id: &str) -> i64 {
+    db_of(srv)
+        .provider_account_key_generation(id)
+        .expect("generation")
+}
+
+fn stored_key(srv: &TestServer, id: &str) -> Option<String> {
+    key_file_of(srv)
+        .get(&format!("provider.{id}.apiKey"))
+        .expect("read key file")
+        .map(|entry| entry.value.to_string())
+}
+
+fn assert_key_is_plaintext_nowhere(srv: &TestServer, key: &str) {
+    assert_secret_absent_outside_secrets_json(&srv.data_dir, key.as_bytes());
+    if let Some(raw) = secrets_snapshot(&srv.data_dir) {
+        assert!(!contains_subslice(&raw, key.as_bytes()));
     }
+}
+
+fn direct_body(kind: &str, id: Option<&str>, key: &str) -> Value {
+    let mut body = json!({
+        "providerKind": kind,
+        "label": "Direct API",
+        "authMode": "api_key",
+        "apiKey": key,
+    });
+    if let Some(id) = id {
+        body["id"] = json!(id);
+    }
+    body
+}
+
+async fn create_direct(srv: &TestServer, id: &str, key: &str) -> (StatusCode, Value) {
+    srv.send(
+        "POST",
+        "/api/provider-accounts",
+        Some(&direct_body("openai-responses", Some(id), key)),
+    )
+    .await
+}
+
+async fn listed_auth_state(srv: &TestServer, id: &str) -> String {
+    let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    listed["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|row| row["account"]["id"] == id)
+        .expect("listed account")["status"]["authState"]
+        .as_str()
+        .expect("authState")
+        .to_string()
+}
+
+#[tokio::test]
+async fn owner_creates_direct_api_account_with_key_file_entry_and_generation_one() {
+    let srv = TestServer::start("direct-create", |_| {}).await;
+    let secrets_before = secrets_snapshot(&srv.data_dir);
+    for (index, (kind, _)) in DIRECT_API_KINDS.iter().enumerate() {
+        let id = format!("direct-{index}");
+        let (status, resp) = srv
+            .send(
+                "POST",
+                "/api/provider-accounts",
+                Some(&direct_body(kind, Some(&id), DIRECT_KEY_A)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {resp}");
+        assert_eq!(resp["account"]["id"], id, "{resp}");
+        assert_eq!(
+            resp["account"]["vaultSecretRef"],
+            format!("vault:provider.{id}.apiKey"),
+            "{resp}"
+        );
+        assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+        assert!(!resp.to_string().contains(DIRECT_KEY_A));
+        assert!(resp["account"].get("keyGeneration").is_none(), "{resp}");
+        assert_eq!(stored_key(&srv, &id).as_deref(), Some(DIRECT_KEY_A));
+        assert_eq!(generation(&srv, &id), 1);
+        assert_eq!(listed_auth_state(&srv, &id).await, "ready");
+    }
+    assert_eq!(
+        key_file_of(&srv)
+            .registrations()
+            .expect("registrations")
+            .len(),
+        3
+    );
     assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
-    assert_eq!(account_rows(&srv).await, before);
-    let (status, created) = srv
-        .send(
-            "POST",
-            "/api/provider-accounts",
-            Some(&json!({"providerKind": "claude", "label": "Still works"})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_A);
+    let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains(DIRECT_KEY_A));
     srv.shutdown();
 }
 
 #[tokio::test]
-async fn patch_provider_account_body_kind_of_direct_api_is_closed_before_any_write() {
-    let srv = TestServer::start("direct-patch-body", |_| {}).await;
-    let (status, created) = srv
+async fn owner_creates_direct_api_account_with_server_generated_id() {
+    let srv = TestServer::start("direct-create-uuid", |_| {}).await;
+    let (status, resp) = srv
         .send(
             "POST",
             "/api/provider-accounts",
-            Some(&json!({"providerKind": "claude", "label": "Plain", "authMode": "api_key", "apiKey": "sk-test-direct-api-patch-004"})),
+            Some(&direct_body("anthropic-messages", None, DIRECT_KEY_A)),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let id = created["account"]["id"].as_str().expect("id").to_string();
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let id = resp["account"]["id"].as_str().expect("id");
+    assert!(id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+    assert_eq!(
+        key_file_of(&srv)
+            .registrations()
+            .expect("registrations")
+            .into_keys()
+            .collect::<Vec<_>>(),
+        vec![format!("provider.{id}.apiKey")]
+    );
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_account_create_rejects_bad_input_without_writes() {
+    let srv = TestServer::start("direct-create-invalid", |_| {}).await;
     let before = account_rows(&srv).await;
-    let secrets_before = secrets_snapshot(&srv.data_dir);
-    for (kind, capability) in DIRECT_API_KINDS {
+    let cases = [
+        direct_body("anthropic-messages", Some("Upper"), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some("-lead"), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some("has_underscore"), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some("has.dot"), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some("../escape"), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some(&"a".repeat(64)), DIRECT_KEY_A),
+        direct_body("anthropic-messages", Some(""), DIRECT_KEY_A),
+        json!({"providerKind": "openai-responses", "id": 7, "authMode": "api_key", "apiKey": DIRECT_KEY_A}),
+        json!({"providerKind": "openai-responses", "authMode": "api_key"}),
+        json!({"providerKind": "openai-responses", "authMode": "api_key", "apiKey": "   "}),
+        json!({"providerKind": "openai-responses", "authMode": "subscription_cli", "apiKey": DIRECT_KEY_A}),
+        json!({"providerKind": "openai-responses", "apiKey": DIRECT_KEY_A}),
+        json!({"providerKind": "openai-responses", "authMode": "api_key", "apiKey": DIRECT_KEY_A, "vaultSecretRef": "vault:other"}),
+        json!({"providerKind": "openai-responses", "authMode": "api_key", "apiKey": DIRECT_KEY_A, "endpointUrl": "https://example.test"}),
+    ];
+    for body in cases {
+        let (status, resp) = srv
+            .send("POST", "/api/provider-accounts", Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {resp}");
+        assert_eq!(resp["error"]["code"], "invalid_request", "{resp}");
+        assert!(!resp.to_string().contains(DIRECT_KEY_A));
+    }
+    assert_eq!(account_rows(&srv).await, before);
+    assert!(!srv.data_dir.join("direct-api-keys.vault").exists());
+    let boundary = "a".repeat(63);
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&direct_body(
+                "google-generate-content",
+                Some(&boundary),
+                DIRECT_KEY_A,
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_account_create_with_existing_id_keeps_existing_key() {
+    let srv = TestServer::start("direct-create-dup", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "dup", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = create_direct(&srv, "dup", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "provider_account_exists", "{resp}");
+    assert_eq!(stored_key(&srv, "dup").as_deref(), Some(DIRECT_KEY_A));
+    assert_eq!(generation(&srv, "dup"), 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn owner_rotates_direct_api_key_bumps_generation_and_replaces_the_value() {
+    let srv = TestServer::start("direct-rotate", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "rot", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/rot",
+            Some(&json!({"label": "Renamed", "enabled": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(generation(&srv, "rot"), 1);
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/rot",
+            Some(&json!({"apiKey": DIRECT_KEY_B})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert!(!resp.to_string().contains(DIRECT_KEY_B));
+    assert_eq!(stored_key(&srv, "rot").as_deref(), Some(DIRECT_KEY_B));
+    assert_eq!(generation(&srv, "rot"), 2);
+    assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_A);
+    assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_B);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn owner_deletes_direct_api_account_and_key_generation_survives_reregistration() {
+    let srv = TestServer::start("direct-delete", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "gone", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/gone", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert!(db_of(&srv).get_provider_account("gone").is_err());
+    assert_eq!(stored_key(&srv, "gone"), None);
+    assert_eq!(generation(&srv, "gone"), 2);
+    let (status, resp) = create_direct(&srv, "gone", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    assert_eq!(generation(&srv, "gone"), 3);
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/missing", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_keys_survive_a_new_key_file_handle() {
+    let srv = TestServer::start("direct-restart", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "persist", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let reopened = KeychainOnlyFile::new(&srv.data_dir, srv.keystore.clone());
+    assert_eq!(
+        reopened
+            .get("provider.persist.apiKey")
+            .expect("read")
+            .expect("entry")
+            .value
+            .as_str(),
+        DIRECT_KEY_A
+    );
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_patch_accepts_only_known_fields_and_the_stored_kind() {
+    let srv = TestServer::start("direct-patch-fields", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "fields", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let bad_bodies = [
+        json!({"vaultSecretRef": "vault:other"}),
+        json!({"endpointUrl": "https://example.test"}),
+        json!({"authMode": "none"}),
+        json!({"providerKind": "claude", "apiKey": DIRECT_KEY_B}),
+        json!({"providerKind": 123, "apiKey": DIRECT_KEY_B}),
+        json!({"providerKind": null, "apiKey": DIRECT_KEY_B}),
+        json!({"providerKind": "anthropic-messages", "apiKey": DIRECT_KEY_B}),
+        json!({"apiKey": "   "}),
+    ];
+    for body in bad_bodies {
+        let (status, resp) = srv
+            .send("PATCH", "/api/provider-accounts/fields", Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {resp}");
+    }
+    assert_eq!(stored_key(&srv, "fields").as_deref(), Some(DIRECT_KEY_A));
+    assert_eq!(generation(&srv, "fields"), 1);
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/fields",
+            Some(&json!({"providerKind": " OpenAI_Responses ", "label": "Same"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_status_follows_the_key_file_on_every_surface() {
+    let srv = TestServer::start("direct-status", |_| {}).await;
+    let (status, created) = create_direct(&srv, "state", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["status"]["authState"], "ready");
+    let (status, patched) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/state",
+            Some(&json!({"label": "Again"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["status"]["authState"], "ready");
+    assert_eq!(listed_auth_state(&srv, "state").await, "ready");
+
+    key_file_of(&srv)
+        .remove("provider.state.apiKey")
+        .expect("remove entry");
+    let (status, patched) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/state",
+            Some(&json!({"label": "Third"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["status"]["authState"], "missing_key");
+    assert_eq!(listed_auth_state(&srv, "state").await, "missing_key");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn without_a_usable_keychain_direct_api_writes_are_closed_and_change_nothing() {
+    let srv = TestServer::start("direct-nokeychain", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "kept", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let file_before = fs::read(srv.data_dir.join("direct-api-keys.vault")).expect("key file");
+    let rows_before = account_rows(&srv).await;
+    srv.keystore
+        .set_read_failure(Some(KeyStoreError::AccessFailed(
+            "synthetic keychain failure".to_string(),
+        )));
+
+    let (status, resp) = create_direct(&srv, "blocked", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/kept",
+            Some(&json!({"apiKey": DIRECT_KEY_B})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/kept", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    assert_eq!(listed_auth_state(&srv, "kept").await, "missing_key");
+
+    assert_eq!(
+        fs::read(srv.data_dir.join("direct-api-keys.vault")).expect("key file"),
+        file_before
+    );
+    assert_eq!(account_rows(&srv).await.len(), rows_before.len());
+    assert_eq!(generation(&srv, "kept"), 1);
+    assert_eq!(generation(&srv, "blocked"), 0);
+    srv.keystore.set_read_failure(None);
+    assert_eq!(stored_key(&srv, "kept").as_deref(), Some(DIRECT_KEY_A));
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn unreadable_key_file_blocks_direct_api_writes_and_is_never_overwritten() {
+    let srv = TestServer::start("direct-badfile", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "first", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let path = srv.data_dir.join("direct-api-keys.vault");
+    fs::write(&path, b"{ not an envelope").expect("corrupt");
+    let (status, resp) = create_direct(&srv, "second", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/first",
+            Some(&json!({"apiKey": DIRECT_KEY_B})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(fs::read(&path).expect("read"), b"{ not an envelope");
+    assert!(db_of(&srv).get_provider_account("second").is_err());
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_account_delete_blocked_by_a_binding_restores_the_key() {
+    let srv = TestServer::start("direct-delete-fk", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "bound", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    db_of(&srv)
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) VALUES ('bind-1', 'openai-responses', 'model-x', 'vault_ref', 'vault:provider.bound.apiKey', NULL, NULL, 'bound')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed binding");
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/bound", None)
+        .await;
+    assert!(!status.is_success(), "{resp}");
+    assert!(db_of(&srv).get_provider_account("bound").is_ok());
+    assert_eq!(stored_key(&srv, "bound").as_deref(), Some(DIRECT_KEY_A));
+    assert_eq!(generation(&srv, "bound"), 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn concurrent_direct_api_creates_with_one_id_leave_the_winners_key() {
+    let srv = TestServer::start("direct-create-race", |_| {}).await;
+    let keys: Vec<String> = (0..6)
+        .map(|n| format!("sk-test-race-key-{n}-7303"))
+        .collect();
+    let results =
+        futures_util::future::join_all(keys.iter().map(|key| create_direct(&srv, "race", key)))
+            .await;
+    let created: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, (status, _))| *status == StatusCode::CREATED)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(created.len(), 1, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .filter(|(status, _)| *status != StatusCode::CREATED)
+            .all(|(status, _)| *status == StatusCode::CONFLICT),
+        "{results:?}"
+    );
+    assert_eq!(
+        stored_key(&srv, "race").as_deref(),
+        Some(keys[created[0]].as_str())
+    );
+    assert_eq!(generation(&srv, "race"), 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn racing_create_and_delete_of_one_id_end_with_account_and_key_together_or_neither() {
+    let srv = TestServer::start("direct-create-delete-race", |_| {}).await;
+    for round in 0..8 {
+        let id = format!("cd-{round}");
+        let path = format!("/api/provider-accounts/{id}");
+        let ((create_status, create_resp), (delete_status, delete_resp)) = tokio::join!(
+            create_direct(&srv, &id, DIRECT_KEY_A),
+            srv.send("DELETE", &path, None)
+        );
+        assert_eq!(create_status, StatusCode::CREATED, "{create_resp}");
+        assert!(
+            delete_status == StatusCode::OK || delete_status == StatusCode::NOT_FOUND,
+            "{delete_status}: {delete_resp}"
+        );
+        let account_exists = db_of(&srv).get_provider_account(&id).is_ok();
+        assert_eq!(
+            account_exists,
+            stored_key(&srv, &id).is_some(),
+            "round {round}"
+        );
+        assert_eq!(account_exists, delete_status == StatusCode::NOT_FOUND);
+        assert_eq!(generation(&srv, &id), if account_exists { 1 } else { 2 });
+    }
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_labels_follow_the_web_contract_on_create_and_patch() {
+    let srv = TestServer::start("direct-label", |_| {}).await;
+    let long = "x".repeat(61);
+    for label in [json!("   "), json!(""), json!(long), json!(7), Value::Null] {
+        let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
+        body["label"] = label.clone();
+        let (status, resp) = srv
+            .send("POST", "/api/provider-accounts", Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
+    }
+    assert!(!srv.data_dir.join("direct-api-keys.vault").exists());
+    let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
+    body["label"] = json!(format!("  {}  ", "y".repeat(60)));
+    let (status, resp) = srv
+        .send("POST", "/api/provider-accounts", Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    for label in [json!("   "), json!("z".repeat(61)), json!(false)] {
         let (status, resp) = srv
             .send(
                 "PATCH",
-                &format!("/api/provider-accounts/{id}"),
-                Some(&json!({"providerKind": kind, "label": "Moved", "apiKey": "sk-test-direct-api-patch-005"})),
+                "/api/provider-accounts/labelled",
+                Some(&json!({"label": label})),
             )
             .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {resp}");
-        assert_eq!(resp["error"]["capability"], capability, "{resp}");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
     }
-    assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
-    assert_eq!(account_rows(&srv).await, before);
+    let (_, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    let stored = listed["accounts"][0]["account"]["label"]
+        .as_str()
+        .expect("label");
+    assert_eq!(stored.trim().chars().count(), 60);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_status_ignores_leftover_probe_results() {
+    let srv = TestServer::start("direct-probe-cache", |_| {}).await;
+    fs::write(
+        srv.data_dir.join("provider-account-probes.json"),
+        serde_json::to_vec(&json!({
+            "stale": {
+                "authState": "needs_login",
+                "accountEmail": "old@example.test",
+                "lastCheckedAt": "2026-01-01T00:00:00.000Z"
+            }
+        }))
+        .expect("encode"),
+    )
+    .expect("seed probe cache");
+    let (status, created) = create_direct(&srv, "stale", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["status"]["authState"], "ready", "{created}");
+    assert!(created["status"]["accountEmail"].is_null(), "{created}");
+    assert_eq!(listed_auth_state(&srv, "stale").await, "ready");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_key_with_a_different_registration_is_missing_until_rekeyed() {
+    let srv = TestServer::start("direct-registration", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "swap", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    key_file_of(&srv)
+        .put(
+            "provider.swap.apiKey",
+            DIRECT_KEY_B,
+            "registration-from-another-life",
+        )
+        .expect("simulate a key registered for a different account row");
+    assert_eq!(listed_auth_state(&srv, "swap").await, "missing_key");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/swap",
+            Some(&json!({"label": "Still missing"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "missing_key", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/swap",
+            Some(&json!({"apiKey": DIRECT_KEY_A})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert_eq!(listed_auth_state(&srv, "swap").await, "ready");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn shared_reference_names_do_not_mix_the_two_key_stores() {
+    let srv = TestServer::start("direct-shared-ref", |_| {}).await;
+    let (status, plain) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Plain",
+                "authMode": "api_key",
+                "apiKey": "sk-test-plain-shared-7304",
+                "vaultSecretRef": "vault:provider.shared.apiKey",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    let plain_id = plain["account"]["id"].as_str().expect("id").to_string();
+    let (status, resp) = create_direct(&srv, "shared", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send(
+            "DELETE",
+            &format!("/api/provider-accounts/{plain_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let secrets = secrets_snapshot(&srv.data_dir).unwrap_or_default();
+    assert!(!contains_subslice(&secrets, b"sk-test-plain-shared-7304"));
+    assert_eq!(stored_key(&srv, "shared").as_deref(), Some(DIRECT_KEY_A));
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn account_listing_never_touches_the_keychain_without_direct_accounts() {
+    let srv = TestServer::start("direct-no-keychain-reads", |_| {}).await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"providerKind": "claude", "label": "Plain"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    key_file_of(&srv)
+        .put(
+            "provider.orphan.apiKey",
+            DIRECT_KEY_A,
+            "orphan-registration",
+        )
+        .expect("seed an entry without an account");
+    let counts_before = srv.keystore.operation_counts();
+    let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(srv.keystore.operation_counts(), counts_before);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn dropping_the_connection_mid_delete_still_restores_the_key_after_a_db_failure() {
+    let srv = TestServer::start("direct-cancel", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "dropped", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    db_of(&srv)
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) VALUES ('bind-drop', 'openai-responses', 'model-x', 'vault_ref', 'vault:provider.dropped.apiKey', NULL, NULL, 'dropped')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed binding");
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker_db = db_of(&srv);
+    let blocker = std::thread::spawn(move || {
+        blocker_db
+            .with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                conn.execute_batch("ROLLBACK")?;
+                Ok(())
+            })
+            .expect("hold write lock");
+    });
+    held_rx.recv().expect("write lock held");
+    {
+        let request = srv.send("DELETE", "/api/provider-accounts/dropped", None);
+        tokio::pin!(request);
+        let mut key_removed = false;
+        for _ in 0..100 {
+            tokio::select! {
+                _ = &mut request => panic!("the request must still be waiting on the database"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+            if stored_key(&srv, "dropped").is_none() {
+                key_removed = true;
+                break;
+            }
+        }
+        assert!(
+            key_removed,
+            "the key must be removed before the client leaves"
+        );
+    }
+    release_tx.send(()).expect("release write lock");
+    blocker.join().expect("blocker thread");
+    let mut restored = false;
+    for _ in 0..100 {
+        if stored_key(&srv, "dropped").as_deref() == Some(DIRECT_KEY_A) {
+            restored = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(restored, "key must be restored even though the client left");
+    assert!(db_of(&srv).get_provider_account("dropped").is_ok());
+    assert_eq!(generation(&srv, "dropped"), 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn deleting_without_a_key_file_still_needs_a_usable_keychain() {
+    let srv = TestServer::start("direct-delete-nofile", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "nofile", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    fs::remove_file(srv.data_dir.join("direct-api-keys.vault")).expect("drop key file");
+    srv.keystore
+        .set_read_failure(Some(KeyStoreError::AccessFailed(
+            "synthetic keychain failure".to_string(),
+        )));
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/nofile", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["reason"], "missing_dependency", "{resp}");
+    assert!(db_of(&srv).get_provider_account("nofile").is_ok());
+    assert_eq!(generation(&srv, "nofile"), 1);
+    srv.keystore.set_read_failure(None);
+    let (status, resp) = srv
+        .send("DELETE", "/api/provider-accounts/nofile", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_account_outside_the_key_file_is_missing_key_and_reads_the_file_once() {
+    let srv = TestServer::start("direct-outside-file", |_| {}).await;
+    let seeded = db_of(&srv)
+        .create_provider_account(&json!({
+            "providerKind": "openai-responses",
+            "label": "Before the key file",
+            "authMode": "api_key",
+        }))
+        .expect("seed direct account without the key file");
+    let seeded_id = seeded["id"].as_str().expect("id").to_string();
+    fs::write(
+        srv.data_dir.join("secrets.json"),
+        serde_json::to_vec(&json!({
+            seeded["vaultSecretRef"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("vault:"))
+                .expect("ref"): DIRECT_KEY_A
+        }))
+        .expect("encode"),
+    )
+    .expect("seed secrets");
+    assert_eq!(listed_auth_state(&srv, &seeded_id).await, "missing_key");
+
+    let (status, resp) = create_direct(&srv, "inside", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let reads_before = srv.keystore.operation_counts().0;
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/inside",
+            Some(&json!({"label": "Renamed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert_eq!(srv.keystore.operation_counts().0 - reads_before, 1);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_accounts_stay_unprobeable() {
+    let srv = TestServer::start("direct-probe-closed", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "closed", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts/closed/probe",
+            Some(&json!({"refresh": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
+    assert_eq!(resp["error"]["capability"], "providers.openai_responses");
+    assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_A);
     srv.shutdown();
 }
 
