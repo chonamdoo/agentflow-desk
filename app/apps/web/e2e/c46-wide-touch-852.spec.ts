@@ -56,6 +56,7 @@ const TOGGLE_PANEL = /^(Toggle right panel|오른쪽 패널 토글)$/;
 const DETAILS_TAB = /^(세부 정보|Details)$/;
 
 const WIDE = { width: 1280, height: 800 };
+const DESKTOP = { width: 1440, height: 900 };
 const PHONE = { width: 390, height: 844 };
 const KEYBOARD = { width: 390, height: 520 };
 const COMPACT = { width: 360, height: 740 };
@@ -118,36 +119,129 @@ async function undersizedTargets(page: Page, screen: string): Promise<Undersized
     ].join(",");
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    return [...document.querySelectorAll<HTMLElement>(selector)]
-      .filter((el) => {
-        if (el.closest('[inert], [aria-hidden="true"]')) return false;
-        if (el.matches(":disabled, [aria-disabled='true']")) return false;
+    const isClippedOut = (el: HTMLElement, r: DOMRect) => {
+      if (r.right <= 0 || r.left >= vw) {
+        let node = el.parentElement;
+        while (node) {
+          const ps = getComputedStyle(node);
+          if (
+            (ps.overflowX === "auto" || ps.overflowX === "scroll") &&
+            node.scrollWidth > node.clientWidth + 1
+          ) {
+            return false;
+          }
+          node = node.parentElement;
+        }
+        return true;
+      }
+      if (r.bottom <= 0 || r.top >= vh) {
+        if (document.documentElement.scrollHeight > vh + 1) return false;
+        let node = el.parentElement;
+        while (node) {
+          const ps = getComputedStyle(node);
+          if (
+            (ps.overflowY === "auto" || ps.overflowY === "scroll") &&
+            node.scrollHeight > node.clientHeight + 1
+          ) {
+            return false;
+          }
+          node = node.parentElement;
+        }
+        return true;
+      }
+      return false;
+    };
+    const seen = new Map<HTMLElement, { what: string; width: number; height: number }>();
+    const scan = () => {
+      for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+        if (seen.has(el)) continue;
+        if (el.closest('[inert], [aria-hidden="true"]')) continue;
+        if (el.matches(":disabled, [aria-disabled='true']")) continue;
         if (el.matches('[data-testid="info-hint"], [role="switch"], [data-slot="switch"]')) {
-          return false;
+          continue;
         }
         const style = getComputedStyle(el);
-        if (style.visibility === "hidden" || style.pointerEvents === "none") return false;
-        if (style.display === "inline") return false;
+        if (style.visibility === "hidden" || style.pointerEvents === "none") continue;
+        if (style.display === "inline") continue;
         const r = el.getBoundingClientRect();
-        if (r.width <= 1 || r.height <= 1) return false;
-        if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
-        return Math.min(r.width, r.height) < 43.5;
-      })
-      .map((el) => {
-        const r = el.getBoundingClientRect();
-        const name =
-          el.getAttribute("aria-label") ??
-          el.getAttribute("data-testid") ??
-          el.textContent?.trim().slice(0, 40) ??
-          "";
-        return {
-          what: `${el.tagName.toLowerCase()} "${name}"`,
-          width: Math.round(r.width * 10) / 10,
-          height: Math.round(r.height * 10) / 10,
-        };
-      });
+        if (r.width <= 1 || r.height <= 1) continue;
+        if (isClippedOut(el, r)) continue;
+        if (Math.min(r.width, r.height) < 43.5) {
+          const name =
+            el.getAttribute("aria-label") ??
+            el.getAttribute("data-testid") ??
+            el.textContent?.trim().slice(0, 40) ??
+            "";
+          seen.set(el, {
+            what: `${el.tagName.toLowerCase()} "${name}"`,
+            width: Math.round(r.width * 10) / 10,
+            height: Math.round(r.height * 10) / 10,
+          });
+        }
+      }
+    };
+    scan();
+    const scrollers = [...document.querySelectorAll<HTMLElement>("*")].filter((node) => {
+      const style = getComputedStyle(node);
+      return (
+        (style.overflowY === "auto" || style.overflowY === "scroll") &&
+        node.scrollHeight > node.clientHeight + 1
+      );
+    });
+    const saved = scrollers.map((node) => [node, node.scrollTop] as const);
+    for (const node of scrollers) {
+      node.scrollTop = node.scrollHeight;
+    }
+    const savedDocTop = document.documentElement.scrollTop;
+    if (document.documentElement.scrollHeight > vh + 1) {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+    scan();
+    for (const [node, top] of saved) {
+      node.scrollTop = top;
+    }
+    if (savedDocTop !== document.documentElement.scrollTop) {
+      window.scrollTo(0, savedDocTop);
+    }
+    return [...seen.values()];
   });
   return found.map((item) => ({ screen, ...item }));
+}
+
+async function mockAvailableUpdate(context: BrowserContext) {
+  await context.route("**/api/updates*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() !== "GET" || url.pathname !== "/api/updates") {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        current: "0.7.14",
+        latest: "99.0.0",
+        updateAvailable: true,
+        enabled: true,
+        mode: "notify",
+        checkedAt: "2026-12-16T00:00:00.000Z",
+        error: null,
+        command: "npm i -g agentflow-desk@latest",
+        source: "packaged",
+        state: "idle",
+        target: null,
+        progress: null,
+        installError: null,
+        canRestart: false,
+        restartCommand: "agentflow-desk",
+        installed: [],
+        rollbackTo: null,
+        canRollback: false,
+        warning: null,
+      }),
+    });
+  });
 }
 
 let project = "";
@@ -421,10 +515,14 @@ test("every visible control on the touch screens is at least 44px (#852)", async
         ["inbox", "/inbox"],
         ["project", `/projects/${project}`],
         ["session", `/sessions/${sessionId}`],
+        ["fork", `/sessions/${forkId}`],
       ] as const) {
         await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
         await page.locator("main").waitFor();
         await page.waitForTimeout(300);
+        if (label === "fork" && viewport.width >= 768) {
+          await expect(page.getByTestId("thread-header-fork-chip")).toBeVisible();
+        }
         await expectNoHorizontalScroll(page, `${label} ${size}`);
         undersized.push(...(await undersizedTargets(page, `${label} ${size}`)));
         await capture(page, `5-touch-${label}-${size}`);
@@ -456,4 +554,118 @@ test("every visible control on the touch screens is at least 44px (#852)", async
     }
   }
   expect(undersized).toEqual([]);
+});
+
+test("fork chip, rail update notice and large min-h utilities keep coarse >=44px without shrinking utilities or mouse sizes (#1456)", async ({
+  browser,
+}) => {
+  const touchCtx = await browser.newContext({
+    viewport: LANDSCAPE,
+    isMobile: false,
+    hasTouch: true,
+    recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: LANDSCAPE } : undefined,
+  });
+  try {
+    await mockAvailableUpdate(touchCtx);
+    const page = await touchCtx.newPage();
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
+
+    const forkChip = page.getByTestId("thread-header-fork-chip");
+    await expect(forkChip).toBeVisible();
+    const forkBox = await forkChip.boundingBox();
+    expect(forkBox).not.toBeNull();
+    expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+    expect(forkBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
+
+    const railNotice = page.getByTestId("sidebar-rail-update-notice");
+    await expect(railNotice).toBeVisible();
+    const railBox = await railNotice.boundingBox();
+    expect(railBox).not.toBeNull();
+    expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+    expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
+
+    expect(await undersizedTargets(page, "fork with rail notice 1180x820")).toEqual([]);
+    await capture(page, "6-touch-fork-and-rail-notice-1180x820");
+
+    await forkChip.tap();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/settings/general`);
+    await page
+      .getByTestId("response-style-preset-selector")
+      .getByRole("button", { name: /^(Custom|직접 입력)$/ })
+      .tap();
+    const customTextarea = page.getByTestId("response-style-custom-textarea");
+    await expect(customTextarea).toBeVisible();
+    const textareaMetrics = await customTextarea.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        minHeight: Number.parseFloat(style.minHeight),
+        height: rect.height,
+      };
+    });
+    expect(textareaMetrics.minHeight).toBeGreaterThanOrEqual(63.5);
+    expect(textareaMetrics.height).toBeGreaterThanOrEqual(63.5);
+
+    const utilityProbe = await page.evaluate(() => {
+      const host = document.createElement("div");
+      const tallTextarea = document.createElement("textarea");
+      tallTextarea.className = "min-h-24";
+      const tallButton = document.createElement("button");
+      tallButton.setAttribute("data-slot", "button");
+      tallButton.className = "min-h-16";
+      host.append(tallTextarea, tallButton);
+      document.body.append(host);
+      try {
+        return {
+          textareaMinHeight: Number.parseFloat(getComputedStyle(tallTextarea).minHeight),
+          buttonMinHeight: Number.parseFloat(getComputedStyle(tallButton).minHeight),
+        };
+      } finally {
+        host.remove();
+      }
+    });
+    expect(utilityProbe.textareaMinHeight).toBeGreaterThanOrEqual(95.5);
+    expect(utilityProbe.buttonMinHeight).toBeGreaterThanOrEqual(63.5);
+  } finally {
+    await touchCtx.close();
+  }
+
+  const mouseCtx = await browser.newContext({
+    viewport: DESKTOP,
+    recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: DESKTOP } : undefined,
+  });
+  try {
+    await mockAvailableUpdate(mouseCtx);
+    const page = await mouseCtx.newPage();
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
+
+    await page
+      .getByTestId("app-sidebar")
+      .getByRole("button", { name: /^(Collapse sidebar|사이드바 접기)$/ })
+      .click();
+    await expect(page.getByTestId("app-sidebar-rail")).toBeVisible();
+
+    const forkChip = page.getByTestId("thread-header-fork-chip");
+    await expect(forkChip).toBeVisible();
+    const forkBox = await forkChip.boundingBox();
+    expect(forkBox).not.toBeNull();
+    expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(23);
+    expect(forkBox?.height ?? 0).toBeLessThanOrEqual(25);
+
+    const railNotice = page.getByTestId("sidebar-rail-update-notice");
+    await expect(railNotice).toBeVisible();
+    const railBox = await railNotice.boundingBox();
+    expect(railBox).not.toBeNull();
+    expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(35);
+    expect(railBox?.width ?? 0).toBeLessThanOrEqual(37);
+    expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(35);
+    expect(railBox?.height ?? 0).toBeLessThanOrEqual(37);
+    await capture(page, "6-mouse-fork-and-rail-notice-1440x900");
+  } finally {
+    await mouseCtx.close();
+  }
 });
