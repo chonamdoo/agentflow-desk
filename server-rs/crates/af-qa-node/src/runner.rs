@@ -477,6 +477,13 @@ impl QaNodeRunner {
             .await
         {
             Ok(_) => (ReportDelivery::Accepted, "reported"),
+            Err(err) if is_stale_lease_cancel_requested(&err) => {
+                return Ok(if self.finish_cancel(entry, &lease_id).await? {
+                    ReportDelivery::TerminalRejected
+                } else {
+                    ReportDelivery::Pending
+                });
+            }
             Err(err) if is_terminal_report_conflict(&err) => {
                 (ReportDelivery::TerminalRejected, "report_terminal")
             }
@@ -670,6 +677,7 @@ impl QaNodeRunner {
                 ref code,
                 ..
             })) if code == "attempt_cancelled" => GateCheck::CancelRequested,
+            Ok(Err(ref err)) if is_stale_lease_cancel_requested(err) => GateCheck::CancelRequested,
             Ok(Err(ref err)) if is_lease_abort_error(err) => GateCheck::LeaseLost,
             Ok(Err(_)) | Err(_) => GateCheck::Unconfirmed,
         }
@@ -968,6 +976,15 @@ impl QaNodeRunner {
                             self.journal.update_atomic(&completed)?;
                             true
                         }
+                        Err(err) if is_stale_lease_cancel_requested(&err) => {
+                            self.finish_cancel(&reporting_entry, &job.lease_id).await?;
+                            return Ok(RunOnceOutcome::Cancelled {
+                                request_id: job.request_id,
+                                platform: job.platform,
+                                attempt: job.attempt,
+                                lease_id: job.lease_id,
+                            });
+                        }
                         Err(err) if is_terminal_report_conflict(&err) => {
                             let completed = reporting_entry
                                 .with_completed(job.lease_id.clone(), "report_terminal");
@@ -1050,6 +1067,15 @@ impl QaNodeRunner {
                     artifacts_uploaded: uploaded_count,
                 })
             }
+            Err(err) if is_stale_lease_cancel_requested(&err) => {
+                self.finish_cancel(&reporting_entry, &job.lease_id).await?;
+                Ok(RunOnceOutcome::Cancelled {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
+                })
+            }
             Err(err) if is_terminal_report_conflict(&err) => {
                 let completed =
                     reporting_entry.with_completed(job.lease_id.clone(), "report_terminal");
@@ -1126,6 +1152,18 @@ fn is_lease_abort_error(err: &ClientError) -> bool {
     }
 }
 
+fn is_stale_lease_cancel_requested(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::HttpStatus {
+            status: 409,
+            code,
+            cancel_requested: true,
+            ..
+        } if code == "stale_lease"
+    )
+}
+
 fn is_terminal_report_conflict(err: &ClientError) -> bool {
     matches!(
         err,
@@ -1199,6 +1237,7 @@ fn classify_artifact_error(rel_path: &str, err: &ClientError) -> ArtifactUploadF
             status,
             code,
             message,
+            ..
         } => ArtifactUploadFailure {
             artifact_id: rel_path.to_string(),
             status_code: *status,

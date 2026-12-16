@@ -10,11 +10,12 @@ const UK: i32 = 3;
 const RP: i32 = 4;
 const CN: i32 = 5;
 
-const F13: [&str; 14] = [
+const F13: [&str; 15] = [
     "att", "h", "hs", "rw", "jn", "dv", "execs", "res", "jres", "link", "nd", "cq", "res0", "ev",
+    "sc",
 ];
 
-type State13 = [i32; 14];
+type State13 = [i32; 15];
 
 #[derive(Clone, Copy)]
 struct Cfg13 {
@@ -34,6 +35,7 @@ struct Cfg13 {
     cancel_ack_drop_unsettled: bool,
     stale_lease_closes_interrupted: bool,
     gate_loss_reports_interrupted: bool,
+    stale_report_acks_cancel: bool,
 }
 
 impl Default for Cfg13 {
@@ -55,11 +57,12 @@ impl Default for Cfg13 {
             cancel_ack_drop_unsettled: false,
             stale_lease_closes_interrupted: false,
             gate_loss_reports_interrupted: false,
+            stale_report_acks_cancel: true,
         }
     }
 }
 
-const INIT13: State13 = [Q, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0];
+const INIT13: State13 = [Q, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0];
 
 fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
     let [
@@ -77,6 +80,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         cq,
         res0,
         ev,
+        _sc,
     ] = *s;
     let o = std::cell::RefCell::new(Vec::new());
     let up = link == 1 && nd == 1;
@@ -247,7 +251,14 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
     if c.lease_expiry && up && h == 4 && rw == 0 && att == RN && hs == 0 && res == 0 {
         let mut t = *s;
         t[0] = UK;
-        if (jres == 4 || jres == 6) && !c.stale_lease_closes_interrupted {
+        if cq == 1 && c.stale_report_acks_cancel {
+            t[1] = 6;
+            prog(
+                "N:결과 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease + cancelRequested → 저널에 CancelAcking"
+                    .to_string(),
+                t,
+            );
+        } else if (jres == 4 || jres == 6) && !c.stale_lease_closes_interrupted {
             prog(
                 "N:BLOCKED(interrupted) 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease → Reporting 유지, 회복 보고로 재전송"
                     .to_string(),
@@ -257,6 +268,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
             t[1] = 0;
             t[2] = 0;
             t[4] = 2;
+            t[14] = cq;
             prog(
                 "N:결과 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease → 저널을 닫음"
                     .to_string(),
@@ -534,11 +546,22 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
                 "N:같은 결과를 다시 보고 → 200(변화 없음), ack 를 다시 보냄".to_string(),
                 t,
             );
+        } else if att == UK && hs == 0 && cq == 1 && c.stale_report_acks_cancel {
+            let mut t = *s;
+            t[1] = 6;
+            prog(
+                "N:결과 보고 → S 가 409 stale_lease + cancelRequested(취소 요청됨, 같은 임대) → 저널에 CancelAcking"
+                    .to_string(),
+                t,
+            );
         } else {
             let mut t = *s;
             t[1] = 0;
             t[2] = 0;
             t[4] = if hs != 0 { 1 } else { 2 };
+            if att == UK && hs == 0 && cq == 1 {
+                t[14] = 1;
+            }
             prog(
                 "N:결과 보고 → S 가 거절(취소됨, 낡은 임대, 임대 만료) → 저널을 닫음".to_string(),
                 t,
@@ -592,11 +615,16 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
 }
 
 fn sinks13(s: &State13) -> Vec<&'static str> {
-    let [att, h, _, _, jn, dv, _, _, jres, link, nd, cq, _, _] = *s;
+    let [att, h, _, _, jn, dv, _, _, jres, link, nd, cq, _, _, sc] = *s;
     let mut bad = Vec::new();
     if link == 1 && nd == 1 {
-        let awaiting_rerun =
-            att == UK && h == 0 && jn == 2 && dv == 0 && jres != 0 && !(jres == 4 && cq == 0);
+        let awaiting_rerun = att == UK
+            && h == 0
+            && jn == 2
+            && dv == 0
+            && jres != 0
+            && !(jres == 4 && cq == 0)
+            && sc == 0;
         if att != RP && att != CN && !awaiting_rerun {
             bad.push("Q4");
         }
@@ -675,7 +703,7 @@ fn main() -> ExitCode {
         false,
     );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg13, &str, &[&str], &[&str]); 15] = [
+    let muts: [(Cfg13, &str, &[&str], &[&str]); 16] = [
         (
             Cfg13 {
                 requeue_running: true,
@@ -810,6 +838,15 @@ fn main() -> ExitCode {
             },
             "qa_gate_loss_reports_interrupted 시작 직후 임대 상실에 BLOCKED(interrupted) 보고(#1504 시점 코드)",
             &["Q6"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                stale_report_acks_cancel: false,
+                ..Cfg13::default()
+            },
+            "qa_stale_report_drops_cancel 취소 요청된 attempt 의 결과 보고가 stale_lease 를 받으면 cancel-ack 없이 저널을 닫음(#1460 전 코드)",
+            &["Q4"],
             &[],
         ),
     ];
