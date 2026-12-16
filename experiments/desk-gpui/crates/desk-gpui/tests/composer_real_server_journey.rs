@@ -21,7 +21,7 @@ use gpui::{
 use serde_json::Value;
 
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
-use crate::model_picker::{PickerModelOption, PickerProvider};
+use crate::model_picker::{ModelSelection, PickerModelOption, PickerProvider};
 use crate::theme::{ThemeMode, space};
 use crate::thread_pane::ThreadPane;
 
@@ -838,6 +838,73 @@ fn verify_bots_composer_surface(
     );
 }
 
+fn verify_connection_release(
+    pane: &Entity<BotsPane>,
+    bot_id: &str,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    pane.update(cx, |pane, cx| {
+        let confirmed_badge = pane.bot_model_badge(bot_id);
+        pane.hold_connection_requests(
+            bot_id,
+            "card-1482",
+            ModelSelection {
+                provider: "claude".to_string(),
+                model: Some("sonnet".to_string()),
+                effort: None,
+            },
+        );
+        if !pane.connection_requests_pending() {
+            failures.push("connection_release: pending requests were not held".to_string());
+        }
+        pane.release_connection_requests(cx);
+        if pane.connection_requests_pending() {
+            failures.push(
+                "connection_release: busy, card commit, model or paging survived the replaced connection"
+                    .to_string(),
+            );
+        }
+        if pane.bot_model_badge(bot_id) != confirmed_badge {
+            failures.push(format!(
+                "connection_release: optimistic model badge kept {:?}",
+                pane.bot_model_badge(bot_id)
+            ));
+        }
+    });
+}
+
+fn verify_thread_draft_helpers(
+    pane: &Entity<ThreadPane>,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    pane.update(cx, |pane, cx| {
+        pane.composer.clear();
+        pane.set_composer_prefill("   ", cx);
+        if pane.has_unsent_draft() {
+            failures.push("thread_draft: blank prefill created a draft".to_string());
+        }
+        pane.set_composer_prefill("  draft-1482  ", cx);
+        if !pane.has_unsent_draft() || pane.composer.text() != "draft-1482" {
+            failures.push(format!("thread_draft: prefill wrote {:?}", pane.composer.text()));
+        }
+        pane.merge_composer_prefill("task-1482", cx);
+        pane.merge_composer_prefill("task-1482", cx);
+        let merged = pane.composer.text().to_string();
+        if merged != "draft-1482\n\ntask-1482" {
+            failures.push(format!(
+                "thread_draft: merge overwrote or duplicated the draft: {merged:?}"
+            ));
+        }
+        pane.composer.clear();
+        if pane.has_unsent_draft() {
+            failures.push("thread_draft: cleared composer still reports a draft".to_string());
+        }
+        cx.notify();
+    });
+}
+
 fn verify_thread_composer_surface(
     any_win: AnyWindowHandle,
     pane: &Entity<ThreadPane>,
@@ -1403,8 +1470,13 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let mut refreshed = false;
                 loop {
-                    match rx.recv().await.expect("desktop update") {
-                        BackendMsg::BotsLoaded { estop, bots, .. } => {
+                    match rx
+                        .recv()
+                        .await
+                        .expect("desktop update")
+                        .for_connection(backend.connection_generation())
+                    {
+                        Some(BackendMsg::BotsLoaded { estop, bots, .. }) => {
                             assert_eq!(estop, expected_stop);
                             let bot = bots
                                 .iter()
@@ -1413,7 +1485,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
                             assert_eq!(bot.state, expected_state);
                             refreshed = true;
                         }
-                        BackendMsg::BotsActionResult(result) => {
+                        Some(BackendMsg::BotsActionResult(result)) => {
                             result.expect("settings stop toggle");
                             assert!(refreshed);
                             break;
@@ -1614,6 +1686,9 @@ pub fn run() {
                 window.refresh();
                 let _ = cx;
             });
+
+            verify_connection_release(&bots_pane, &bot_id, cx, &mut failures);
+            verify_thread_draft_helpers(&thread_pane, cx, &mut failures);
 
             let _ = root_handle.update(cx, |root, _, cx| {
                 root.active = ActivePane::Thread(thread_pane.clone());
