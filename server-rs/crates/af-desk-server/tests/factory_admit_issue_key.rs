@@ -1098,3 +1098,306 @@ async fn manual_admit_handles_utf8_work_keys_and_repo_slug_collisions_over_http(
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+fn start_requests(af: &FakeAf, pid: &str) -> Vec<af_desk_server::factory::ports::StartRequest> {
+    af.calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            AfCallRecord::Start {
+                project_id,
+                request,
+            } if project_id == pid => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn spawn_admit_server(
+    root: &Path,
+    token: &str,
+) -> (RunningServer, Arc<FakeAf>, Arc<FakeGithub>) {
+    let gh = Arc::new(FakeGithub::new("maintainer"));
+    let af = Arc::new(FakeAf::new());
+    let srv = spawn_server_with_factory_ports(
+        test_config(root, token),
+        FactoryPorts {
+            github: gh.clone(),
+            af: af.clone(),
+            clock: Arc::new(FakeClock::new(1_764_892_800)),
+            inbox: Arc::new(FakeInbox::new()),
+        },
+        FactoryLoopConfig {
+            pass_interval: Duration::from_secs(60),
+            intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+            spawn_background_tasks: false,
+        },
+    )
+    .await
+    .expect("spawn server");
+    (srv, af, gh)
+}
+
+async fn set_mode(srv: &RunningServer, token: &str, pid: &str, mode: &str) {
+    let body = if mode == "manual" {
+        json!({ "mode": "manual" })
+    } else {
+        json!({ "mode": mode, "limits": { "dailyBudgetUsd": 20.0 } })
+    };
+    let (st, resp) = http_req(
+        srv.port(),
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+}
+
+#[tokio::test]
+async fn manual_admit_is_consumed_once_across_stop_manual_and_auto_modes_with_protected_paths() {
+    let root = unique_temp_dir("once-protected");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "admit-once-token-0123456789abcdef";
+    let (srv, af, _gh) = spawn_admit_server(&root, token).await;
+    let pid = setup_autonomous_project(&srv, token, &repo, Some(("acme", "demo"))).await;
+    let admit_path = format!("/api/projects/{pid}/factory/admit");
+    let sup = srv.factory_supervisor().expect("factory supervisor");
+
+    let (st, vision) = http_req(
+        srv.port(),
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({
+            "vision": "# Goals\n- Ship admitted work safely\n\n# Protected Paths\n- billing/**\n- `auth/**`\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{vision}");
+
+    let (st, killed) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/kill-switch"),
+        Some(json!({ "active": true, "mode": "now" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{killed}");
+    let (st, stopped_admit) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &admit_path,
+        Some(json!({ "workKey": "issue:51", "stage": "queued", "title": "Stop mode admit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stopped_admit}");
+    assert_eq!(stopped_admit["error"]["code"], "project_kill_switch_active");
+    assert!(
+        srv.state()
+            .db
+            .as_ref()
+            .expect("db")
+            .list_factory_item_states(&pid)
+            .expect("list")
+            .is_empty(),
+        "stopped factory must not persist a manual admission"
+    );
+    let (st, resumed) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/resume"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resumed}");
+
+    set_mode(&srv, token, &pid, "manual").await;
+    let (st, admitted) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &admit_path,
+        Some(json!({ "workKey": "issue:51", "stage": "queued", "title": "Manual mode admit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    let item_id = admitted["id"].as_str().expect("item id").to_string();
+
+    let manual_pass = sup
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("manual pass");
+    assert_eq!(manual_pass.builds_started, 0, "{manual_pass:?}");
+    assert!(start_requests(&af, &pid).is_empty());
+
+    let (st, dup) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &admit_path,
+        Some(json!({ "workKey": "issue:51", "stage": "queued" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup}");
+    assert_eq!(dup["error"]["code"], "factory_item_work_key_exists");
+
+    set_mode(&srv, token, &pid, "software_factory").await;
+    let auto_pass = sup
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("auto pass");
+    assert_eq!(auto_pass.builds_started, 1, "{auto_pass:?}");
+    let starts = start_requests(&af, &pid);
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let start = &starts[0];
+    assert_eq!(start.origin, "issue:51");
+    assert_eq!(
+        start.protected_paths,
+        vec![
+            ".agent-flow/**",
+            ".github/**",
+            "LICENSE*",
+            ".agent-flow/VISION.md",
+            "billing/**",
+            "auth/**",
+        ]
+    );
+
+    let row = srv
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .get_factory_item_state(&pid, &item_id)
+        .expect("get state")
+        .expect("state row");
+    assert_eq!(row.state.stage(), ItemStage::Building);
+    let run_id = match &row.state.data {
+        StageData::Building { run: Some(run), .. } => run.as_str().to_string(),
+        other => panic!("expected attached building run, got {other:?}"),
+    };
+    af.set_board(
+        &pid,
+        Ok(BoardSnapshot {
+            runs: vec![BoardRunEntry {
+                run: RunId::new(run_id),
+                origin: Some("issue:51".to_string()),
+                request_id: Some(start.request_id.clone()),
+                desired: BoardRunDesired::Live,
+                waiting: WaitingKind::None,
+                card_state: "IMPLEMENTING".to_string(),
+                done_sha: DoneSha::Unknown,
+            }],
+            ..BoardSnapshot::default()
+        }),
+    );
+
+    let (st, dup_after_start) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &admit_path,
+        Some(json!({ "id": item_id, "stage": "queued" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_after_start}");
+    assert_eq!(
+        dup_after_start["error"]["code"],
+        "invalid_factory_transition"
+    );
+
+    set_mode(&srv, token, &pid, "manual").await;
+    let _ = sup
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("manual again");
+    set_mode(&srv, token, &pid, "software_factory").await;
+    for _ in 0..2 {
+        let _ = sup
+            .run_pass(&pid, PassTrigger::Tick)
+            .await
+            .expect("repeat pass");
+    }
+    assert_eq!(
+        start_requests(&af, &pid).len(),
+        1,
+        "manual admission must be consumed exactly once across mode changes"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn invalid_vision_protected_rule_blocks_start_until_fixed_then_starts_once() {
+    let root = unique_temp_dir("invalid-protected");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "admit-invalid-token-0123456789abcd";
+    let (srv, af, _gh) = spawn_admit_server(&root, token).await;
+    let pid = setup_autonomous_project(&srv, token, &repo, None).await;
+    let sup = srv.factory_supervisor().expect("factory supervisor");
+
+    let (st, admitted) = http_req(
+        srv.port(),
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/admit"),
+        Some(json!({ "workKey": "task:protected-check", "stage": "queued", "title": "Guarded task" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+
+    let vision_file = repo.join(".agent-flow/VISION.md");
+    fs::write(
+        &vision_file,
+        "# Goals\n- x\n\n# Protected Paths\n- ../escape/**\n",
+    )
+    .expect("write invalid vision");
+    let blocked = sup
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("blocked pass");
+    assert_eq!(blocked.builds_started, 0, "{blocked:?}");
+    assert!(
+        start_requests(&af, &pid).is_empty(),
+        "invalid protected rules must fail closed before af start"
+    );
+    let still_queued = srv
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .list_factory_item_states(&pid)
+        .expect("list");
+    assert_eq!(still_queued.len(), 1);
+    assert_eq!(still_queued[0].state.stage(), ItemStage::Queued);
+
+    fs::write(
+        &vision_file,
+        "# Goals\n- x\n\n# Protected Paths\n- secrets/**\n",
+    )
+    .expect("write fixed vision");
+    let fixed = sup
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("fixed pass");
+    assert_eq!(fixed.builds_started, 1, "{fixed:?}");
+    let starts = start_requests(&af, &pid);
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert!(
+        starts[0]
+            .protected_paths
+            .contains(&"secrets/**".to_string())
+    );
+    assert!(!starts[0].protected_paths.iter().any(|p| p.contains("..")));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

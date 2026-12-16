@@ -8,7 +8,8 @@ use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_factory_core::checks::GateEvalInput;
 use af_factory_core::{
     FactoryLimits, GatePolicy, GateReport, ReviewManifest, VisionProtectedPathError,
-    evaluate_gates_with_manifest, merge_protected_paths_into_limits, parse_vision_protected_paths,
+    build_protected_path_policy, evaluate_gates_with_manifest, merge_protected_paths_into_limits,
+    parse_vision_protected_paths,
 };
 use http::StatusCode;
 use thiserror::Error;
@@ -699,6 +700,19 @@ pub fn resolve_project_effective_limits(
     })
 }
 
+pub fn resolve_start_protected_paths(
+    project_root: &Path,
+    configured_vision_path: &str,
+    base_limits: &FactoryLimits,
+) -> Result<Vec<String>, VisionPolicyError> {
+    let resolved =
+        resolve_project_effective_limits(project_root, configured_vision_path, base_limits)?;
+    Ok(
+        build_protected_path_policy(Some(&resolved.vision_path), &resolved.effective_limits)
+            .policy_paths,
+    )
+}
+
 pub struct ProjectDiffGateInput<'a> {
     pub project_root: &'a Path,
     pub configured_vision_path: &'a str,
@@ -1010,6 +1024,63 @@ mod tests {
         assert_eq!(
             missing_err.http_status_and_code(),
             (StatusCode::CONFLICT, "vision_required")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_protected_paths_include_defaults_vision_limits_and_fail_closed() {
+        let root = unique_dir("start-protected");
+        let base_limits = FactoryLimits {
+            protected_paths: vec!["infra/prod/**".to_string(), " ".to_string()],
+            ..FactoryLimits::default()
+        };
+        let without_vision =
+            resolve_start_protected_paths(&root, DEFAULT_VISION_REL_PATH, &base_limits)
+                .expect("missing vision still yields defaults");
+        assert_eq!(
+            without_vision,
+            vec![
+                ".agent-flow/**",
+                ".github/**",
+                "LICENSE*",
+                ".agent-flow/VISION.md",
+                "infra/prod/**",
+            ]
+        );
+        fs::create_dir_all(root.join(".agent-flow")).expect("mkdir .agent-flow");
+        fs::write(
+            root.join(".agent-flow/VISION.md"),
+            "# 목표\n- 안전\n\n# 수정 금지 경로\n- auth/**\n- infra/prod/**\n\n## Protected Paths\n- `billing/**`\n",
+        )
+        .expect("write vision");
+        let with_vision =
+            resolve_start_protected_paths(&root, DEFAULT_VISION_REL_PATH, &base_limits)
+                .expect("resolve with vision");
+        assert_eq!(
+            with_vision,
+            vec![
+                ".agent-flow/**",
+                ".github/**",
+                "LICENSE*",
+                ".agent-flow/VISION.md",
+                "infra/prod/**",
+                "auth/**",
+                "billing/**",
+            ]
+        );
+        fs::write(
+            root.join(".agent-flow/VISION.md"),
+            "# Protected Paths\n- ../escape/**\n",
+        )
+        .expect("write malformed");
+        let err = resolve_start_protected_paths(&root, DEFAULT_VISION_REL_PATH, &base_limits)
+            .expect_err("malformed protected rule must fail closed");
+        assert!(matches!(err, VisionPolicyError::InvalidProtectedPaths(_)));
+        let missing_root = root.join("missing-root");
+        assert!(
+            resolve_start_protected_paths(&missing_root, DEFAULT_VISION_REL_PATH, &base_limits)
+                .is_err()
         );
         let _ = fs::remove_dir_all(&root);
     }

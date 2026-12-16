@@ -586,6 +586,8 @@ pub struct StartRequest {
     pub issue_body: Option<String>,
     pub provider: Option<String>,
     pub composition: Option<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

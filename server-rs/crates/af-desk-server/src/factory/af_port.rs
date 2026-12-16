@@ -169,6 +169,31 @@ pub fn format_untrusted_issue_task(title: &str, issue_body: Option<&str>) -> Str
     )
 }
 
+pub fn format_start_task(
+    title: &str,
+    issue_body: Option<&str>,
+    protected_paths: &[String],
+) -> String {
+    let untrusted = format_untrusted_issue_task(title, issue_body);
+    let mut seen = std::collections::BTreeSet::new();
+    let globs: Vec<&str> = protected_paths
+        .iter()
+        .map(|raw| raw.trim())
+        .filter(|glob| !glob.is_empty() && seen.insert(*glob))
+        .collect();
+    if globs.is_empty() {
+        return untrusted;
+    }
+    let listed = globs
+        .iter()
+        .map(|glob| format!("- {glob}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Factory policy (trusted, set by the project owner): do not create, modify, rename, or delete files matching these protected paths. Any change to them blocks the run and requires human re-approval.\n<protected_paths>\n{listed}\n</protected_paths>\n\n{untrusted}"
+    )
+}
+
 fn map_invoke_error(err: AfInvokeError) -> PortError {
     PortError::AfUnavailable {
         code: err.code.to_string(),
@@ -1072,7 +1097,7 @@ impl AfPort for AfInvokerPort {
                     "start title must not be empty".to_string(),
                 ));
             }
-            let task = format_untrusted_issue_task(title, req.issue_body.as_deref());
+            let task = format_start_task(title, req.issue_body.as_deref(), &req.protected_paths);
             let mut body = Map::new();
             body.insert("request_id".to_string(), json!(request_id));
             body.insert("origin".to_string(), json!(origin));
