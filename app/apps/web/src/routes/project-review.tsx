@@ -294,7 +294,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
                 >
                   {candidate ? "결함 후보 상세" : current.title}
                 </h1>
-                {view === "home" && data && (
+                {view !== "daily" && data && (
                   <ReviewTimestamp key={data.at} data={data} refresh={refresh} />
                 )}
               </div>

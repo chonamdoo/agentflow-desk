@@ -92,10 +92,12 @@ describe("project review outcomes", () => {
     expect(screen.getByText(/직접 연결 3건 · 병합 내부 포함 5건/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /병합 내부/ }));
     expect(screen.getByText("b".repeat(40))).toBeTruthy();
+    expect(screen.getByText(/36시간이 지났습니다/)).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "실제 결함" }));
     expect(screen.getByRole("button", { name: "판정 저장" })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByRole("button", { name: "후보 목록" }));
     expect(screen.getByText("판정 전")).toBeTruthy();
+    expect(screen.getByText(/36시간이 지났습니다/)).toBeTruthy();
     expect(get).toHaveBeenCalledTimes(1);
   });
   it("counts only unanswered and unclear rows in returned candidates", async () => {

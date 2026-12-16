@@ -51,7 +51,9 @@ test("project settings → code review shows a disconnected project without mode
   });
   await page.screenshot({ path: info.outputPath("review-mobile.png") });
   await back.click();
+  const retry = page.waitForResponse(`${url}/api${path}/review-outcomes`);
   await page.getByRole("button", { name: "다시 조회" }).click();
+  expect((await retry).status()).toBe(404);
   await expect(waiting).toBeVisible();
   expect(calls).toEqual(["GET", "GET"]);
 });

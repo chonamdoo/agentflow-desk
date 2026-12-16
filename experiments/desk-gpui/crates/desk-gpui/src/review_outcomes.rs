@@ -1,5 +1,6 @@
+use crate::icons::{IconName, icon_svg};
 use crate::settings_code_review::chip_button;
-use crate::theme::{StatusTone, ThemePalette, space, status_pill, type_scale};
+use crate::theme::{StatusTone, ThemePalette, component_size, dim, space, status_pill, type_scale};
 use crate::ui_components::{
     render_muted_note_panel, render_raised_card_column, render_row_title_semibold,
     render_secondary_button, render_section_stack, render_wrap_row, render_wrap_row_between,
@@ -124,33 +125,99 @@ impl ReviewOutcomes {
     }
 }
 
+fn count(field: &Value) -> Option<u64> {
+    field.as_u64().filter(|n| *n <= 9_007_199_254_740_991)
+}
+
+fn valid_timestamp(field: &Value) -> bool {
+    count(field).is_some_and(|at| at <= 8_640_000_000_000)
+}
+
+fn valid_hex(field: &Value, length: usize) -> bool {
+    field
+        .as_str()
+        .is_some_and(|s| s.len() == length && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn nonempty(field: &Value) -> bool {
+    field.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+fn valid_ratio(pair: &Value) -> bool {
+    match (
+        count(&pair["numerator"]),
+        count(&pair["denominator"]),
+        pair.get("ratio"),
+    ) {
+        (Some(0), Some(0), Some(Value::Null)) => true,
+        (Some(n), Some(d), Some(r)) if d > 0 && n <= d => r
+            .as_f64()
+            .is_some_and(|v| (0.0..=1.0).contains(&v) && (n as f64 / d as f64 - v).abs() < 1e-9),
+        _ => false,
+    }
+}
+
+fn valid_score(score: &Value) -> bool {
+    count(&score["total_cases"]).is_some()
+        && count(&score["excluded_from_recall_cases"]).is_some()
+        && [
+            "recall",
+            "spot_recall",
+            "clean_false_alarm_n3",
+            "format_compliance",
+        ]
+        .iter()
+        .all(|key| valid_ratio(&score[key]))
+}
+
+fn valid_model_scores(scores: &Value) -> bool {
+    nonempty(&scores["project"])
+        && valid_hex(&scores["seal"], 64)
+        && scores["models"].as_object().is_some_and(|models| {
+            models.values().all(|entry| {
+                nonempty(&entry["provider"])
+                    && nonempty(&entry["model"])
+                    && valid_hex(&entry["run"], 64)
+                    && valid_timestamp(&entry["at"])
+                    && valid_score(&entry["score"])
+            })
+        })
+}
+
 fn valid_report(data: &Value) -> bool {
-    data["at"]
-        .as_i64()
-        .and_then(|at| DateTime::from_timestamp(at, 0))
-        .is_some()
-        && data["head"].is_string()
-        && data["stats"]["pending"].is_u64()
+    valid_timestamp(&data["at"])
+        && valid_hex(&data["head"], 40)
+        && count(&data["stats"]["pending"]).is_some()
         && ["eligible", "direct", "upper"]
             .iter()
             .all(|field| total(&data["stats"], field).is_some())
-        && data["needs_case"].is_u64()
-        && data["links_checked"].is_u64()
+        && VERDICTS
+            .iter()
+            .all(|&(key, _)| count(&data["feedback"][key]).is_some())
+        && count(&data["needs_case"]).is_some()
+        && count(&data["links_checked"]).is_some()
+        && data
+            .get("review_score")
+            .is_some_and(|v| v.is_null() || valid_score(v))
+        && data
+            .get("model_scores")
+            .is_some_and(|v| v.is_null() || valid_model_scores(v))
         && data["candidates"].as_array().is_some_and(|items| {
             items.len() <= 10
                 && items.iter().all(|row| {
-                    row["origin"].is_string()
-                        && row["fix"].is_string()
-                        && row["days"].is_number()
+                    valid_hex(&row["origin"], 40)
+                        && valid_hex(&row["fix"], 40)
+                        && row["days"].as_f64().is_some_and(|days| days >= 0.0)
                         && row["via_inner_merge"].is_boolean()
+                        && row.get("owner_verdict").is_some_and(|v| {
+                            v.is_null() || VERDICTS.iter().any(|&(key, _)| v == key)
+                        })
                 })
         })
 }
 
 fn total(stats: &Value, key: &str) -> Option<u64> {
-    stats["small"][key]
-        .as_u64()?
-        .checked_add(stats["large"][key].as_u64()?)
+    count(&stats["small"][key])?.checked_add(count(&stats["large"][key])?)
 }
 
 fn short(value: &Value) -> String {
@@ -181,6 +248,75 @@ fn value_cell(palette: &ThemePalette, label: &str, value: String) -> Div {
         )
 }
 
+fn review_card(palette: &ThemePalette, basis: f32) -> Div {
+    render_raised_card_column(palette)
+        .max_w_full()
+        .flex_1()
+        .flex_basis(px(basis))
+}
+
+fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
+    let remaining = rows
+        .iter()
+        .filter(|r| r["owner_verdict"].is_null() || r["owner_verdict"] == "unclear")
+        .count();
+    let counts = [
+        (
+            "관찰 완료",
+            IconName::Check,
+            palette.done,
+            total(stats, "eligible").unwrap_or_default().to_string(),
+            None,
+        ),
+        (
+            "관찰 중",
+            IconName::Calendar,
+            palette.running,
+            stats["pending"].to_string(),
+            None,
+        ),
+        (
+            "확인 필요",
+            IconName::Alert,
+            palette.needs,
+            remaining.to_string(),
+            Some(rows.len()),
+        ),
+    ];
+    render_wrap_row()
+        .gap(px(space::S4U))
+        .children(
+            counts
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, icon, color, count, total))| {
+                    review_card(palette, dim::legacy::D180)
+                        .id(("evaluation-stat", i))
+                        .gap(px(space::S3U))
+                        .child(
+                            render_wrap_row()
+                                .child(icon_svg(icon, component_size::ICON_MD, rgb(color).into()))
+                                .child(render_row_title_semibold(palette).child(label)),
+                        )
+                        .child(
+                            render_wrap_row()
+                                .gap(px(space::S1U))
+                                .text_size(px(type_scale::UI))
+                                .when_some(total, |row, n| row.child(format!("후보 {n}건 중")))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::DISPLAY))
+                                        .line_height(px(type_scale::LH_DISPLAY))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(count),
+                                )
+                                .child("건"),
+                        )
+                }),
+        )
+}
+
 fn scores_row(palette: &ThemePalette, score: &Value) -> Div {
     render_wrap_row_between().children(
         [
@@ -197,10 +333,7 @@ fn models(palette: &ThemePalette, data: &Value, full: bool) -> Div {
     let scores = &data["model_scores"];
     let mut card = render_raised_card_column(palette)
         .child(render_row_title_semibold(palette).child("모델별 비교"));
-    if let Some(models) = scores["models"]
-        .as_object()
-        .filter(|m| !m.is_empty() && scores["seal"].is_string())
-    {
+    if let Some(models) = scores["models"].as_object().filter(|m| !m.is_empty()) {
         card = card.child(format!("평가 묶음 · {}", short(&scores["seal"])));
         for model in models.values() {
             let provider = model["provider"].as_str().unwrap_or("—");
@@ -407,37 +540,10 @@ impl DeskApp {
             .map(Vec::as_slice)
             .unwrap_or_default();
         match state.page {
-            Page::Overview => {
-                let remaining = rows
-                    .iter()
-                    .filter(|r| r["owner_verdict"].is_null() || r["owner_verdict"] == "unclear")
-                    .count();
-                body.child(
-                    render_raised_card_column(palette).child(
-                        render_wrap_row_between()
-                            .child(value_cell(
-                                palette,
-                                "관찰 완료",
-                                format!(
-                                    "{}건",
-                                    total(&data["stats"], "eligible").unwrap_or_default()
-                                ),
-                            ))
-                            .child(value_cell(
-                                palette,
-                                "관찰 중",
-                                format!("{}건", data["stats"]["pending"]),
-                            ))
-                            .child(value_cell(
-                                palette,
-                                "확인 필요",
-                                format!("후보 {}건 중 {remaining}건", rows.len()),
-                            )),
-                    ),
-                )
+            Page::Overview => body
+                .child(review_stats(palette, &data["stats"], rows))
                 .child(self.candidates(palette, data, rows, true, cx))
-                .child(models(palette, data, false))
-            }
+                .child(models(palette, data, false)),
             Page::Editor => body.child(
                 render_raised_card_column(palette)
                     .child(render_row_title_semibold(palette).child("평가 세트"))
@@ -532,31 +638,50 @@ impl DeskApp {
         row: &Value,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut card=render_raised_card_column(palette)
+        let commits = render_wrap_row().gap(px(space::S4U)).children(
+            [("origin", "원인 커밋"), ("fix", "수정 커밋")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (key, label))| {
+                    review_card(palette, dim::legacy::D240)
+                        .id(("evaluation-commit", i))
+                        .child(render_row_title_semibold(palette).child(label))
+                        .child(
+                            render_muted_note_panel(palette)
+                                .child(row[key].as_str().unwrap_or("—").to_owned()),
+                        )
+                }),
+        );
+        let verdicts = render_raised_card_column(palette)
+            .child(
+                render_row_title_semibold(palette).child(if row["owner_verdict"].is_null() {
+                    "사용자 판정 · 미판정"
+                } else {
+                    "사용자 판정"
+                }),
+            )
+            .children(VERDICTS.chunks(2).map(|pair| {
+                render_wrap_row()
+                    .gap(px(space::S4U))
+                    .children(pair.iter().map(|&(key, label)| {
+                        chip_button(key, label, row["owner_verdict"] == key, true, palette)
+                            .max_w_full()
+                            .min_w_0()
+                            .flex_1()
+                            .flex_basis(px(dim::legacy::D200))
+                            .flex()
+                            .items_center()
+                            .min_h(px(component_size::CONTROL_LG))
+                            .text_size(px(type_scale::UI))
+                    }))
+            }))
+            .child(pending(palette, "evaluation-save", "판정 저장"));
+        render_section_stack()
             .child(render_wrap_row().child(render_secondary_button("evaluation-back","← 후보 목록",palette)
                 .on_click(cx.listener(|this,_,_,cx|this.show_evaluation_page(Page::Candidates,cx)))))
-            .child("후속 수정만으로 결함을 확정할 수 없습니다. 원인 커밋과 수정 커밋을 함께 확인하세요.");
-        for (key, label) in [("origin", "원인 커밋"), ("fix", "수정 커밋")] {
-            card = card
-                .child(render_row_title_semibold(palette).child(label))
-                .child(
-                    render_muted_note_panel(palette)
-                        .child(row[key].as_str().unwrap_or("—").to_owned()),
-                );
-        }
-        card.child(
-            render_row_title_semibold(palette).child(if row["owner_verdict"].is_null() {
-                "사용자 판정 · 미판정"
-            } else {
-                "사용자 판정"
-            }),
-        )
-        .child(
-            render_wrap_row().children(VERDICTS.into_iter().map(|(key, label)| {
-                chip_button(key, label, row["owner_verdict"] == key, true, palette)
-            })),
-        )
-        .child(pending(palette, "evaluation-save", "판정 저장"))
+            .child("후속 수정만으로 결함을 확정할 수 없습니다. 원인 커밋과 수정 커밋을 함께 확인하세요.")
+            .child(commits)
+            .child(verdicts)
     }
 }
 
@@ -564,6 +689,64 @@ impl DeskApp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_outcomes_reject_unsealed_and_inconsistent_results_before_display() {
+        let measured = json!({"numerator":2,"denominator":3,"ratio":2.0/3.0});
+        let empty = json!({"numerator":0,"denominator":0,"ratio":null});
+        let score = json!({
+            "recall":measured,"spot_recall":measured,"clean_false_alarm_n3":empty,
+            "format_compliance":measured,"total_cases":3,"excluded_from_recall_cases":0
+        });
+        let bucket = json!({"eligible":4,"direct":2,"upper":3});
+        let valid = json!({
+            "at":100,"head":"a".repeat(40),
+            "stats":{"small":bucket,"large":bucket,"pending":9},
+            "feedback":{"true_defect":0,"false_positive":0,"non_reviewable_escape":0,"unclear":0},
+            "needs_case":1,"links_checked":4,
+            "candidates":[{"origin":"b".repeat(40),"fix":"c".repeat(40),"days":1.25,"via_inner_merge":true,"owner_verdict":null}],
+            "review_score":score,
+            "model_scores":{"project":"project-a","seal":"4".repeat(64),"models":{
+                "entry":{"provider":"local","model":"example","run":"B".repeat(64),"at":100,"score":score}
+            }}
+        });
+        let mut state = ReviewOutcomes::default();
+        state.select(1, Some("A".into()));
+        assert!(state.accept(1, "A", state.sequence, Ok(valid.clone())));
+        assert!(matches!(state.report, Report::Ready(_)));
+        for (path, bad) in [
+            ("/model_scores/seal", json!("")),
+            ("/model_scores/seal", json!("z".repeat(64))),
+            ("/model_scores/models/entry/run", json!("abc")),
+            ("/model_scores/models/entry/model", json!(" ")),
+            ("/model_scores/models/entry/at", json!(8_640_000_000_001u64)),
+            (
+                "/model_scores/models/entry/score/spot_recall/ratio",
+                json!(0.9),
+            ),
+            ("/review_score/clean_false_alarm_n3/ratio", json!(0)),
+            ("/review_score/format_compliance/numerator", json!(4)),
+            ("/review_score/recall/ratio", Value::Null),
+            ("/review_score/total_cases", json!(-1)),
+            ("/head", json!("bad")),
+            ("/stats/large/direct", json!(9_007_199_254_740_992u64)),
+            ("/feedback/unclear", Value::Null),
+            ("/candidates/0/days", json!(-1.0)),
+            ("/candidates/0/owner_verdict", json!("unknown")),
+        ] {
+            let mut report = valid.clone();
+            *report.pointer_mut(path).unwrap() = bad;
+            state.select(1, Some("A".into()));
+            assert!(state.accept(1, "A", state.sequence, Ok(report)));
+            assert!(matches!(state.report, Report::Failed), "{path}");
+        }
+        let mut unmeasured = valid;
+        unmeasured["model_scores"] = Value::Null;
+        unmeasured["review_score"] = Value::Null;
+        assert!(valid_report(&unmeasured));
+        unmeasured.as_object_mut().unwrap().remove("review_score");
+        assert!(!valid_report(&unmeasured));
+    }
 
     #[test]
     fn review_outcomes_keep_manual_selection_until_workspace_switches() {
