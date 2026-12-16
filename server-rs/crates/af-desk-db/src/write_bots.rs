@@ -6,6 +6,7 @@ use af_redact::{
     inspect_text_for_persistence, redact_sensitive_text_untruncated, truncate_preview,
 };
 use af_skill_bundle::qa_summary::assert_safe_qa_request_id;
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -5093,6 +5094,53 @@ fn check_existing_bot_page_update_guard(
     Ok(true)
 }
 
+fn bot_page_updated_at_iso(ms: i64) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+struct BotPageUpdatedEvent<'a> {
+    page_id: &'a str,
+    bot_id: &'a str,
+    title: &'a str,
+    visibility: &'a str,
+    action: &'a str,
+    bundle_sha256: &'a str,
+    updated_at_ms: i64,
+}
+
+fn build_bot_page_updated_event_payload(event: &BotPageUpdatedEvent<'_>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "pageId".to_string(),
+        Value::String(event.page_id.to_string()),
+    );
+    obj.insert("botId".to_string(), Value::String(event.bot_id.to_string()));
+    if !event.title.is_empty() && event.title.chars().count() <= MAX_BOT_PAGE_TITLE_CHARS {
+        obj.insert("title".to_string(), Value::String(event.title.to_string()));
+    }
+    obj.insert(
+        "visibility".to_string(),
+        Value::String(event.visibility.to_string()),
+    );
+    obj.insert(
+        "action".to_string(),
+        Value::String(event.action.to_string()),
+    );
+    let sha_val = if valid_hex(event.bundle_sha256, 64) {
+        Value::String(event.bundle_sha256.to_string())
+    } else {
+        Value::Null
+    };
+    obj.insert("bundleSha256".to_string(), sha_val);
+    obj.insert(
+        "updatedAt".to_string(),
+        Value::String(bot_page_updated_at_iso(event.updated_at_ms)),
+    );
+    Value::Object(obj)
+}
+
 impl DeskDb {
     pub fn prepare_bot_page_upsert(
         &self,
@@ -5381,20 +5429,17 @@ impl DeskDb {
                         prepared.updated_at
                     ],
                 )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.page_updated",
-                    &json!({
-                        "pageId": prepared.page_id,
-                        "botId": prepared.bot_id,
-                        "title": prepared.title,
-                        "visibility": "private",
-                        "action": action,
-                        "bundleSha256": prepared.compiled_sha256,
-                        "updatedAt": prepared.updated_at
-                    }),
-                )?;
+                let event_payload =
+                    build_bot_page_updated_event_payload(&BotPageUpdatedEvent {
+                        page_id: &prepared.page_id,
+                        bot_id: &prepared.bot_id,
+                        title: &prepared.title,
+                        visibility: "private",
+                        action,
+                        bundle_sha256: &prepared.compiled_sha256,
+                        updated_at_ms: prepared.updated_at,
+                    });
+                append_event_on_conn(tx, None, "bot.page_updated", &event_payload)?;
                 publish()?;
                 Ok(())
             })
@@ -6118,20 +6163,17 @@ impl DeskDb {
                      WHERE page_id = ?2 AND bot_id = ?3",
                     params![now, page_id, bid],
                 )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.page_updated",
-                    &json!({
-                        "pageId": page_id,
-                        "botId": bid,
-                        "title": title,
-                        "visibility": "private",
-                        "action": "revoked",
-                        "bundleSha256": compiled_sha256,
-                        "updatedAt": now
-                    }),
-                )?;
+                let event_payload =
+                    build_bot_page_updated_event_payload(&BotPageUpdatedEvent {
+                        page_id,
+                        bot_id: &bid,
+                        title: &title,
+                        visibility: "private",
+                        action: "revoked",
+                        bundle_sha256: &compiled_sha256,
+                        updated_at_ms: now,
+                    });
+                append_event_on_conn(tx, None, "bot.page_updated", &event_payload)?;
                 Ok(())
             })
         })?;
@@ -12367,6 +12409,229 @@ mod bot_name_dedup_tests {
                 ..
             }
         ));
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_page_updated_event_emits_iso_utc_timestamp_on_create_update_and_revoke() {
+        let dir = std::env::temp_dir().join(format!("af-page-iso-ev-{}", super::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        let bot = db
+            .create_bot(&json!({
+                "botId": "c13-iso-bot",
+                "slug": "c13-iso-bot",
+                "displayName": "C13 ISO Bot"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        let assert_event_matches = |payload: &Value,
+                                    expected_action: &str,
+                                    expected_sha: &str,
+                                    expected_updated_ms: i64| {
+            let obj = payload.as_object().expect("event payload object");
+            for key in obj.keys() {
+                assert!(
+                    matches!(
+                        key.as_str(),
+                        "pageId"
+                            | "botId"
+                            | "title"
+                            | "visibility"
+                            | "action"
+                            | "bundleSha256"
+                            | "updatedAt"
+                    ),
+                    "unexpected key {key} in {payload}"
+                );
+            }
+            assert_eq!(obj["pageId"], "pg-c13-iso");
+            assert_eq!(obj["botId"], bot_id);
+            assert_eq!(obj["visibility"], "private");
+            assert_eq!(obj["action"], expected_action);
+            assert_eq!(obj["bundleSha256"], expected_sha);
+            assert!(
+                obj["updatedAt"].as_i64().is_none(),
+                "updatedAt must not be an integer: {payload}"
+            );
+            let iso = obj["updatedAt"]
+                .as_str()
+                .expect("updatedAt must be an ISO-8601 string");
+            assert!(iso.ends_with('Z'), "updatedAt must use UTC Z offset: {iso}");
+            let parsed = chrono::DateTime::parse_from_rfc3339(iso)
+                .unwrap_or_else(|err| panic!("invalid RFC3339 updatedAt ({iso}): {err}"));
+            assert_eq!(parsed.timestamp_millis(), expected_updated_ms);
+        };
+
+        let seq_before_create = db.head_seq().expect("head before create");
+        let prepared_v1 = db
+            .prepare_bot_page_upsert(
+                &bot_id,
+                &json!({
+                    "pageId": "pg-c13-iso",
+                    "title": "ISO Test v1",
+                    "sourceKind": "html_subset",
+                    "htmlSource": "<section><p>v1</p></section>"
+                }),
+            )
+            .expect("prepare v1");
+        let page_v1 = db
+            .commit_bot_page_upsert_with_publish(&prepared_v1, || Ok(()))
+            .expect("commit v1");
+        let create_events: Vec<_> = db
+            .list_events_after(seq_before_create, 20)
+            .expect("list create events")
+            .into_iter()
+            .filter(|ev| ev.event_type == "bot.page_updated")
+            .collect();
+        assert_eq!(create_events.len(), 1);
+        assert_event_matches(
+            &create_events[0].payload,
+            "created",
+            page_v1["compiledSha256"].as_str().expect("v1 sha"),
+            page_v1["updatedAt"].as_i64().expect("v1 updatedAt"),
+        );
+
+        let seq_before_update = db.head_seq().expect("head before update");
+        let prepared_v2 = db
+            .prepare_bot_page_upsert(
+                &bot_id,
+                &json!({
+                    "pageId": "pg-c13-iso",
+                    "title": "ISO Test v2",
+                    "sourceKind": "html_subset",
+                    "htmlSource": "<section><p>v2</p></section>"
+                }),
+            )
+            .expect("prepare v2");
+        let page_v2 = db
+            .commit_bot_page_upsert_with_publish(&prepared_v2, || Ok(()))
+            .expect("commit v2");
+        let update_events: Vec<_> = db
+            .list_events_after(seq_before_update, 20)
+            .expect("list update events")
+            .into_iter()
+            .filter(|ev| ev.event_type == "bot.page_updated")
+            .collect();
+        assert_eq!(update_events.len(), 1);
+        assert_event_matches(
+            &update_events[0].payload,
+            "updated",
+            page_v2["compiledSha256"].as_str().expect("v2 sha"),
+            page_v2["updatedAt"].as_i64().expect("v2 updatedAt"),
+        );
+
+        let seq_before_revoke = db.head_seq().expect("head before revoke");
+        let revoked = db
+            .revoke_bot_page(&bot_id, "pg-c13-iso")
+            .expect("revoke page");
+        let revoke_events: Vec<_> = db
+            .list_events_after(seq_before_revoke, 20)
+            .expect("list revoke events")
+            .into_iter()
+            .filter(|ev| ev.event_type == "bot.page_updated")
+            .collect();
+        assert_eq!(revoke_events.len(), 1);
+        assert_event_matches(
+            &revoke_events[0].payload,
+            "revoked",
+            page_v2["compiledSha256"].as_str().expect("v2 sha"),
+            revoked["page"]["updatedAt"]
+                .as_i64()
+                .expect("revoked updatedAt"),
+        );
+
+        drop(db);
+        fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn bot_page_updated_event_sanitizes_legacy_fields_and_out_of_range_millis() {
+        let epoch_iso = super::bot_page_updated_at_iso(0);
+        assert_eq!(epoch_iso, "1970-01-01T00:00:00.000Z");
+
+        let fallback_iso = super::bot_page_updated_at_iso(i64::MAX);
+        assert!(fallback_iso.ends_with('Z'));
+        chrono::DateTime::parse_from_rfc3339(&fallback_iso)
+            .unwrap_or_else(|err| panic!("fallback must be valid RFC3339 ({fallback_iso}): {err}"));
+
+        let oversized_title = "a".repeat(super::MAX_BOT_PAGE_TITLE_CHARS + 1);
+        let sanitized = super::build_bot_page_updated_event_payload(&super::BotPageUpdatedEvent {
+            page_id: "pg-legacy",
+            bot_id: "bot-legacy",
+            title: &oversized_title,
+            visibility: "private",
+            action: "revoked",
+            bundle_sha256: "not-a-sha256",
+            updated_at_ms: 1_765_888_708_123,
+        });
+        assert!(sanitized.get("title").is_none());
+        assert_eq!(sanitized["bundleSha256"], Value::Null);
+        assert_eq!(sanitized["updatedAt"], "2025-12-16T12:38:28.123Z");
+
+        let dir = std::env::temp_dir().join(format!("af-page-legacy-rev-{}", super::new_uuid()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = DeskDb::open(
+            &dir.join("desk.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let bot = db
+            .create_bot(&json!({
+                "botId": "c13-legacy-rev-bot",
+                "slug": "c13-legacy-rev-bot",
+                "displayName": "Legacy Rev Bot"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("botId").to_string();
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
+                 visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
+                 data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
+                 VALUES ('pg-legacy-empty', ?1, 'local-human', '', 'html_subset', 1, 'private', '[]', \
+                 'pages/pg-legacy-empty', 'bad-hash', 'bad-hash', 'bad-hash', 'bad-hash', 'bad-hash', 'v1', 1000, 1000)",
+                params![bot_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy row");
+
+        let seq_before = db.head_seq().expect("head before legacy revoke");
+        let revoked = db
+            .revoke_bot_page(&bot_id, "pg-legacy-empty")
+            .expect("revoke legacy row");
+        let events: Vec<_> = db
+            .list_events_after(seq_before, 20)
+            .expect("list legacy revoke events")
+            .into_iter()
+            .filter(|ev| ev.event_type == "bot.page_updated")
+            .collect();
+        assert_eq!(events.len(), 1);
+        let payload = &events[0].payload;
+        assert!(payload.get("title").is_none());
+        assert_eq!(payload["bundleSha256"], Value::Null);
+        assert_eq!(payload["action"], "revoked");
+        let iso = payload["updatedAt"]
+            .as_str()
+            .expect("legacy revoke updatedAt must be ISO string");
+        assert!(iso.ends_with('Z'));
+        let parsed = chrono::DateTime::parse_from_rfc3339(iso).expect("valid RFC3339");
+        assert_eq!(
+            parsed.timestamp_millis(),
+            revoked["page"]["updatedAt"]
+                .as_i64()
+                .expect("revoked page updatedAt")
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup temp dir");
