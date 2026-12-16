@@ -147,10 +147,22 @@ describe("Starter identity boundaries", () => {
   });
 
   it.each([
-    ["home-starter-todo", <HomePage />, "starter-undo-replace"],
-    ["pm-starter-writing", <PmPage projectId="p-storefront" />, "starter-undo-replace"],
-    ["pm-starter-issue-draft-918", <PmPage projectId="p-storefront" />, "pm-starter-undo-replace"],
-    ["starter-card-plan_change", <NewSessionPage projectId="p-notes" />, "starter-undo-replace"],
+    ["home-starter-todo", <HomePage key="home-starter-todo" />, "starter-undo-replace"],
+    [
+      "pm-starter-writing",
+      <PmPage key="pm-starter-writing" projectId="p-storefront" />,
+      "starter-undo-replace",
+    ],
+    [
+      "pm-starter-issue-draft-918",
+      <PmPage key="pm-starter-issue-draft-918" projectId="p-storefront" />,
+      "pm-starter-undo-replace",
+    ],
+    [
+      "starter-card-plan_change",
+      <NewSessionPage key="starter-card-plan_change" projectId="p-notes" />,
+      "starter-undo-replace",
+    ],
   ] as const)(
     "drops %s previews on suspension and undo on identity change",
     async (id, page, undo) => {
@@ -247,13 +259,20 @@ describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ proj
 
     expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
     expect(screen.getByText("무엇을 도와드릴까요?")).toBeTruthy();
-    expect(screen.getByText("한 줄의 메모부터 함께 시작해요.")).toBeTruthy();
+    expect(screen.getByText("AI 동료들과 함께 일하는 공간")).toBeTruthy();
     expect(screen.getByText("보내기 전에 내용을 고칠 수 있어요.")).toBeTruthy();
     expect(screen.getByTestId("home-starter-writing").textContent).toContain("글 다듬기");
     expect(screen.getByTestId("home-starter-todo").textContent).toContain("할 일 정리하기");
     expect(screen.getByTestId("home-starter-resume-project").textContent).toContain(
       "프로젝트 이어가기",
     );
+    for (const starter of ["writing", "todo"]) {
+      const card = screen.getByTestId(`home-starter-${starter}`);
+      expect(card.querySelector(".lucide-arrow-up-right")).toBeTruthy();
+    }
+    expect(
+      screen.getByTestId("home-starter-resume-project").querySelector(".lucide-chevron-right"),
+    ).toBeTruthy();
     expect(screen.queryByText(/풀 리퀘스트/)).toBeNull();
     expect(screen.queryByText(/QA 상태/)).toBeNull();
 
