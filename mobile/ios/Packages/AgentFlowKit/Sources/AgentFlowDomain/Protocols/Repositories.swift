@@ -5,6 +5,13 @@ public extension DomainError {
         "unauthorized", "sign_in_required", "forbidden", "mobile_scope_denied", "mobile_readonly", "http_401", "http_403"
     ]
 
+    static func approvalReadRefusal(status: Int, code: String?, message: String?) -> DomainError? {
+        guard status == 403 || status == 401 else { return nil }
+        let detail = message ?? "Server returned status \(status)"
+        guard let code, !code.isEmpty else { return .serverRefused(code: "http_\(status)", message: detail) }
+        return .serverRefused(code: approvalAccessCodes.contains(code) ? code : "http_\(status)", message: detail)
+    }
+
     var revokesApprovalAccess: Bool {
         switch self {
         case .unauthorized, .noActiveProfile, .networkFailure("HTTP 401"), .networkFailure("HTTP 403"):

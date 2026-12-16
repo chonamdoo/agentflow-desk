@@ -63,7 +63,7 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(decideStep.state.approvals.count, 2)
         XCTAssertEqual(
             decideStep.effects,
-            [.executeDecision(approval: highRisk, decision: .approve)]
+            [.executeDecision(approval: highRisk, decision: .approve, connection: 0)]
         )
 
         let refusedStep = reducer.reduce(
@@ -75,7 +75,8 @@ final class MviReducersTests: XCTestCase {
                     acceptedByServer: false,
                     refusalCode: "policy_epoch_stale",
                     message: "Approval epoch changed"
-                )
+                ),
+                connection: 0
             )
         )
         XCTAssertFalse(refusedStep.state.pendingSubmissionIds.contains("apr-high"))
@@ -90,7 +91,8 @@ final class MviReducersTests: XCTestCase {
                     decision: .approve,
                     acceptedByServer: true,
                     message: "Submitted"
-                )
+                ),
+                connection: 0
             )
         )
         let acceptedGeneration = acceptedStep.state.loadGeneration
@@ -109,18 +111,19 @@ final class MviReducersTests: XCTestCase {
             state: stale.state,
             intent: .decide(approvalId: lowRisk.id, decision: .deny)
         )
-        XCTAssertEqual(independent.effects, [.executeDecision(approval: lowRisk, decision: .deny)])
+        XCTAssertEqual(independent.effects, [.executeDecision(approval: lowRisk, decision: .deny, connection: 0)])
         let refused = reducer.reduce(
             state: decideStep.state,
             intent: .decisionSubmitted(
-                ApprovalOutcome(approvalId: highRisk.id, decision: .approve, acceptedByServer: false, refusalCode: "stale", message: "Stale")
+                ApprovalOutcome(approvalId: highRisk.id, decision: .approve, acceptedByServer: false, refusalCode: "stale", message: "Stale"),
+                connection: 0
             )
         )
         let refusedReload = reducer.reduce(state: refused.state, intent: .loaded([highRisk, lowRisk], generation: refused.state.loadGeneration))
         XCTAssertEqual(refusedReload.state.approvals.map(\.id), [highRisk.id, lowRisk.id])
         let failed = reducer.reduce(
             state: decideStep.state,
-            intent: .decisionFailed(approvalId: highRisk.id, message: "Offline")
+            intent: .decisionFailed(approvalId: highRisk.id, message: "Offline", connection: 0)
         )
         XCTAssertEqual(failed.state.decisionErrors[highRisk.id], "Offline")
         XCTAssertNil(failed.state.errorMessage)
@@ -163,10 +166,11 @@ final class MviReducersTests: XCTestCase {
         )
         XCTAssertTrue(lateLoad.state.approvals.isEmpty)
         let retry = reducer.reduce(state: failed.state, intent: repeatDecision)
-        XCTAssertEqual(retry.effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
+        XCTAssertEqual(retry.effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed", connection: 0)])
         let nextLoad = reducer.reduce(state: retryLoad, intent: .load).state
         let refreshed = reducer.reduce(state: nextLoad, intent: .loaded([lowRisk], generation: nextLoad.loadGeneration))
         XCTAssertNil(refreshed.state.acceptedMessages[highRisk.id])
+        XCTAssertEqual(refreshed.state.settledMessage(for: highRisk.id), "Submitted")
         XCTAssertTrue(reducer.reduce(state: refreshed.state, intent: repeatDecision).effects.isEmpty)
         let lateStale = reducer.reduce(state: refreshed.state, intent: .loaded([highRisk, lowRisk], generation: retryLoad.loadGeneration))
         XCTAssertTrue(lateStale.effects.isEmpty)
@@ -177,7 +181,8 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(lateFailure.effects.isEmpty)
         let reopenedLoad = reducer.reduce(state: refreshed.state, intent: .load).state
         let reopened = reducer.reduce(state: reopenedLoad, intent: .loaded([highRisk, lowRisk], generation: reopenedLoad.loadGeneration))
-        XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
+        XCTAssertNil(reopened.state.settledMessage(for: highRisk.id))
+        XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed", connection: 0)])
     }
 
     func testDiscardedNotificationsLoadStopsLoadingAndKeepsItems() {

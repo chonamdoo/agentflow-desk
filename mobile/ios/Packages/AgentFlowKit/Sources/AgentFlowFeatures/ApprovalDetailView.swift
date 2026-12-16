@@ -14,7 +14,6 @@ public struct ApprovalDetailView: View {
     @State private var requestedId: String?
     @State private var denial: ApprovalRequest?
     @FocusState private var reasonFocused: Bool
-    @State private var reason = ""
 
     private var english: Bool {
         if locale != .current { return locale.language.languageCode == "en" }
@@ -44,7 +43,7 @@ public struct ApprovalDetailView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let approval = current {
                     content(approval, state: state, palette: palette)
-                } else if let message = state.acceptedMessages[approvalId] {
+                } else if let message = state.settledMessage(for: approvalId) {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
@@ -84,7 +83,7 @@ public struct ApprovalDetailView: View {
             confirmationSheet(original)
         }
         #endif
-        .sheet(item: $denial, onDismiss: { reason = "" }) { original in
+        .sheet(item: $denial) { original in
             denialSheet(original)
         }
         .navigationTitle(UserFacingCopy.confirmationsTitle)
@@ -207,7 +206,7 @@ public struct ApprovalDetailView: View {
                 .accessibilityIdentifier("outbound-send-gate-notice")
             }
 
-            let phase = phase(for: approval, state: state)
+            let phase = Self.phase(for: approval, state: state)
             if case .accepted = phase {
                 InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: state.acceptedMessages[approval.id] ?? "접수했습니다. 다음 상태에서 반영됩니다.")
                 ResultButton(title: "승인", phase: .awaitingSnapshot) {}
@@ -313,25 +312,34 @@ public struct ApprovalDetailView: View {
         .presentationBackground(.clear)
     }
 
+    private func reasonBinding(for original: ApprovalRequest) -> Binding<String> {
+        let key = ApprovalDraftKey(approval: original)
+        return Binding(
+            get: { inbox.state.denialDraft(for: original) },
+            set: { inbox.send(.updateDenialDraft(key, $0)) }
+        )
+    }
+
     private func canDeny(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
         let allowed = original.sessionTool == nil ? sessionScope != .readonly && !estopActive : sessionScope == .standard
-        return allowed && reason.count <= 2000
+        return allowed && state.denialDraft(for: original).count <= 2000
             && original == state.approvals.first(where: { $0.id == approvalId })
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
     }
 
     private func denialSheet(_ original: ApprovalRequest) -> some View {
         let working = inbox.state.pendingSubmissionIds.contains(original.id)
+        let reason = reasonBinding(for: original)
         return NavigationStack {
                 Form {
                     Section {
-                        TextField(english ? "Reason for rejection" : "거절 이유", text: $reason, axis: .vertical)
+                        TextField(english ? "Reason for rejection" : "거절 이유", text: reason, axis: .vertical)
                             .lineLimit(1...5)
                             .focused($reasonFocused)
                             .accessibilityIdentifier("deny-reason-field")
                     } footer: {
-                        if reason.count > 2000 {
+                        if reason.wrappedValue.count > 2000 {
                             Text(english ? "Use 2,000 characters or fewer." : "2,000자 이내로 적어 주세요.")
                         } else if original.source == .botApproval {
                             Text(english ? "The reason will be sent as a revision request." : "거절 이유는 재작업 지시로 전달됩니다.")
@@ -347,7 +355,10 @@ public struct ApprovalDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(english ? "Cancel" : "취소") { denial = nil }
+                        Button(english ? "Cancel" : "취소") {
+                            reason.wrappedValue = ""
+                            denial = nil
+                        }
                             .disabled(working)
                             .accessibilityIdentifier("deny-cancel")
                     }
@@ -355,7 +366,7 @@ public struct ApprovalDetailView: View {
                         Button(english ? "Reject" : "거절 보내기", role: .destructive) {
                             guard canDeny(original) else { return }
                             reasonFocused = false
-                            let note = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let note = reason.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             inbox.send(.decide(approvalId: approvalId, decision: .deny, reason: note.isEmpty ? nil : note))
                         }
                         .disabled(!canDeny(original))
@@ -421,9 +432,10 @@ public struct ApprovalDetailView: View {
         return false
     }
 
-    private func phase(for approval: ApprovalRequest, state: InboxState) -> ResultButtonPhase {
+    static func phase(for approval: ApprovalRequest, state: InboxState) -> ResultButtonPhase {
         if state.pendingSubmissionIds.contains(approval.id) {
-            return .working(approval.requiresBiometric ? "Face ID 확인 중" : "요청 중")
+            let usesFaceId = approval.requiresBiometric && state.pendingDecisions[approval.id] != .deny
+            return .working(usesFaceId ? "Face ID 확인 중" : "요청 중")
         }
         if state.acceptedMessages[approval.id] != nil { return .accepted }
         if let refusal = state.refusals[approval.id] { return .refused(code: refusal.code) }

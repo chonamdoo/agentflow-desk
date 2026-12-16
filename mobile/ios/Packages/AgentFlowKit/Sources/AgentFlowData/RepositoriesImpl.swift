@@ -1316,7 +1316,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
-            bearerToken: context.token
+            bearerToken: context.token,
+            classifyApprovalRead: true
         )
         try await profileStore.verifyContextActive(context)
         let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
@@ -1332,7 +1333,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 baseURL: context.profile.baseURL,
                 path: "/api/inbox",
                 queryItems: [URLQueryItem(name: "status", value: "open")],
-                bearerToken: context.token
+                bearerToken: context.token,
+                classifyApprovalRead: true
             )
         } catch let error as DomainError where error.revokesApprovalAccess {
             throw error

@@ -135,7 +135,7 @@ public final class AppStores {
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
     private var connectionBoundary = ConnectionBoundaryTracker()
-    private var inboxBoundaryKey: String?
+    private var inboxBoundary: InboxBoundaryTracker
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
@@ -263,6 +263,7 @@ public final class AppStores {
             pairRemoteHost: pairRemoteHost
         )
         self.connection = connection
+        self.inboxBoundary = InboxBoundaryTracker(connection.state)
 
         let notifyIfUnauthorized: @MainActor (Error) -> Void = { error in
             if case DomainError.unauthorized = error {
@@ -293,11 +294,11 @@ public final class AppStores {
                     await approvalAlerts.observe(approvals, isCurrent: { access.isCurrent(token) })
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
-                case .executeDecision(let approval, let decision, let reason):
+                case .executeDecision(let approval, let decision, let reason, let connection):
                     defer { access.finishDecision(decisionId) }
                     guard access.isCurrent(token) else { return }
                     guard decision == .deny || (!access.approvalsBlocked() && !Task.isCancelled) else {
-                        return dispatch(.decisionFailed(approvalId: approval.id, message: Self.approvalStoppedMessage))
+                        return dispatch(.decisionFailed(approvalId: approval.id, message: Self.approvalStoppedMessage, connection: connection))
                     }
                     do {
                         let outcome = try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)
@@ -305,7 +306,7 @@ public final class AppStores {
                         if let code = outcome.refusalCode, DomainError.approvalAccessCodes.contains(code) {
                             return access.revoke(token, .serverRefused(code: code, message: outcome.message))
                         }
-                        dispatch(.decisionSubmitted(outcome))
+                        dispatch(.decisionSubmitted(outcome, connection: connection))
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                     } catch {
@@ -313,11 +314,11 @@ public final class AppStores {
                         let interrupted = error is CancellationError || Task.isCancelled
                         if approval.source == .sessionTool || interrupted { dispatch(.load) }
                         let message = interrupted ? Self.approvalUnconfirmedMessage : error.localizedDescription
-                        dispatch(.decisionFailed(approvalId: approval.id, message: message))
+                        dispatch(.decisionFailed(approvalId: approval.id, message: message, connection: connection))
                     }
                 }
             }
-            if case .executeDecision(_, let decision, _) = effect {
+            if case .executeDecision(_, let decision, _, _) = effect {
                 access.trackDecision(decisionId, task: task, approves: decision != .deny, token: token)
             }
         }
@@ -1393,12 +1394,7 @@ public final class AppStores {
     private func syncInboxBoundary() {
         let state = connection.state
         let profile = state.activeProfile
-        let key = [
-            profile?.id ?? "", profile?.environmentId ?? "", profile?.baseURL.absoluteString ?? "",
-            profile.map { "\($0.scope)" } ?? "", "\(state.pairedGeneration)", "\(state.requiresRepair)"
-        ].joined(separator: "\u{1F}")
-        defer { inboxBoundaryKey = key }
-        guard let previous = inboxBoundaryKey, previous != key else { return }
+        guard inboxBoundary.observe(state) else { return }
         approvalAccess.invalidate()
         if state.requiresRepair {
             let message = DomainError.unauthorized.localizedDescription

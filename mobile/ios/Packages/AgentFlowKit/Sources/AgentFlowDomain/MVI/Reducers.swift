@@ -17,7 +17,11 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
+    public var resolvedMessages: [String: String] = [:]
+    public fileprivate(set) var pendingDecisions: [String: ApprovalResolution] = [:]
+    public fileprivate(set) var denialDrafts: [ApprovalDraftKey: String] = [:]
     public fileprivate(set) var loadGeneration = 0
+    public fileprivate(set) var connectionGeneration = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -47,6 +51,20 @@ public struct InboxState: Sendable, Equatable {
         loadGeneration += 1
         return .fetchApprovals(generation: loadGeneration)
     }
+
+    public func denialDraft(for approval: ApprovalRequest) -> String {
+        denialDrafts[ApprovalDraftKey(approval: approval)] ?? ""
+    }
+
+    public func settledMessage(for approvalId: String) -> String? {
+        acceptedMessages[approvalId] ?? resolvedMessages[approvalId]
+    }
+
+    fileprivate func nextConnection(errorMessage: String? = nil) -> InboxState {
+        var cleared = InboxState(errorMessage: errorMessage)
+        cleared.connectionGeneration = connectionGeneration + 1
+        return cleared
+    }
 }
 
 public enum InboxIntent: Sendable, Equatable {
@@ -55,8 +73,9 @@ public enum InboxIntent: Sendable, Equatable {
     case loadFailed(String, generation: Int, unauthorized: Bool)
     case select(String?)
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
-    case decisionSubmitted(ApprovalOutcome)
-    case decisionFailed(approvalId: String, message: String)
+    case decisionSubmitted(ApprovalOutcome, connection: Int)
+    case decisionFailed(approvalId: String, message: String, connection: Int)
+    case updateDenialDraft(ApprovalDraftKey, String)
     case dismissNotice
     case resetForConnectionChange
     case accessLost(String)
@@ -66,7 +85,7 @@ public enum InboxEffect: Sendable, Equatable {
     case fetchApprovals(generation: Int)
     case observeApprovals([ApprovalRequest])
     case sessionUnauthorized
-    case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil)
+    case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil, connection: Int)
 }
 
 public struct InboxReducer: MviReducer {
@@ -87,7 +106,15 @@ public struct InboxReducer: MviReducer {
             next.errorMessage = nil
             next.approvals = ApprovalRequest.sortNarrowFirst(items)
             let liveIds = Set(next.approvals.map(\.id))
+            let liveDraftKeys = Set(next.approvals.map(ApprovalDraftKey.init(approval:)))
+            for (id, message) in next.acceptedMessages where !liveIds.contains(id) {
+                next.resolvedMessages[id] = message
+            }
+            next.resolvedMessages = next.resolvedMessages.filter { !liveIds.contains($0.key) }
             next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
+            next.denialDrafts = next.denialDrafts.filter {
+                liveDraftKeys.contains($0.key) || !liveIds.contains($0.key.requestId)
+            }
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
             if let selected = next.selectedApprovalId,
                !next.approvals.contains(where: { $0.id == selected }) {
@@ -98,7 +125,7 @@ public struct InboxReducer: MviReducer {
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             guard !unauthorized else {
-                var cleared = InboxState(errorMessage: message)
+                var cleared = next.nextConnection(errorMessage: message)
                 cleared.loadGeneration = next.loadGeneration
                 return ReduceResult(state: cleared, effects: [.sessionUnauthorized])
             }
@@ -119,17 +146,20 @@ public struct InboxReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.pendingSubmissionIds.insert(approvalId)
+            next.pendingDecisions[approvalId] = decision
             next.decisionErrors.removeValue(forKey: approvalId)
             next.refusalBanner = nil
             next.refusals[approvalId] = nil
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
-                effects: [.executeDecision(approval: approval, decision: decision, reason: reason)]
+                effects: [.executeDecision(approval: approval, decision: decision, reason: reason, connection: next.connectionGeneration)]
             )
 
-        case .decisionSubmitted(let outcome):
+        case .decisionSubmitted(let outcome, let connection):
+            guard connection == next.connectionGeneration else { return ReduceResult(state: next) }
             next.pendingSubmissionIds.remove(outcome.approvalId)
+            next.pendingDecisions[outcome.approvalId] = nil
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
                 next.refusals[outcome.approvalId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
@@ -137,14 +167,26 @@ public struct InboxReducer: MviReducer {
             }
             next.refusals[outcome.approvalId] = nil
             next.acceptedMessages[outcome.approvalId] = outcome.message
+            next.denialDrafts = next.denialDrafts.filter { $0.key.requestId != outcome.approvalId }
             let fetch = next.fetchApprovals()
             return ReduceResult(state: next, effects: [fetch])
 
-        case .decisionFailed(let approvalId, let message):
+        case .decisionFailed(let approvalId, let message, let connection):
+            guard connection == next.connectionGeneration else { return ReduceResult(state: next) }
             next.pendingSubmissionIds.remove(approvalId)
+            next.pendingDecisions[approvalId] = nil
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
             next.decisionErrors[approvalId] = message
+            return ReduceResult(state: next)
+
+        case .updateDenialDraft(let key, let text):
+            if text.isEmpty {
+                next.denialDrafts[key] = nil
+            } else if next.approvals.contains(where: { ApprovalDraftKey(approval: $0) == key }),
+                      next.acceptedMessages[key.requestId] == nil {
+                next.denialDrafts[key] = text
+            }
             return ReduceResult(state: next)
 
         case .dismissNotice:
@@ -154,12 +196,12 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .accessLost(let message):
-            var cleared = InboxState(errorMessage: message)
+            var cleared = next.nextConnection(errorMessage: message)
             cleared.loadGeneration = next.loadGeneration + 1
             return ReduceResult(state: cleared)
 
         case .resetForConnectionChange:
-            var cleared = InboxState()
+            var cleared = next.nextConnection()
             cleared.loadGeneration = next.loadGeneration + 1
             return ReduceResult(state: cleared)
         }
