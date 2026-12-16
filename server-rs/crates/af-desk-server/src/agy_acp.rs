@@ -1757,6 +1757,7 @@ struct TurnState<F> {
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    last_permission_denied_by_user: bool,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
@@ -1813,6 +1814,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             tool_approval: None,
+            last_permission_denied_by_user: false,
             skill_mcp: None,
             external_mcp: None,
             session_id: None,
@@ -2254,16 +2256,20 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     async fn answer_request_async(
-        &self,
+        &mut self,
         request_id: &Value,
         method: &str,
         params: &Value,
     ) -> String {
-        if method == "session/request_permission"
+        let supervised_request = method == "session/request_permission"
             && self.permission_policy == TurnPermissionPolicy::Supervised
             && !self.cancelling
             && self.capture_updates
-            && self.matches_active_session(params)
+            && self.matches_active_session(params);
+        if supervised_request {
+            self.last_permission_denied_by_user = false;
+        }
+        if supervised_request
             && !self.is_routing_permission(params)
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
@@ -2300,6 +2306,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 {
                     crate::tool_approvals::ToolApprovalVerdict::Allow => {
                         select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
+                    }
+                    crate::tool_approvals::ToolApprovalVerdict::DeniedByUser { .. } => {
+                        let outcome = select_permission(params, &REJECT_ONCE_ONLY);
+                        self.last_permission_denied_by_user = outcome["outcome"] == "selected";
+                        outcome
                     }
                     crate::tool_approvals::ToolApprovalVerdict::Deny { .. } => {
                         select_permission(params, &REJECT_ONCE_ONLY)
@@ -2609,8 +2620,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     return Err(self.attach_usage(classify_acp_error_text(&executor_error)));
                 }
                 let usage = self.usage_snapshot();
-                let machine_fallback = !self.text_has_content;
-                let text = if machine_fallback {
+                let silent_denial = !self.text_has_content
+                    && stop_reason == "end_turn"
+                    && self.last_permission_denied_by_user;
+                let machine_fallback = !self.text_has_content && !silent_denial;
+                let text = if silent_denial {
+                    "도구 사용이 거부되어 멈췄습니다.".to_string()
+                } else if machine_fallback {
                     String::new()
                 } else if self.saw_tool_activity && self.post_tool_text_has_content {
                     finalize_capped_stream_bytes(
