@@ -8,6 +8,7 @@ pub mod factory;
 pub mod host_mode;
 pub mod policy;
 pub mod provider_cli_update;
+pub mod review_outcomes;
 pub mod review_policy;
 pub mod review_verdict;
 pub use af_policy::{policy_scalars, swarm_scalars};

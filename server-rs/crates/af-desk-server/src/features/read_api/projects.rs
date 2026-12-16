@@ -152,7 +152,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     ctx.skip_csp,
                 ));
             }
-            let project = match run_db(ctx.db, move |db| Registry::project(db, &id)).await {
+            let project = match run_db(ctx.db, move |db| {
+                Registry::load(db, false)?
+                    .projects
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| af_desk_db::DbError::NotFound {
+                        code: "project_not_found",
+                        message: format!("No registered project {id}"),
+                    })
+            })
+            .await
+            {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };

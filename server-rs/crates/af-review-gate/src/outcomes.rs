@@ -1,5 +1,7 @@
 use crate::attribute::is_class_b_disabled_from_env;
+use crate::eval::EvalScore;
 use crate::sha256_hex;
+use af_protocol::review_outcomes::ProjectReviewOutcomes;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -49,7 +51,56 @@ pub fn tool_view(out: &Path, project: &str, params: &Value) -> Result<Value> {
                 .collect::<Vec<_>>()
         );
     }
-    Ok(view)
+    let typed: ProjectReviewOutcomes<EvalScore> = serde_json::from_value(view)?;
+    if !full(&typed.head)
+        || typed
+            .candidates
+            .iter()
+            .flatten()
+            .any(|c| !full(&c.origin) || !full(&c.fix) || c.days < 0.0)
+    {
+        return Err("Invalid review candidate or head".into());
+    }
+    if let Some(models) = &typed.model_scores {
+        for entry in models.models.values() {
+            if entry.provider.trim().is_empty()
+                || entry.model.trim().is_empty()
+                || entry.run.len() != 64
+                || !entry.run.bytes().all(|b| b.is_ascii_hexdigit())
+                || entry.at > 8_640_000_000_000
+            {
+                return Err("Invalid model result".into());
+            }
+            validate_score(&entry.score)?;
+        }
+    }
+    if let Some(score) = &typed.review_score {
+        validate_score(score)?;
+    }
+    Ok(serde_json::to_value(typed)?)
+}
+
+fn validate_score(score: &EvalScore) -> Result<()> {
+    for metric in [
+        &score.recall,
+        &score.spot_recall,
+        &score.clean_false_alarm_n3,
+        &score.format_compliance,
+    ] {
+        let valid = match (metric.denominator, metric.ratio) {
+            (0, None) => metric.numerator == 0,
+            (n, Some(v)) if n > 0 => {
+                metric.numerator <= n
+                    && (0.0..=1.0).contains(&v)
+                    && (metric.numerator as f64 / n as f64 - v).abs() < 1e-9
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err("Invalid score ratio".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn active(out: &Path, project: &str) -> Result<Option<Value>> {
@@ -96,7 +147,12 @@ pub fn read_project(root: &Path, base: &Path) -> Result<Option<Value>> {
     if is_class_b_disabled_from_env() {
         return Ok(None);
     }
-    let root = fs::canonicalize(root)?;
+    let root = match fs::canonicalize(root) {
+        Ok(root) if root.is_dir() => root,
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let project = sha256_hex(root.to_str().ok_or("Invalid path")?.as_bytes());
     let out = base.join(&project[..16]).join("results");
     let marker = out.join("project");
