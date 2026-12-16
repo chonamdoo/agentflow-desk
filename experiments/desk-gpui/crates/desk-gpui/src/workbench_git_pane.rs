@@ -86,22 +86,23 @@ impl TerminalStyle {
         {
             return;
         }
-        let codes: Vec<Option<u32>> = params
-            .split([';', ':'])
-            .map(|part| {
-                if part.is_empty() {
-                    Some(0)
-                } else {
-                    part.parse::<u32>().ok()
-                }
-            })
+        let groups: Vec<Vec<Option<u32>>> = params
+            .split(';')
+            .map(|group| group.split(':').map(parse_sgr_number).collect())
             .collect();
         let mut i = 0;
-        while i < codes.len() {
-            let Some(code) = codes[i] else {
-                i += 1;
+        while i < groups.len() {
+            let group = &groups[i];
+            i += 1;
+            let Some(code) = sgr_value(group) else {
                 continue;
             };
+            if group.len() > 1 {
+                if matches!(code, 38 | 48 | 58) {
+                    self.apply_extended_color(code, &group[1..]);
+                }
+                continue;
+            }
             match code {
                 0 => *self = Self::default(),
                 30..=37 => self.fg = ansi_index(code - 30),
@@ -110,26 +111,61 @@ impl TerminalStyle {
                 40..=47 => self.bg = ansi_index(code - 40),
                 100..=107 => self.bg = ansi_index(code - 100 + 8),
                 49 => self.bg = None,
-                38 | 48 => match codes.get(i + 1).copied().flatten() {
-                    Some(5) => {
-                        let indexed = codes.get(i + 2).copied().flatten().and_then(ansi_index);
-                        if indexed.is_some() {
-                            if code == 38 {
-                                self.fg = indexed;
-                            } else {
-                                self.bg = indexed;
-                            }
-                        }
-                        i += 2;
-                    }
-                    Some(2) => i += 4,
-                    _ => {}
-                },
+                38 | 48 | 58 => {
+                    let arity = match groups.get(i).map(Vec::as_slice).and_then(sgr_value) {
+                        Some(5) => 2,
+                        Some(2) => 4,
+                        _ => 1,
+                    };
+                    let end = (i + arity).min(groups.len());
+                    let args: Vec<Option<u32>> = groups[i..end]
+                        .iter()
+                        .map(Vec::as_slice)
+                        .map(sgr_value)
+                        .collect();
+                    i = end;
+                    self.apply_extended_color(code, &args);
+                }
                 _ => {}
             }
-            i += 1;
         }
     }
+
+    fn apply_extended_color(&mut self, code: u32, args: &[Option<u32>]) {
+        let Some(color) = extended_color(args) else {
+            return;
+        };
+        match code {
+            38 => self.fg = color,
+            48 => self.bg = color,
+            _ => {}
+        }
+    }
+}
+
+fn extended_color(args: &[Option<u32>]) -> Option<Option<u8>> {
+    let is_channel = |v: &Option<u32>| v.is_some_and(|n| n <= 255);
+    match args {
+        [Some(5), Some(n)] if *n <= 255 => Some(ansi_index(*n)),
+        [Some(2), rest @ ..]
+            if matches!(rest.len(), 3 | 4) && rest[rest.len() - 3..].iter().all(is_channel) =>
+        {
+            Some(None)
+        }
+        _ => None,
+    }
+}
+
+fn parse_sgr_number(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        Some(0)
+    } else {
+        part.parse::<u32>().ok()
+    }
+}
+
+fn sgr_value(group: &[Option<u32>]) -> Option<u32> {
+    group.first().copied().flatten()
 }
 
 fn ansi_index(n: u32) -> Option<u8> {
@@ -170,10 +206,14 @@ impl TerminalLine {
     fn pop_char(&mut self) {
         if self.text.pop().is_some() {
             let len = self.text.len();
-            self.spans.retain_mut(|span| {
-                span.range.end = span.range.end.min(len);
-                span.range.start < span.range.end
-            });
+            while let Some(last) = self.spans.last_mut() {
+                if last.range.start >= len {
+                    self.spans.pop();
+                } else {
+                    last.range.end = last.range.end.min(len);
+                    break;
+                }
+            }
         }
     }
 
@@ -2298,14 +2338,79 @@ mod tests {
         let mut style = TerminalStyle::default();
         style.apply_sgr("38;5;12;48;5;3");
         assert_eq!(style, styled(Some(12), Some(3)));
-        style.apply_sgr("38;5;200;48;2;1;2;3");
-        assert_eq!(style, styled(Some(12), Some(3)));
         style.apply_sgr("?25");
         assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("38;5;200;48;2;1;2;3");
+        assert_eq!(style, TerminalStyle::default());
+        style.apply_sgr("38;5;12;48;5;3");
         style.apply_sgr("39");
         assert_eq!(style, styled(None, Some(3)));
         style.apply_sgr("");
         assert_eq!(style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn terminal_extended_sgr_colors_are_parsed_atomically_and_never_leak_as_ansi_codes() {
+        let green_both = vec![TerminalSpan {
+            range: 0..2,
+            style: styled(Some(2), None),
+        }];
+        let green_first = vec![TerminalSpan {
+            range: 0..1,
+            style: styled(Some(2), None),
+        }];
+        for (seq, expected) in [
+            ("\u{001b}[32mA\u{001b}[48:2::0:0:31mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[58;5;31mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[38:2:0:0:0:31mB", &green_first),
+            ("\u{001b}[32mA\u{001b}[48;2;0;0;31mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[38:5:196mB", &green_first),
+            ("\u{001b}[32mA\u{001b}[38;5;196mB", &green_first),
+            ("\u{001b}[32mA\u{001b}[58:5:41mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[58:2::1:2:3mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[4:0mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[4:3mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[38:5:300mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[38:2:1:2mB", &green_both),
+            ("\u{001b}[32mA\u{001b}[38;2;1;2;999mB", &green_both),
+        ] {
+            let mut buf = TerminalScreenBuffer::default();
+            buf.push_output(seq);
+            let line = buf.visible_styled_lines(1).remove(0);
+            assert_eq!(line.text, "AB", "{seq:?}");
+            assert_eq!(&line.spans, expected, "{seq:?}");
+        }
+
+        let mut style = TerminalStyle::default();
+        style.apply_sgr("38:5:12;48:5:3");
+        assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("4:0");
+        assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("58:5:1;58;5;2;95");
+        assert_eq!(style, styled(Some(13), Some(3)));
+        style.apply_sgr("38:2::1:2:3;41");
+        assert_eq!(style, styled(None, Some(1)));
+        style.apply_sgr("94;48:5:17");
+        assert_eq!(style, styled(Some(12), None));
+        style.apply_sgr("103;38;2;10;20;30");
+        assert_eq!(style, styled(None, Some(11)));
+        style.apply_sgr("48;5;7");
+        assert_eq!(style, styled(None, Some(7)));
+    }
+
+    #[test]
+    fn terminal_backspace_trims_only_trailing_spans_in_order() {
+        let mut buf = TerminalScreenBuffer::default();
+        buf.push_output("\u{001b}[31mab\u{001b}[32mc\u{001b}[33md\u{0008}\u{0008}\u{0008}");
+        let line = buf.visible_styled_lines(1).remove(0);
+        assert_eq!(line.text, "a");
+        assert_eq!(
+            line.spans,
+            vec![TerminalSpan {
+                range: 0..1,
+                style: styled(Some(1), None),
+            }]
+        );
     }
 
     #[test]
@@ -2386,6 +2491,85 @@ mod tests {
             crate::theme::wcag_contrast_ratio(fg_hex, light.ansi_16[0])
                 >= crate::theme::TERMINAL_MIN_CONTRAST
         );
+    }
+
+    #[test]
+    fn terminal_background_only_runs_keep_default_text_readable_in_both_themes() {
+        let light = crate::theme::LIGHT_PALETTE;
+        let control_surface = light
+            .ansi_16
+            .iter()
+            .copied()
+            .chain([light.bg, light.sunk, light.fg])
+            .max_by(|a, b| {
+                crate::theme::wcag_contrast_ratio(light.fg2, *a)
+                    .total_cmp(&crate::theme::wcag_contrast_ratio(light.fg2, *b))
+            })
+            .unwrap_or(light.bg);
+        assert!(
+            crate::theme::wcag_contrast_ratio(light.fg2, control_surface)
+                >= crate::theme::TERMINAL_MIN_CONTRAST
+        );
+        let mut control = light;
+        control.ansi_16[0] = control_surface;
+
+        for palette in [
+            &crate::theme::DARK_PALETTE,
+            &crate::theme::LIGHT_PALETTE,
+            &control,
+        ] {
+            let expected_preserved = palette
+                .ansi_16
+                .iter()
+                .filter(|surface| {
+                    crate::theme::wcag_contrast_ratio(palette.fg2, **surface)
+                        >= crate::theme::TERMINAL_MIN_CONTRAST
+                })
+                .count();
+            let expected_corrected = palette.ansi_16.len() - expected_preserved;
+            let mut raw_used = 0;
+            let mut corrected = 0;
+            for bg in 0..16u8 {
+                let line = TerminalLine {
+                    text: "ab".into(),
+                    spans: vec![TerminalSpan {
+                        range: 0..2,
+                        style: styled(None, Some(bg)),
+                    }],
+                };
+                let highlights = line.highlights(palette);
+                assert_eq!(highlights.len(), 1);
+                let (range, style) = &highlights[0];
+                assert_eq!(*range, 0..2);
+                let surface = palette.ansi_16[usize::from(bg)];
+                let (fg_hex, bg_hex) = palette.terminal_run_colors(None, Some(bg));
+                assert_eq!(bg_hex, Some(surface));
+                assert_eq!(style.color, Some(rgb(fg_hex).into()));
+                assert_eq!(style.background_color, Some(rgb(surface).into()));
+                let ratio = crate::theme::wcag_contrast_ratio(fg_hex, surface);
+                assert!(
+                    ratio >= crate::theme::TERMINAL_MIN_CONTRAST,
+                    "mode={:?} bg={bg} ratio={ratio:.2}",
+                    palette.mode
+                );
+                if crate::theme::wcag_contrast_ratio(palette.fg2, surface)
+                    >= crate::theme::TERMINAL_MIN_CONTRAST
+                {
+                    assert_eq!(fg_hex, palette.fg2, "mode={:?} bg={bg}", palette.mode);
+                    raw_used += 1;
+                } else {
+                    assert_ne!(fg_hex, palette.fg2, "mode={:?} bg={bg}", palette.mode);
+                    corrected += 1;
+                }
+            }
+            assert_eq!(raw_used + corrected, 16);
+            assert_eq!(raw_used, expected_preserved, "mode={:?}", palette.mode);
+            assert_eq!(corrected, expected_corrected, "mode={:?}", palette.mode);
+        }
+
+        let (fg_hex, bg_hex) = control.terminal_run_colors(None, Some(0));
+        assert_eq!(bg_hex, Some(control_surface));
+        assert_eq!(fg_hex, control.fg2);
     }
 
     #[test]
