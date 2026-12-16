@@ -3348,7 +3348,7 @@ function installPlanUsage(state,desktop=false,previewMark=null){
   }).sort((x,y)=>Number(y.primary.id===id)-Number(x.primary.id===id))
  }
  function subscriptionList(a,period,selected,groups=orderedGroups(a.id),single=false){
-  if(a.billing==='api')groups.unshift({provider:a.provider,accounts:[a],primary:a})
+  if(a.billing==='api')groups=[{provider:a.provider,accounts:[a],primary:a},...groups]
   const renderAccount=x=>{
    const times=periods(x.id)
    const status=reason(x)||(x.billing==='api'?'API':'')
@@ -3385,11 +3385,12 @@ function installPlanUsage(state,desktop=false,previewMark=null){
    const inReport=!!anchor.closest('.aq-overview')
    pop.className='aq-desktop'
    const cap=pop.querySelector('.aq-cap')
-   const groups=orderedGroups(a.id).filter(g=>!fromRail||(single?g.primary.id===a.id:hiddenIds.has(g.primary.id)))
+   const groups=orderedGroups(a.id).filter(g=>!fromRail||(single?g.primary.id===a.id:g.accounts.some(x=>hiddenIds.has(x.id))))
    const total=groups.reduce((n,g)=>n+g.accounts.length,0)
    if(!single)cap.querySelector('.aq-glyph').remove()
    cap.querySelector('strong').textContent=single?a.provider:fromRail?'다른 구독':a.billing==='api'?'계정 사용량':'구독 사용량'
-   cap.querySelector('small').textContent=(single?'':'서비스 '+groups.length+'개 · ')+'구독 계정 '+total+'개 · 예시'
+   const counts=a.billing==='api'?'API 계정 1개 · ':single?'':'서비스 '+groups.length+'개 · '
+   cap.querySelector('small').textContent=counts+'구독 계정 '+total+'개 · 예시'
    const selected=inReport?(state.origin===a.id?'대화 중':'기본'):id===account()?'사용 중':state.defaults[a.provider]===id?'기본':'선택'
    pop.querySelector('.aq-values').outerHTML=subscriptionList(a,period,selected,groups,single)
    if(fromRail){
