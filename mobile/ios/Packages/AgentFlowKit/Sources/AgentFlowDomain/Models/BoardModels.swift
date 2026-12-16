@@ -215,6 +215,7 @@ public struct BoardState: Sendable, Equatable {
     public var isLoading: Bool
     public var hasLoaded: Bool
     public var errorMessage: String?
+    public fileprivate(set) var loadGeneration = 0
 
     public init(
         cards: [BoardCard] = [],
@@ -284,15 +285,15 @@ public struct BoardState: Sendable, Equatable {
 
 public enum BoardIntent: Sendable, Equatable {
     case load
-    case loaded(BoardSnapshot)
-    case loadFailed(String)
+    case loaded(BoardSnapshot, generation: Int? = nil)
+    case loadFailed(String, generation: Int? = nil)
+    case loadDiscarded(generation: Int)
     case approvalAccessLost(String?)
-    case loadDiscarded
     case select(BoardFilter)
 }
 
 public enum BoardEffect: Sendable, Equatable {
-    case fetchBoard
+    case fetchBoard(generation: Int)
 }
 
 public struct BoardReducer: MviReducer {
@@ -304,8 +305,10 @@ public struct BoardReducer: MviReducer {
         case .load:
             next.isLoading = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchBoard])
-        case .loaded(let snapshot):
+            next.loadGeneration += 1
+            return ReduceResult(state: next, effects: [.fetchBoard(generation: next.loadGeneration)])
+        case .loaded(let snapshot, let generation):
+            guard generation.map({ $0 == next.loadGeneration }) ?? true else { return ReduceResult(state: next) }
             next.isLoading = false
             next.hasLoaded = true
             next.errorMessage = nil
@@ -315,12 +318,17 @@ public struct BoardReducer: MviReducer {
                 next.filter = .all
             }
             return ReduceResult(state: next)
-        case .loadFailed(let message):
+        case .loadFailed(let message, let generation):
+            guard generation.map({ $0 == next.loadGeneration }) ?? true else { return ReduceResult(state: next) }
             next.isLoading = false
             next.hasLoaded = true
             next.errorMessage = message
             return ReduceResult(state: next)
+        case .loadDiscarded(let generation):
+            if generation == next.loadGeneration { next.isLoading = false }
+            return ReduceResult(state: next)
         case .approvalAccessLost(let message):
+            next.loadGeneration += 1
             next.isLoading = false
             next.hasLoaded = true
             next.cards = next.cards.filter {
@@ -331,9 +339,6 @@ public struct BoardReducer: MviReducer {
                 next.filter = .all
             }
             next.errorMessage = message
-            return ReduceResult(state: next)
-        case .loadDiscarded:
-            next.isLoading = false
             return ReduceResult(state: next)
         case .select(let filter):
             next.filter = filter

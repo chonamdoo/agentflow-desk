@@ -1976,6 +1976,27 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }.count, 1)
     }
 
+    func testInboxAccessLossReachesTheApprovalGate() async throws {
+        let (repo, _) = try await makeRepository()
+        for (status, code) in [(403, "mobile_scope_denied"), (500, "database_error")] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let failing = url.path == "/api/inbox"
+                let body = failing ? #"{"error":{"code":""# + code + #"","message":"x"}}"#
+                    : url.path == "/api/bots/approvals" ? #"{"approvals":[]}"# : #"{"approvals":[]}"#
+                return (HTTPURLResponse(url: url, statusCode: failing ? status : 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            do {
+                let items = try await repo.fetchPendingApprovals()
+                XCTAssertEqual(status, 500)
+                XCTAssertTrue(items.isEmpty)
+            } catch let error as DomainError {
+                XCTAssertEqual(status, 403)
+                XCTAssertTrue(error.revokesApprovalAccess)
+            }
+        }
+    }
+
     func testToolApprovalOutagePreservesInboxAndBlocksPost() async throws {
         let (repo, _) = try await makeRepository()
         serveTool(toolFixture())

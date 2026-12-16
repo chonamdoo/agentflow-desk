@@ -180,54 +180,18 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(reducer.reduce(state: reopened.state, intent: repeatDecision).effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
     }
 
-    func testApprovalGate_OlderRevocationWithNewerReadStillPendingIsAccepted() {
+    func testApprovalGateRevokesOnlyFromTheCurrentEpoch() {
         var gate = ApprovalAccessGate()
         let older = gate.begin()
         let newer = gate.begin()
         XCTAssertTrue(gate.revoke(older))
-        XCTAssertFalse(gate.settle(newer))
-        XCTAssertFalse(gate.revoke(newer))
         XCTAssertFalse(gate.isCurrent(newer))
-    }
-
-    func testApprovalGate_RevocationOlderThanASettledReadIsIgnored() {
-        var gate = ApprovalAccessGate()
-        let older = gate.begin()
-        let newer = gate.begin()
-        XCTAssertTrue(gate.settle(newer))
-        XCTAssertFalse(gate.revoke(older))
-        XCTAssertTrue(gate.isCurrent(older))
-    }
-
-    func testApprovalGate_ReadsStartedBeforeRevocationCannotRestoreApprovals() {
-        var gate = ApprovalAccessGate()
-        let inboxRead = gate.begin()
-        let boardRead = gate.begin()
-        let decision = gate.begin()
-        XCTAssertTrue(gate.revoke(decision))
-        XCTAssertFalse(gate.settle(inboxRead))
-        XCTAssertFalse(gate.settle(boardRead))
+        XCTAssertFalse(gate.revoke(newer))
         let fresh = gate.begin()
-        XCTAssertTrue(gate.settle(fresh))
-    }
-
-    func testApprovalGate_ConnectionChangeDropsPreviousHostResults() {
-        var gate = ApprovalAccessGate()
-        let previousHost = gate.begin()
+        XCTAssertTrue(gate.isCurrent(fresh))
         gate.invalidate()
-        let currentHost = gate.begin()
-        XCTAssertTrue(gate.settle(currentHost))
-        XCTAssertFalse(gate.revoke(previousHost))
-        XCTAssertFalse(gate.settle(previousHost))
-        XCTAssertTrue(gate.isCurrent(currentHost))
-    }
-
-    func testApprovalGate_SecondRevocationInTheSameEpochIsIgnored() {
-        var gate = ApprovalAccessGate()
-        let first = gate.begin()
-        let second = gate.begin()
-        XCTAssertTrue(gate.revoke(second))
-        XCTAssertFalse(gate.revoke(first))
+        XCTAssertFalse(gate.isCurrent(fresh))
+        XCTAssertFalse(gate.revoke(fresh))
     }
 
     func testGlobalHaltReducerEnforcesTwoStepRelease() {

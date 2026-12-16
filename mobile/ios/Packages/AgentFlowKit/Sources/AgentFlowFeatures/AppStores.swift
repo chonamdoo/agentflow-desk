@@ -44,13 +44,33 @@ private final class ConnectionEpoch {
 
 @MainActor
 private final class ApprovalAccess {
-    var gate = ApprovalAccessGate()
+    private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
+    private var decisions: [ApprovalReadToken: [Task<Void, Never>]] = [:]
 
-    func revoke(_ token: ApprovalReadToken, _ error: DomainError) -> Bool {
-        guard gate.revoke(token) else { return false }
+    func isCurrent(_ token: ApprovalReadToken) -> Bool {
+        gate.isCurrent(token)
+    }
+
+    func begin() -> ApprovalReadToken {
+        gate.begin()
+    }
+
+    func trackDecision(_ task: Task<Void, Never>, token: ApprovalReadToken) {
+        guard gate.isCurrent(token) else { return task.cancel() }
+        decisions[token, default: []].append(task)
+    }
+
+    func invalidate() {
+        gate.invalidate()
+        decisions.values.joined().forEach { $0.cancel() }
+        decisions.removeAll()
+    }
+
+    func revoke(_ token: ApprovalReadToken, _ error: DomainError) {
+        guard gate.isCurrent(token) else { return }
+        invalidate()
         onRevoke(error)
-        return true
     }
 }
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
@@ -239,19 +259,19 @@ public final class AppStores {
 
         let access = approvalAccess
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
-            Task {
+            let token = access.begin()
+            let task = Task {
                 switch effect {
                 case .fetchApprovals(let generation):
-                    let token = access.gate.begin()
+                    guard access.isCurrent(token) else { return }
                     do {
                         let items = try await loadApprovals.execute()
-                        guard access.gate.settle(token) else { return }
+                        guard access.isCurrent(token) else { return }
                         dispatch(.loaded(items, generation: generation))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        if !access.revoke(token, error) {
-                            dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
-                        }
+                        access.revoke(token, error)
                     } catch {
+                        guard access.isCurrent(token) else { return }
                         dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
                 case .observeApprovals(let approvals):
@@ -259,39 +279,43 @@ public final class AppStores {
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
                 case .executeDecision(let approval, let decision, let reason):
-                    let token = access.gate.begin()
+                    guard access.isCurrent(token) else { return }
                     do {
-                        dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
-                    } catch let error as DomainError where error.revokesApprovalAccess {
-                        if !access.revoke(token, error), access.gate.isCurrent(token) {
-                            dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
+                        let outcome = try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)
+                        guard access.isCurrent(token) else { return }
+                        if let code = outcome.refusalCode, DomainError.approvalAccessCodes.contains(code) {
+                            return access.revoke(token, .serverRefused(code: code, message: outcome.message))
                         }
+                        dispatch(.decisionSubmitted(outcome))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        access.revoke(token, error)
                     } catch {
-                        notifyIfUnauthorized(error)
+                        guard access.isCurrent(token) else { return }
                         if approval.source == .sessionTool { dispatch(.load) }
                         dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
                     }
                 }
             }
+            if case .executeDecision = effect { access.trackDecision(task, token: token) }
         }
         self.inbox = inbox
 
         let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
+            let token = access.begin()
             Task {
                 switch effect {
-                case .fetchBoard:
-                    let token = access.gate.begin()
+                case .fetchBoard(let generation):
+                    guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
                     do {
                         let snapshot = try await boardRepo.fetchBoard()
-                        guard access.gate.settle(token) else { return dispatch(.loadDiscarded) }
-                        dispatch(.loaded(snapshot))
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
+                        dispatch(.loaded(snapshot, generation: generation))
                     } catch let error as DomainError where error.revokesApprovalAccess {
-                        if !access.revoke(token, error) {
-                            dispatch(access.gate.isCurrent(token) ? .loadFailed(error.localizedDescription) : .loadDiscarded)
-                        }
+                        access.revoke(token, error)
+                        dispatch(.loadDiscarded(generation: generation))
                     } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(access.gate.isCurrent(token) ? .loadFailed(error.localizedDescription) : .loadDiscarded)
+                        guard access.isCurrent(token) else { return dispatch(.loadDiscarded(generation: generation)) }
+                        dispatch(.loadFailed(error.localizedDescription, generation: generation))
                     }
                 }
             }
@@ -1336,10 +1360,16 @@ public final class AppStores {
         ].joined(separator: "\u{1F}")
         defer { inboxBoundaryKey = key }
         guard let previous = inboxBoundaryKey, previous != key else { return }
-        approvalAccess.gate.invalidate()
+        approvalAccess.invalidate()
+        if state.requiresRepair {
+            let message = DomainError.unauthorized.localizedDescription
+            inbox.send(.accessLost(message))
+            board.send(.approvalAccessLost(message))
+            return
+        }
         inbox.send(.resetForConnectionChange)
         board.send(.approvalAccessLost(nil))
-        if profile != nil, !state.requiresRepair {
+        if profile != nil {
             inbox.send(.load)
             board.send(.load)
         }

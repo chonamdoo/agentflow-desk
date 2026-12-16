@@ -1287,12 +1287,20 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         var results = dto.approvals.map { item in
             DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
         }
-        if let inboxItems: [InboxItemDTO] = try? await apiClient.get(
-            baseURL: context.profile.baseURL,
-            path: "/api/inbox",
-            queryItems: [URLQueryItem(name: "status", value: "open")],
-            bearerToken: context.token
-        ) {
+        let openInbox: [InboxItemDTO]?
+        do {
+            openInbox = try await apiClient.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/inbox",
+                queryItems: [URLQueryItem(name: "status", value: "open")],
+                bearerToken: context.token
+            )
+        } catch let error as DomainError where error.revokesApprovalAccess {
+            throw error
+        } catch {
+            openInbox = nil
+        }
+        if let inboxItems = openInbox {
             try await profileStore.verifyContextActive(context)
             let approvalInboxItems = inboxItems
                 .filter { $0.kind == "approval" }
