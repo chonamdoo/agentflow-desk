@@ -10,7 +10,6 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -140,6 +139,7 @@ internal fun UnifiedChatComposer(
     headerContextSlot: (@Composable () -> Unit)? = null,
     recallContextSlot: (@Composable () -> Unit)? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
+    inputToolsSlot: (@Composable (() -> Unit) -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
     showVoiceButton: Boolean = true,
     suggestionsSlot: (@Composable () -> Unit)? = null,
@@ -323,10 +323,7 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-            BoxWithConstraints(Modifier.fillMaxWidth().testTag("composer-ask-row").padding(AgentFlowSpacing.s2u)) {
-                val narrow = maxWidth < AgentFlowComponentSize.composerButton * 6
-                val wide = maxWidth >= AgentFlowComponentSize.composerButton * 8 && LocalDensity.current.fontScale <= 1f
-                val micByField = narrow && source != null && showVoiceButton
+            Box(Modifier.fillMaxWidth().testTag("composer-ask-row").padding(AgentFlowSpacing.s2u)) {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val minInputHeight = AgentFlowSpacing.s6u * fontScale
                 val maxInputHeight = minInputHeight * 4
@@ -337,7 +334,7 @@ internal fun UnifiedChatComposer(
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(horizontal = AgentFlowSpacing.s1u)
-                                .heightIn(min = AgentFlowComponentSize.composerButton)
+                                .heightIn(min = AgentFlowComponentSize.controlMd)
                                 .testTag("composer-input-viewport"),
                             contentAlignment = Alignment.CenterStart,
                         ) {
@@ -395,26 +392,25 @@ internal fun UnifiedChatComposer(
                                 keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
                             )
                         }
-                        if (micByField) {
-                            VoiceMicButton(
-                                isListening = activeVoice.state.isListening,
-                                enabled = !isSending,
-                                onClick = activeVoice::toggleListening,
-                            )
-                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth().testTag("composer-context-row"),
-                        horizontalArrangement = Arrangement.spacedBy(
-                            if (narrow) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s1u,
-                            Alignment.End,
-                        ),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (onOpenPlus != null) PlusActionButton(onClick = onOpenPlus)
+                        ComposerTools(
+                            source = source,
+                            sessionId = usageSessionId,
+                            busy = isRunning || isSending,
+                            sending = isSending,
+                            attach = onOpenPlus,
+                            voice = if (showVoiceButton) activeVoice::toggleListening else null,
+                            listening = activeVoice.state.isListening,
+                            additionalActions = inputToolsSlot,
+                        )
                         Row(
                             modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.End),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             leadingActionSlot?.invoke(this)
@@ -429,14 +425,6 @@ internal fun UnifiedChatComposer(
                                     modifier = Modifier.weight(1f, fill = false).testTag("composer-model-picker"),
                                 )
                             }
-                        }
-                        if (source != null) ComposerContextButton(source, usageSessionId, isRunning || isSending, wide)
-                        if (showVoiceButton && !micByField) {
-                            VoiceMicButton(
-                                isListening = activeVoice.state.isListening,
-                                enabled = !isSending,
-                                onClick = activeVoice::toggleListening,
-                            )
                         }
                         val actionBg = when (primaryAction) {
                             ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
@@ -461,20 +449,20 @@ internal fun UnifiedChatComposer(
                         }
                         Box(
                             modifier = Modifier
-                                .size(AgentFlowComponentSize.composerButton)
+                                .size(AgentFlowComponentSize.controlMd)
                                 .testTag("composer-primary-action")
                                 .graphicsLayer {
                                     scaleX = actionScale
                                     scaleY = actionScale
                                 }
-                                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                                .background(actionBg, RoundedCornerShape(AgentFlowRadius.md))
+                                .clip(CircleShape)
+                                .background(actionBg, CircleShape)
                                 .then(
                                     if (actionBorderColor != null) {
                                         Modifier.border(
                                             width = if (actionFocused) AgentFlowBorder.thick else AgentFlowBorder.hairline,
                                             color = actionBorderColor,
-                                            shape = RoundedCornerShape(AgentFlowRadius.md),
+                                            shape = CircleShape,
                                         )
                                     } else {
                                         Modifier
@@ -552,7 +540,7 @@ internal fun UnifiedChatComposer(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlusActionButton(onClick: () -> Unit) {
+internal fun PlusActionButton(onClick: () -> Unit) {
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text("추가") } },
@@ -569,12 +557,13 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
     val focused by interactionSource.collectIsFocusedAsState()
     Box(
         modifier = Modifier
-            .size(AgentFlowComponentSize.composerButton)
+            .size(AgentFlowComponentSize.controlMd)
             .testTag("composer-plus-button")
-            .clip(RoundedCornerShape(AgentFlowRadius.md))
+            .clip(CircleShape)
+            .background(tokens.s2, CircleShape)
             .then(
                 if (focused) {
-                    Modifier.border(AgentFlowBorder.thick, tokens.ring, RoundedCornerShape(AgentFlowRadius.md))
+                    Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                 } else {
                     Modifier
                 },
@@ -590,9 +579,9 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
     ) {
         Icon(
             imageVector = DsIcons.Plus,
-            contentDescription = "빠른 동작",
+            contentDescription = "입력 도구",
             tint = tokens.fg2,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
         )
     }
 }

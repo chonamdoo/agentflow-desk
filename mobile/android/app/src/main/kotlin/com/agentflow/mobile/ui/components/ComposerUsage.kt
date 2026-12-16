@@ -21,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,18 +49,28 @@ internal data class ComposerUsageSource(
 
 internal val LocalComposerUsage = compositionLocalOf<ComposerUsageSource?> { null }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy: Boolean, wide: Boolean) {
-    val colors = AgentFlowTokens.colors
+internal fun rememberComposerReading(source: ComposerUsageSource, id: String, busy: Boolean): ComposerUsageState {
     val scope = ComposerUsageScope(source.hostId, source.baseUrl, source.pairedAt, id)
     val state = remember(scope) { ComposerUsageState(scope) }
-    var expanded by remember(scope) { mutableStateOf(false) }
-    var refresh by remember(scope) { mutableIntStateOf(0) }
-    LaunchedEffect(scope, busy, refresh) {
-        if (!busy || expanded || state.reading == null) {
-            state.refresh(source.read)
-        }
+    LaunchedEffect(scope, busy) {
+        if (!busy || state.reading == null) state.refresh(source.read)
+    }
+    return state
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ComposerContextButton(
+    source: ComposerUsageSource,
+    id: String,
+    busy: Boolean,
+    state: ComposerUsageState = rememberComposerReading(source, id, busy),
+) {
+    val colors = AgentFlowTokens.colors
+    var expanded by remember(state) { mutableStateOf(false) }
+    LaunchedEffect(state, expanded) {
+        if (expanded) state.refresh(source.read)
     }
     val reading = state.reading ?: return
     val current = reading.usage
@@ -69,14 +78,15 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
     val label = percent?.let { it.roundToInt().toString() + "%" } ?: "미확인"
     Row(
         modifier = Modifier
-            .sizeIn(minWidth = AgentFlowComponentSize.composerButton, minHeight = AgentFlowComponentSize.composerButton)
+            .fillMaxWidth()
+            .sizeIn(minHeight = AgentFlowComponentSize.controlMd)
             .testTag("composer-usage")
             .semantics { contentDescription = "컨텍스트 $label" }
             .clickable(role = Role.Button) {
                 expanded = true
-                refresh++
-            },
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+            }
+            .padding(horizontal = AgentFlowSpacing.s3u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -96,7 +106,8 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
                 )
             }
         }
-        if (wide && percent != null) {
+        Text("컨텍스트", Modifier.weight(1f).clearAndSetSemantics {}, color = colors.fg, style = MaterialTheme.typography.bodyLarge)
+        if (percent != null) {
             Text(
                 label,
                 modifier = Modifier.clearAndSetSemantics {},

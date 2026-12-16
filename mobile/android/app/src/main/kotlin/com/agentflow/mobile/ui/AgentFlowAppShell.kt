@@ -575,6 +575,15 @@ fun AgentFlowAppShell(
             }
             Box(Modifier.weight(1f)) {
             androidx.compose.runtime.CompositionLocalProvider(
+                com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
+                    host = activeHost,
+                    onUsage = { push(AppDestination.Usage) },
+                    onScope = { push(AppDestination.Scope) },
+                    onBots = { selectTab(TopLevelTab.BOTS) },
+                    onSchedule = { push(AppDestination.Schedules) },
+                    onOperations = { push(AppDestination.HealthStudio) },
+                    readLimits = usageViewModel::subscriptionWindows,
+                ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
                     com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
                         usageViewModel.sessionUsage(host, id)

@@ -27,6 +27,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -59,6 +61,7 @@ internal fun ComposerPickerChip(
     Box(
         modifier = modifier
             .sizeIn(minWidth = target, minHeight = target)
+            .semantics { contentDescription = "$actionLabel, $label" }
             .clip(shape)
             .clickable(
                 enabled = enabled,
@@ -73,12 +76,12 @@ internal fun ComposerPickerChip(
         Row(
             modifier = Modifier
                 .heightIn(min = AgentFlowComponentSize.controlSm)
-                .border(stroke, edge, shape)
+                .border(stroke, if (focused || background != Color.Transparent) edge else Color.Transparent, shape)
                 .clip(shape)
                 .background(background)
                 .indication(interactions, LocalIndication.current)
                 .testTag("composer-picker-pill")
-                .padding(horizontal = AgentFlowSpacing.s3u + AgentFlowBorder.hairline, vertical = AgentFlowSpacing.s1_5u + AgentFlowBorder.hairline),
+                .padding(horizontal = AgentFlowSpacing.s1_5u, vertical = AgentFlowSpacing.s1_5u + AgentFlowBorder.hairline),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -99,7 +102,7 @@ internal fun ComposerPickerChip(
                 imageVector = DsIcons.ChevronDown,
                 contentDescription = null,
                 tint = if (enabled) tokens.fg3 else tokens.fg4,
-                modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconSm),
+                modifier = Modifier.testTag("composer-picker-arrow").size(AgentFlowComponentSize.iconMd),
             )
         }
     }
