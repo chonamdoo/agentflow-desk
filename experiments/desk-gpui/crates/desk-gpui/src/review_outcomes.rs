@@ -2,8 +2,9 @@ use crate::icons::{IconName, icon_svg};
 use crate::settings_code_review::chip_button;
 use crate::theme::{StatusTone, ThemePalette, component_size, dim, space, status_pill, type_scale};
 use crate::ui_components::{
-    render_muted_note_panel, render_raised_card_column, render_row_title_semibold,
-    render_secondary_button, render_section_stack, render_wrap_row, render_wrap_row_between,
+    build_room_hint_tooltip, render_muted_note_panel, render_primary_button,
+    render_raised_card_column, render_row_title_semibold, render_secondary_button,
+    render_secondary_button_frame, render_section_stack, render_wrap_row, render_wrap_row_between,
 };
 use crate::{DeskApp, ProjectPicker, project_directory};
 use chrono::{DateTime, Local, Utc};
@@ -255,11 +256,20 @@ fn review_card(palette: &ThemePalette, basis: f32) -> Div {
         .flex_basis(px(basis))
 }
 
+fn needs_review(row: &Value) -> bool {
+    row["owner_verdict"].is_null() || row["owner_verdict"] == "unclear"
+}
+
+fn candidate_indices(rows: &[Value], overview: bool) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| !overview || needs_review(row))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
-    let remaining = rows
-        .iter()
-        .filter(|r| r["owner_verdict"].is_null() || r["owner_verdict"] == "unclear")
-        .count();
+    let remaining = rows.iter().filter(|r| needs_review(r)).count();
     let counts = [
         (
             "관찰 완료",
@@ -292,6 +302,9 @@ fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
                 .map(|(i, (label, icon, color, count, total))| {
                     review_card(palette, dim::legacy::D180)
                         .id(("evaluation-stat", i))
+                        .min_h(px(dim::legacy::D110))
+                        .px(px(space::S5U))
+                        .pt(px(space::legacy::PX18))
                         .gap(px(space::S3U))
                         .child(
                             render_wrap_row()
@@ -302,7 +315,6 @@ fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
                             render_wrap_row()
                                 .gap(px(space::S1U))
                                 .text_size(px(type_scale::UI))
-                                .when_some(total, |row, n| row.child(format!("후보 {n}건 중")))
                                 .child(
                                     div()
                                         .text_size(px(type_scale::DISPLAY))
@@ -311,7 +323,8 @@ fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
                                         .text_color(rgb(palette.fg))
                                         .child(count),
                                 )
-                                .child("건"),
+                                .child("건")
+                                .when_some(total, |row, n| row.child(format!("/ 후보 {n}건"))),
                         )
                 }),
         )
@@ -366,7 +379,12 @@ fn models(palette: &ThemePalette, data: &Value, full: bool) -> Div {
 
 fn pending(palette: &'static ThemePalette, id: &'static str, label: &'static str) -> Div {
     render_wrap_row()
-        .child(chip_button(id, label, false, true, palette))
+        .child(
+            render_primary_button(id, label, palette, false)
+                .min_w(px(dim::legacy::D80))
+                .min_h(px(space::legacy::PX40))
+                .text_size(px(type_scale::BODY)),
+        )
         .child(status_pill(palette, "●", "연결 대기", StatusTone::Needs))
 }
 
@@ -434,7 +452,8 @@ impl DeskApp {
         let mut body = render_section_stack()
             .flex_shrink_0()
             .text_color(rgb(palette.fg2))
-            .text_size(px(type_scale::XS2));
+            .text_size(px(type_scale::UI))
+            .gap(px(space::S4U));
         let Some(id) = &state.project else {
             return body.child(
                 render_muted_note_panel(palette)
@@ -466,31 +485,107 @@ impl DeskApp {
                             palette,
                         )
                         .max_w_full()
+                        .min_h(px(space::legacy::PX40))
+                        .text_size(px(type_scale::BODY))
                         .truncate()
                         .on_click(cx.listener(|this, _, _, cx| this.pick_review_project(cx))),
                     )
-                    .when(!matches!(state.report, Report::Loading), |row| {
+                    .when(state.page == Page::Overview, |row| {
                         row.child(
-                            render_secondary_button("evaluation-refresh", "새로고침", palette)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request_review_outcomes(
-                                        this.review_outcomes.project.clone(),
-                                    );
-                                    cx.notify();
-                                })),
+                            render_primary_button(
+                                "evaluation-tab-2",
+                                "평가 세트 편집",
+                                palette,
+                                true,
+                            )
+                            .min_h(px(space::legacy::PX40 + space::S0_5U))
+                            .px(px(space::S4U))
+                            .text_size(px(type_scale::BODY))
+                            .gap(px(space::S2U))
+                            .child(icon_svg(
+                                IconName::Pencil,
+                                component_size::ICON_MD,
+                                crate::theme::primary_action_style(palette, true).1.into(),
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_evaluation_page(Page::Editor, cx)
+                            })),
                         )
                     }),
             )
-            .child(render_wrap_row().children(TABS.into_iter().enumerate().map(
-                |(i, (page, label))| {
-                    let active = state.page == page
-                        || (matches!(state.page, Page::Detail(_)) && page == Page::Candidates);
-                    chip_button(format!("evaluation-tab-{i}"), label, active, false, palette)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.show_evaluation_page(page, cx)),
-                        )
-                },
-            )));
+            .child(
+                render_wrap_row().children(
+                    TABS.into_iter()
+                        .enumerate()
+                        .filter(|(_, (page, _))| {
+                            state.page != Page::Overview || *page != Page::Editor
+                        })
+                        .map(|(i, (page, label))| {
+                            let active = state.page == page
+                                || (matches!(state.page, Page::Detail(_))
+                                    && page == Page::Candidates);
+                            chip_button(
+                                format!("evaluation-tab-{i}"),
+                                label,
+                                active,
+                                false,
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| this.show_evaluation_page(page, cx),
+                            ))
+                        }),
+                ),
+            );
+        let mut summary = render_wrap_row().gap(px(space::S1_5U));
+        if let Report::Ready(value) = &state.report
+            && let Some(time) = value["at"]
+                .as_i64()
+                .and_then(|at| DateTime::from_timestamp(at, 0))
+        {
+            let stamp = time.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+            summary = summary
+                .child(icon_svg(
+                    IconName::Calendar,
+                    component_size::ICON_MD,
+                    rgb(palette.fg3).into(),
+                ))
+                .child(format!("마지막 집계 {stamp}"))
+                .child("· 기준 커밋")
+                .child(
+                    div()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(crate::theme::radius::SM))
+                        .bg(rgb(palette.s2))
+                        .child(short(&value["head"])),
+                )
+                .when(
+                    Utc::now().signed_duration_since(time).num_hours() >= 36,
+                    |row| row.child(status_pill(palette, "●", "36시간 경과", StatusTone::Needs)),
+                );
+        }
+        if !matches!(state.report, Report::Loading) {
+            body = body.child(
+                summary.child(
+                    render_secondary_button_frame("evaluation-refresh", palette)
+                        .size(px(space::legacy::PX26))
+                        .min_h(px(space::legacy::PX26))
+                        .p(px(space::S1U))
+                        .child(icon_svg(
+                            IconName::Refresh,
+                            component_size::ICON_MD,
+                            rgb(palette.fg2).into(),
+                        ))
+                        .tooltip(build_room_hint_tooltip("새로고침", palette))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_review_outcomes(this.review_outcomes.project.clone());
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+
         if state.page == Page::Daily {
             return body.child(render_raised_card_column(palette)
                 .child(render_row_title_semibold(palette).child("일일 자동 수집"))
@@ -516,25 +611,6 @@ impl DeskApp {
                 return body.child(render_muted_note_panel(palette).child(message));
             }
         };
-        if let Some(time) = data["at"]
-            .as_i64()
-            .and_then(|at| DateTime::from_timestamp(at, 0))
-        {
-            let stamp = time.with_timezone(&Local).format("%Y-%m-%d %H:%M");
-            body = body.child(
-                render_wrap_row()
-                    .child(format!(
-                        "최근 집계 {stamp} · 기준 커밋 {}",
-                        short(&data["head"])
-                    ))
-                    .when(
-                        Utc::now().signed_duration_since(time).num_hours() >= 36,
-                        |row| {
-                            row.child(status_pill(palette, "●", "36시간 경과", StatusTone::Needs))
-                        },
-                    ),
-            );
-        }
         let rows = data["candidates"]
             .as_array()
             .map(Vec::as_slice)
@@ -576,30 +652,42 @@ impl DeskApp {
         short_list: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut card = render_raised_card_column(palette).child(
-            render_wrap_row_between()
-                .child(
-                    render_row_title_semibold(palette)
-                        .child(format!("후속 수정 후보 · {}건", rows.len())),
+        let indices = candidate_indices(rows, short_list);
+        let heading = if short_list {
+            "확인이 필요한 결함 후보"
+        } else {
+            "후속 수정 후보"
+        };
+        let header = render_wrap_row_between()
+            .child(
+                render_row_title_semibold(palette)
+                    .text_size(px(type_scale::TITLE))
+                    .child(format!("{heading} · {}건", indices.len())),
+            )
+            .when(short_list, |row| {
+                row.child(
+                    render_secondary_button("evaluation-show-all", "전체 보기", palette).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_evaluation_page(Page::Candidates, cx)
+                        }),
+                    ),
                 )
-                .when(short_list && rows.len() > 3, |row| {
-                    row.child(
-                        render_secondary_button("evaluation-show-all", "전체 보기", palette)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_evaluation_page(Page::Candidates, cx)
-                            })),
-                    )
-                })
-                .when(!short_list, |row| row.child("최대 10건")),
-        );
-        if rows.is_empty() {
-            return card.child("표시할 후속 수정 후보가 없습니다.");
+            })
+            .when(!short_list, |row| row.child("최대 10건"));
+        let section = render_section_stack().child(header);
+        let mut card = render_raised_card_column(palette)
+            .p(gpui::Pixels::ZERO)
+            .gap(gpui::Pixels::ZERO)
+            .overflow_hidden();
+        if indices.is_empty() {
+            card = card.child(
+                div()
+                    .p(px(space::S4U))
+                    .child("표시할 후속 수정 후보가 없습니다."),
+            );
         }
-        for (i, row) in rows
-            .iter()
-            .take(if short_list { 3 } else { 10 })
-            .enumerate()
-        {
+        for i in indices.into_iter().take(if short_list { 3 } else { 10 }) {
+            let row = &rows[i];
             let route = if row["via_inner_merge"] == true {
                 "병합 내부"
             } else {
@@ -614,22 +702,45 @@ impl DeskApp {
                 render_wrap_row_between()
                     .id(("evaluation-candidate", i))
                     .cursor_pointer()
-                    .py(px(space::S2U))
+                    .px(px(space::S5U))
+                    .py(px(space::S4U))
+                    .min_h(px(space::legacy::PX36 + space::legacy::PX40))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_evaluation_page(Page::Detail(i), cx)
                     }))
-                    .child(render_row_title_semibold(palette).child(format!(
-                        "{} → {}",
-                        short(&row["origin"]),
-                        short(&row["fix"])
-                    )))
-                    .child(format!("{}일 후 · {route}", row["days"]))
-                    .child(status_pill(palette, "●", label, StatusTone::Idle)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
+                            .child(
+                                render_row_title_semibold(palette)
+                                    .child(format!("{}일 후 수정", row["days"])),
+                            )
+                            .child(label),
+                    )
+                    .child(status_pill(palette, "●", route, StatusTone::Idle))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(format!(
+                                "{} → {}",
+                                short(&row["origin"]),
+                                short(&row["fix"])
+                            ))
+                            .child(icon_svg(
+                                IconName::ChevronRight,
+                                component_size::ICON_MD,
+                                rgb(palette.fg3).into(),
+                            )),
+                    ),
             );
         }
         let stats = &data["stats"];
-        card.child(render_muted_note_panel(palette).child(format!("관찰 완료 기준 · 직접 연결 {}건 · 병합 내부 포함 {}건. 같은 수정이 두 항목에 포함될 수 있어 합산하지 않습니다.",total(stats,"direct").unwrap_or_default(),total(stats,"upper").unwrap_or_default())))
+        section.child(card.child(render_muted_note_panel(palette).child(format!("관찰 완료 기준 · 직접 연결 {}건 · 병합 내부 포함 {}건. 같은 수정이 두 항목에 포함될 수 있어 합산하지 않습니다.",total(stats,"direct").unwrap_or_default(),total(stats,"upper").unwrap_or_default()))))
     }
 
     fn candidate_detail(
@@ -645,7 +756,12 @@ impl DeskApp {
                 .map(|(i, (key, label))| {
                     review_card(palette, dim::legacy::D240)
                         .id(("evaluation-commit", i))
-                        .child(render_row_title_semibold(palette).child(label))
+                        .p(px(space::legacy::PX22))
+                        .child(
+                            render_wrap_row()
+                                .child(render_row_title_semibold(palette).child(label))
+                                .child(short(&row[key])),
+                        )
                         .child(
                             render_muted_note_panel(palette)
                                 .child(row[key].as_str().unwrap_or("—").to_owned()),
@@ -653,6 +769,8 @@ impl DeskApp {
                 }),
         );
         let verdicts = render_raised_card_column(palette)
+            .p(px(space::legacy::PX22))
+            .gap(px(space::S4U))
             .child(
                 render_row_title_semibold(palette).child(if row["owner_verdict"].is_null() {
                     "사용자 판정 · 미판정"
@@ -671,15 +789,23 @@ impl DeskApp {
                             .flex_basis(px(dim::legacy::D200))
                             .flex()
                             .items_center()
-                            .min_h(px(component_size::CONTROL_LG))
+                            .min_h(px(space::legacy::PX46))
                             .text_size(px(type_scale::UI))
                     }))
             }))
             .child(pending(palette, "evaluation-save", "판정 저장"));
         render_section_stack()
-            .child(render_wrap_row().child(render_secondary_button("evaluation-back","← 후보 목록",palette)
-                .on_click(cx.listener(|this,_,_,cx|this.show_evaluation_page(Page::Candidates,cx)))))
-            .child("후속 수정만으로 결함을 확정할 수 없습니다. 원인 커밋과 수정 커밋을 함께 확인하세요.")
+            .child(render_wrap_row().child(
+                render_secondary_button("evaluation-back", "← 후보 목록", palette).on_click(
+                    cx.listener(|this, _, _, cx| this.show_evaluation_page(Page::Candidates, cx)),
+                ),
+            ))
+            .child(
+                render_row_title_semibold(palette)
+                    .text_size(px(type_scale::H2))
+                    .child("결함 후보 상세"),
+            )
+            .child("후속 수정만으로 결함을 확정할 수 없습니다. 두 변경을 비교해 판정하세요.")
             .child(commits)
             .child(verdicts)
     }
@@ -689,6 +815,20 @@ impl DeskApp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_outcomes_preserve_detail_targets_when_overview_skips_decided_rows() {
+        let rows = [
+            json!({"owner_verdict":"true_defect"}),
+            json!({"owner_verdict":null}),
+            json!({"owner_verdict":"false_positive"}),
+            json!({"owner_verdict":"unclear"}),
+            json!({"owner_verdict":"non_reviewable_escape"}),
+        ];
+        assert_eq!(candidate_indices(&rows, true), vec![1, 3]);
+        assert_eq!(candidate_indices(&rows, false), vec![0, 1, 2, 3, 4]);
+        assert!(candidate_indices(&rows[..1], true).is_empty());
+    }
 
     #[test]
     fn review_outcomes_reject_unsealed_and_inconsistent_results_before_display() {

@@ -41,9 +41,25 @@ test("project settings → code review shows a disconnected project without mode
   await page.setViewportSize({ width: 375, height: 812 });
   const menu = page.getByRole("combobox", { name: "코드 리뷰 메뉴" });
   await expect(menu).toBeVisible();
+  for (const width of [320, 375]) {
+    await page.setViewportSize({ width, height: 812 });
+    const projectMenu = page.getByRole("combobox", { name: "프로젝트 전환" });
+    for (const control of [menu, projectMenu, page.getByRole("button", { name: "다시 조회" })]) {
+      const box = await control.boundingBox();
+      if (!box) throw new Error("Missing project review control");
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+    }
+  }
   await menu.selectOption("daily");
   await expect(page.getByRole("button", { name: "응답 채점" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "예약 설정" })).toBeDisabled();
+  expect(
+    await page
+      .getByRole("button", { name: "응답 채점" })
+      .evaluate((button) => button.getBoundingClientRect().height),
+  ).toBeGreaterThanOrEqual(44);
   const back = page.getByRole("button", { name: "평가로" });
   await expect(back).toBeEnabled();
   await back.evaluate(async (button) => {

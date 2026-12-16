@@ -114,6 +114,25 @@ describe("project review outcomes", () => {
     const metric = await screen.findByText("후보 3건 중");
     expect(metric.parentElement?.textContent).toBe("후보 3건 중 2건");
   });
+  it("previews undecided candidates before limiting rows and keeps the full list", async () => {
+    const client = createMockClient();
+    const data = report();
+    const first = data.candidates[0];
+    if (!first) throw new Error("Missing review candidate");
+    data.candidates = ["a", "d", "e", "f"].map((key, i) => ({
+      ...first,
+      fix: key.repeat(40),
+      owner_verdict: i === 3 ? "unclear" : "false_positive",
+    }));
+    client.getProjectReviewOutcomes = async () => data;
+    renderWithClient(<ProjectReviewPage projectId="a" />, client, { withRouter: true });
+    expect(await screen.findByRole("heading", { name: /확인이 필요한 결함 후보/ })).toBeTruthy();
+    expect(screen.queryByText("오탐")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /판단 보류/ }));
+    expect(screen.getByText("f".repeat(40))).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "후보 목록" }));
+    expect(screen.getAllByText("오탐")).toHaveLength(3);
+  });
   it("clears an old score if the report becomes unavailable and refresh fails", async () => {
     const client = createMockClient();
     client.getProjectReviewOutcomes = vi

@@ -27,12 +27,21 @@ const verdicts = {
 export function PendingAction({ children }: { children: string }) {
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <Button variant="outline" className="disabled:text-fg2 disabled:opacity-100" disabled>
+      <Button
+        variant="outline"
+        size="lg"
+        className="min-w-20 rounded-[var(--s2_5u)] px-3 disabled:border-transparent disabled:bg-sunk disabled:text-fg3 disabled:opacity-100"
+        disabled
+      >
         {children}
       </Button>
       <Badge tone="needs">연결 대기</Badge>
     </div>
   );
+}
+
+function needsVerdict(candidate: Candidate) {
+  return candidate.owner_verdict === null || candidate.owner_verdict === "unclear";
 }
 
 export function ReviewStats({ data }: { data: ProjectReviewOutcomes }) {
@@ -50,26 +59,26 @@ export function ReviewStats({ data }: { data: ProjectReviewOutcomes }) {
       icon: AlertTriangle,
       color: "text-needs",
       total: data.candidates.length,
-      count: data.candidates.filter(
-        (c) => c.owner_verdict === null || c.owner_verdict === "unclear",
-      ).length,
+      count: data.candidates.filter(needsVerdict).length,
     },
   ];
   return (
-    <dl className="grid gap-2 @3xs:grid-cols-3 @md:gap-3">
+    <dl className="grid gap-2 @3xs:grid-cols-3 @2xl/review:gap-4">
       {counts.map(({ title, icon: Icon, color, count, total }) => (
         <Card
           flat
           key={title}
-          className="flex min-w-0 flex-col justify-between border border-line px-2.5 py-3 @md:p-5"
+          className="flex min-w-0 flex-col justify-between border border-line px-2.5 py-[var(--s3_5u)] @2xl/review:px-5 @2xl/review:pt-[var(--lh-ui)] @2xl/review:pb-4"
         >
           <dt className="flex items-center gap-2 text-ui font-semibold text-fg2 @md:text-body">
             <Icon aria-hidden className={cn("hidden size-4 shrink-0 @md:block", color)} />
             {title}
           </dt>
-          <dd className="mt-1.5 flex flex-wrap items-baseline gap-x-1 text-display font-semibold tabular-nums tracking-tight @md:mt-3">
+          <dd className="mt-1.5 flex flex-wrap items-baseline gap-x-1 text-[length:calc(var(--t-display)_-_var(--s0_5u))] leading-[1.2] font-semibold tabular-nums tracking-tight @2xl/review:mt-3 @2xl/review:text-[length:var(--lh-display)]">
             {total !== undefined && (
-              <span className="text-ui font-medium text-fg2">후보 {total}건 중 </span>
+              <span className="sr-only text-ui font-medium text-fg2 @lg:not-sr-only">
+                후보 {total}건 중{" "}
+              </span>
             )}
             <span className="min-w-0 wrap-anywhere">
               {count.toLocaleString("ko-KR")}
@@ -92,15 +101,22 @@ export function CandidateList({
   onAll?: () => void;
 }) {
   const { small, large } = data.stats;
-  const rows = onAll ? data.candidates.slice(0, 3) : data.candidates;
+  const candidates = onAll ? data.candidates.filter(needsVerdict) : data.candidates;
+  const rows = onAll ? candidates.slice(0, 3) : candidates;
+  const heading = onAll ? "확인이 필요한 결함 후보" : "후속 수정 후보";
   return (
     <section className="grid gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-h2 font-semibold">
-          후속 수정 후보 <Badge>{data.candidates.length}</Badge>
+          {heading} <Badge>{candidates.length}</Badge>
         </h2>
         {onAll ? (
-          <Button variant="link" size="sm" className="text-running" onClick={onAll}>
+          <Button
+            variant="link"
+            size="sm"
+            className="min-h-[var(--sz-control-lg)] text-body text-running"
+            onClick={onAll}
+          >
             전체 보기 <ChevronRight aria-hidden />
           </Button>
         ) : (
@@ -108,7 +124,7 @@ export function CandidateList({
         )}
       </div>
       <Card flat className="divide-y divide-line overflow-hidden border border-line">
-        {rows.length === 0 && <p className="p-5 text-fg2">후속 수정 후보가 없습니다.</p>}
+        {rows.length === 0 && <p className="p-5 text-fg2">{heading}가 없습니다.</p>}
         {rows.map((c) => (
           <Button
             key={c.origin + c.fix}
@@ -157,7 +173,7 @@ export function CandidateDetail({ candidate }: { candidate: Candidate }) {
   return (
     <div className="grid gap-4">
       <p>후속 수정만으로 결함을 확정할 수 없습니다. 두 변경을 비교해 판정하세요.</p>
-      <div className="grid gap-3 @lg:grid-cols-2">
+      <div className="grid gap-4 @2xl/review:grid-cols-2">
         {[
           ["원인 커밋", candidate.origin],
           ["수정 커밋", candidate.fix],
@@ -168,17 +184,20 @@ export function CandidateDetail({ candidate }: { candidate: Candidate }) {
           </Card>
         ))}
       </div>
-      <Card flat className="space-y-4 border border-line p-4">
+      <Card
+        flat
+        className="space-y-[var(--s3_5u)] border border-line p-4 @2xl/review:p-[var(--lh-body)]"
+      >
         <fieldset>
           <legend className="mb-3 text-title font-semibold">사용자 판정</legend>
-          <div className="grid gap-2 @lg:grid-cols-2">
+          <div className="grid gap-4 @2xl/review:grid-cols-2">
             {Object.entries(verdicts).map(([value, label]) => (
               <label
                 key={value}
-                className="flex cursor-pointer items-center gap-2 rounded-md border border-line p-3 has-checked:border-running has-checked:bg-running/10"
+                className="flex min-h-[calc(var(--sz-control-lg)_+_var(--s0_5u))] cursor-pointer items-center gap-2.5 rounded-[var(--s2_5u)] border border-line px-[var(--s3_5u)] py-2 has-checked:border-running has-checked:bg-running/10"
               >
                 <input
-                  className="accent-running"
+                  className="size-[var(--lh-ui)] shrink-0 accent-action"
                   name="verdict"
                   type="radio"
                   value={value}

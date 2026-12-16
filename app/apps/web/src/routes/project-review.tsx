@@ -8,9 +8,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Folder,
   GitBranch,
   GitCommitHorizontal,
   Layers,
+  Menu,
   RefreshCw,
   Settings2,
 } from "lucide-react";
@@ -42,7 +44,7 @@ const views = [
 ] as const;
 type View = (typeof views)[number]["id"];
 const selectClass =
-  "min-w-0 w-full rounded-md border border-line-2 bg-s1 px-3 py-2 text-body font-medium";
+  "min-h-[var(--sz-control-lg)] min-w-0 w-full rounded-[var(--s2_5u)] border border-line-2 bg-s1 pr-[var(--s3u)] pl-[var(--s9u)] py-[var(--s2u)] text-body font-medium text-fg2 focus-visible:ring-2 focus-visible:ring-ring";
 
 function ReviewNavigation({
   projectId,
@@ -60,43 +62,59 @@ function ReviewNavigation({
   return (
     <nav
       aria-label="프로젝트 코드 리뷰"
-      className="grid shrink-0 grid-cols-2 gap-2 border-b border-line p-3 @4xl:flex @4xl:w-56 @4xl:flex-col @4xl:overflow-y-auto @4xl:border-r @4xl:border-b-0 @4xl:p-4"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-4 px-4 pt-4 @4xl:w-60 @4xl:flex-col @4xl:flex-nowrap @4xl:items-stretch @4xl:justify-start @4xl:overflow-y-auto @4xl:border-r @4xl:border-line @4xl:bg-sunk @4xl:py-6"
     >
-      <select
-        aria-label="프로젝트 전환"
-        className={selectClass}
-        value={projectId}
-        onChange={(e) =>
-          void navigate({
-            to: "/projects/$projectId/review",
-            params: { projectId: e.target.value },
-          })
-        }
-      >
-        {!projects.some((p) => p.id === projectId) && (
-          <option value={projectId}>{projectId}</option>
-        )}
-        {projects.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="코드 리뷰 메뉴"
-        className={cn(selectClass, "@4xl:hidden")}
-        value={view}
-        onChange={(e) => change(e.target.value as View)}
-      >
-        {views.map((item) => (
-          <option key={item.id} value={item.id}>
-            {item.label}
-          </option>
-        ))}
-      </select>
+      <div className="relative min-w-0 max-w-full">
+        <Folder
+          aria-hidden
+          className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-fg2"
+        />
+        <select
+          aria-label="프로젝트 전환"
+          className={selectClass}
+          value={projectId}
+          onChange={(e) =>
+            void navigate({
+              to: "/projects/$projectId/review",
+              params: { projectId: e.target.value },
+            })
+          }
+        >
+          {!projects.some((p) => p.id === projectId) && (
+            <option value={projectId}>{projectId}</option>
+          )}
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="relative min-w-0 max-w-full @4xl:hidden">
+        <Menu
+          aria-hidden
+          className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-fg2"
+        />
+        <select
+          aria-label="코드 리뷰 메뉴"
+          className={selectClass}
+          value={view}
+          onChange={(e) => change(e.target.value as View)}
+        >
+          {views.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </div>
       <div className="hidden space-y-1 @4xl:block">
         <p className="pt-5 pb-2 text-ui font-semibold text-fg3">프로젝트 설정</p>
-        <Button asChild variant="ghost" className="w-full justify-start gap-3 text-fg2">
+        <Button
+          asChild
+          variant="ghost"
+          className="min-h-[var(--sz-control-lg)] w-full justify-start gap-3 text-body text-fg2"
+        >
           <Link to="/projects/$projectId" params={{ projectId }} search={{ tab: "settings" }}>
             <Settings2 aria-hidden /> 설정 개요
           </Link>
@@ -109,7 +127,7 @@ function ReviewNavigation({
             key={id}
             variant="ghost"
             aria-current={view === id ? "page" : undefined}
-            className="w-full justify-start gap-3 text-fg2 aria-[current=page]:bg-running/10 aria-[current=page]:text-running"
+            className="min-h-[var(--sz-control-lg)] w-full justify-start gap-3 text-body text-fg2 aria-[current=page]:bg-running/10 aria-[current=page]:text-running"
             onClick={() => change(id)}
           >
             <Icon aria-hidden />
@@ -176,7 +194,7 @@ function ReviewState({
       <h2 className="text-h2 font-semibold">{title}</h2>
       <p className="text-fg2">{description}</p>
       {!busy && (
-        <Button variant="outline" onClick={refresh}>
+        <Button variant="outline" size="lg" onClick={refresh}>
           <RefreshCw aria-hidden /> 다시 조회
         </Button>
       )}
@@ -186,31 +204,39 @@ function ReviewState({
 
 function ReviewTimestamp({ data, refresh }: { data: ProjectReviewOutcomes; refresh: () => void }) {
   const at = new Date(data.at * 1000);
-  const expiry = at.getTime() + 36 * 60 * 60 * 1000;
-  const stale = useNow() >= expiry;
+
   return (
-    <>
-      <div className="mt-2 flex flex-wrap items-center gap-2 text-ui text-fg2">
-        <Clock3 aria-hidden className="size-4" />
-        마지막 집계{" "}
-        <time dateTime={at.toISOString()}>
-          {at.toLocaleString("ko-KR", { dateStyle: "short", timeStyle: "short" })}
-        </time>
-        <GitCommitHorizontal aria-hidden className="size-4" />
-        기준 커밋{" "}
-        <code className="rounded-sm bg-s2 px-1.5 py-0.5" title={data.head}>
-          {data.head.slice(0, 8)}
-        </code>
-        <Button aria-label="새로 조회" variant="ghost" size="icon-sm" onClick={refresh}>
-          <RefreshCw aria-hidden />
-        </Button>
-      </div>
-      {stale && (
-        <p role="status" className="mt-2 rounded-md bg-needs/10 p-3 text-needs">
-          마지막 집계 후 36시간이 지났습니다. 최신 변경이 반영되지 않았을 수 있습니다.
-        </p>
-      )}
-    </>
+    <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-ui text-fg3">
+      <Clock3 aria-hidden className="size-4" />
+      마지막 집계{" "}
+      <time dateTime={at.toISOString()}>
+        {at.toLocaleString("ko-KR", { dateStyle: "short", timeStyle: "short" })}
+      </time>
+      <GitCommitHorizontal aria-hidden className="size-4" />
+      기준 커밋{" "}
+      <code className="rounded-sm bg-s2 px-1.5 py-0.5" title={data.head}>
+        {data.head.slice(0, 8)}
+      </code>
+      <Button
+        aria-label="새로 조회"
+        variant="ghost"
+        size="icon-sm"
+        className="@max-lg:size-[var(--sz-control-lg)]"
+        onClick={refresh}
+      >
+        <RefreshCw aria-hidden />
+      </Button>
+    </div>
+  );
+}
+
+function ReviewAge({ data }: { data: ProjectReviewOutcomes }) {
+  const stale = useNow() >= (data.at + 36 * 60 * 60) * 1000;
+  if (!stale) return null;
+  return (
+    <p role="status" className="mt-2 rounded-md bg-needs/10 p-3 text-needs">
+      마지막 집계 후 36시간이 지났습니다. 최신 변경이 반영되지 않았을 수 있습니다.
+    </p>
   );
 }
 
@@ -259,7 +285,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
   };
   const refresh = () => void query.refetch();
   return (
-    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col text-body text-fg">
+    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col bg-s1 text-body text-fg">
       <div className="flex min-h-0 flex-1 flex-col @4xl:flex-row">
         <ReviewNavigation
           projectId={projectId}
@@ -268,8 +294,8 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
           count={data?.candidates.length}
         />
         <div ref={panel} className="scroll-thin min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className="@container/review mx-auto max-w-6xl space-y-[var(--s6u)] px-[var(--s4u)] pt-[var(--s5u)] pb-[calc(var(--s7u)*4)] @lg:pb-[calc(var(--s7u)*2)] @lg:px-[calc(var(--s6u)+var(--s1u))] @lg:pt-[var(--s7u)] @6xl:px-[var(--s8u)]">
-            <div className="flex flex-wrap items-center gap-2 text-ui text-fg2">
+          <div className="@container/review mx-auto max-w-6xl space-y-[var(--s6u)] px-[var(--s4u)] pt-[var(--s4u)] pb-[calc(var(--s7u)*4)] @lg:pb-[calc(var(--s7u)*2)] @lg:px-[calc(var(--s6u)+var(--s1u))] @lg:pt-[var(--s7u)] @6xl:px-[var(--s8u)]">
+            <div className="hidden flex-wrap items-center gap-2 text-body text-fg2 @lg:flex">
               <Link
                 className="hover:underline"
                 to="/projects/$projectId"
@@ -285,29 +311,34 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
               <ChevronRight aria-hidden className="size-3.5" />
               <strong>{candidate ? "결함 후보 상세" : current.label}</strong>
             </div>
-            <header className="flex flex-wrap items-start justify-between gap-3">
+            <header className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h1
                   tabIndex={-1}
                   ref={heading}
-                  className="text-display font-semibold tracking-tight outline-none"
+                  className="w-fit text-[length:calc(var(--t-display)_-_var(--s0_5u))] leading-[1.32] font-bold tracking-tighter outline-none @2xl/review:text-[length:calc(var(--t-h2)_+_var(--t-2xs))]"
                 >
                   {candidate ? "결함 후보 상세" : current.title}
                 </h1>
-                {view !== "daily" && data && (
+                {view === "home" && data && (
                   <ReviewTimestamp key={data.at} data={data} refresh={refresh} />
                 )}
               </div>
               {view === "home" ? (
-                <Button key="editor" size="lg" onClick={() => change("editor")}>
-                  <Layers aria-hidden />
+                <Button
+                  key="editor"
+                  size="lg"
+                  className="rounded-[var(--s2_5u)] px-4"
+                  onClick={() => change("editor")}
+                >
+                  <Layers aria-hidden className="size-[var(--lh-ui)]" />
                   평가 세트 편집
                 </Button>
               ) : (
                 <Button
                   key="back"
                   variant="link"
-                  className="text-running"
+                  className="min-h-[var(--sz-control-lg)] text-body text-action"
                   onClick={() => change(candidate ? "candidates" : "home")}
                 >
                   <ChevronLeft aria-hidden />
@@ -315,6 +346,7 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
                 </Button>
               )}
             </header>
+            {view !== "daily" && data && <ReviewAge data={data} />}
             {view === "daily" ? (
               <DailyReview />
             ) : !data ? (
@@ -351,6 +383,11 @@ function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: strin
                 )}
               </>
             )}
+            <Button asChild variant="link" size="lg" className="@lg:hidden">
+              <Link to="/projects/$projectId" params={{ projectId }} search={{ tab: "settings" }}>
+                프로젝트 설정
+              </Link>
+            </Button>
           </div>
         </div>
       </div>
