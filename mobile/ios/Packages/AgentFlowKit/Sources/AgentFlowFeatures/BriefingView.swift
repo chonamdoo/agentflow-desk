@@ -124,7 +124,7 @@ public struct BriefingView: View {
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
                 } else if state.messages.isEmpty {
                     idleCanvas(
-                        minHeight: max(0, proxy.size.height - proxy.safeAreaInsets.top - proxy.safeAreaInsets.bottom),
+                        minHeight: max(0, proxy.size.height),
                         boardState: boardState,
                         orchestratorState: state,
                         isConnected: isConnected
