@@ -54,6 +54,8 @@ pub enum JournalState {
         lease_id: String,
         body: Box<ReportAttemptRequest>,
         result_sha256: String,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        client_error_retries: u32,
     },
     CancelAcking {
         lease_id: String,
@@ -139,6 +141,16 @@ impl JournalEntry {
         body: ReportAttemptRequest,
         result_sha256: String,
     ) -> Self {
+        self.with_reporting_retry(lease_id, body, result_sha256, 0)
+    }
+
+    pub fn with_reporting_retry(
+        &self,
+        lease_id: String,
+        body: ReportAttemptRequest,
+        result_sha256: String,
+        client_error_retries: u32,
+    ) -> Self {
         Self {
             request_id: self.request_id.clone(),
             platform: self.platform.clone(),
@@ -150,6 +162,7 @@ impl JournalEntry {
                 lease_id,
                 body: Box::new(body),
                 result_sha256,
+                client_error_retries,
             },
         }
     }
@@ -329,6 +342,10 @@ fn sync_dir_best_effort(dir: &Path) {
     if let Ok(file) = File::open(dir) {
         let _ = file.sync_all();
     }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 fn now_iso() -> String {
