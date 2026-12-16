@@ -1,8 +1,8 @@
 export const enPages = {
   "home.readonlyBadge": "Read-only home",
   "home.heading": "How can I help?",
-  "home.subtitle": "Start with a single note together.",
-  "home.subtitleEmpty": "Start with a single note together.",
+  "home.subtitle": "A place to work with your AI teammates.",
+  "home.subtitleEmpty": "A place to work with your AI teammates.",
   "home.hint": "You can edit your message before sending.",
   "home.starterWriting": "Polish writing",
   "home.starterWritingDraft":

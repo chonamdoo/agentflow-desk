@@ -1,4 +1,4 @@
-import { ArrowRight, type LucideIcon } from "lucide-react";
+import { ArrowRight, ArrowUpRight, ChevronRight, type LucideIcon } from "lucide-react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { Logo } from "@/components/shell/logo";
 import { shellMetrics } from "@/lib/shell-metrics";
@@ -27,18 +27,23 @@ export function RequestHeading({
   );
 }
 
+export type RequestKind = "writing" | "todo" | "project";
+
 export function RequestExample({
+  kind,
   icon: Icon,
   summary,
   className,
   children,
   ...props
 }: ComponentPropsWithoutRef<"button"> & {
+  readonly kind?: RequestKind;
   readonly icon: LucideIcon | string;
   readonly summary?: string;
 }) {
+  const Arrow = kind === "project" ? ChevronRight : kind ? ArrowUpRight : ArrowRight;
   return (
-    <button type="button" className={cn("request-example", className)} {...props}>
+    <button type="button" data-kind={kind} className={cn("request-example", className)} {...props}>
       <span aria-hidden="true" className="request-example-icon">
         {typeof Icon === "string" ? (
           <svg
@@ -62,7 +67,7 @@ export function RequestExample({
         <span className="request-example-title">{children}</span>
         {summary ? <span className="request-example-summary">{summary}</span> : null}
       </span>
-      <ArrowRight aria-hidden="true" className="request-example-arrow" />
+      <Arrow aria-hidden="true" className="request-example-arrow" />
     </button>
   );
 }

@@ -3,8 +3,8 @@ import type { enPages } from "./en-pages";
 export const koPages: Record<keyof typeof enPages, string> = {
   "home.readonlyBadge": "읽기 전용 홈",
   "home.heading": "무엇을 도와드릴까요?",
-  "home.subtitle": "한 줄의 메모부터 함께 시작해요.",
-  "home.subtitleEmpty": "한 줄의 메모부터 함께 시작해요.",
+  "home.subtitle": "AI 동료들과 함께 일하는 공간",
+  "home.subtitleEmpty": "AI 동료들과 함께 일하는 공간",
   "home.hint": "보내기 전에 내용을 고칠 수 있어요.",
   "home.starterWriting": "글 다듬기",
   "home.starterWritingDraft":
