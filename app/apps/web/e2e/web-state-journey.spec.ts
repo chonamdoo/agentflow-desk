@@ -675,14 +675,71 @@ async function executeWebJourneySequence(
         const sid = started.json?.sessionId ?? "";
         expect(sid.length).toBeGreaterThan(0);
 
+        let serverInterruptConverged = true;
         if (cmd.provider === "codex") {
-          await fetchJson(
+          await expect
+            .poll(
+              async () => {
+                const snap = await fetchJson<{ turns?: { status?: string }[] }>(
+                  state.server.url,
+                  "GET",
+                  `/sessions/${encodeURIComponent(sid)}/snapshot`,
+                  undefined,
+                  state.server.token,
+                );
+                return (
+                  snap.status === 200 &&
+                  Array.isArray(snap.json?.turns) &&
+                  snap.json.turns.some((t) => t.status === "running")
+                );
+              },
+              { timeout: 10_000 },
+            )
+            .toBe(true);
+
+          const interruptRes = await fetchJson<Record<string, unknown>>(
             state.server.url,
             "POST",
             `/sessions/${encodeURIComponent(sid)}/interrupt`,
             {},
             state.server.token,
           );
+          expect(interruptRes.status, `interrupt ${sid}: ${interruptRes.text}`).toBeLessThan(300);
+
+          await expect
+            .poll(
+              async () => {
+                const snap = await fetchJson<{ turns?: { status?: string }[] }>(
+                  state.server.url,
+                  "GET",
+                  `/sessions/${encodeURIComponent(sid)}/snapshot`,
+                  undefined,
+                  state.server.token,
+                );
+                return (
+                  snap.status === 200 &&
+                  Array.isArray(snap.json?.turns) &&
+                  snap.json.turns.length > 0 &&
+                  snap.json.turns.every((t) => t.status !== "running")
+                );
+              },
+              { timeout: 15_000 },
+            )
+            .toBe(true);
+
+          const finalSnap = await fetchJson<{ turns?: { status?: string }[] }>(
+            state.server.url,
+            "GET",
+            `/sessions/${encodeURIComponent(sid)}/snapshot`,
+            undefined,
+            state.server.token,
+          );
+          expect(finalSnap.status, `GET snapshot after interrupt: ${finalSnap.text}`).toBe(200);
+          const serverTurns = finalSnap.json?.turns ?? [];
+          serverInterruptConverged =
+            serverTurns.length === 1 &&
+            serverTurns.every((t) => t.status !== "running") &&
+            !finalSnap.text.includes("LATE_UNEXPECTED_889");
         }
 
         const threadId = `th-${cmd.turnKey}-${idx}`;
@@ -771,6 +828,7 @@ async function executeWebJourneySequence(
             ? transcript.items[itemId].item.text
             : "";
         const revived =
+          !serverInterruptConverged ||
           activeTurn(transcript, threadId) !== null ||
           transcript.turns[turnId]?.status !== "interrupted" ||
           textAfterLate !== textBeforeLate;
@@ -974,8 +1032,8 @@ async function executeWebJourneySequence(
         );
         expect(preCheck.status, `pre-revoke GET /bots: ${preCheck.text}`).toBe(200);
 
-        const ephemeralContext = await state.browser.newContext({
-          ...(cmd.viewport === "desktop_wide"
+        const viewportOpts =
+          cmd.viewport === "desktop_wide"
             ? {
                 viewport: { width: 1440, height: 900 },
                 hasTouch: false,
@@ -987,44 +1045,118 @@ async function executeWebJourneySequence(
                 hasTouch: true,
                 isMobile: true,
                 locale: "ko-KR",
-              }),
+              };
+        const ephemeralContext = await state.browser.newContext({
+          ...viewportOpts,
           extraHTTPHeaders: { authorization: `Bearer ${ephemeralCred.sessionToken}` },
         });
+        const ownerPurgeContext = await state.browser.newContext(viewportOpts);
         const ephemeralPage = await ephemeralContext.newPage();
+        const ownerPurgePage = await ownerPurgeContext.newPage();
+        let deviceRevoked = false;
         try {
-          await ephemeralPage.goto(`${ephemeralCred.baseUrl}/bots`, {
-            waitUntil: "domcontentloaded",
-          });
-          await ephemeralPage.evaluate(() => {
-            window.localStorage.setItem("af_889_session_marker", "active");
-          });
+          await ephemeralPage.goto(
+            `${ephemeralCred.baseUrl}/projects/${encodeURIComponent(state.projectId)}/new`,
+            { waitUntil: "domcontentloaded" },
+          );
+          await expect(ephemeralPage.getByTestId("new-session")).toBeVisible({ timeout: 15_000 });
           await recordStep(idx, cmd, ephemeralPage);
 
-          const revokeRes = await fetchJson<Record<string, unknown>>(
-            state.server.url,
-            "DELETE",
-            `/network/devices/${encodeURIComponent(ephemeralCred.sessionId)}`,
-            undefined,
-            state.server.token,
+          await ownerPurgePage.goto(state.server.launchUrl, { waitUntil: "domcontentloaded" });
+          await ownerPurgePage.goto(
+            `${state.server.url}/projects/${encodeURIComponent(state.projectId)}/new`,
+            { waitUntil: "domcontentloaded" },
           );
-          expect(revokeRes.status, `DELETE device: ${revokeRes.text}`).toBe(200);
+          await expect(ownerPurgePage.getByTestId("new-session")).toBeVisible({ timeout: 15_000 });
+          const draftMarker = `c49-owner-draft-${idx}-${cmd.scope}`;
+          const draftInput = ownerPurgePage.getByTestId("new-session").locator("textarea").first();
+          await draftInput.fill(draftMarker);
+          await expect
+            .poll(
+              async () =>
+                ownerPurgePage.evaluate((needle) => {
+                  for (const store of [window.sessionStorage, window.localStorage]) {
+                    for (let i = 0; i < store.length; i += 1) {
+                      const key = store.key(i);
+                      const val = key ? (store.getItem(key) ?? "") : "";
+                      if (val.includes(needle)) return true;
+                    }
+                  }
+                  return false;
+                }, draftMarker),
+              { timeout: 10_000 },
+            )
+            .toBe(true);
 
-          const enforceCleanup = !(
+          const enforceRevocation = !(
             guardControl.mode === "observe_fault" &&
             guardControl.mutation === "c49_revoked_credential_accepted"
           );
 
-          if (enforceCleanup) {
-            await ephemeralPage.evaluate(() => {
-              window.localStorage.removeItem("af_889_session_marker");
-            });
+          if (enforceRevocation) {
+            const revokeRes = await fetchJson<Record<string, unknown>>(
+              state.server.url,
+              "DELETE",
+              `/network/devices/${encodeURIComponent(ephemeralCred.sessionId)}`,
+              undefined,
+              state.server.token,
+            );
+            expect(revokeRes.status, `DELETE device: ${revokeRes.text}`).toBe(200);
+            deviceRevoked = true;
+            await ownerPurgeContext.clearCookies();
           }
 
-          await ephemeralPage.reload({ waitUntil: "domcontentloaded" });
-          const storageCleared = await ephemeralPage.evaluate(
-            () => window.localStorage.getItem("af_889_session_marker") === null,
+          await ownerPurgePage
+            .getByTestId("new-session")
+            .getByRole("searchbox")
+            .first()
+            .fill(`c49-probe-${idx}`);
+          const ownerLiveUnauthorizedVisible = await ownerPurgePage
+            .getByTestId("unauthorized")
+            .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
+            .then(() => true)
+            .catch(() => false);
+
+          const ownerDraftPurged = await ownerPurgePage.evaluate((needle) => {
+            for (const store of [window.sessionStorage, window.localStorage]) {
+              for (let i = 0; i < store.length; i += 1) {
+                const key = store.key(i);
+                const val = key ? (store.getItem(key) ?? "") : "";
+                if (val.includes(needle)) return false;
+              }
+            }
+            return true;
+          }, draftMarker);
+
+          await ephemeralPage
+            .getByTestId("new-session")
+            .getByRole("searchbox")
+            .first()
+            .fill(`c49-probe-${idx}`);
+          const liveUnauthorizedVisible = await ephemeralPage
+            .getByTestId("unauthorized")
+            .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
+            .then(() => true)
+            .catch(() => false);
+
+          const tokenLeakedInWebStorage = await ephemeralPage.evaluate((tokenNeedle) => {
+            for (const store of [window.localStorage, window.sessionStorage]) {
+              for (let i = 0; i < store.length; i += 1) {
+                const key = store.key(i);
+                const val = key ? (store.getItem(key) ?? "") : "";
+                if (val.includes(tokenNeedle)) return true;
+              }
+            }
+            return false;
+          }, ephemeralCred.sessionToken);
+          const cookies = await ephemeralContext.cookies();
+          const cookieLeakedToken = cookies.some((c) =>
+            c.value.includes(ephemeralCred.sessionToken),
           );
-          const unauthorizedVisible = await ephemeralPage
+          const storageClean = !tokenLeakedInWebStorage && !cookieLeakedToken && ownerDraftPurged;
+
+          await ephemeralPage.reload({ waitUntil: "domcontentloaded" });
+          const reloadLockedVisible = await ephemeralPage
             .getByTestId("unauthorized")
             .or(
               ephemeralPage.getByRole("heading", {
@@ -1032,7 +1164,7 @@ async function executeWebJourneySequence(
               }),
             )
             .first()
-            .waitFor({ state: "visible", timeout: enforceCleanup ? 10_000 : 500 })
+            .waitFor({ state: "visible", timeout: enforceRevocation ? 10_000 : 800 })
             .then(() => true)
             .catch(() => false);
 
@@ -1053,13 +1185,14 @@ async function executeWebJourneySequence(
             ephemeralCred.sessionToken,
           );
           const afterBots = await countServerBots(state.server);
-          const effectiveStaleStatus = enforceCleanup ? staleRes.status : 200;
 
           if (
-            effectiveStaleStatus !== 401 ||
+            staleRes.status !== 401 ||
             afterBots !== beforeBots ||
-            !storageCleared ||
-            !unauthorizedVisible
+            !storageClean ||
+            !ownerLiveUnauthorizedVisible ||
+            !liveUnauthorizedVisible ||
+            !reloadLockedVisible
           ) {
             effects = { ...effects, deniedSideEffects: effects.deniedSideEffects + 1 };
             return {
@@ -1068,7 +1201,7 @@ async function executeWebJourneySequence(
                 failureCode: WEB_MUTATION_VIOLATION_CODES.c49_revoked_credential_accepted,
                 detailRedacted: redactTaggedValue(
                   "detail",
-                  `c49 staleStatus=${effectiveStaleStatus} bots=${beforeBots}->${afterBots} storageCleared=${storageCleared} lockVisible=${unauthorizedVisible}`,
+                  `c49 staleStatus=${staleRes.status} bots=${beforeBots}->${afterBots} storageClean=${storageClean} ownerLock=${ownerLiveUnauthorizedVisible} liveLock=${liveUnauthorizedVisible} reloadLock=${reloadLockedVisible}`,
                 ),
                 sideEffects: effects,
                 recordedSteps,
@@ -1083,6 +1216,16 @@ async function executeWebJourneySequence(
             staleCredentialRejections: effects.staleCredentialRejections + 1,
           };
         } finally {
+          if (!deviceRevoked) {
+            await fetchJson<Record<string, unknown>>(
+              state.server.url,
+              "DELETE",
+              `/network/devices/${encodeURIComponent(ephemeralCred.sessionId)}`,
+              undefined,
+              state.server.token,
+            ).catch(() => {});
+          }
+          await ownerPurgeContext.close();
           await ephemeralContext.close();
         }
         break;
