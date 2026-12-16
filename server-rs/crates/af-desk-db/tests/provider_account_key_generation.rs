@@ -38,7 +38,7 @@ fn key_generation_counts_every_key_event_and_survives_account_deletion() {
     let db = open_db("lifecycle");
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 0);
 
-    db.create_provider_account_with_key(&direct_input("acct"))
+    db.create_provider_account_with_key(&direct_input("acct"), "reg-1")
         .expect("create");
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 1);
 
@@ -46,7 +46,7 @@ fn key_generation_counts_every_key_event_and_survives_account_deletion() {
         .expect("label only");
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 1);
 
-    db.update_provider_account_with_key_rotation("acct", &json!({"enabled": false}), None)
+    db.update_provider_account_with_key_rotation("acct", &json!({"enabled": false}), None, "reg-2")
         .expect("rotate");
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 2);
 
@@ -55,7 +55,7 @@ fn key_generation_counts_every_key_event_and_survives_account_deletion() {
     assert!(db.get_provider_account("acct").is_err());
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 3);
 
-    db.create_provider_account_with_key(&direct_input("acct"))
+    db.create_provider_account_with_key(&direct_input("acct"), "reg-1")
         .expect("register again");
     assert_eq!(db.provider_account_key_generation("acct").expect("read"), 4);
 }
@@ -74,11 +74,55 @@ fn plain_account_lifecycle_never_touches_key_generations() {
 #[test]
 fn failed_registration_leaves_no_generation_row() {
     let db = open_db("rollback");
-    db.create_provider_account_with_key(&direct_input("dup"))
+    db.create_provider_account_with_key(&direct_input("dup"), "reg-d")
         .expect("create");
     assert!(
-        db.create_provider_account_with_key(&direct_input("dup"))
+        db.create_provider_account_with_key(&direct_input("dup"), "reg-d")
             .is_err()
     );
     assert_eq!(db.provider_account_key_generation("dup").expect("read"), 1);
+}
+
+#[test]
+fn registration_ids_follow_create_and_rotation_and_only_live_accounts_are_listed() {
+    let db = open_db("registrations");
+    db.create_provider_account_with_key(&direct_input("acct"), "reg-1")
+        .expect("create");
+    assert_eq!(
+        db.provider_account_key_registrations()
+            .expect("registrations")
+            .get("acct")
+            .map(String::as_str),
+        Some("reg-1")
+    );
+    db.update_provider_account_with_key_rotation(
+        "acct",
+        &json!({"label": "Renamed"}),
+        None,
+        "reg-2",
+    )
+    .expect("rotate");
+    assert_eq!(
+        db.provider_account_key_registrations()
+            .expect("registrations")
+            .get("acct")
+            .map(String::as_str),
+        Some("reg-2")
+    );
+    db.delete_provider_account_revoking_key("acct")
+        .expect("revoke");
+    assert!(
+        db.provider_account_key_registrations()
+            .expect("registrations")
+            .is_empty()
+    );
+    db.create_provider_account_with_key(&direct_input("acct"), "reg-3")
+        .expect("register again");
+    assert_eq!(
+        db.provider_account_key_registrations()
+            .expect("registrations")
+            .get("acct")
+            .map(String::as_str),
+        Some("reg-3")
+    );
 }

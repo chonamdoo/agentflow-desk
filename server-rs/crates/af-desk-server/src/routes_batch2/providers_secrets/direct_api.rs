@@ -1,12 +1,17 @@
 use std::collections::HashSet;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 
+use af_desk_db::DeskDb;
 use af_vault::VaultError;
-use af_vault::keychain_file::KeychainOnlyFile;
+use af_vault::keychain_file::{KeyEntry, KeychainOnlyFile};
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{
     DbError, PatchApiKey, db_error_response, extract_non_empty_api_key, is_direct_api_account,
@@ -14,7 +19,7 @@ use super::{
     run_db, take_patch_api_key, wrap_provider_account_with_status,
 };
 use crate::capability::{Capability, Reason, unavailable_response};
-use crate::routes_batch2::Batch2Context;
+use crate::routes_batch2::{Batch2Context, Batch2State};
 
 const CREATE_FIELDS: [&str; 6] = [
     "id",
@@ -25,6 +30,9 @@ const CREATE_FIELDS: [&str; 6] = [
     "enabled",
 ];
 const PATCH_FIELDS: [&str; 4] = ["providerKind", "label", "enabled", "apiKey"];
+const LABEL_MAX_UTF16_UNITS: usize = 60;
+
+pub(super) type SerialGuard = OwnedMutexGuard<()>;
 
 pub(super) fn canonical_kind(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
@@ -48,15 +56,19 @@ fn has_field_outside(body: &Value, allowed: &[&str]) -> bool {
         .is_some_and(|obj| obj.keys().any(|key| !allowed.contains(&key.as_str())))
 }
 
-fn key_file(ctx: &Batch2Context<'_>) -> KeychainOnlyFile {
-    KeychainOnlyFile::new(ctx.data_dir, ctx.state.direct_api_keystore())
+fn label_is_invalid(body: &Value) -> bool {
+    let Some(label) = body.get("label") else {
+        return false;
+    };
+    let Some(text) = label.as_str() else {
+        return true;
+    };
+    let units = text.trim().encode_utf16().count();
+    !(1..=LABEL_MAX_UTF16_UNITS).contains(&units)
 }
 
-pub(super) fn configured_key_names(ctx: &Batch2Context<'_>) -> HashSet<String> {
-    key_file(ctx)
-        .names()
-        .map(|names| names.into_iter().collect())
-        .unwrap_or_default()
+pub(super) async fn acquire(ctx: &Batch2Context<'_>) -> SerialGuard {
+    Arc::clone(&ctx.state.direct_api_lock).lock_owned().await
 }
 
 pub(super) fn uses_key_file(account: &Value) -> bool {
@@ -68,11 +80,76 @@ pub(super) fn uses_key_file(account: &Value) -> bool {
         && account["vaultSecretRef"].as_str() == Some(format!("vault:{}", key_name(id)).as_str())
 }
 
-pub(super) fn account_key_name(account: &Value) -> Option<String> {
+pub(super) fn key_ready(account: &Value, ready: &HashSet<String>) -> Option<bool> {
     if !uses_key_file(account) {
         return None;
     }
-    account["id"].as_str().map(key_name)
+    Some(account["id"].as_str().is_some_and(|id| ready.contains(id)))
+}
+
+struct Env {
+    db: Arc<DeskDb>,
+    state: Arc<Batch2State>,
+    data_dir: PathBuf,
+}
+
+impl Env {
+    fn from_ctx(ctx: &Batch2Context<'_>) -> Self {
+        Self {
+            db: Arc::clone(ctx.db),
+            state: Arc::clone(ctx.state),
+            data_dir: ctx.data_dir.to_path_buf(),
+        }
+    }
+
+    async fn key_op<T, F>(&self, op: F) -> Result<T, VaultError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&KeychainOnlyFile) -> Result<T, VaultError> + Send + 'static,
+    {
+        let file = KeychainOnlyFile::new(&self.data_dir, self.state.direct_api_keystore());
+        tokio::task::spawn_blocking(move || op(&file))
+            .await
+            .map_err(|err| VaultError::IoFailure(err.to_string()))?
+    }
+
+    async fn restore(&self, name: String, previous: Option<KeyEntry>) -> Result<(), VaultError> {
+        self.key_op(move |file| file.restore(&name, previous)).await
+    }
+}
+
+pub(super) async fn ready_account_ids(ctx: &Batch2Context<'_>) -> HashSet<String> {
+    let registrations = run_db(ctx.db, |db| db.provider_account_key_registrations())
+        .await
+        .unwrap_or_default();
+    if registrations.is_empty() {
+        return HashSet::new();
+    }
+    let stored = Env::from_ctx(ctx)
+        .key_op(|file| file.registrations())
+        .await
+        .unwrap_or_default();
+    registrations
+        .into_iter()
+        .filter(|(id, registration)| stored.get(&key_name(id)) == Some(registration))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+enum Failure {
+    Key(VaultError),
+    Db(DbError),
+    RestoreFailed,
+    Exists,
+}
+
+async fn detach<F>(work: F) -> Result<Value, Failure>
+where
+    F: Future<Output = Result<Value, Failure>> + Send + 'static,
+{
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|err| Err(Failure::Key(VaultError::IoFailure(err.to_string()))))
 }
 
 fn invalid_request(ctx: &Batch2Context<'_>, message: &str) -> Response<Full<Bytes>> {
@@ -85,20 +162,36 @@ fn invalid_request(ctx: &Batch2Context<'_>, message: &str) -> Response<Full<Byte
     )
 }
 
-fn key_error_response(
-    err: &VaultError,
+fn failure_response(
+    failure: Failure,
     capability: Capability,
     ctx: &Batch2Context<'_>,
 ) -> Response<Full<Bytes>> {
-    match err {
-        VaultError::IoFailure(_) => json_error_opts(
+    let b1 = ctx.as_batch1();
+    match failure {
+        Failure::Exists => json_error_opts(
+            StatusCode::CONFLICT,
+            "provider_account_exists",
+            "A provider account with this id already exists",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Failure::Db(err) => db_error_response(err, &b1),
+        Failure::RestoreFailed => json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "write_failed",
+            "The account change failed and the stored key could not be restored; register the key again",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Failure::Key(VaultError::IoFailure(_)) => json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "write_failed",
             "Failed to store secret",
             ctx.csp_host,
             ctx.skip_csp,
         ),
-        _ => unavailable_response(
+        Failure::Key(_) => unavailable_response(
             capability,
             Reason::MissingDependency,
             ctx.csp_host,
@@ -107,14 +200,26 @@ fn key_error_response(
     }
 }
 
-fn restore_failed_response(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    json_error_opts(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "write_failed",
-        "The account change failed and the stored key could not be restored; register the key again",
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+async fn account_response(
+    ctx: &Batch2Context<'_>,
+    status: StatusCode,
+    account: Value,
+) -> Response<Full<Bytes>> {
+    let status_ctx = load_account_status_context(ctx).await;
+    let wrapped = wrap_provider_account_with_status(account, &status_ctx);
+    json_response_opts(status, &wrapped, ctx.csp_host, ctx.skip_csp)
+}
+
+async fn undo_key_change(
+    env: &Env,
+    name: String,
+    previous: Option<KeyEntry>,
+    err: DbError,
+) -> Failure {
+    match env.restore(name, previous).await {
+        Ok(()) => Failure::Db(err),
+        Err(_) => Failure::RestoreFailed,
+    }
 }
 
 pub(super) async fn create(
@@ -122,7 +227,6 @@ pub(super) async fn create(
     mut body: Value,
     raw_kind: &str,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     let Some(capability) = Capability::for_direct_api_runtime(raw_kind) else {
         return invalid_request(ctx, "Unsupported providerKind");
     };
@@ -131,6 +235,9 @@ pub(super) async fn create(
             ctx,
             "Direct API accounts accept only id, providerKind, label, authMode, apiKey, enabled",
         );
+    }
+    if label_is_invalid(&body) {
+        return invalid_request(ctx, "label must be 1-60 characters after trimming");
     }
     if body.get("authMode").and_then(Value::as_str) != Some("api_key") {
         return invalid_request(ctx, "Direct API accounts require authMode api_key");
@@ -159,63 +266,58 @@ pub(super) async fn create(
         "vaultSecretRef".to_string(),
         Value::String(format!("vault:{name}")),
     );
-    let _serial = ctx.state.direct_api_lock.lock().await;
-    let lookup_id = id.clone();
-    match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-        Ok(_) => {
-            return json_error_opts(
-                StatusCode::CONFLICT,
-                "provider_account_exists",
-                "A provider account with this id already exists",
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
+    let guard = acquire(ctx).await;
+    let env = Env::from_ctx(ctx);
+    let outcome = detach(async move {
+        let _guard = guard;
+        let lookup_id = id.clone();
+        match run_db(&env.db, move |db| db.get_provider_account(&lookup_id)).await {
+            Ok(_) => return Err(Failure::Exists),
+            Err(DbError::NotFound { .. }) => {}
+            Err(err) => return Err(Failure::Db(err)),
         }
-        Err(DbError::NotFound { .. }) => {}
-        Err(err) => return db_error_response(err, &b1),
-    }
-    let file = key_file(ctx);
-    let previous = match file.put(&name, &api_key) {
-        Ok(previous) => previous,
-        Err(err) => return key_error_response(&err, capability, ctx),
-    };
-    match run_db(ctx.db, move |db| db.create_provider_account_with_key(&body)).await {
-        Ok(acc) => {
-            let status_ctx = load_account_status_context(ctx).await;
-            let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
-            json_response_opts(StatusCode::CREATED, &wrapped, ctx.csp_host, ctx.skip_csp)
+        let registration = new_uuid();
+        let (put_name, put_registration) = (name.clone(), registration.clone());
+        let previous = env
+            .key_op(move |file| file.put(&put_name, &api_key, &put_registration))
+            .await
+            .map_err(Failure::Key)?;
+        match run_db(&env.db, move |db| {
+            db.create_provider_account_with_key(&body, &registration)
+        })
+        .await
+        {
+            Ok(account) => Ok(account),
+            Err(err) => Err(undo_key_change(&env, name, previous, err).await),
         }
-        Err(err) => {
-            if file.restore(&name, previous).is_err() {
-                return restore_failed_response(ctx);
-            }
-            db_error_response(err, &b1)
-        }
+    })
+    .await;
+    match outcome {
+        Ok(account) => account_response(ctx, StatusCode::CREATED, account).await,
+        Err(failure) => failure_response(failure, capability, ctx),
     }
 }
 
 pub(super) async fn patch(
     ctx: &Batch2Context<'_>,
+    guard: SerialGuard,
     id: String,
+    existing: Value,
     mut body: Value,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
     if has_field_outside(&body, &PATCH_FIELDS) {
         return invalid_request(
             ctx,
             "Direct API accounts accept only label, enabled, apiKey, providerKind",
         );
     }
+    if label_is_invalid(&body) {
+        return invalid_request(ctx, "label must be 1-60 characters after trimming");
+    }
     let api_key = match take_patch_api_key(&mut body) {
         Ok(PatchApiKey::Omitted) => None,
         Ok(PatchApiKey::Provided(v)) => Some(v),
         Err(msg) => return invalid_request(ctx, msg),
-    };
-    let _serial = ctx.state.direct_api_lock.lock().await;
-    let lookup_id = id.clone();
-    let existing = match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-        Ok(acc) => acc,
-        Err(err) => return db_error_response(err, &b1),
     };
     let Some(capability) = existing["providerKind"]
         .as_str()
@@ -237,73 +339,93 @@ pub(super) async fn patch(
     }
     let owner_data_dir = ctx.data_dir.to_path_buf();
     let invalidate_probe = api_key.is_some() || body.get("enabled").is_some();
-    let patch_id = id.clone();
-    let res = if let Some(key_value) = api_key {
-        let name = key_name(&id);
-        let file = key_file(ctx);
-        let previous = match file.put(&name, &key_value) {
-            Ok(previous) => previous,
-            Err(err) => return key_error_response(&err, capability, ctx),
+    let env = Env::from_ctx(ctx);
+    let work_id = id.clone();
+    let outcome = detach(async move {
+        let _guard = guard;
+        let Some(key_value) = api_key else {
+            return run_db(&env.db, move |db| {
+                db.update_provider_account_for_actor(
+                    &work_id,
+                    &body,
+                    Some(owner_data_dir.as_path()),
+                )
+            })
+            .await
+            .map_err(Failure::Db);
         };
-        let res = run_db(ctx.db, move |db| {
-            db.update_provider_account_with_key_rotation(&id, &body, Some(owner_data_dir.as_path()))
-        })
-        .await;
-        if res.is_err() && file.restore(&name, previous).is_err() {
-            return restore_failed_response(ctx);
-        }
-        res
-    } else {
-        run_db(ctx.db, move |db| {
-            db.update_provider_account_for_actor(&id, &body, Some(owner_data_dir.as_path()))
+        let name = key_name(&work_id);
+        let registration_lookup = work_id.clone();
+        let registration = run_db(&env.db, move |db| {
+            Ok(db
+                .provider_account_key_registrations()?
+                .remove(&registration_lookup))
         })
         .await
-    };
-    match res {
-        Ok(acc) => {
-            if invalidate_probe {
-                remove_probe_entry(ctx.data_dir, &patch_id);
-            }
-            let status_ctx = load_account_status_context(ctx).await;
-            let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
-            json_response_opts(StatusCode::OK, &wrapped, ctx.csp_host, ctx.skip_csp)
+        .map_err(Failure::Db)?
+        .unwrap_or_else(new_uuid);
+        let (put_name, put_registration) = (name.clone(), registration.clone());
+        let previous = env
+            .key_op(move |file| file.put(&put_name, &key_value, &put_registration))
+            .await
+            .map_err(Failure::Key)?;
+        match run_db(&env.db, move |db| {
+            db.update_provider_account_with_key_rotation(
+                &work_id,
+                &body,
+                Some(owner_data_dir.as_path()),
+                &registration,
+            )
+        })
+        .await
+        {
+            Ok(account) => Ok(account),
+            Err(err) => Err(undo_key_change(&env, name, previous, err).await),
         }
-        Err(err) => db_error_response(err, &b1),
+    })
+    .await;
+    match outcome {
+        Ok(account) => {
+            if invalidate_probe {
+                remove_probe_entry(ctx.data_dir, &id);
+            }
+            account_response(ctx, StatusCode::OK, account).await
+        }
+        Err(failure) => failure_response(failure, capability, ctx),
     }
 }
 
 pub(super) async fn delete(
     ctx: &Batch2Context<'_>,
+    guard: SerialGuard,
     id: String,
     capability: Capability,
 ) -> Response<Full<Bytes>> {
-    let b1 = ctx.as_batch1();
-    let file = key_file(ctx);
-    let name = key_name(&id);
-    let previous = match file.remove(&name) {
-        Ok(previous) => previous,
-        Err(err) => return key_error_response(&err, capability, ctx),
-    };
-    let delete_id = id.clone();
-    match run_db(ctx.db, move |db| {
-        db.delete_provider_account_revoking_key(&delete_id)
+    let env = Env::from_ctx(ctx);
+    let work_id = id.clone();
+    let outcome = detach(async move {
+        let _guard = guard;
+        let name = key_name(&work_id);
+        let remove_name = name.clone();
+        let previous = env
+            .key_op(move |file| file.remove(&remove_name))
+            .await
+            .map_err(Failure::Key)?;
+        match run_db(&env.db, move |db| {
+            db.delete_provider_account_revoking_key(&work_id)
+        })
+        .await
+        {
+            Ok(()) => Ok(json!({ "ok": true })),
+            Err(err) => Err(undo_key_change(&env, name, previous, err).await),
+        }
     })
-    .await
-    {
-        Ok(()) => {
+    .await;
+    match outcome {
+        Ok(body) => {
             remove_probe_entry(ctx.data_dir, &id);
-            json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )
+            json_response_opts(StatusCode::OK, &body, ctx.csp_host, ctx.skip_csp)
         }
-        Err(err) => {
-            if file.restore(&name, previous).is_err() {
-                return restore_failed_response(ctx);
-            }
-            db_error_response(err, &b1)
-        }
+        Err(failure) => failure_response(failure, capability, ctx),
     }
 }

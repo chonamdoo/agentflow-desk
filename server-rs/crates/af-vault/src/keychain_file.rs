@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
@@ -14,7 +15,19 @@ pub const KEY_FILE_NAME: &str = "direct-api-keys.vault";
 pub const KEY_FILE_KEYCHAIN_ACCOUNT: &str = "direct-api-keys-master-key-v1";
 const KEY_FILE_AAD_CONTEXT: &str = "desk.direct-api-keys.v1";
 
-type Entries = BTreeMap<String, Zeroizing<String>>;
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    pub value: Zeroizing<String>,
+    pub registration: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredEntry {
+    value: String,
+    registration: String,
+}
+
+type Entries = BTreeMap<String, KeyEntry>;
 
 pub struct KeychainOnlyFile {
     path: PathBuf,
@@ -40,12 +53,10 @@ impl KeychainOnlyFile {
     }
 
     fn read_entries(&self) -> Result<(Entries, Option<VaultMasterKey>), VaultError> {
-        let raw = read_file_no_symlink(&self.path)?;
-        let key = self.load_key()?;
-        let Some(raw) = raw else {
-            return Ok((Entries::new(), key));
+        let Some(raw) = read_file_no_symlink(&self.path)? else {
+            return Ok((Entries::new(), None));
         };
-        let key = key.ok_or_else(|| {
+        let key = self.load_key()?.ok_or_else(|| {
             VaultError::ProtectedStorageUnavailable(
                 "master key for the existing key file is missing from the OS keychain".to_string(),
             )
@@ -53,14 +64,22 @@ impl KeychainOnlyFile {
         let envelope: EncryptedVaultEnvelope = serde_json::from_slice(&raw)
             .map_err(|_| VaultError::InvalidEnvelope("key file is not a valid JSON envelope"))?;
         let plaintext = decrypt_envelope(&key, KEY_FILE_AAD_CONTEXT, &envelope)?;
-        let decoded: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
+        let decoded: BTreeMap<String, StoredEntry> = serde_json::from_slice(&plaintext)
             .map_err(|_| VaultError::InvalidEnvelope("key file payload is invalid JSON"))?;
         if decoded.keys().any(|k| !is_valid_secret_key(k)) {
             return Err(VaultError::InvalidSecretKey);
         }
         let entries = decoded
             .into_iter()
-            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .map(|(k, v)| {
+                (
+                    k,
+                    KeyEntry {
+                        value: Zeroizing::new(v.value),
+                        registration: v.registration,
+                    },
+                )
+            })
             .collect();
         Ok((entries, Some(key)))
     }
@@ -80,21 +99,32 @@ impl KeychainOnlyFile {
         }
         let key = match key {
             Some(key) => key,
-            None => {
-                let generated = VaultMasterKey::generate()?;
-                self.keystore
-                    .store_master_key(
-                        VAULT_KEYCHAIN_SERVICE,
-                        KEY_FILE_KEYCHAIN_ACCOUNT,
-                        &generated,
-                    )
-                    .map_err(keystore_error)?;
-                generated
-            }
+            None => match self.load_key()? {
+                Some(existing) => existing,
+                None => {
+                    let generated = VaultMasterKey::generate()?;
+                    self.keystore
+                        .store_master_key(
+                            VAULT_KEYCHAIN_SERVICE,
+                            KEY_FILE_KEYCHAIN_ACCOUNT,
+                            &generated,
+                        )
+                        .map_err(keystore_error)?;
+                    generated
+                }
+            },
         };
-        let plain: BTreeMap<&str, &str> = entries
+        let plain: BTreeMap<&str, serde_json::Value> = entries
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    serde_json::json!({
+                        "value": v.value.as_str(),
+                        "registration": v.registration,
+                    }),
+                )
+            })
             .collect();
         let payload = Zeroizing::new(
             serde_json::to_vec(&plain).map_err(|e| VaultError::IoFailure(e.to_string()))?,
@@ -105,23 +135,26 @@ impl KeychainOnlyFile {
         write_file_atomic_0600(&self.path, &encoded)
     }
 
-    pub fn names(&self) -> Result<Vec<String>, VaultError> {
+    pub fn registrations(&self) -> Result<BTreeMap<String, String>, VaultError> {
         let (entries, _) = self.read_entries()?;
-        Ok(entries.into_keys().collect())
+        Ok(entries
+            .into_iter()
+            .map(|(name, entry)| (name, entry.registration))
+            .collect())
     }
 
-    pub fn contains(&self, name: &str) -> Result<bool, VaultError> {
-        let (entries, _) = self.read_entries()?;
-        Ok(entries.contains_key(name))
-    }
-
-    pub fn get(&self, name: &str) -> Result<Option<Zeroizing<String>>, VaultError> {
+    pub fn get(&self, name: &str) -> Result<Option<KeyEntry>, VaultError> {
         let (mut entries, _) = self.read_entries()?;
         Ok(entries.remove(name))
     }
 
-    pub fn put(&self, name: &str, value: &str) -> Result<Option<Zeroizing<String>>, VaultError> {
-        if !is_valid_secret_key(name) {
+    pub fn put(
+        &self,
+        name: &str,
+        value: &str,
+        registration: &str,
+    ) -> Result<Option<KeyEntry>, VaultError> {
+        if !is_valid_secret_key(name) || registration.trim().is_empty() {
             return Err(VaultError::InvalidSecretKey);
         }
         let trimmed = value.trim();
@@ -129,12 +162,18 @@ impl KeychainOnlyFile {
             return Err(VaultError::EmptySecretValue);
         }
         let (mut entries, key) = self.read_entries()?;
-        let previous = entries.insert(name.to_string(), Zeroizing::new(trimmed.to_string()));
+        let previous = entries.insert(
+            name.to_string(),
+            KeyEntry {
+                value: Zeroizing::new(trimmed.to_string()),
+                registration: registration.to_string(),
+            },
+        );
         self.write_entries(&entries, key)?;
         Ok(previous)
     }
 
-    pub fn remove(&self, name: &str) -> Result<Option<Zeroizing<String>>, VaultError> {
+    pub fn remove(&self, name: &str) -> Result<Option<KeyEntry>, VaultError> {
         if !is_valid_secret_key(name) {
             return Err(VaultError::InvalidSecretKey);
         }
@@ -146,13 +185,11 @@ impl KeychainOnlyFile {
         Ok(Some(previous))
     }
 
-    pub fn restore(
-        &self,
-        name: &str,
-        previous: Option<Zeroizing<String>>,
-    ) -> Result<(), VaultError> {
+    pub fn restore(&self, name: &str, previous: Option<KeyEntry>) -> Result<(), VaultError> {
         match previous {
-            Some(value) => self.put(name, &value).map(|_| ()),
+            Some(entry) => self
+                .put(name, &entry.value, &entry.registration)
+                .map(|_| ()),
             None => self.remove(name).map(|_| ()),
         }
     }

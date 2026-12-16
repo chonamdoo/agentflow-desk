@@ -1020,7 +1020,7 @@ fn stored_key(srv: &TestServer, id: &str) -> Option<String> {
     key_file_of(srv)
         .get(&format!("provider.{id}.apiKey"))
         .expect("read key file")
-        .map(|v| v.to_string())
+        .map(|entry| entry.value.to_string())
 }
 
 fn assert_key_is_plaintext_nowhere(srv: &TestServer, key: &str) {
@@ -1093,7 +1093,13 @@ async fn owner_creates_direct_api_account_with_key_file_entry_and_generation_one
         assert_eq!(generation(&srv, &id), 1);
         assert_eq!(listed_auth_state(&srv, &id).await, "ready");
     }
-    assert_eq!(key_file_of(&srv).names().expect("names").len(), 3);
+    assert_eq!(
+        key_file_of(&srv)
+            .registrations()
+            .expect("registrations")
+            .len(),
+        3
+    );
     assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
     assert_key_is_plaintext_nowhere(&srv, DIRECT_KEY_A);
     let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
@@ -1116,7 +1122,11 @@ async fn owner_creates_direct_api_account_with_server_generated_id() {
     let id = resp["account"]["id"].as_str().expect("id");
     assert!(id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
     assert_eq!(
-        key_file_of(&srv).names().expect("names"),
+        key_file_of(&srv)
+            .registrations()
+            .expect("registrations")
+            .into_keys()
+            .collect::<Vec<_>>(),
         vec![format!("provider.{id}.apiKey")]
     );
     srv.shutdown();
@@ -1245,6 +1255,7 @@ async fn direct_api_keys_survive_a_new_key_file_handle() {
             .get("provider.persist.apiKey")
             .expect("read")
             .expect("entry")
+            .value
             .as_str(),
         DIRECT_KEY_A
     );
@@ -1464,6 +1475,211 @@ async fn racing_create_and_delete_of_one_id_end_with_account_and_key_together_or
         assert_eq!(account_exists, delete_status == StatusCode::NOT_FOUND);
         assert_eq!(generation(&srv, &id), if account_exists { 1 } else { 2 });
     }
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_labels_follow_the_web_contract_on_create_and_patch() {
+    let srv = TestServer::start("direct-label", |_| {}).await;
+    let long = "x".repeat(61);
+    for label in [json!("   "), json!(""), json!(long), json!(7), Value::Null] {
+        let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
+        body["label"] = label.clone();
+        let (status, resp) = srv
+            .send("POST", "/api/provider-accounts", Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
+    }
+    assert!(!srv.data_dir.join("direct-api-keys.vault").exists());
+    let mut body = direct_body("openai-responses", Some("labelled"), DIRECT_KEY_A);
+    body["label"] = json!(format!("  {}  ", "y".repeat(60)));
+    let (status, resp) = srv
+        .send("POST", "/api/provider-accounts", Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    for label in [json!("   "), json!("z".repeat(61)), json!(false)] {
+        let (status, resp) = srv
+            .send(
+                "PATCH",
+                "/api/provider-accounts/labelled",
+                Some(&json!({"label": label})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
+    }
+    let (_, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    let stored = listed["accounts"][0]["account"]["label"]
+        .as_str()
+        .expect("label");
+    assert_eq!(stored.trim().chars().count(), 60);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_status_ignores_leftover_probe_results() {
+    let srv = TestServer::start("direct-probe-cache", |_| {}).await;
+    fs::write(
+        srv.data_dir.join("provider-account-probes.json"),
+        serde_json::to_vec(&json!({
+            "stale": {
+                "authState": "needs_login",
+                "accountEmail": "old@example.test",
+                "lastCheckedAt": "2026-01-01T00:00:00.000Z"
+            }
+        }))
+        .expect("encode"),
+    )
+    .expect("seed probe cache");
+    let (status, created) = create_direct(&srv, "stale", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["status"]["authState"], "ready", "{created}");
+    assert!(created["status"]["accountEmail"].is_null(), "{created}");
+    assert_eq!(listed_auth_state(&srv, "stale").await, "ready");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_key_with_a_different_registration_is_missing_until_rekeyed() {
+    let srv = TestServer::start("direct-registration", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "swap", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    key_file_of(&srv)
+        .put(
+            "provider.swap.apiKey",
+            DIRECT_KEY_B,
+            "registration-from-another-life",
+        )
+        .expect("simulate a key registered for a different account row");
+    assert_eq!(listed_auth_state(&srv, "swap").await, "missing_key");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/swap",
+            Some(&json!({"label": "Still missing"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "missing_key", "{resp}");
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/swap",
+            Some(&json!({"apiKey": DIRECT_KEY_A})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["status"]["authState"], "ready", "{resp}");
+    assert_eq!(listed_auth_state(&srv, "swap").await, "ready");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn shared_reference_names_do_not_mix_the_two_key_stores() {
+    let srv = TestServer::start("direct-shared-ref", |_| {}).await;
+    let (status, plain) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "providerKind": "claude",
+                "label": "Plain",
+                "authMode": "api_key",
+                "apiKey": "sk-test-plain-shared-7304",
+                "vaultSecretRef": "vault:provider.shared.apiKey",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    let plain_id = plain["account"]["id"].as_str().expect("id").to_string();
+    let (status, resp) = create_direct(&srv, "shared", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let (status, resp) = srv
+        .send(
+            "DELETE",
+            &format!("/api/provider-accounts/{plain_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let secrets = secrets_snapshot(&srv.data_dir).unwrap_or_default();
+    assert!(!contains_subslice(&secrets, b"sk-test-plain-shared-7304"));
+    assert_eq!(stored_key(&srv, "shared").as_deref(), Some(DIRECT_KEY_A));
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn account_listing_never_touches_the_keychain_without_direct_accounts() {
+    let srv = TestServer::start("direct-no-keychain-reads", |_| {}).await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"providerKind": "claude", "label": "Plain"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    key_file_of(&srv)
+        .put(
+            "provider.orphan.apiKey",
+            DIRECT_KEY_A,
+            "orphan-registration",
+        )
+        .expect("seed an entry without an account");
+    let counts_before = srv.keystore.operation_counts();
+    let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(srv.keystore.operation_counts(), counts_before);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn dropping_the_connection_mid_delete_still_restores_the_key_after_a_db_failure() {
+    let srv = TestServer::start("direct-cancel", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "dropped", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    db_of(&srv)
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO provider_bindings (binding_id, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id) VALUES ('bind-drop', 'openai-responses', 'model-x', 'vault_ref', 'vault:provider.dropped.apiKey', NULL, NULL, 'dropped')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed binding");
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let blocker_db = db_of(&srv);
+    let blocker = std::thread::spawn(move || {
+        blocker_db
+            .with_conn(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                let _ = held_tx.send(());
+                let _ = release_rx.recv();
+                conn.execute_batch("ROLLBACK")?;
+                Ok(())
+            })
+            .expect("hold write lock");
+    });
+    held_rx.recv().expect("write lock held");
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(600),
+        srv.send("DELETE", "/api/provider-accounts/dropped", None),
+    )
+    .await;
+    assert!(dropped.is_err(), "request should still be waiting");
+    release_tx.send(()).expect("release write lock");
+    blocker.join().expect("blocker thread");
+    let mut restored = false;
+    for _ in 0..100 {
+        if stored_key(&srv, "dropped").as_deref() == Some(DIRECT_KEY_A) {
+            restored = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(restored, "key must be restored even though the client left");
+    assert!(db_of(&srv).get_provider_account("dropped").is_ok());
+    assert_eq!(generation(&srv, "dropped"), 1);
     srv.shutdown();
 }
 
