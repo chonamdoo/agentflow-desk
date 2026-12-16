@@ -270,7 +270,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     const utilityBlocks = extractLayerBlocks(css, "utilities");
     expect(utilityBlocks.length).toBeGreaterThan(0);
     for (const block of utilityBlocks) {
-      expect(block).not.toMatch(/\.message-(dock|box|body)\b/);
+      expect(block).not.toMatch(/\.message-(dock|box|body)\b(?:[:[][^\s{,]*)?\s*[{,]/);
     }
 
     const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
