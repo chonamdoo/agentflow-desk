@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    ParentElement, Radians, SharedString, Styled, Svg, Transformation, Window, div, prelude::*, px,
-    radians, rgb, rgba,
+    ParentElement, Radians, SharedString, Stateful, Styled, Svg, Transformation, Window, div,
+    prelude::*, px, radians, rgb, rgba,
 };
 
 #[cfg(feature = "test-support")]
@@ -1142,6 +1142,98 @@ fn render_starter_cards_grid(
     grid
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeRowSpec {
+    pub id: &'static str,
+    pub tab_index: isize,
+}
+
+pub const HOME_RESUME_ROW: ResumeRowSpec = ResumeRowSpec {
+    id: "home-starter-resume-row",
+    tab_index: 0,
+};
+
+pub const PROJECT_PROBLEM_SESSION_ROW: ResumeRowSpec = ResumeRowSpec {
+    id: "project-starter-problem-session-row",
+    tab_index: 0,
+};
+
+fn render_resume_row(
+    spec: ResumeRowSpec,
+    hint: &ResumeSessionHint,
+    palette: &'static ThemePalette,
+    on_resume: ResumeSessionAction,
+) -> Stateful<Div> {
+    let sid = hint.session_id.clone();
+    div()
+        .id(spec.id)
+        .tab_index(spec.tab_index)
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .w_full()
+        .px(px(space::S3_5U))
+        .py(px(space::S2_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2_5U))
+        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .truncate()
+                        .child(SharedString::from(hint.title.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .truncate()
+                        .child(SharedString::from(hint.subtitle.clone())),
+                ),
+        )
+        .child(div().flex_shrink_0().child(icon_svg(
+            IconName::ChevronRight,
+            type_scale::UI,
+            Hsla::from(rgb(palette.fg3)),
+        )))
+}
+
+pub fn home_surface_undo_snapshot(
+    snapshot: Option<&DraftUndoSnapshot>,
+) -> Option<&DraftUndoSnapshot> {
+    snapshot.filter(|snapshot| {
+        matches!(
+            snapshot.target,
+            DraftTargetKey::Home | DraftTargetKey::Session(_)
+        )
+    })
+}
+
+pub fn project_surface_undo_snapshot<'a>(
+    snapshot: Option<&'a DraftUndoSnapshot>,
+    target: &DraftTargetKey,
+) -> Option<&'a DraftUndoSnapshot> {
+    snapshot.filter(|snapshot| &snapshot.target == target)
+}
+
 fn render_undo_banner(
     snapshot: &DraftUndoSnapshot,
     palette: &'static ThemePalette,
@@ -1261,7 +1353,6 @@ pub(crate) fn render_home_starter_surface(
         );
 
     if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
-        let sid = hint.session_id.clone();
         inner = inner.child(
             div()
                 .w_full()
@@ -1276,55 +1367,7 @@ pub(crate) fn render_home_starter_surface(
                         .text_color(rgb(palette.fg3))
                         .child("이어서 하기"),
                 )
-                .child(
-                    div()
-                        .id("home-starter-resume-row")
-                        .w_full()
-                        .px(px(space::S3_5U))
-                        .py(px(space::S2_5U))
-                        .rounded(px(radius::LG))
-                        .bg(rgb(palette.s1))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .shadow(palette.lift_1())
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2_5U))
-                        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::UI))
-                                        .line_height(px(type_scale::LH_UI))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .truncate()
-                                        .child(SharedString::from(hint.title.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .text_color(rgb(palette.fg3))
-                                        .truncate()
-                                        .child(SharedString::from(hint.subtitle.clone())),
-                                ),
-                        )
-                        .child(div().flex_shrink_0().child(icon_svg(
-                            IconName::ChevronRight,
-                            type_scale::UI,
-                            Hsla::from(rgb(palette.fg3)),
-                        ))),
-                ),
+                .child(render_resume_row(HOME_RESUME_ROW, hint, palette, on_resume)),
         );
     }
 
@@ -1344,9 +1387,7 @@ pub(crate) fn render_home_starter_surface(
                 .child(STARTER_EDIT_HINT),
         );
 
-    if let Some(snapshot) = undo_snapshot
-        && snapshot.target == DraftTargetKey::Home
-    {
+    if let Some(snapshot) = home_surface_undo_snapshot(undo_snapshot) {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -1456,7 +1497,6 @@ pub(crate) fn render_project_starter_surface(
         );
 
     if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
-        let sid = hint.session_id.clone();
         inner = inner.child(
             div()
                 .w_full()
@@ -1480,55 +1520,12 @@ pub(crate) fn render_project_starter_surface(
                         .text_color(rgb(palette.fg3))
                         .child("이전 작업 문제 확인하기"),
                 )
-                .child(
-                    div()
-                        .id("project-starter-problem-session-row")
-                        .w_full()
-                        .px(px(space::S3_5U))
-                        .py(px(space::S2_5U))
-                        .rounded(px(radius::LG))
-                        .bg(rgb(palette.s1))
-                        .hover(|s| s.bg(rgb(palette.s2)))
-                        .border_1()
-                        .border_color(rgba(palette.line2))
-                        .shadow(palette.lift_1())
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2_5U))
-                        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::UI))
-                                        .line_height(px(type_scale::LH_UI))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .truncate()
-                                        .child(SharedString::from(hint.title.clone())),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .text_color(rgb(palette.fg3))
-                                        .truncate()
-                                        .child(SharedString::from(hint.subtitle.clone())),
-                                ),
-                        )
-                        .child(div().flex_shrink_0().child(icon_svg(
-                            IconName::ChevronRight,
-                            type_scale::UI,
-                            Hsla::from(rgb(palette.fg3)),
-                        ))),
-                ),
+                .child(render_resume_row(
+                    PROJECT_PROBLEM_SESSION_ROW,
+                    hint,
+                    palette,
+                    on_resume,
+                )),
         );
     }
 
@@ -1548,9 +1545,7 @@ pub(crate) fn render_project_starter_surface(
                 .child(STARTER_EDIT_HINT),
         );
 
-    if let Some(snapshot) = undo_snapshot
-        && &snapshot.target == target
-    {
+    if let Some(snapshot) = project_surface_undo_snapshot(undo_snapshot, target) {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -1955,6 +1950,98 @@ mod tests {
         );
         assert_eq!(composer.cursor_utf8(), composer.text().len());
         assert!(undo_slot.is_some());
+    }
+
+    #[test]
+    fn home_surface_shows_undo_for_regular_session_owner_and_never_for_foreign_kinds() {
+        let mut composer = ComposerBuffer::new();
+        let mut undo_slot = None;
+        let owner = resolve_thread_draft_owner(false, None, Some("sess-a"), Some("orch"), false);
+        assert_eq!(owner, DraftTargetKey::Session("sess-a".into()));
+
+        let outcome = handle_starter_tap(
+            owner.clone(),
+            &home_starter_cards()[0],
+            &mut composer,
+            &[],
+            &mut undo_slot,
+        );
+        assert_eq!(outcome, StarterTapOutcome::AppliedDirectly);
+        let snapshot = undo_slot.as_ref().expect("session undo snapshot");
+        assert!(snapshot.matches_current_draft(&owner, composer.text(), &[]));
+        assert_eq!(
+            home_surface_undo_snapshot(undo_slot.as_ref()).map(|s| &s.target),
+            Some(&owner)
+        );
+
+        let home_owner = resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false);
+        let mut home_snapshot = snapshot.clone();
+        home_snapshot.target = home_owner;
+        assert_eq!(
+            home_surface_undo_snapshot(Some(&home_snapshot)).map(|s| &s.target),
+            Some(&DraftTargetKey::Home)
+        );
+
+        for foreign in [
+            DraftTargetKey::Project("proj-a".into()),
+            DraftTargetKey::Bot("bot-a".into()),
+            DraftTargetKey::Room("room-a".into()),
+        ] {
+            let mut foreign_snapshot = snapshot.clone();
+            foreign_snapshot.target = foreign;
+            assert_eq!(home_surface_undo_snapshot(Some(&foreign_snapshot)), None);
+        }
+        assert_eq!(home_surface_undo_snapshot(None), None);
+
+        assert!(undo_last_starter_apply(
+            &owner,
+            &mut composer,
+            &[],
+            &mut undo_slot,
+        ));
+        assert_eq!(composer.text(), "");
+        assert_eq!(home_surface_undo_snapshot(undo_slot.as_ref()), None);
+    }
+
+    #[test]
+    fn project_surface_undo_requires_exact_owner() {
+        let snapshot = DraftUndoSnapshot {
+            target: DraftTargetKey::Session("sess-a".into()),
+            previous_text: String::new(),
+            previous_cursor_utf8: 0,
+            previous_attachment_count: 0,
+            applied_text: "예시".into(),
+            applied_attachment_ids: Vec::new(),
+            applied_starter_title: "순서 정하기",
+        };
+        let same = DraftTargetKey::Session("sess-a".into());
+        assert!(project_surface_undo_snapshot(Some(&snapshot), &same).is_some());
+        for other in [
+            DraftTargetKey::Session("sess-b".into()),
+            DraftTargetKey::Project("proj-a".into()),
+            DraftTargetKey::Home,
+        ] {
+            assert!(project_surface_undo_snapshot(Some(&snapshot), &other).is_none());
+        }
+    }
+
+    #[test]
+    fn resume_rows_are_keyboard_focusable_like_starter_cards() {
+        assert_eq!(HOME_RESUME_ROW.id, "home-starter-resume-row");
+        assert_eq!(
+            PROJECT_PROBLEM_SESSION_ROW.id,
+            "project-starter-problem-session-row"
+        );
+        for spec in [HOME_RESUME_ROW, PROJECT_PROBLEM_SESSION_ROW] {
+            assert!(spec.tab_index >= 0);
+            assert!(
+                home_starter_cards()
+                    .iter()
+                    .chain(project_neutral_starter_cards().iter())
+                    .all(|card| card.id != spec.id)
+            );
+        }
+        assert_ne!(HOME_RESUME_ROW.id, PROJECT_PROBLEM_SESSION_ROW.id);
     }
 
     #[test]

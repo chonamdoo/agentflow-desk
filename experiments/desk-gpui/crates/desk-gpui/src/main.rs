@@ -7083,6 +7083,7 @@ impl DeskApp {
                 self.thread_draft_origin = None;
             }
             self.bots_pane.update(cx, |pane, cx| {
+                pane.set_bot_prompt_generation(generation);
                 if pane.on_connection_scope_changed(next_scope) {
                     cx.notify();
                 }
@@ -9572,6 +9573,17 @@ impl DeskApp {
             }
             BackendMsg::RoomsLoaded(result) => {
                 if let Ok(rooms) = result {
+                    let archived_ids = {
+                        let pane = self.bots_pane.read(cx);
+                        newly_archived_room_ids(&rooms, |room_id| pane.is_room_archived(room_id))
+                    };
+                    if !archived_ids.is_empty() {
+                        self.bots_pane.update(cx, |pane, cx| {
+                            for room_id in &archived_ids {
+                                pane.mark_room_archived(room_id, cx);
+                            }
+                        });
+                    }
                     let filtered_rooms: Vec<_> = {
                         let pane = self.bots_pane.read(cx);
                         rooms
@@ -10162,6 +10174,8 @@ impl DeskApp {
                     return;
                 }
                 self.bot_roster_snapshot_at = Some(requested_at);
+                self.bots_pane
+                    .update(cx, |pane, _| pane.set_bot_prompt_generation(connection));
                 let had_bots = self.bots_count > 0 || self.active_bot_id.is_some();
                 self.bots_estop = estop;
                 self.sync_pre_send_readiness_slot(cx);
@@ -13774,6 +13788,22 @@ fn should_leave_bots_mode_after_delete(
     active_room_id: Option<&str>,
 ) -> bool {
     in_bots_mode && (was_active_bot || matched_active_bot_id) && active_room_id.is_none()
+}
+
+fn newly_archived_room_ids(
+    rooms: &[desk_protocol::RoomSummary],
+    already_archived: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for room in rooms {
+        if room.state.trim().eq_ignore_ascii_case("ARCHIVED")
+            && !already_archived(&room.room_id)
+            && !ids.contains(&room.room_id)
+        {
+            ids.push(room.room_id.clone());
+        }
+    }
+    ids
 }
 
 fn room_summary_to_sidebar_item(room: &desk_protocol::RoomSummary) -> RoomSidebarItem {
@@ -21322,6 +21352,29 @@ fn resolve_af_start_close_navigation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rooms_list_tombstones_archived_rooms_before_filtering() {
+        let room = |id: &str, state: &str| desk_protocol::RoomSummary {
+            room_id: id.to_string(),
+            state: state.to_string(),
+            ..Default::default()
+        };
+        let rooms = vec![
+            room("live", "ACTIVE"),
+            room("active-archived", "ARCHIVED"),
+            room("lower-archived", " archived "),
+            room("known", "ARCHIVED"),
+            room("active-archived", "ARCHIVED"),
+        ];
+        let tombstoned: HashSet<String> = HashSet::from(["known".to_string()]);
+        assert_eq!(
+            newly_archived_room_ids(&rooms, |id| tombstoned.contains(id)),
+            vec!["active-archived".to_string(), "lower-archived".to_string()]
+        );
+        assert!(newly_archived_room_ids(&rooms[..1], |_| false).is_empty());
+        assert!(newly_archived_room_ids(&rooms, |_| true).is_empty());
+    }
 
     #[test]
     fn settings_estop_button_and_label_follow_connection_and_host_mode() {

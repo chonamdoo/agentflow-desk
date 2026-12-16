@@ -1633,7 +1633,7 @@ pub fn run() {
                             pane.trigger_send(cx);
                             assert!(
                                 pane.sending(),
-                                "trigger_send must start a real in-flight send request"
+                                "trigger_send must capture session B draft into the outbox before reconnect"
                             );
                             assert_eq!(pane.composer.text(), "");
                             assert!(pane.pending_attachments.is_empty());
@@ -1644,7 +1644,7 @@ pub fn run() {
                             cx.notify();
                         });
                     })
-                    .expect("real in-flight send + next draft before server response");
+                    .expect("captured send + next draft before reconnect");
                 backend_flow.connect_client_with_mode(
                     client_reconnect_flow.clone(),
                     ConnectionMode::Local {
@@ -1664,6 +1664,29 @@ pub fn run() {
                         .expect("read reconnect hydration")
                 })
                 .await;
+                wait_for_ui(cx, &app_entity, "pre-reconnect send settles on session B", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            let pane = app.thread_pane.read(cx);
+                            !pane.sending()
+                                && app.active_session_id.as_deref() == Some(session_b_flow.as_str())
+                        })
+                        .expect("read pre-reconnect send settle")
+                })
+                .await;
+                println!(
+                    "PRE_RECONNECT_SEND_SETTLED gen_before={gen_before_reconnect} dispatch_point=unobserved"
+                );
+                let (settled_b_text, settled_b_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    settled_b_text, "전송 중 작성한 2차 초안",
+                    "pre-reconnect send outcome overwrote the next session B draft"
+                );
+                assert_eq!(
+                    settled_b_files,
+                    vec!["inflight-next.txt".to_string()],
+                    "pre-reconnect send outcome replaced the next session B attachment"
+                );
                 let _ = ui_tx_flow.try_send(BackendMsg::ServerReady {
                     generation: backend_flow.connection_generation(),
                     auto_discovered: false,

@@ -2412,6 +2412,52 @@ fn bot_in_scope(
     })
 }
 
+fn failed_bot_prompt_owner(
+    bot: &ScopedDraftOwnerKey,
+    request: u64,
+    scope: &DraftConnectionScope,
+    turn_requests: &HashMap<String, u64>,
+) -> Option<String> {
+    bot_in_scope(Some(bot.clone()), scope).filter(|bot_id| {
+        turn_requests
+            .get(bot_id)
+            .is_none_or(|latest| *latest == request)
+    })
+}
+
+fn activates_room_outbox_action(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    if modifiers.shift || modifiers.alt || modifiers.control {
+        return false;
+    }
+    match keystroke.key.as_str() {
+        "enter" => true,
+        "space" => !modifiers.platform,
+        _ => false,
+    }
+}
+
+fn advance_bot_prompt_generation(
+    current: &mut u64,
+    turn_requests: &mut HashMap<String, u64>,
+    next: u64,
+) -> bool {
+    if *current == next {
+        return false;
+    }
+    *current = next;
+    turn_requests.clear();
+    true
+}
+
+fn failed_bot_draft_returns_to_composer(
+    submitted: &SubmittedDraft,
+    latest: Option<&str>,
+    owns_composer: bool,
+) -> bool {
+    latest.is_some() && owns_composer && submitted.owner.as_ref() == Some(&submitted.bot)
+}
+
 fn cleanup_unreferenced_clipboard_attachments(
     candidates: &[ComposerAttachment],
     pending_attachments: &[ComposerAttachment],
@@ -2603,6 +2649,7 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     pub(crate) room_retry_focus: FocusHandle,
+    pub(crate) room_discard_focus: FocusHandle,
     theme_mode: ThemeMode,
     bots: Vec<BotListItemView>,
     selection: bot_selection::BotSelection,
@@ -2795,6 +2842,7 @@ impl BotsPane {
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
+            room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             bots: Vec::new(),
             selection: bot_selection::BotSelection::default(),
@@ -5230,10 +5278,11 @@ impl BotsPane {
     }
 
     pub(crate) fn set_bot_prompt_generation(&mut self, generation: u64) {
-        if self.bot_prompt_generation != generation {
-            self.bot_prompt_generation = generation;
-            self.bot_turn_request.clear();
-        }
+        advance_bot_prompt_generation(
+            &mut self.bot_prompt_generation,
+            &mut self.bot_turn_request,
+            generation,
+        );
     }
 
     pub fn on_connection_scope_changed(
@@ -7059,8 +7108,8 @@ impl BotsPane {
             self.composer_drafts.current_scope(),
         )
         .filter(|bot_id| self.bot_turn_request.get(bot_id) == Some(&request));
-        let selected =
-            current.is_some() && self.composer_drafts.active_owner() == Some(&submitted.bot);
+        let owns_composer = self.composer_drafts.active_owner() == Some(&submitted.bot);
+        let selected = current.is_some() && owns_composer;
         let Err(err_text) = result else {
             cleanup_unreferenced_clipboard_attachments(
                 &submitted.attachments,
@@ -7077,8 +7126,14 @@ impl BotsPane {
             }
             return;
         };
+        let latest = failed_bot_prompt_owner(
+            &submitted.bot,
+            request,
+            self.composer_drafts.current_scope(),
+            &self.bot_turn_request,
+        );
         let now = self.now_ms();
-        if let Some(bot_id) = &current
+        if let Some(bot_id) = &latest
             && let Some(turn) = self.working_turns_by_bot.get_mut(bot_id)
             && turn.outcome.is_none()
         {
@@ -7086,10 +7141,11 @@ impl BotsPane {
             turn.outcome = Some(WorkingVisualState::Failed);
             turn.error_detail = Some(err_text.clone());
         }
-        if selected {
+        let visible = latest.is_some() && owns_composer;
+        if visible {
             self.set_error(Some(err_text), cx);
         }
-        if selected && submitted.owner.as_ref() == Some(&submitted.bot) {
+        if failed_bot_draft_returns_to_composer(&submitted, latest.as_deref(), owns_composer) {
             restore_failed_bot_draft(
                 submitted,
                 &mut self.composer,
@@ -13772,23 +13828,24 @@ impl BotsPane {
                             cx.notify();
                         };
                         let activate_key = activate.clone();
+                        let focus = if index == 0 {
+                            &self.room_retry_focus
+                        } else {
+                            &self.room_discard_focus
+                        };
                         row = row.child(
                             div()
                                 .id(("room-outbox", index))
                                 .tab_index(index as isize)
-                                .when(index == 0, |el| {
-                                    el.track_focus(&self.room_retry_focus)
-                                        .on_key_down(cx.listener(
-                                            move |this, event: &KeyDownEvent, _, cx| {
-                                                if event.keystroke.key == "enter"
-                                                    && event.keystroke.modifiers.platform
-                                                {
-                                                    cx.stop_propagation();
-                                                    activate_key(this, cx);
-                                                }
-                                            },
-                                        ))
-                                })
+                                .track_focus(focus)
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if activates_room_outbox_action(&event.keystroke) {
+                                            cx.stop_propagation();
+                                            activate_key(this, cx);
+                                        }
+                                    },
+                                ))
                                 .focus(|s| s.border_1().border_color(rgb(palette.brand_amber)))
                                 .cursor_pointer()
                                 .rounded(px(radius::PILL))
@@ -26022,6 +26079,170 @@ mod tests {
                 assert_eq!(retries[&bot].attachments, vec![file("old")]);
             }
         }
+    }
+
+    #[test]
+    fn same_account_reconnect_failure_returns_draft_to_selected_bot() {
+        let account_a = DraftConnectionScope::Bound(Arc::from("server#acct:a"));
+        let account_b = DraftConnectionScope::Bound(Arc::from("server#acct:b"));
+        let bot = bot_retry_key(&account_a, "bot-1");
+        let other_bot = bot_retry_key(&account_a, "bot-2");
+        let file = |name: &str| ComposerAttachment {
+            path: PathBuf::from(name),
+            name: name.into(),
+            size_bytes: 1,
+            kind: crate::composer::ComposerAttachmentKind::File,
+            media_type: "text/plain".into(),
+        };
+        let submitted = |owner: Option<ScopedDraftOwnerKey>| SubmittedDraft {
+            owner,
+            bot: bot.clone(),
+            text: "보낸 글".into(),
+            attachments: vec![file("sent")],
+        };
+
+        let mut turns = HashMap::new();
+        turns.insert("bot-1".to_string(), 3);
+        assert_eq!(
+            failed_bot_prompt_owner(&bot, 3, &account_a, &turns),
+            Some("bot-1".to_string())
+        );
+        turns.clear();
+        let reconnected = failed_bot_prompt_owner(&bot, 3, &account_a, &turns);
+        assert_eq!(reconnected, Some("bot-1".to_string()));
+        assert!(failed_bot_draft_returns_to_composer(
+            &submitted(Some(bot.clone())),
+            reconnected.as_deref(),
+            true
+        ));
+
+        let mut store = crate::project_home_starters::IsolatedDraftStore::empty();
+        let mut scratch = ComposerBuffer::default();
+        let mut scratch_files = Vec::new();
+        store.on_connection_scope_changed(account_a.clone(), &mut scratch, &mut scratch_files);
+        store.switch_target(
+            DraftTargetKey::Bot("bot-1".to_string()),
+            &mut scratch,
+            &mut scratch_files,
+        );
+        assert_eq!(store.active_owner(), Some(&bot));
+        assert!(!store.restore_if_absent(bot.clone(), "보낸 글".into(), vec![file("sent")]));
+
+        let mut composer = ComposerBuffer::default();
+        let mut pending = Vec::new();
+        let mut retries = HashMap::new();
+        restore_failed_bot_draft(
+            submitted(Some(bot.clone())),
+            &mut composer,
+            &mut pending,
+            &mut retries,
+        );
+        assert_eq!(composer.text(), "보낸 글");
+        assert_eq!(pending, vec![file("sent")]);
+        assert!(retries.is_empty());
+
+        let mut composer = ComposerBuffer::default();
+        composer.replace_text_in_range(None, "새로 쓰는 글");
+        let mut pending = vec![file("newer")];
+        let mut retries = HashMap::new();
+        restore_failed_bot_draft(
+            submitted(Some(bot.clone())),
+            &mut composer,
+            &mut pending,
+            &mut retries,
+        );
+        assert_eq!(composer.text(), "새로 쓰는 글");
+        assert_eq!(pending, vec![file("newer")]);
+        assert_eq!(retries[&bot].text, "보낸 글");
+        assert_eq!(retries[&bot].attachments, vec![file("sent")]);
+
+        turns.insert("bot-1".to_string(), 4);
+        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account_a, &turns), None);
+        turns.clear();
+        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account_b, &turns), None);
+        assert_eq!(
+            failed_bot_prompt_owner(&bot, 3, &DraftConnectionScope::Pending(9), &turns),
+            None
+        );
+        assert!(!failed_bot_draft_returns_to_composer(
+            &submitted(Some(bot.clone())),
+            reconnected.as_deref(),
+            false
+        ));
+        assert!(!failed_bot_draft_returns_to_composer(
+            &submitted(Some(other_bot)),
+            reconnected.as_deref(),
+            true
+        ));
+        assert!(!failed_bot_draft_returns_to_composer(
+            &submitted(None),
+            reconnected.as_deref(),
+            true
+        ));
+    }
+
+    #[test]
+    fn room_outbox_buttons_activate_with_enter_and_space_only() {
+        let parse = |key: &str| gpui::Keystroke::parse(key).expect("keystroke");
+        for key in ["enter", "space", "cmd-enter"] {
+            assert!(activates_room_outbox_action(&parse(key)), "{key}");
+        }
+        for key in [
+            "shift-enter",
+            "alt-enter",
+            "ctrl-enter",
+            "cmd-space",
+            "shift-space",
+            "tab",
+            "escape",
+            "a",
+        ] {
+            assert!(!activates_room_outbox_action(&parse(key)), "{key}");
+        }
+    }
+
+    #[test]
+    fn accepted_connection_generation_survives_later_verified_scope() {
+        let account = DraftConnectionScope::Bound(Arc::from("server#acct:a"));
+        let bot = bot_retry_key(&account, "bot-1");
+        let mut generation = 1;
+        let mut turns = HashMap::new();
+        turns.insert("bot-1".to_string(), 3);
+
+        assert!(advance_bot_prompt_generation(
+            &mut generation,
+            &mut turns,
+            2
+        ));
+        assert_eq!(generation, 2);
+        assert!(turns.is_empty());
+
+        turns.insert("bot-1".to_string(), 4);
+        assert!(!advance_bot_prompt_generation(
+            &mut generation,
+            &mut turns,
+            2
+        ));
+        assert!(!advance_bot_prompt_generation(
+            &mut generation,
+            &mut turns,
+            2
+        ));
+        assert_eq!(generation, 2);
+        assert_eq!(turns.get("bot-1"), Some(&4));
+        assert_eq!(
+            failed_bot_prompt_owner(&bot, 4, &account, &turns),
+            Some("bot-1".to_string())
+        );
+        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account, &turns), None);
+
+        assert!(advance_bot_prompt_generation(
+            &mut generation,
+            &mut turns,
+            3
+        ));
+        assert_eq!(generation, 3);
+        assert!(turns.is_empty());
     }
 
     #[test]

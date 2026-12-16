@@ -521,6 +521,64 @@ fn in_flight_start_ack_cannot_refresh_or_redirect_replacement_server() {
 }
 
 #[test]
+fn received_existing_send_ack_after_same_server_reconnect_keeps_new_draft_and_sends_once() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        let a = h
+            .outbox
+            .capture(h.input("before reconnect", true, None))
+            .unwrap();
+        h.backend.send_chat(a.clone());
+        let (socket, body) = x.post("/api/sessions/A/messages").await;
+        original_input(&body, "before reconnect");
+        h.install(&x, existing("A"));
+        assert_ne!(h.outbox.generation, a.generation);
+        assert_eq!(h.backend.connection_generation(), h.outbox.generation);
+        let origin = h.outbox.active.clone().unwrap();
+        assert_eq!(origin, a.origin);
+        let mut composer = crate::composer::ComposerBuffer::default();
+        composer.replace_text_in_range(None, "new draft after reconnect");
+        let next_file = ComposerAttachment {
+            path: h.path.clone(),
+            name: "다음.txt".into(),
+            size_bytes: 3,
+            kind: ComposerAttachmentKind::File,
+            media_type: "text/plain".into(),
+        };
+        let mut files = vec![next_file.clone()];
+        assert!(
+            h.outbox
+                .capture_composer(&mut composer, &mut files, || panic!("existing chat"))
+                .is_none()
+        );
+        respond(socket, "200 OK", r#"{"status":"queued"}"#).await;
+        assert_eq!(h.receipt(a.id).await.unwrap(), None);
+        assert!(h.outbox.finish(a.id, None).is_none());
+        assert!(h.outbox.finish(a.id, None).is_none());
+        assert!(h.receipts.try_recv().is_err());
+        assert_eq!(h.outbox.active.as_ref(), Some(&origin));
+        assert_eq!(h.outbox.visible().count(), 0);
+        assert!(!h.outbox.sending());
+        assert_eq!(composer.text(), "new draft after reconnect");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, next_file.name);
+        assert_eq!(files[0].path, next_file.path);
+        let b = h
+            .outbox
+            .capture_composer(&mut composer, &mut files, || panic!("existing chat"))
+            .unwrap();
+        assert_ne!(b.id, a.id);
+        assert_eq!(b.generation, h.outbox.generation);
+        assert_eq!(b.origin, origin);
+        assert_eq!(b.content.text, "new draft after reconnect");
+        assert_eq!(b.content.files[0].name, "다음.txt");
+        assert!(composer.text().is_empty() && files.is_empty());
+        x.no_more();
+    });
+}
+
+#[test]
 fn sends_composer_model_selection_with_attachments_and_falls_back_on_model_unavailable() {
     run(async |h| {
         use desk_protocol::SendMessageModelSelection;
