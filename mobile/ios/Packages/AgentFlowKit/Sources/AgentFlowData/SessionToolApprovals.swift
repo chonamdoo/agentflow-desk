@@ -94,6 +94,7 @@ struct SessionToolRecord: Decodable, Sendable {
         let binding = SessionToolBinding(
             host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
             mobileApprovable: mobileApprovable && reliable && project != nil && cwd != nil
+                && [sessionId, turnId, provider, requestId, toolName, riskLevel].allSatisfy(\.isSafeToDisplay)
         )
         return ApprovalRequest(
             id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,
@@ -157,7 +158,7 @@ extension LiveAgentFlowRepository {
                   current.runId == item.runId, current.sessionTool?.turnId == binding.turnId,
                   current.botName == item.botName, current.actionId == item.actionId,
                   current.payloadSha256 == item.payloadSha256,
-                  decision == .deny || (current == item && current.hasSameDisplayedBytes(as: item)) else {
+                  decision == .deny || current.isIdentical(to: item) else {
                 throw DomainError.serverRefused(code: "approval_changed", message: "요청이 변경되거나 만료됐습니다. 목록을 다시 확인하세요.")
             }
             try Task.checkCancellation()
@@ -176,14 +177,5 @@ extension LiveAgentFlowRepository {
             }
             return ApprovalOutcome(approvalId: item.id, decision: decision, acceptedByServer: true, message: "처리 결과를 접수했습니다.")
         }
-    }
-}
-
-private extension ApprovalRequest {
-    func hasSameDisplayedBytes(as other: ApprovalRequest) -> Bool {
-        authorityTarget.utf8.elementsEqual(other.authorityTarget.utf8)
-            && botExplanation.utf8.elementsEqual(other.botExplanation.utf8)
-            && title.utf8.elementsEqual(other.title.utf8)
-            && authorityTool.utf8.elementsEqual(other.authorityTool.utf8)
     }
 }

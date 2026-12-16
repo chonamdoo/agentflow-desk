@@ -71,7 +71,7 @@ public struct ApprovalDetailView: View {
             requestedId = approvalId
         }
         .onChange(of: actionable) { _, next in
-            if confirmation != next { confirmation = nil }
+            if let shown = confirmation, !(next.map(shown.isIdentical) ?? false) { confirmation = nil }
             if denial != next { denial = nil }
         }
         #if os(iOS)
@@ -288,7 +288,7 @@ public struct ApprovalDetailView: View {
         let state = inbox.state
         return sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
             && original.orderedActionButtons.contains(.approve) && !original.isExpired(at: Date())
-            && original == state.approvals.first(where: { $0.id == approvalId }) && !state.isLoading
+            && (state.approvals.first(where: { $0.id == approvalId }).map(original.isIdentical) ?? false) && !state.isLoading
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
     }
 

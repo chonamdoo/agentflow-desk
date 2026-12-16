@@ -273,6 +273,14 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         now >= expiresAt
     }
 
+    public func isIdentical(to other: ApprovalRequest) -> Bool {
+        let shown: [KeyPath<ApprovalRequest, String>] = [
+            \.id, \.botId, \.botName, \.runId, \.actionId, \.title,
+            \.authorityTool, \.authorityTarget, \.botExplanation, \.payloadSha256
+        ]
+        return self == other && shown.allSatisfy { self[keyPath: $0].utf8.elementsEqual(other[keyPath: $0].utf8) }
+    }
+
     public static func sortNarrowFirst(_ items: [ApprovalRequest]) -> [ApprovalRequest] {
         items.sorted { lhs, rhs in
             if lhs.requiresBiometric != rhs.requiresBiometric {

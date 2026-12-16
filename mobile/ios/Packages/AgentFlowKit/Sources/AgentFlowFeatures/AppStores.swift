@@ -296,7 +296,7 @@ public final class AppStores {
                 case .executeDecision(let approval, let decision, let reason):
                     defer { access.finishDecision(decisionId) }
                     guard access.isCurrent(token) else { return }
-                    guard decision == .deny || !access.approvalsBlocked() else {
+                    guard decision == .deny || (!access.approvalsBlocked() && !Task.isCancelled) else {
                         return dispatch(.decisionFailed(approvalId: approval.id, message: Self.approvalStoppedMessage))
                     }
                     do {
@@ -311,7 +311,7 @@ public final class AppStores {
                     } catch {
                         guard access.isCurrent(token) else { return }
                         if approval.source == .sessionTool { dispatch(.load) }
-                        let message = error is CancellationError ? Self.approvalStoppedMessage : error.localizedDescription
+                        let message = error is CancellationError || Task.isCancelled ? Self.approvalStoppedMessage : error.localizedDescription
                         dispatch(.decisionFailed(approvalId: approval.id, message: message))
                     }
                 }
@@ -1113,12 +1113,14 @@ public final class AppStores {
                 case .fetchNotifications:
                     do {
                         let items = try await notificationRepo.fetchNotifications()
-                        guard access.isCurrent(token) else { return }
+                        guard access.isCurrent(token) else { return dispatch(.load) }
                         dispatch(.loaded(items))
                     } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard access.isCurrent(token) else { return dispatch(.load) }
                         access.revoke(token, error)
                         dispatch(.loadFailed(error.localizedDescription))
                     } catch {
+                        guard access.isCurrent(token) else { return dispatch(.load) }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
                     }

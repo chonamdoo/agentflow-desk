@@ -1942,9 +1942,11 @@ extension LiveRepositoryContractTests {
             of: #""command":"pwd""#, with: #""file_path":"\u202Etxt.etadpu\u202C""#
         )
         let reorderedFolder = toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/\u202Efirst"#)
+        let reorderedTool = toolFixture().replacingOccurrences(of: #""toolName":"Bash""#, with: #""toolName":"Bash\u202Ehsab""#)
+        let reorderedProvider = toolFixture().replacingOccurrences(of: #""provider":"claude""#, with: #""provider":"claude\u2066x""#)
         for row in [
             toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput, collidingKeys,
-            reorderedInput, reorderedFolder
+            reorderedInput, reorderedFolder, reorderedTool, reorderedProvider
         ] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
@@ -1963,6 +1965,10 @@ extension LiveRepositoryContractTests {
         let composedItems = try await repo.fetchPendingApprovals()
         let composed = try XCTUnwrap(composedItems.first)
         serveTool(toolFixture().replacingOccurrences(of: "/work/first/src", with: #"/work/e\u0301"#))
+        let decomposedItems = try await repo.fetchPendingApprovals()
+        let decomposed = try XCTUnwrap(decomposedItems.first)
+        XCTAssertTrue(composed.isIdentical(to: composed))
+        XCTAssertFalse(composed.isIdentical(to: decomposed))
         do {
             _ = try await repo.submitApprovalDecision(approval: composed, decision: .approve, biometricAttested: true, denialReason: nil)
             XCTFail("A different folder spelling was accepted")
