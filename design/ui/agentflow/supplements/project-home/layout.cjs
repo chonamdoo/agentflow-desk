@@ -9,15 +9,15 @@ for(let t of ['dark','light'])for(let s of 'start first return writing event mix
 await p.goto(homeURL(d,s,t,z).href)
 let metrics=await p.evaluate(()=>{
 const fails=[],hit=parseInt(getComputedStyle(document.body).getPropertyValue('--hit')),rect=e=>e.getBoundingClientRect(),vis=e=>e.clientWidth>0
-for(let e of document.querySelectorAll('html,body,#root,section,main,header,nav,aside,.rail,.card,button,dialog,.dock,.type,.center,.grow,.list,.bubble,.example,small,.target')){
+for(let e of document.querySelectorAll('html,body,#root,section,main,header,nav,aside,.rail,.card,button,dialog,.dock,.af-bar,.center,.grow,.list,.bubble,.example,small,.target')){
 if(!vis(e))continue
 let n=e.dataset.k||e.className||e.tagName,r=rect(e)
 if(e.scrollWidth>e.clientWidth+1||r.left< -1||r.right>innerWidth+1)fails.push([n,'x',e.scrollWidth,e.clientWidth])
 if(e.tagName==='BUTTON'&&(r.width<hit-.1||r.height<hit-.1))fails.push([n,'hit',r.width,r.height])
-if(e.matches('header button,.type button,nav button')&&(r.top<0||r.bottom>innerHeight+.1))fails.push([n,'y',r.bottom])
-if(e.matches('header button,.type button,.actions button,nav button')&&!document.querySelector('dialog[open]')&&!e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))fails.push([n,'covered'])
+if(e.matches('header button,.af-bar button,nav button')&&(r.top<0||r.bottom>innerHeight+.1))fails.push([n,'y',r.bottom])
+if(e.matches('header button,.af-bar button,.actions button,nav button')&&!document.querySelector('dialog[open]')&&!e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))fails.push([n,'covered'])
 }
-for(let el of document.querySelectorAll('.type,.actions,header,nav,.line,.target')){
+for(let el of document.querySelectorAll('.af-bar,.actions,header,nav,.line,.target')){
 let children=[...el.children].filter(vis).map(rect)
 for(let [i,a] of children.entries())for(let c of children.slice(i+1))if(Math.min(a.right,c.right)-Math.max(a.left,c.left)>1&&Math.min(a.bottom,c.bottom)-Math.max(a.top,c.top)>1)fails.push([el.className||el.tagName,'overlap'])
 }

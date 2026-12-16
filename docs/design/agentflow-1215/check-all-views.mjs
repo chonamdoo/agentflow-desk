@@ -58,7 +58,7 @@ try {
       await p.setViewportSize({ width, height });
       await p.goto(url);
       const current = await p.evaluate(() => [item.id, dev.value, theme.value]);
-      assert.deepEqual(current, [key === "home" ? "d-writing" : "base-" + key, device, mode], url);
+      assert.deepEqual(current, [key === "home" ? "d-start" : "base-" + key, device, mode], url);
       const size = await frame.locator("body").evaluate(el => [
         innerWidth, innerHeight, document.documentElement.scrollWidth, Boolean(el.innerText.trim())
       ]);

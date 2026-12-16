@@ -47,6 +47,12 @@ internal object GeneratedAgentFlowComponentSize {
     val controlLg = 50.dp
     val avatarSm = 24.dp
     val avatarMd = 32.dp
+    val composerMaxWidth = 780.dp
+    val composerMinHeight = 108.dp
+    val composerRadius = 16.dp
+    val composerButton = 44.dp
+    val composerCompactButton = 44.dp
+    val composerPanel = 342.dp
 }
 
 internal object GeneratedAgentFlowTypeScale {
@@ -93,21 +99,21 @@ internal object GeneratedAgentFlowDarkColors {
     val needs = Color(0xFFEFBC86)
     val done = Color(0xFF62D99B)
     val failed = Color(0xFFFF7B82)
-    val idle = Color(0xFF9793A6)
+    val idle = Color(0xFF9AA2AE)
     val refusal = Color(0xFFA6CAFD)
-    val sealed = Color(0xFFC9AFFF)
+    val sealed = Color(0xFF9DBAFF)
     val human = Color(0xFF65CCDF)
-    val merged = Color(0xFFBB9AF9)
-    val taint = Color(0xFFF29CE4)
+    val merged = Color(0xFF73E2C8)
+    val taint = Color(0xFFF290A6)
     val diffAdd = Color(0xFF62D99B)
     val diffDel = Color(0xFFFF7B82)
     val agent1 = Color(0xFF9AB7F5)
     val agent2 = Color(0xFF65CCDF)
-    val agent3 = Color(0xFFF495A6)
-    val agent4 = Color(0xFFC5A2FF)
-    val agent5 = Color(0xFFF2C598)
-    val agent6 = Color(0xFF91C892)
-    val agent7 = Color(0xFFA6CAFD)
+    val agent3 = Color(0xFFFF91BE)
+    val agent4 = Color(0xFFCED5DE)
+    val agent5 = Color(0xFFFFAA82)
+    val agent6 = Color(0xFFB1D980)
+    val agent7 = Color(0xFFF8D667)
 }
 
 internal object GeneratedAgentFlowLightColors {
@@ -135,19 +141,19 @@ internal object GeneratedAgentFlowLightColors {
     val needs = Color(0xFF9A5300)
     val done = Color(0xFF007F43)
     val failed = Color(0xFFC61D25)
-    val idle = Color(0xFF5F5A70)
+    val idle = Color(0xFF5D6573)
     val refusal = Color(0xFF3F5A78)
-    val sealed = Color(0xFF5834A7)
+    val sealed = Color(0xFF2F55A8)
     val human = Color(0xFF007190)
-    val merged = Color(0xFF6745BF)
-    val taint = Color(0xFF9E206F)
+    val merged = Color(0xFF006B68)
+    val taint = Color(0xFFB02450)
     val diffAdd = Color(0xFF007736)
     val diffDel = Color(0xFFC61D25)
     val agent1 = Color(0xFF4F6EB7)
     val agent2 = Color(0xFF00829D)
-    val agent3 = Color(0xFF985593)
-    val agent4 = Color(0xFF6945AA)
-    val agent5 = Color(0xFFAC5154)
-    val agent6 = Color(0xFF3E8343)
-    val agent7 = Color(0xFF814712)
+    val agent3 = Color(0xFFA23860)
+    val agent4 = Color(0xFF525C70)
+    val agent5 = Color(0xFFAB4111)
+    val agent6 = Color(0xFF4B7118)
+    val agent7 = Color(0xFF806300)
 }

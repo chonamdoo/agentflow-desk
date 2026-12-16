@@ -1,3 +1,9 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_fill_column_compact, render_row_title_semibold, render_truncated_ui_title,
+    render_wrap_row_between, render_wrap_row_between_clamped, render_wrap_row_between_fit,
+    render_wrap_row_tight,
+};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -595,15 +601,7 @@ impl QaPane {
                             .items_center()
                             .gap(px(space::S2U))
                             .child(render_step_badge(palette, "1", StatusTone::Done))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(LOCAL_QA_SECTION_TITLE),
-                            )
+                            .child(render_row_title_semibold(palette).child(LOCAL_QA_SECTION_TITLE))
                             .child(div().flex_shrink_0().child(status_pill(
                                 palette,
                                 "●",
@@ -680,13 +678,7 @@ impl QaPane {
             .flex_col()
             .gap(px(space::S1U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
                             .flex()
@@ -745,7 +737,7 @@ impl QaPane {
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(type_scale::legacy::T15))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child("이 작업의 원격 PR 검증 요청이 없습니다"),
@@ -874,7 +866,7 @@ impl QaPane {
         let mut card = div()
             .relative()
             .flex_1()
-            .min_w(px(200.0))
+            .min_w(px(dim::legacy::D200))
             .max_w_full()
             .p(px(space::S4U))
             .rounded(px(radius::XL))
@@ -895,14 +887,7 @@ impl QaPane {
             .flex_col()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_clamped()
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1318,7 +1303,7 @@ impl Render for QaPane {
                             .flex()
                             .items_center()
                             .gap(px(space::S2_5U))
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .max_w_full()
                             .flex_grow()
                             .child(
@@ -1330,22 +1315,8 @@ impl Render for QaPane {
                                     .child(node_glyph),
                             )
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S0_5U))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(type_scale::UI))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.fg))
-                                            .child(node_title),
-                                    )
+                                render_fill_column_compact()
+                                    .child(render_truncated_ui_title(palette).child(node_title))
                                     .child(
                                         div()
                                             .w_full()
@@ -1389,19 +1360,13 @@ impl Render for QaPane {
             .flat_map(|node| node.simulators.iter())
             .collect();
         if !discovered_sims.is_empty() {
-            let mut sims_row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S1_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T10_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg3))
-                        .child("연결된 기기"),
-                );
+            let mut sims_row = render_wrap_row_tight().child(
+                div()
+                    .text_size(px(type_scale::legacy::T10_5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("연결된 기기"),
+            );
             for (ix, sim) in discovered_sims.into_iter().take(6).enumerate() {
                 let tone = if sim.state.eq_ignore_ascii_case("booted")
                     || sim.state.eq_ignore_ascii_case("online")
@@ -1761,12 +1726,7 @@ impl Render for QaPane {
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .flex()
@@ -1838,7 +1798,7 @@ impl Render for QaPane {
                         .bg(rgb(palette.s2))
                         .child(
                             div()
-                                .min_w(px(140.0))
+                                .min_w(px(dim::legacy::D140))
                                 .max_w_full()
                                 .flex_1()
                                 .flex()
@@ -1855,7 +1815,7 @@ impl Render for QaPane {
                                 )
                                 .child(
                                     div()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .flex_1()
                                         .text_size(px(type_scale::XS2))
@@ -2139,20 +2099,9 @@ fn render_artifact_preview_card(
             this.close_artifact_preview(cx);
         });
     });
-    let header_row = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    let header_row = render_wrap_row_between()
         .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(space::S0_5U))
+            render_fill_column_compact()
                 .child(
                     div()
                         .font_family(crate::theme::MONO_FONT_FAMILY)

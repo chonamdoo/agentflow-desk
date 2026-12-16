@@ -24,6 +24,7 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.PairedDevice
@@ -43,7 +44,7 @@ fun DevicesSection(
 ) {
     val tokens = AgentFlowTokens.colors
     var confirmRevoke by rememberSaveable { mutableStateOf(false) }
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         SectionLabel("이 데스크톱에 연결된 기기")
         when (state) {
             Loadable.Idle, Loadable.Loading ->

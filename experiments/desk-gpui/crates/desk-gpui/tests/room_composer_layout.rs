@@ -282,6 +282,15 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 pane.set_rooms(vec![room], cx);
                 pane.set_room_detail(detail, cx);
                 pane.select_room(Some("room-ux-p2".to_string()), cx);
+                pane.apply_usage_result("room:room-ux-p2", Some(desk_protocol::UsageSessionSummary {
+                    session_id: "room:room-ux-p2".to_string(),
+                    context_usage: Some(Default::default()),
+                    ..Default::default()
+                }), cx);
+                pane.apply_usage_result("bot:bot-long-kr", Some(desk_protocol::UsageSessionSummary {
+                    session_id: "bot:bot-long-kr".to_string(),
+                    ..Default::default()
+                }), cx);
                 pane
             });
 
@@ -358,6 +367,11 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "attach_btn", attach, card, failures);
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
+                let usage = bots_pane.read(cx).context_toggle_bounds.lock().expect("context bounds").expect("room usage retained after stale bot response");
+                check_inside(&tag, "context", usage, card, failures);
+                if usage.left() < model.right() || usage.right() > send.left() {
+                    failures.push(format!("{tag}: expected model, context and send in order"));
+                }
                 check_inside(&tag, "send_btn", send, card, failures);
                 check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
                 check_inside(&tag, "msg_duration", msg_dur, msg_card, failures);
@@ -843,17 +857,19 @@ fn measure_running_room_composer_stop_and_send_matrix(
                     }
                     cx.notify();
                 });
-                prepaint_sized(
-                    div()
-                        .w(px(width))
-                        .h(px(pane_h))
-                        .child(bots_pane.clone())
-                        .into_any_element(),
-                    width,
-                    pane_h,
-                    window,
-                    cx,
-                );
+                for _ in 0..2 {
+                    prepaint_sized(
+                        div()
+                            .w(px(width))
+                            .h(px(pane_h))
+                            .child(bots_pane.clone())
+                            .into_any_element(),
+                        width,
+                        pane_h,
+                        window,
+                        cx,
+                    );
+                }
 
                 let map = probe.lock().expect("read probe").clone();
                 let tag = format!("room_running/{theme:?}/{draft_tag}@{width:.0}");
@@ -932,11 +948,16 @@ fn measure_running_room_composer_stop_and_send_matrix(
                 check_inside(&tag, "primary_action_btn", action_btn, card, failures);
                 check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
 
-                if (px_f(action_btn.size.width) - 32.0).abs() > EPS
-                    || (px_f(action_btn.size.height) - 32.0).abs() > EPS
+                let expected = if px_f(card.size.width) >= crate::theme::composer_layout::FULL {
+                    crate::theme::composer_layout::SEND
+                } else {
+                    crate::theme::composer_layout::COMPACT_SEND
+                };
+                if (px_f(action_btn.size.width) - expected).abs() > EPS
+                    || (px_f(action_btn.size.height) - expected).abs() > EPS
                 {
                     failures.push(format!(
-                        "{tag}: primary_action_btn expected 32x32, got {:.1}x{:.1}",
+                        "{tag}: primary_action_btn expected {expected}x{expected}, got {:.1}x{:.1}",
                         px_f(action_btn.size.width),
                         px_f(action_btn.size.height),
                     ));

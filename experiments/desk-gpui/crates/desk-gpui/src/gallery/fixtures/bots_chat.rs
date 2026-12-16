@@ -27,6 +27,13 @@ const SOURCES: &[&str] = &[
 const BOT_ID: &str = "bot-demo";
 const CONVERSATION_ID: &str = "conv-demo";
 
+fn expected_composer_actions() -> Vec<String> {
+    super::sv(&[
+        "svg-button:bots-attach-btn",
+        "svg-button:bots-run-submit-btn",
+    ])
+}
+
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
         screen: ScreenId::BotsChat,
@@ -36,7 +43,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {
@@ -47,7 +54,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {
@@ -58,7 +65,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {
@@ -69,7 +76,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {

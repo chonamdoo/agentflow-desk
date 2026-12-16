@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDoneFacts
 import com.agentflow.mobile.core.model.StrictDateTimeValidator
 import com.agentflow.mobile.core.model.UnifiedPatchParser
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -135,7 +136,34 @@ class AfActionRepositoryImpl @Inject constructor(
 class UsageRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val registry: ActiveHostRegistry,
 ) : UsageRepository {
+
+    override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
+        val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
+        fun matchesActiveHost(): Boolean {
+            val active = hostRepository.activeProfile.value ?: return false
+            return active.id == host.id && active.baseUrl == host.baseUrl && active.pairedAtEpochMs == host.pairedAtEpochMs &&
+                registry.snapshot() === endpoint
+        }
+        check(matchesActiveHost() && endpoint.hostId == host.id &&
+            endpoint.pairedAtEpochMs == host.pairedAtEpochMs && endpoint.baseUrl == host.baseUrl
+        ) { "연결된 서버가 바뀌었어요." }
+        if (endpoint.isRevoked) throw UnauthorizedSessionException()
+        val response = api.getSessionUsage(id, endpoint.binding)
+        check(matchesActiveHost()) { "연결된 서버가 바뀌었어요." }
+        if (response.code() == 401 || endpoint.isRevoked) throw UnauthorizedSessionException()
+        val summary = response.body()?.takeIf { it.sessionId == id }?.contextUsage
+        check(response.isSuccessful && summary != null) { "컨텍스트를 불러올 수 없습니다." }
+        val valid = when (summary.usageStatus) {
+            "observed" -> (summary.usedTokens ?: -1L) >= 0 && (summary.remainingTokens ?: 0L) >= 0 &&
+                summary.usedPercent?.let { it.isFinite() && it >= 0.0 } != false
+            "unknown" -> summary.usedTokens == null && summary.remainingTokens == null && summary.usedPercent == null
+            else -> false
+        }
+        check(valid && (summary.contextWindowTokens ?: 0L) >= 0) { "컨텍스트 사용량을 확인할 수 없어요." }
+        ComposerUsage(summary.usedTokens, summary.remainingTokens, summary.contextWindowTokens, summary.usedPercent)
+    }
 
     override suspend fun load(): Result<UsageSnapshot> = runCatching {
         hostRepository.requireHost()

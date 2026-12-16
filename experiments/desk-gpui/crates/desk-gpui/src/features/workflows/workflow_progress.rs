@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -528,7 +529,7 @@ pub(crate) fn with_drawer(center: Div, panel: Div, available_width: f32) -> Div 
                 .flex_shrink_0()
                 .overflow_hidden()
                 .when(compact, |el| el.w_full().h(relative(0.38)))
-                .when(!compact, |el| el.w(px(288.0)).h_full())
+                .when(!compact, |el| el.w(px(dim::legacy::D288)).h_full())
                 .child(panel),
         )
 }

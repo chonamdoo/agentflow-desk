@@ -206,6 +206,10 @@ mod generated_spacing;
 mod generated_tokens;
 
 pub mod space {
+    pub const fn both_sides(inset: f32) -> f32 {
+        inset + inset
+    }
+
     pub use super::generated_spacing::{
         S0_5U, S1_5U, S1U, S2_5U, S2U, S3_5U, S3U, S4U, S5U, S6U, S7U, S8U, S9U,
     };
@@ -234,6 +238,18 @@ pub mod space {
         pub const PX28: f32 = 28.0;
         pub const PX34: f32 = 34.0;
         pub const PX36: f32 = 36.0;
+        pub const PX19: f32 = 19.0;
+        pub const PX23: f32 = 23.0;
+        pub const PX30: f32 = 30.0;
+        pub const PX33: f32 = 33.0;
+        pub const PX38: f32 = 38.0;
+        pub const PX40: f32 = 40.0;
+        pub const PX44: f32 = 44.0;
+        pub const PX46: f32 = 46.0;
+        pub const PX52: f32 = 52.0;
+        pub const PX56: f32 = 56.0;
+        pub const PX60: f32 = 60.0;
+        pub const PX64: f32 = 64.0;
     }
 }
 
@@ -241,14 +257,106 @@ pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_s
 
 pub mod border {
     pub use super::generated_tokens::border::*;
+    pub mod legacy {
+        pub const W1_5: f32 = 1.5;
+    }
 }
 
 pub mod opacity {
     pub use super::generated_tokens::opacity::*;
+
+    pub mod legacy {
+        pub const O0_35: f32 = 0.35;
+        pub const O0_6: f32 = 0.6;
+        pub const O0_65: f32 = 0.65;
+    }
+}
+
+pub mod dim {
+    pub const TRAFFIC_LIGHT_X: f32 = 14.0;
+    pub const TRAFFIC_LIGHT_Y: f32 = 20.0;
+    pub mod legacy {
+        pub const D80: f32 = 80.0;
+        pub const D84: f32 = 84.0;
+        pub const D88: f32 = 88.0;
+        pub const D90: f32 = 90.0;
+        pub const D96: f32 = 96.0;
+        pub const D100: f32 = 100.0;
+        pub const D106: f32 = 106.0;
+        pub const D108: f32 = 108.0;
+        pub const D110: f32 = 110.0;
+        pub const D120: f32 = 120.0;
+        pub const D124: f32 = 124.0;
+        pub const D130: f32 = 130.0;
+        pub const D140: f32 = 140.0;
+        pub const D150: f32 = 150.0;
+        pub const D152: f32 = 152.0;
+        pub const D156: f32 = 156.0;
+        pub const D160: f32 = 160.0;
+        pub const D168: f32 = 168.0;
+        pub const D180: f32 = 180.0;
+        pub const D184: f32 = 184.0;
+        pub const D190: f32 = 190.0;
+        pub const D196: f32 = 196.0;
+        pub const D200: f32 = 200.0;
+        pub const D210: f32 = 210.0;
+        pub const D220: f32 = 220.0;
+        pub const D230: f32 = 230.0;
+        pub const D240: f32 = 240.0;
+        pub const D248: f32 = 248.0;
+        pub const D250: f32 = 250.0;
+        pub const D256: f32 = 256.0;
+        pub const D260: f32 = 260.0;
+        pub const D280: f32 = 280.0;
+        pub const D288: f32 = 288.0;
+        pub const D292: f32 = 292.0;
+        pub const D320: f32 = 320.0;
+        pub const D330: f32 = 330.0;
+        pub const D360: f32 = 360.0;
+        pub const D370: f32 = 370.0;
+        pub const D400: f32 = 400.0;
+        pub const D420: f32 = 420.0;
+        pub const D540: f32 = 540.0;
+        pub const D560: f32 = 560.0;
+        pub const D580: f32 = 580.0;
+        pub const D600: f32 = 600.0;
+        pub const D620: f32 = 620.0;
+        pub const D640: f32 = 640.0;
+        pub const D660: f32 = 660.0;
+        pub const D680: f32 = 680.0;
+        pub const D720: f32 = 720.0;
+        pub const D760: f32 = 760.0;
+        pub const D800: f32 = 800.0;
+        pub const D860: f32 = 860.0;
+        pub const D900: f32 = 900.0;
+        pub const D960: f32 = 960.0;
+        pub const D1040: f32 = 1040.0;
+        pub const D1120: f32 = 1120.0;
+        pub const D1440: f32 = 1440.0;
+    }
 }
 
 pub mod component_size {
     pub use super::generated_tokens::component_size::*;
+    pub const INLINE_ACTION_HEIGHT: f32 = super::space::S7U;
+    pub const COMPOSER_ACTION_SIZE: f32 = super::space::S7U;
+    pub const COMPACT_FIELD_HEIGHT: f32 = super::space::S7U;
+    pub const REFRESH_BUTTON_SIZE: f32 = super::space::S6U;
+    pub const LEADING_ICON_TILE_SIZE: f32 = super::space::S7U;
+}
+
+pub mod composer_layout {
+    use super::{component_size, space};
+    pub const MIN_HEIGHT: f32 = component_size::COMPOSER_MIN_HEIGHT;
+    pub const SEND: f32 = component_size::COMPOSER_BUTTON;
+    pub const COMPACT_SEND: f32 = component_size::COMPOSER_COMPACT_BUTTON;
+    pub const TEXT_MIN: f32 = COMPACT_SEND;
+    pub const ACTION_GAP: f32 = space::S1_5U;
+    pub const INSET: f32 = space::S3_5U;
+    pub const FULL: f32 = 557.0;
+    pub const PERCENT: f32 = 337.0;
+    pub const MODEL: f32 = 284.0;
+    pub const PANEL: f32 = component_size::COMPOSER_PANEL;
 }
 
 pub mod spacing {
@@ -275,11 +383,11 @@ pub mod channels_ops {
 }
 
 pub mod settings_layout {
-    pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
+    pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
 pub mod thread_layout {
-    pub const READING_MAX_WIDTH_PX: f32 = 780.0;
+    pub const READING_MAX_WIDTH_PX: f32 = super::component_size::COMPOSER_MAX_WIDTH;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
     pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
     pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;
@@ -304,6 +412,8 @@ pub mod bot_slash_popup {
 }
 
 pub mod diff_layout {
+    pub const BRANCH_MIN_WIDTH_PX: f32 = super::space::S7U;
+    pub const COMPACT_ROW_HEIGHT_PX: f32 = super::space::S6U;
     pub const TOOLBAR_ROW_HEIGHT_PX: f32 = 26.0;
 }
 
@@ -335,6 +445,11 @@ pub mod radius {
         pub const R4: f32 = 4.0;
         pub const R6: f32 = 6.0;
         pub const R8: f32 = 8.0;
+        pub const R2: f32 = 2.0;
+        pub const R6_5: f32 = 6.5;
+        pub const R10: f32 = 10.0;
+        pub const R11: f32 = 11.0;
+        pub const R14: f32 = 14.0;
     }
 }
 
@@ -344,6 +459,13 @@ pub const RADIUS_SCALE: [f32; generated_tokens::radius::RADIUS_SCALE.len()] =
 pub mod motion {
     pub use super::generated_tokens::duration::*;
     pub use super::generated_tokens::motion::*;
+
+    pub mod legacy {
+        pub const RATIO0_24: f32 = 0.24;
+        pub const RATIO0_28: f32 = 0.28;
+        pub const RATIO0_72: f32 = 0.72;
+        pub const RATIO0_76: f32 = 0.76;
+    }
 
     fn cubic_bezier_sample(a: f32, b: f32, t: f32) -> f32 {
         let u = 1.0 - t;
@@ -382,6 +504,7 @@ pub mod motion {
 }
 
 pub mod type_scale {
+    pub const MONO_ADVANCE: f32 = 7.5;
     pub use super::generated_tokens::type_scale::*;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";
@@ -408,7 +531,21 @@ pub mod type_scale {
         pub const LH_20: f32 = 20.0;
         pub const LH_21: f32 = 21.0;
         pub const LH_24: f32 = 24.0;
+        pub const T14_5: f32 = 14.5;
+        pub const T15: f32 = 15.0;
+        pub const T16: f32 = 16.0;
+        pub const T16_5: f32 = 16.5;
+        pub const T18: f32 = 18.0;
+        pub const T20: f32 = 20.0;
+        pub const T22: f32 = 22.0;
+        pub const T26: f32 = 26.0;
+        pub const STEP_1_5: f32 = 1.5;
     }
+}
+
+pub mod code_view {
+    pub const ROW_HEIGHT: f32 = 20.0;
+    pub const GUTTER_WIDTH: f32 = 44.0;
 }
 
 pub const TYPE_SCALE: [(f32, f32); generated_tokens::type_scale::TYPE_SCALE.len()] =
@@ -580,12 +717,9 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     diff_hunk_bg: generated_tokens::palette::DARK.hl,
     ime_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x38),
     text_selection_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x44),
-    on_danger_fg: 0x211838,
+    on_danger_fg: 0x12151a,
     term_cursor: generated_tokens::palette::DARK.ember,
-    ansi_16: [
-        0x282731, 0xff909d, 0x5cd9a3, 0xf6bf7a, 0x70cfe8, 0xb69af8, 0x70cfe8, 0xb7b4c5, 0x78748a,
-        0xffb4bd, 0x7ee6b7, 0xfad29e, 0x92ddf0, 0xc5adff, 0x98e3f4, 0xf4f2fa,
-    ],
+    ansi_16: generated_tokens::palette::DARK.ansi,
     agents: generated_tokens::palette::DARK.agents,
 };
 
@@ -647,10 +781,7 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     text_selection_bg: rgba_hex(generated_tokens::palette::LIGHT.ring, 0x33),
     on_danger_fg: 0xffffff,
     term_cursor: generated_tokens::palette::LIGHT.ember,
-    ansi_16: [
-        0x222031, 0xad344e, 0x147c57, 0x96540a, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
-        0xbe353a, 0x19875e, 0xa86214, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
-    ],
+    ansi_16: generated_tokens::palette::LIGHT.ansi,
     agents: generated_tokens::palette::LIGHT.agents,
 };
 
@@ -1396,8 +1527,21 @@ mod tests {
             type_scale::legacy::T12,
             type_scale::legacy::T13,
             type_scale::legacy::T13_5,
+            type_scale::legacy::T14_5,
+            type_scale::legacy::T15,
+            type_scale::legacy::T16,
+            type_scale::legacy::T16_5,
+            type_scale::legacy::T18,
+            type_scale::legacy::T20,
+            type_scale::legacy::T22,
+            type_scale::legacy::T26,
         ];
-        assert_eq!(type_legacy, [9.5, 10.5, 11.5, 12.0, 13.0, 13.5]);
+        assert_eq!(
+            type_legacy,
+            [
+                9.5, 10.5, 11.5, 12.0, 13.0, 13.5, 14.5, 15.0, 16.0, 16.5, 18.0, 20.0, 22.0, 26.0
+            ]
+        );
         assert!(
             type_legacy
                 .iter()

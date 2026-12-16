@@ -13,15 +13,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -29,6 +34,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -36,6 +42,11 @@ import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.components.ComposerContextButton
+import com.agentflow.mobile.ui.components.ComposerUsageScope
+import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.components.ComposerUsageState
+import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -46,6 +57,9 @@ import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateReducer
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -70,6 +84,216 @@ class UnifiedChatComposerReplySpecTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun compactModelMenuChangesEffortAndPlusLongPressShowsAddHint() {
+        val model = ChatModelOption("test", "local", "m", "모델", efforts = listOf("low", "high"))
+        var selected by mutableStateOf<ChatModelOption?>(model)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(239.dp)) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        onOpenPlus = {},
+                        modelTargetId = "session",
+                        selectedModel = selected,
+                        onLoadModels = { Result.success(listOf(model)) },
+                        onSelectModel = { selected = it },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("composer-plus-button").performTouchInput { longClick() }
+        composeRule.onNodeWithText("추가").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("모델 및 추론 강도 선택", substring = true).performClick()
+        composeRule.onNodeWithText("추론 강도").assertIsDisplayed()
+        composeRule.onNodeWithText("높음").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.runOnIdle { assertEquals("high", selected?.effort) }
+    }
+
+    @Test
+    fun contextRefreshFailureKeepsReadingWithoutReloadingAtDismissAndIsolatesRoom() {
+        val calls = mutableListOf<String>()
+        var scope by mutableStateOf("bot:42")
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            calls.add(id)
+            when (calls.size) {
+                1 -> Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+                3 -> Result.success(ComposerUsage(82000, 118000, 200000, 41.0))
+                else -> Result.failure(IllegalStateException("offline"))
+            }
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        usageSessionId = scope,
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertIsDisplayed()
+        composeRule.onNodeWithText("64,000", substring = true).assertIsDisplayed()
+        composeRule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+            .performSemanticsAction(SemanticsActions.Dismiss)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42"), calls) }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithText("82,000", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertDoesNotExist()
+        scope = "room:42"
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        composeRule.onNodeWithText("82,000", substring = true).assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42", "bot:42", "room:42"), calls) }
+    }
+
+    @Test
+    fun contextUsageDoesNotCarryBetweenHostsSharingTheSameSessionId() {
+        val first = ComposerUsageSource("first", "local", 1L) {
+            Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+        }
+        var source by mutableStateOf(first)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, "bot:42", busy = false, wide = true)
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(hostId = "second", read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        source = first
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(pairedAt = 2L, read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        source = first
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(baseUrl = "second-endpoint", read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+    }
+
+    @Test
+    fun compactContextUsageMarksUnknownAndShowsObservedZeroWithoutTheMark() {
+        var session by mutableStateOf("room:42")
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            Result.success(
+                if (id == "room:42") ComposerUsage(null, null, 200000, null)
+                else ComposerUsage(0, 200000, 200000, 0.0),
+            )
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, session, busy = true, wide = false)
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("컨텍스트 미확인").performClick()
+        composeRule.onNodeWithText("사용한 토큰  —").assertIsDisplayed()
+        composeRule.onNodeWithText("남은 토큰  —").assertIsDisplayed()
+        session = "bot:42"
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-usage-unknown", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun contextUsageRejectsEarlierRequestCompletingAfterNewerReply() = runBlocking {
+        val state = ComposerUsageState(ComposerUsageScope("first", "local", 1L, "bot:42"))
+        val resume = CompletableDeferred<Unit>()
+        val late = launch(start = CoroutineStart.UNDISPATCHED) {
+            state.refresh {
+                resume.await()
+                Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+            }
+        }
+        state.refresh { Result.success(ComposerUsage(82000, 118000, 200000, 41.0)) }
+        resume.complete(Unit)
+        late.join()
+        assertEquals(41.0, state.reading?.usage?.percent)
+        assertEquals(false, state.reading?.stale)
+    }
+
+    @Test
+    fun contextSessionPathPreservesLiteralBotAndRoomPrefix() {
+        val baseUrl = System.getenv("AFDESK_TEST_SERVER_URL")?.takeIf(String::isNotBlank)
+        val localServer = if (baseUrl == null) MockWebServer().apply { start() } else null
+        try {
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl ?: requireNotNull(localServer).url("/").toString(), if (localServer == null) System.getenv("AFDESK_TEST_TOKEN") else null)
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            for (id in listOf("room:room-release-check", "bot:room-release-check")) {
+                localServer?.enqueue(MockResponse().setBody("""{"sessionId":"$id","contextUsage":{"usageStatus":"unknown"}}"""))
+                val result = runBlocking { api.getSessionUsage(id, requireNotNull(registry.snapshot()).binding) }
+                assertEquals("/api/usage/sessions/$id", result.raw().request.url.encodedPath)
+                assertTrue(result.isSuccessful)
+                assertEquals(id, result.body()?.sessionId)
+                assertTrue(result.body()?.contextUsage != null)
+            }
+        } finally {
+            localServer?.shutdown()
+        }
+    }
+
+    @Test
+    fun toolbarKeepsModelUsageAndSendInsideTheCardWhileResizing() {
+        var width by mutableStateOf(360)
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            assertEquals("session", id)
+            Result.success(ComposerUsage(0, 200_000, 200_000, 0.0))
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    Box(Modifier.width(width.dp)) {
+                        UnifiedChatComposer(
+                            value = "초안",
+                            placeholder = "메시지",
+                            canSend = true,
+                            isSending = false,
+                            onEdit = {},
+                            onSend = {},
+                            onOpenPlus = {},
+                            modelTargetId = "session",
+                            currentModel = "긴 모델 이름과 추론 강도",
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                        )
+                    }
+                }
+            }
+        }
+        for (size in listOf(360, 320, 239)) {
+            width = size
+            composeRule.waitForIdle()
+            fun bounds(tag: String) = composeRule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
+            val card = bounds("composer-container")
+            val model = bounds("composer-model-picker")
+            val usage = bounds("composer-usage")
+            val send = bounds("composer-primary-action")
+            assertTrue(bounds("composer-plus-button").right <= model.left)
+            assertTrue(model.right <= usage.left && usage.right <= send.left)
+            assertTrue(send.right <= card.right && card.right <= size.dp)
+            assertTrue(card.bottom - card.top >= 108.dp)
+            assertTrue(usage.right - usage.left >= 44.dp)
+            assertTrue(send.right - send.left >= 44.dp)
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").performClick()
+        composeRule.onNodeWithText("컨텍스트 · 0%").assertIsDisplayed()
+    }
 
     @Test
     fun composerMeasuresTouchTargetsGapsFocusStateAndTwoFourFiveLineScrollCaps() {
@@ -132,11 +356,11 @@ class UnifiedChatComposerReplySpecTest {
             val sendH = (send.bottom - send.top).value
             val micW = (mic.right - mic.left).value
             val micH = (mic.bottom - mic.top).value
-            val leftGap = (input.left - plus.right).value
-            val rightGap = (send.left - input.right).value
+            val plusGap = (plus.top - input.bottom).value
+            val sendGap = (send.top - input.bottom).value
             val twoLineH = (input.bottom - input.top).value
 
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} mic=${micW}x${micH} leftGap=$leftGap rightGap=$rightGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
+            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} mic=${micW}x${micH} plusGap=$plusGap sendGap=$sendGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
 
             assertEquals(44f, plusW, 0.5f)
             assertEquals(44f, plusH, 0.5f)
@@ -144,8 +368,10 @@ class UnifiedChatComposerReplySpecTest {
             assertEquals(44f, sendH, 0.5f)
             assertEquals(44f, micW, 0.5f)
             assertEquals(44f, micH, 0.5f)
-            assertEquals(10f, leftGap, 0.5f)
-            assertEquals(10f, rightGap, 0.5f)
+            assertTrue(plusGap >= 0f)
+            assertTrue(sendGap >= 0f)
+            assertTrue(input.left <= plus.right && input.right >= send.left)
+            assertTrue(plus.right <= mic.left && mic.right <= send.left)
             assertEquals(48f, twoLineH, 1.5f)
             assertTrue((container.right - container.left).value <= 333f)
 

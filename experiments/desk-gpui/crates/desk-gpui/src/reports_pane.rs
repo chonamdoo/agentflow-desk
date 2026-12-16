@@ -1,3 +1,8 @@
+use crate::theme::{border, dim};
+use crate::ui_components::{
+    render_column_tight_clamped, render_mono_label_strong, render_sunk_chip_bar,
+    render_sunk_compact_card, render_wrap_row, render_wrap_row_between_fit, render_wrap_row_tight,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,7 +39,7 @@ use crate::ui_components::{
 
 actions!(desk_reports, [ReportsPaste]);
 
-const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
+const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
 const MS_PER_SECOND: i64 = 1_000;
 const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -1275,10 +1280,10 @@ impl EntityInputHandler for ReportsPane {
             BudgetInputField::RateLimitWarnPercent => 2,
         };
         let base = self.input_bounds[idx].unwrap_or(element_bounds);
-        let x = self.caret_xs[idx].unwrap_or_else(|| base.left() + px(8.0));
+        let x = self.caret_xs[idx].unwrap_or_else(|| base.left() + px(space::S2U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(6.0)),
-            size(px(10.0), px(18.0)),
+            gpui::point(x, base.top() + px(space::S1_5U)),
+            size(px(space::S2_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -1334,7 +1339,7 @@ impl gpui::Element for NumericInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(30.0).into();
+        style.size.height = px(space::legacy::PX30).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1365,20 +1370,21 @@ impl gpui::Element for NumericInputHook {
             background_color: None,
             underline: self.marked.as_ref().map(|_| UnderlineStyle {
                 color: Some(rgb(self.palette.term_cursor).into()),
-                thickness: px(1.5),
+                thickness: px(border::legacy::W1_5),
                 wavy: false,
             }),
             strikethrough: None,
         }];
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S2U) + shaped.x_for_index(cursor_utf8);
         let idx = match self.field {
             BudgetInputField::LimitUsd => 0,
             BudgetInputField::WarnPercent => 1,
@@ -1410,8 +1416,11 @@ impl gpui::Element for NumericInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(7.0));
-            let _ = line.paint(origin, px(18.0), window, cx);
+            let origin = gpui::point(
+                bounds.left() + px(space::S2U),
+                bounds.top() + px(space::legacy::PX7),
+            );
+            let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
             if self.is_active && self.focused && self.blink_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1419,9 +1428,12 @@ impl gpui::Element for NumericInputHook {
                     self.selected.end.min(line.len())
                 };
                 let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
-                    .clamp(bounds.left(), bounds.right() - px(2.0));
+                    .clamp(bounds.left(), bounds.right() - px(space::S0_5U));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::legacy::PX1_5), px(space::legacy::PX15)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -1437,7 +1449,7 @@ fn render_kpi_tile(
 ) -> Div {
     div()
         .flex_1()
-        .min_w(px(150.0))
+        .min_w(px(dim::legacy::D150))
         .p(px(space::S3_5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
@@ -1458,7 +1470,7 @@ fn render_kpi_tile(
         .child(
             div()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(20.0))
+                .text_size(px(type_scale::legacy::T20))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .overflow_hidden()
@@ -1558,7 +1570,7 @@ fn render_daily_bar_chart(
 
     let mut bars_row = div()
         .w_full()
-        .h(px(bar_max_h + 18.0))
+        .h(px(bar_max_h + space::legacy::PX18))
         .flex()
         .items_end()
         .gap(px(space::S1U));
@@ -1664,12 +1676,7 @@ fn render_breakdown_rows(
             .child("세부 분류 항목이 없습니다.");
     }
 
-    let mut list = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U));
+    let mut list = render_column_tight_clamped();
     for (ix, bucket) in buckets.iter().enumerate() {
         let share = match metric {
             ReportChartMetric::Cost => {
@@ -1698,27 +1705,20 @@ fn render_breakdown_rows(
             bucket.label.as_str()
         };
         list = list.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX7))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.sunk))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S2_5U))
+            render_sunk_chip_bar(palette)
                 .child(
                     div()
-                        .min_w(px(110.0))
+                        .min_w(px(dim::legacy::D110))
                         .flex_1()
                         .flex()
                         .items_center()
                         .gap(px(space::legacy::PX7))
-                        .child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .size(px(space::S2U))
+                                .rounded(px(radius::legacy::R2))
+                                .bg(rgb(color)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1732,7 +1732,7 @@ fn render_breakdown_rows(
                 )
                 .child(
                     div()
-                        .w(px(96.0))
+                        .w(px(dim::legacy::D96))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1740,7 +1740,7 @@ fn render_breakdown_rows(
                         .child(
                             div()
                                 .flex_1()
-                                .h(px(5.0))
+                                .h(px(space::legacy::PX5))
                                 .rounded_full()
                                 .bg(rgb(palette.s2))
                                 .overflow_hidden()
@@ -1760,7 +1760,7 @@ fn render_breakdown_rows(
                         )
                         .child(
                             div()
-                                .w(px(34.0))
+                                .w(px(space::legacy::PX34))
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
@@ -1768,26 +1768,20 @@ fn render_breakdown_rows(
                                 .child(format_fraction_percent(share)),
                         ),
                 )
-                .child(
-                    div()
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
-                        .child(if bucket.totals.unpriced_turns > 0 {
-                            format_nullable_cost_ko(
-                                None,
-                                bucket
-                                    .totals
-                                    .known_cost_usd
-                                    .unwrap_or(bucket.totals.cost_usd),
-                                bucket.totals.unpriced_turns,
-                            )
-                        } else {
-                            format_usd(bucket.totals.cost_usd)
-                        }),
-                )
+                .child(render_mono_label_strong(palette).child(
+                    if bucket.totals.unpriced_turns > 0 {
+                        format_nullable_cost_ko(
+                            None,
+                            bucket
+                                .totals
+                                .known_cost_usd
+                                .unwrap_or(bucket.totals.cost_usd),
+                            bucket.totals.unpriced_turns,
+                        )
+                    } else {
+                        format_usd(bucket.totals.cost_usd)
+                    },
+                ))
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
@@ -1833,23 +1827,17 @@ fn render_af_run_usage_section(
         .flex_col()
         .gap(px(space::S3U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(if show_tasks {
-                            "작업별 토큰 효율"
-                        } else {
-                            "실행 · 작업별 토큰 효율"
-                        }),
-                ),
+            render_wrap_row_between_fit().child(
+                div()
+                    .text_size(px(type_scale::legacy::T13))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(if show_tasks {
+                        "작업별 토큰 효율"
+                    } else {
+                        "실행 · 작업별 토큰 효율"
+                    }),
+            ),
         );
 
     if let Some(summary) = af_run_summary {
@@ -1921,12 +1909,7 @@ fn render_af_run_usage_section(
         );
     }
 
-    let mut list = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U));
+    let mut list = render_column_tight_clamped();
     if show_tasks {
         if af_tasks.is_empty() {
             list = list.child(
@@ -1949,19 +1932,7 @@ fn render_af_run_usage_section(
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
             list = list.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX7))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S2_5U))
+                render_sunk_chip_bar(palette)
                     .child(
                         div()
                             .min_w(px(space::S9U + space::S9U))
@@ -1981,15 +1952,7 @@ fn render_af_run_usage_section(
                             )),
                     )
                     .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child(cost_text),
-                    )
+                    .child(render_mono_label_strong(palette).child(cost_text))
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
@@ -2032,19 +1995,7 @@ fn render_af_run_usage_section(
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
             list = list.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX7))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S2_5U))
+                render_sunk_chip_bar(palette)
                     .child(
                         div()
                             .min_w(px(space::S9U + space::S9U))
@@ -2056,15 +2007,7 @@ fn render_af_run_usage_section(
                             .child(truncate_utf8_preview(&label, 34, "…")),
                     )
                     .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child(cost_text),
-                    )
+                    .child(render_mono_label_strong(palette).child(cost_text))
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
@@ -2158,12 +2101,7 @@ fn render_rate_limits_section(
         .flex_col()
         .gap(px(space::S2_5U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T13))
@@ -2302,12 +2240,7 @@ pub(crate) fn render_quota_grid(
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
@@ -2318,7 +2251,9 @@ pub(crate) fn render_quota_grid(
                             .child(status_pill(palette, "•", pill_text, tone)),
                     )
                     .when_some(remaining, |row, pct| {
-                        row.child(render_quota_meter(pct, bar_hex, palette).h(px(5.0)))
+                        row.child(
+                            render_quota_meter(pct, bar_hex, palette).h(px(space::legacy::PX5)),
+                        )
                     })
                     .when_some(resets_at, |row, reset| {
                         row.child(
@@ -2514,7 +2449,7 @@ pub fn render_reports_inner(
     title_left = title_left
         .child(
             div()
-                .text_size(px(16.5))
+                .text_size(px(type_scale::legacy::T16_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .child("사용량 · 리포트"),
@@ -2550,12 +2485,7 @@ pub fn render_reports_inner(
             });
         });
     }
-    let mut project_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(space::S1_5U))
+    let mut project_row = render_wrap_row_tight()
         .child(
             div()
                 .text_size(px(type_scale::XS2))
@@ -2659,12 +2589,7 @@ pub fn render_reports_inner(
         .flex_col()
         .gap(px(space::S3U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T13))
@@ -2812,7 +2737,7 @@ pub fn render_reports_inner(
 
     let mut budgets_card = div()
         .flex_1()
-        .min_w(px(260.0))
+        .min_w(px(dim::legacy::D260))
         .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
@@ -2969,7 +2894,7 @@ pub fn render_reports_inner(
                 .child(
                     div()
                         .w_full()
-                        .h(px(5.0))
+                        .h(px(space::legacy::PX5))
                         .rounded_full()
                         .bg(rgb(palette.s2))
                         .overflow_hidden()
@@ -3076,12 +3001,7 @@ pub fn render_reports_inner(
 
         let p_cancel = pane.clone();
         let p_save = pane;
-        let mut form_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(space::S2U));
+        let mut form_row = render_wrap_row();
         if let Some(el) = live_ref.limit_box.take() {
             form_row = form_row.child(el);
         }
@@ -3285,7 +3205,7 @@ pub fn render_reports_inner(
 
         let mut session_card = div()
             .flex_1()
-            .min_w(px(260.0))
+            .min_w(px(dim::legacy::D260))
             .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -3313,16 +3233,7 @@ pub fn render_reports_inner(
             );
         } else if let Some(su) = live_ref.session_usage {
             session_card = session_card.child(
-                div()
-                    .w_full()
-                    .p(px(space::S2_5U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_sunk_compact_card(palette)
                     .child(
                         div()
                             .flex()
@@ -3632,7 +3543,7 @@ impl Render for ReportsPane {
         let limit_box = div()
             .id("budget-limit-input")
             .flex_1()
-            .min_w(px(90.0))
+            .min_w(px(dim::legacy::D90))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()
@@ -3669,7 +3580,7 @@ impl Render for ReportsPane {
         let warn_box = div()
             .id("budget-warn-input")
             .flex_1()
-            .min_w(px(80.0))
+            .min_w(px(dim::legacy::D80))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()
@@ -3705,7 +3616,7 @@ impl Render for ReportsPane {
 
         let rate_warn_box = div()
             .id("rate-warn-input")
-            .w(px(72.0))
+            .w(px(space::S9U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()

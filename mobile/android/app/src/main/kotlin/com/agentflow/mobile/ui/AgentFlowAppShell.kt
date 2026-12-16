@@ -559,6 +559,13 @@ fun AgentFlowAppShell(
                 }
             }
             Box(Modifier.weight(1f)) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
+                    com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
+                        usageViewModel.sessionUsage(host, id)
+                    }
+                },
+            ) {
             NavDisplay(
                 backStack = backStack,
                 onBack = { pop() },
@@ -1419,6 +1426,7 @@ fun AgentFlowAppShell(
                 }
             },
             )
+            }
             activeFailoverToast?.let { toastEvent ->
                 FailoverToastBanner(
                     event = toastEvent,
@@ -1429,7 +1437,7 @@ fun AgentFlowAppShell(
                     onDismiss = settingsViewModel::dismissFailoverToast,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(16.dp),
+                        .padding(AgentFlowSpacing.s4u),
                 )
             }
             }

@@ -60,6 +60,8 @@ struct ServerHydratedFixture {
     bot: BotSummary,
     room: RoomSummary,
     room_detail: RoomDetail,
+    bot_usage: desk_protocol::UsageSessionSummary,
+    room_usage: desk_protocol::UsageSessionSummary,
     snapshot: Snapshot,
 }
 
@@ -376,7 +378,15 @@ fn hydrate_from_real_server(
         let room_detail = client.get_room(&room.room_id).await.expect("get_room");
         let snapshot = client.get_snapshot().await.expect("get_snapshot");
 
+        let bot_key = format!("bot:{}", bot.bot_id);
+        let room_key = format!("room:{}", room.room_id);
+        let bot_usage = client.get_usage_session(&bot_key).await.expect("bot usage");
+        let room_usage = client.get_usage_session(&room_key).await.expect("room usage");
+        assert_eq!(bot_usage.session_id, bot_key);
+        assert_eq!(room_usage.session_id, room_key);
         ServerHydratedFixture {
+            bot_usage,
+            room_usage,
             base_url: base_url.clone(),
             token: token.to_string(),
             bot,
@@ -456,6 +466,39 @@ fn noop_callbacks() -> BotsPaneCallbacks {
         on_archive_room: Arc::new(|_| {}),
         on_open_image_preview: Arc::new(|_, _| {}),
         on_open_loopback_url: Arc::new(|_| {}),
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
+fn capture_composer(
+    window: AnyWindowHandle,
+    tag: &str,
+    cx: &mut App,
+    mut apply: impl FnMut(ThemeMode, &mut App),
+) {
+    let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR") else {
+        return;
+    };
+    for (name, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        apply(mode, cx);
+        let (width, height, mut bytes) = window
+            .update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+                win.draw(cx).clear();
+                win.observe_render_image().expect("Metal frame")
+            })
+            .unwrap();
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::save_buffer(
+            Path::new(&folder).join(format!("{tag}-{name}.png")),
+            &bytes,
+            width,
+            height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
     }
 }
 
@@ -568,6 +611,10 @@ fn verify_bots_composer_surface(
         point(px(0.0), px(0.0)),
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
+    #[cfg(feature = "gallery-observe")]
+    capture_composer(any_win, tag, cx, |mode, cx| {
+        pane.update(cx, |p, cx| p.set_theme(mode, cx));
+    });
     let map = draw_focused_bots(any_win, pane, probe, cx);
     let card = anchored_card(&map, card_key);
     if px_f(card.size.height) <= 40.0 {
@@ -803,6 +850,13 @@ fn verify_thread_composer_surface(
         point(px(0.0), px(0.0)),
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
+    #[cfg(feature = "gallery-observe")]
+    capture_composer(any_win, tag, cx, |mode, cx| {
+        pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+    });
     let map = draw_focused_thread(any_win, pane, probe, cx);
     let card = anchored_card(&map, "thread-composer-card");
     let input_bounds = map
@@ -1409,7 +1463,7 @@ pub fn run() {
     let server_guard_slot = std::cell::RefCell::new(Some(server_guard));
     let head_sha_run = head_sha.clone();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(crate::icons::DeskAssets).run(move |cx: &mut App| {
         let fixture = fixture_slot
             .borrow_mut()
             .take()
@@ -1442,6 +1496,8 @@ pub fn run() {
             pane.set_rooms(vec![room], cx);
             pane.set_room_detail(room_detail, cx);
             pane.select_bot_external(bot_id.clone(), cx);
+            assert_eq!(pane.usage_id().as_deref(), Some(fixture.bot_usage.session_id.as_str()));
+            pane.apply_usage_result(&fixture.bot_usage.session_id, Some(fixture.bot_usage.clone()), cx);
             pane
         });
 
@@ -1458,6 +1514,7 @@ pub fn run() {
             pane.layout_probe = Some(Arc::clone(&thread_probe));
             pane.set_send_connection(1, server_tag);
             pane.begin_new_task_draft(project_name);
+            pane.set_model_picker_state(crate::thread_pane::PickerScope::Home, Some(sample_picker_providers()), None, false, cx);
             pane
         });
 
@@ -1508,6 +1565,21 @@ pub fn run() {
             bots_pane.update(cx, |pane, cx| {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
+                assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
+                pane.apply_usage_result(&fixture.room_usage.session_id, Some(fixture.room_usage.clone()), cx);
+                let id = &fixture.room_usage.session_id;
+                let fresh = pane.usage_display().expect("room usage before late bot response").usage_summary;
+                let mut late = fixture.bot_usage.clone();
+                let context = late.context_usage.as_mut().expect("bot context");
+                context.usage_status = "observed".to_owned();
+                context.used_tokens = Some(4321);
+                assert_ne!(crate::thread_pane::build_session_context_display(context).usage_summary, fresh);
+                pane.apply_usage_result(&fixture.bot_usage.session_id, Some(late), cx);
+                assert_eq!(pane.usage_display().expect("room usage after late bot response").usage_summary, fresh);
+                pane.apply_usage_result(id, None, cx);
+                assert!(pane.usage_display().expect("retained on failure").usage_summary.contains("갱신 실패"));
+                pane.apply_usage_result(id, Some(fixture.room_usage.clone()), cx);
+                assert_eq!(pane.usage_display().expect("recovered").usage_summary, fresh);
                 pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(

@@ -37,19 +37,22 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 enum class ButtonPhase { IDLE, SUBMITTING, WAITING_SNAPSHOT }
 
 private val ButtonShape = RoundedCornerShape(AgentFlowRadius.lg)
-private val ButtonPadding = PaddingValues(horizontal = 15.dp, vertical = 8.dp)
+private val ButtonPadding = PaddingValues(horizontal = AgentFlowLegacySpacing.dp15, vertical = AgentFlowSpacing.s2u)
 
 @Composable
 private fun ButtonLabel(label: String, icon: ImageVector?, tint: Color) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
         Text(
             text = label,
@@ -225,6 +228,6 @@ fun RemoteAttachmentImage(
             .build(),
         contentDescription = contentDescription,
         contentScale = ContentScale.Crop,
-        modifier = modifier.clip(RoundedCornerShape(10.dp)),
+        modifier = modifier.clip(RoundedCornerShape(AgentFlowLegacyRadius.dp10)),
     )
 }

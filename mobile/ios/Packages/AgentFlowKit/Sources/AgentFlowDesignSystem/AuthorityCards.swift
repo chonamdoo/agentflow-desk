@@ -29,10 +29,10 @@ public struct AuthoritySummaryCard: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         let diagnostics = diagnosticRows
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: 6) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: "checkmark.shield")
                     .foregroundStyle(palette.fg2)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                 Text(summary.title.isEmpty ? "AgentFlow 검증 요약" : summary.title)
                     .font(AgentFlowFont.xxxs.weight(.bold))
                     .tracking(0.6)
@@ -40,7 +40,7 @@ public struct AuthoritySummaryCard: View {
                 Spacer(minLength: 0)
             }
 
-            VStack(spacing: 4) {
+            VStack(spacing: AgentFlowSpace.u1) {
                 ForEach(summary.facts) { fact in
                     HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                         Text(fact.label)
@@ -59,7 +59,7 @@ public struct AuthoritySummaryCard: View {
             if !diagnostics.isEmpty || summary.exitCode != nil {
                 Divider().overlay(palette.line)
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         ForEach(diagnostics) { fact in
                             HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                                 Text(fact.label)
@@ -76,10 +76,10 @@ public struct AuthoritySummaryCard: View {
                         }
                         if let exitCode = summary.exitCode {
                             ExitCodeBadge(exitCode: exitCode)
-                                .padding(.top, 2)
+                                .padding(.top, AgentFlowSpace.u0_5)
                         }
                     }
-                    .padding(.top, 4)
+                    .padding(.top, AgentFlowSpace.u1)
                 } label: {
                     Text(UserFacingCopy.diagnosticsSectionTitle)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -91,7 +91,7 @@ public struct AuthoritySummaryCard: View {
         .padding(AgentFlowSpace.u3)
         .background(shape.fill(palette.s2))
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-        .overlay(shape.strokeBorder(palette.fg.opacity(0.20), lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.fg.opacity(0.20), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -117,7 +117,7 @@ public struct BotProseCard: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v7) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text("봇이 쓴 글 (참고용, 판단 근거 아님) · \(agentName)")
                     .font(AgentFlowFont.xxxs.weight(.bold))
@@ -140,7 +140,7 @@ public struct BotProseCard: View {
 
             if !toolEvents.isEmpty {
                 BotToolActivityStrip(activities: toolEvents)
-                    .padding(.top, 2)
+                    .padding(.top, AgentFlowSpace.u0_5)
             }
         }
         .padding(AgentFlowSpace.u3)

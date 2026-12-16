@@ -47,6 +47,12 @@ pub mod component_size {
     pub const CONTROL_LG: f32 = 44.0;
     pub const AVATAR_SM: f32 = 24.0;
     pub const AVATAR_MD: f32 = 32.0;
+    pub const COMPOSER_MAX_WIDTH: f32 = 780.0;
+    pub const COMPOSER_MIN_HEIGHT: f32 = 108.0;
+    pub const COMPOSER_RADIUS: f32 = 16.0;
+    pub const COMPOSER_BUTTON: f32 = 36.0;
+    pub const COMPOSER_COMPACT_BUTTON: f32 = 40.0;
+    pub const COMPOSER_PANEL: f32 = 342.0;
 }
 
 pub mod type_scale {
@@ -115,6 +121,7 @@ pub mod palette {
         pub diff_add: u32,
         pub diff_del: u32,
         pub agents: [u32; 7],
+        pub ansi: [u32; 16],
     }
 
     pub const DARK: GeneratedPaletteColors = GeneratedPaletteColors {
@@ -142,16 +149,20 @@ pub mod palette {
         needs: 0xf6bf7a,
         done: 0x5cd9a3,
         failed: 0xff909d,
-        idle: 0x9c99ad,
-        refusal: 0xb3b0c4,
-        sealed: 0xb0adff,
+        idle: 0x9aa2ae,
+        refusal: 0xa9b8cc,
+        sealed: 0x9dbaff,
         human: 0x5cd6cc,
-        merged: 0xc5adff,
-        taint: 0xed9ce0,
+        merged: 0x73e2c8,
+        taint: 0xf290a6,
         diff_add: 0x5cd9a3,
         diff_del: 0xff909d,
         agents: [
-            0xb69af8, 0x70cfe8, 0xdaa1d4, 0xc5adff, 0xff909d, 0x5cd9a3, 0xf6bf7a,
+            0x9ab7f5, 0x70cfe8, 0xff91be, 0xced5de, 0xffaa82, 0xb1d980, 0xf8d667,
+        ],
+        ansi: [
+            0x23272e, 0xff8a7a, 0x5cd9a3, 0xf6bf7a, 0x9dbaff, 0xf290a6, 0x70cfe8, 0xb0b8c5,
+            0x767e8d, 0xffb3a6, 0x7ee6b7, 0xfad29e, 0xbfd2ff, 0xf7aebf, 0x98e3f4, 0xf2f4fa,
         ],
     };
 
@@ -180,16 +191,20 @@ pub mod palette {
         needs: 0x96540a,
         done: 0x116c4c,
         failed: 0xa8324c,
-        idle: 0x625f73,
-        refusal: 0x575269,
-        sealed: 0x4f46ba,
+        idle: 0x5d6573,
+        refusal: 0x3f5a78,
+        sealed: 0x2f55a8,
         human: 0x0d6873,
-        merged: 0x6745bf,
+        merged: 0x006b68,
         taint: 0xad344e,
         diff_add: 0x147c57,
         diff_del: 0xad344e,
         agents: [
-            0x6745bf, 0x1f6f8b, 0x8462dd, 0x6442ba, 0xad344e, 0x147c57, 0x96540a,
+            0x4f6eb7, 0x1f6f8b, 0xa23860, 0x525c70, 0xab4111, 0x4b7118, 0x806300,
+        ],
+        ansi: [
+            0x000000, 0xb3261e, 0x0f6a4a, 0x96540a, 0x2f55a8, 0xa8455e, 0x0d6873, 0x6f7682,
+            0x4b525e, 0xc4382f, 0x168660, 0xa86214, 0x3d68c0, 0xb85470, 0x147999, 0x181c23,
         ],
     };
 }

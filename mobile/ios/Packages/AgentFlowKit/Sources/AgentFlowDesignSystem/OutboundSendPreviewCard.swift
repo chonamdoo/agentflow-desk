@@ -16,17 +16,17 @@ public struct OutboundSendPreviewCard: View {
         let bodyShape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: 6) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
                 Image(systemName: "paperplane")
                     .foregroundStyle(palette.fg2)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                 Text("외부 전송 미리보기 (내용 보고 승인하기)")
                     .font(AgentFlowFont.xxs.weight(.bold))
                     .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
             }
 
-            VStack(spacing: 4) {
+            VStack(spacing: AgentFlowSpace.u1) {
                 factRow("전송 대상", value: preview.formattedRecipientsTarget, mono: true, palette: palette)
                 factRow("계정", value: preview.accountLabel, mono: true, palette: palette)
                 if let subject = preview.subject, !subject.isEmpty {
@@ -42,13 +42,13 @@ public struct OutboundSendPreviewCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(AgentFlowSpace.u3)
                 .background(bodyShape.fill(palette.sunk))
-                .overlay(bodyShape.strokeBorder(palette.line, lineWidth: 1))
+                .overlay(bodyShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 .accessibilityIdentifier("outbound-send-body-preview")
         }
         .padding(AgentFlowSpace.u3)
         .background(shape.fill(palette.s2))
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-        .overlay(shape.strokeBorder(palette.fg.opacity(0.20), lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.fg.opacity(0.20), lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("outbound-send-preview-card")
     }
 

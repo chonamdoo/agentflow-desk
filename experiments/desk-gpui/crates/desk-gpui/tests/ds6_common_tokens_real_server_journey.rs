@@ -19,9 +19,7 @@ use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, border, component_size, genui, opacity, radius, space,
     status_pill, type_scale,
 };
-use crate::ui_components::{
-    render_mono_tag_chip, render_popover_panel, render_secondary_button,
-};
+use crate::ui_components::{render_mono_tag_chip, render_popover_panel, render_secondary_button};
 
 const TEST_TOKEN: &str = "ds6-common-tokens-real-server-token-0123456789abcdef0123456789ab";
 
@@ -251,6 +249,9 @@ fn verify_ds6_consumers(
 
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         let palette = ThemePalette::for_mode(mode);
+        if palette.merged == palette.running || palette.merged == palette.sealed {
+            return Err(format!("{mode:?}: merged status color is ambiguous"));
+        }
         for (vw, vh) in [(900.0_f32, 640.0_f32), (1280.0_f32, 800.0_f32)] {
             let run_pill = measure_child_bounds(
                 status_pill(palette, "●", "실행 중", StatusTone::Running),
@@ -259,6 +260,20 @@ fn verify_ds6_consumers(
                 window,
                 cx,
             );
+            let merged_pill = measure_child_bounds(
+                status_pill(palette, "✓", "병합됨", StatusTone::Merged),
+                vw,
+                vh,
+                window,
+                cx,
+            );
+            if merged_pill.size.height != run_pill.size.height
+                || f32::from(merged_pill.size.width) <= 0.0
+            {
+                return Err(format!(
+                    "{mode:?}@{vw}x{vh}: merged status pill layout changed"
+                ));
+            }
             let done_pill = measure_child_bounds(
                 status_pill(palette, "✓", "완료", StatusTone::Done),
                 vw,
@@ -409,8 +424,8 @@ pub fn run() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let client =
-        DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).expect("DeskConfig")).expect("client");
+    let client = DeskClient::new(DeskConfig::new(&base_url, TEST_TOKEN).expect("DeskConfig"))
+        .expect("client");
     let snapshot = rt
         .block_on(async {
             tokio::time::timeout(Duration::from_secs(10), client.get_snapshot()).await
