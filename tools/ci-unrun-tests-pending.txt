@@ -132,7 +132,6 @@ server-rs/crates/af-desk-server/tests/project_add_diagnostic.rs
 server-rs/crates/af-desk-server/tests/project_brief_mcp_e2e.rs
 server-rs/crates/af-desk-server/tests/project_settings_clone_e2e.rs
 server-rs/crates/af-desk-server/tests/projects_create_contract_e2e.rs
-server-rs/crates/af-desk-server/tests/provider_account_api_key.rs
 server-rs/crates/af-desk-server/tests/provider_account_probe_e2e.rs
 server-rs/crates/af-desk-server/tests/publish_credential.rs
 server-rs/crates/af-desk-server/tests/qa_arm_b_synthetic_verdicts.rs
