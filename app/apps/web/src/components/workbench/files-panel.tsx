@@ -17,6 +17,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { filesToAttachments } from "@/components/composer/attachments";
+import { CodeIntelPanel } from "@/components/lsp/code-intel-panel";
 import { Markdown } from "@/components/thread/markdown";
 import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -346,6 +347,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const [attaching, setAttaching] = useState(false);
   const [followChanges, setFollowChanges] = useState(true);
   const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
+  const [focus, setFocus] = useState<{ path: string; line: number } | null>(null);
 
   const list = useQuery({
     queryKey: ["files", sessionId],
@@ -377,6 +379,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
       setChangedOnly(false);
       setAttaching(false);
       setMdMode("preview");
+      setFocus(null);
     }
     return () => {
       attachAttemptRef.current += 1;
@@ -521,7 +524,16 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     }
     setSelected(path);
     setMdMode("preview");
+    setFocus(null);
   };
+
+  const navigateTo = (path: string, line: number) => {
+    setSelected(path);
+    setMdMode("code");
+    setFocus({ path, line });
+  };
+  const focusedLine = focus && focus.path === selected ? focus.line : null;
+  const worktreeRoot = session?.worktreePath ?? session?.cwd ?? null;
 
   const repoLabel =
     project?.name ??
@@ -775,6 +787,25 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         )}
 
+        {selected && worktreeRoot && (
+          <CodeIntelPanel
+            key={`${sessionId}:${worktreeRoot}`}
+            sessionId={sessionId}
+            worktreeRoot={worktreeRoot}
+            path={selected}
+            content={preview && !preview.truncated ? preview.content : null}
+            onNavigate={navigateTo}
+          />
+        )}
+        {focusedLine !== null && (
+          <div
+            role="status"
+            className="shrink-0 border-b border-[var(--line,var(--border))] px-3 py-1 font-mono text-2xs text-[var(--fg2,var(--foreground))]"
+          >
+            {selected} {focusedLine}행으로 이동했습니다.
+          </div>
+        )}
+
         <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
           {matches && (
             <div
@@ -818,6 +849,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             ) : (
               <FileView
                 file={{ name: file.data.path, contents: file.data.content }}
+                selectedLines={
+                  focusedLine !== null ? { start: focusedLine, end: focusedLine } : null
+                }
                 options={{
                   theme: { dark: "pierre-dark", light: "pierre-light" },
                   themeType: theme,
