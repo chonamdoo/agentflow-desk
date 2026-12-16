@@ -1304,7 +1304,7 @@ fn verify_attempt_evidence_files(
     if !(all_intact && summary_ok && report_ok) {
         return Err(DbError::Conflict {
             code: "evidence_missing",
-            message: "Repro FAIL needs an intact summary.json and report.* evidence file"
+            message: "QA PASS and FAIL need an intact summary.json and report.* evidence file"
                 .to_string(),
         });
     }
@@ -2778,15 +2778,6 @@ impl DeskDb {
                     },
                     &parsed,
                 );
-                if oncall_repro && final_verdict == "FAIL" {
-                    verify_attempt_evidence_files(
-                        tx,
-                        &row.request_id,
-                        &row.platform,
-                        row.attempt,
-                        evidence_root,
-                    )?;
-                }
 
                 let digest_payload = json!({
                     "requestId": row.request_id,
@@ -2831,6 +2822,15 @@ impl DeskDb {
                         message: "Pinned device is no longer registered on this QA node"
                             .to_string(),
                     });
+                }
+                if matches!(final_verdict.as_str(), "PASS" | "FAIL") {
+                    verify_attempt_evidence_files(
+                        tx,
+                        &row.request_id,
+                        &row.platform,
+                        row.attempt,
+                        evidence_root,
+                    )?;
                 }
 
                 let req_tests_json = parsed
