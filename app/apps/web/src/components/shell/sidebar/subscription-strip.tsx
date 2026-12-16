@@ -94,7 +94,8 @@ function ServiceButton({
   const known = current.windows.filter((w) => remainingLimit(w) !== null);
   const primary = known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0];
   const left = remainingLimit(primary);
-  const warn = primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
+  const warn =
+    left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
   const detail = current.signedOut
     ? t("subscriptions.login")
     : left === null || !primary
@@ -132,10 +133,10 @@ function ServiceButton({
                   cx="21"
                   cy="21"
                   r="19"
-                  stroke="var(--line)"
-                  strokeDasharray={left === null ? "4 3" : undefined}
+                  stroke={left === 0 ? "var(--needs)" : "var(--line)"}
+                  strokeDasharray={left === null || left === 0 ? "4 3" : undefined}
                 />
-                {left !== null && (
+                {left !== null && left > 0 && (
                   <circle
                     cx="21"
                     cy="21"
@@ -169,6 +170,7 @@ function ServiceButton({
             type="button"
             variant="ghost"
             size="icon-lg"
+            className="pointer-coarse:size-[var(--sz-control-lg)]"
             aria-label={t("reports.close")}
             onClick={() => setOpen(false)}
           >
@@ -248,13 +250,21 @@ function ServiceButton({
           ))}
         </div>
         <div className="grid border-t border-line px-[var(--s2u)] py-[var(--s1u)]">
-          <Button variant="ghost" asChild className="justify-between">
+          <Button
+            variant="ghost"
+            asChild
+            className="justify-between pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
             <Link to="/reports" onClick={() => setOpen(false)}>
               {t("subscriptions.reports")}
               <ChevronRight />
             </Link>
           </Button>
-          <Button variant="ghost" asChild className="justify-between">
+          <Button
+            variant="ghost"
+            asChild
+            className="justify-between pointer-coarse:min-h-[var(--sz-control-lg)]"
+          >
             <Link
               to="/settings/$section"
               params={{ section: "providers" }}
@@ -295,6 +305,11 @@ function SubscriptionRow({
     observer.observe(bar);
     return () => observer.disconnect();
   }, []);
+  if (services.length > capacity) {
+    services.sort(
+      (a, b) => Number(Boolean(b.accounts[0]?.active)) - Number(Boolean(a.accounts[0]?.active)),
+    );
+  }
   const visible = services.length > capacity ? capacity - 1 : services.length;
   const warnPercent = data?.warnPercent ?? 100;
   return (

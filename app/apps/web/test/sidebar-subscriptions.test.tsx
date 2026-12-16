@@ -48,8 +48,81 @@ async function fixture() {
 describe("Sidebar subscription limits", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     useLocaleStore.setState({ language: "en" });
   });
+  it("bounds unexpected percentages in both the strip and footer and hides non-finite values", async () => {
+    const { client, account, rows } = await fixture();
+    const windows = [
+      reading("5h", 104, { accountId: "editor" }),
+      reading("weekly", -5, { accountId: "editor" }),
+      reading("daily", Number.NaN, { accountId: "editor" }),
+      reading("other", Number.POSITIVE_INFINITY, { accountId: "editor" }),
+    ];
+    rows.push(account("editor", windows));
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({
+      windows,
+      warnPercent: 80,
+      billing: { claude: "subscription" },
+    });
+    renderWithClient(
+      <>
+        <SubscriptionStrip />
+        <AmbientStatusFooter enableLiveQuota />
+      </>,
+      client,
+      { withRouter: true },
+    );
+    const footer = await screen.findByTestId("statusbar-quota-claude");
+    expect(footer.textContent).toMatch(/5h0%$/);
+    fireEvent.click(screen.getByTestId("statusbar-quota-mode"));
+    expect(footer.textContent).toMatch(/5h100%$/);
+    const empty = await screen.findByRole("button", { name: /editor · 5h 0%/ });
+    const warning = empty.querySelector('circle[stroke="var(--needs)"]');
+    expect(warning).toBeTruthy();
+    expect(warning?.getAttribute("stroke-dasharray")).not.toMatch(/^0 /);
+    fireEvent.click(empty);
+    const dialog = within(await screen.findByRole("dialog", { name: "Claude" }));
+    expect(
+      dialog.getAllByRole("progressbar").map((el) => el.getAttribute("aria-valuenow")),
+    ).toEqual(["0", "100"]);
+    expect(dialog.getAllByText("Limit unavailable")).toHaveLength(2);
+  });
+
+  it("keeps the active service visible and puts other services in overflow at two slots", async () => {
+    const { client, account, rows } = await fixture();
+    const selected = account("active", [reading("5h", 31, { provider: "codex" })]);
+    selected.account.providerKind = "codex";
+    selected.account.priority = 3;
+    const second = account("second");
+    second.account.providerKind = "agy";
+    rows.push(account("first"), second, selected);
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(
+          private readonly notify: (entries: { contentRect: { width: number } }[]) => void,
+        ) {}
+        observe(element: Element) {
+          if (!(element instanceof HTMLFieldSetElement)) return;
+          element.style.columnGap = "4px";
+          const button = element.querySelector("button");
+          if (button) Object.defineProperty(button, "offsetWidth", { value: 36 });
+          this.notify([{ contentRect: { width: 76 } }]);
+        }
+        disconnect() {}
+      },
+    );
+    renderWithClient(<SubscriptionStrip activeId="active" />, client, { withRouter: true });
+    const overflow = await screen.findByRole("button", { name: "Other subscriptions +2" });
+    expect(screen.getByRole("button", { name: /Codex · active · 5h 69%/ })).toBeTruthy();
+    fireEvent.click(overflow);
+    const dialog = within(await screen.findByRole("dialog", { name: "Other subscriptions" }));
+    expect(dialog.getByText("first")).toBeTruthy();
+    expect(dialog.getByText("second")).toBeTruthy();
+    expect(dialog.queryByText("active")).toBeNull();
+  });
+
   it("labels the 5-hour summary and the tighter weekly footer in Korean and drops expired readings", async () => {
     const { client, account, rows } = await fixture();
     useLocaleStore.setState({ language: "ko" });
