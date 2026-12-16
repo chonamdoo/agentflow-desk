@@ -1,3 +1,9 @@
+use crate::theme::dim;
+use crate::ui_components::{
+    render_body_title_bold, render_fill_column_dense, render_fill_row, render_fixed_column_md,
+    render_fixed_row_between, render_wrap_row_between_clamped, render_wrap_row_tight,
+    render_wrap_row_tight_clamped,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -18,8 +24,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 
 use super::af_workflow_codec::{
@@ -35,10 +41,10 @@ use super::af_workflow_codec::{
 };
 use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
-const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
-const YAML_TEXT_PAD_X_PX: f32 = 10.0;
-const YAML_TOP_PAD_PX: f32 = 10.0;
-const YAML_LINE_HEIGHT_PX: f32 = 18.0;
+const YAML_GUTTER_WIDTH_PX: f32 = space::legacy::PX40;
+const YAML_TEXT_PAD_X_PX: f32 = space::S2_5U;
+const YAML_TOP_PAD_PX: f32 = space::S2_5U;
+const YAML_LINE_HEIGHT_PX: f32 = space::legacy::PX18;
 
 pub fn review_min_approvals_display_value(min_approvals: Option<u32>) -> u32 {
     min_approvals.unwrap_or(DEFAULT_REVIEW_MIN_APPROVALS)
@@ -2056,20 +2062,22 @@ impl EntityInputHandler for AfWorkflowModal {
         match self.state.active_field {
             AfWorkflowInputField::CustomId => {
                 let base = self.id_bounds.unwrap_or(element_bounds);
-                let x = self.id_caret_x.unwrap_or_else(|| base.left() + px(10.0));
+                let x = self
+                    .id_caret_x
+                    .unwrap_or_else(|| base.left() + px(space::S2_5U));
                 Some(Bounds::new(
-                    gpui::point(x, base.top() + px(8.0)),
-                    size(px(12.0), px(18.0)),
+                    gpui::point(x, base.top() + px(space::S2U)),
+                    size(px(space::S3U), px(space::legacy::PX18)),
                 ))
             }
             AfWorkflowInputField::PromptRef => {
                 let base = self.prompt_bounds.unwrap_or(element_bounds);
                 let x = self
                     .prompt_caret_x
-                    .unwrap_or_else(|| base.left() + px(10.0));
+                    .unwrap_or_else(|| base.left() + px(space::S2_5U));
                 Some(Bounds::new(
-                    gpui::point(x, base.top() + px(8.0)),
-                    size(px(12.0), px(18.0)),
+                    gpui::point(x, base.top() + px(space::S2U)),
+                    size(px(space::S3U), px(space::legacy::PX18)),
                 ))
             }
             AfWorkflowInputField::YamlRaw => {
@@ -2080,7 +2088,10 @@ impl EntityInputHandler for AfWorkflowModal {
                         base.top() + px(YAML_TOP_PAD_PX),
                     )
                 });
-                Some(Bounds::new(pos, size(px(12.0), px(18.0))))
+                Some(Bounds::new(
+                    pos,
+                    size(px(space::S3U), px(space::legacy::PX18)),
+                ))
             }
         }
     }
@@ -2137,7 +2148,7 @@ impl gpui::Element for AfSingleLineInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -2175,10 +2186,11 @@ impl gpui::Element for AfSingleLineInputHook {
         } else {
             floor_char_boundary(display.as_ref(), self.selected.end)
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.0), &runs, None);
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             AfWorkflowInputField::CustomId => {
@@ -2214,8 +2226,11 @@ impl gpui::Element for AfSingleLineInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::S2U),
+                );
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.modal_focused && !self.read_only {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2224,7 +2239,10 @@ impl gpui::Element for AfSingleLineInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -2333,9 +2351,12 @@ impl gpui::Element for AfYamlEditorHook {
                 color,
                 self.palette,
             );
-            let shaped = window
-                .text_system()
-                .shape_line(display, px(11.5), &runs, None);
+            let shaped = window.text_system().shape_line(
+                display,
+                px(type_scale::legacy::T11_5),
+                &runs,
+                None,
+            );
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
                 len: num_text.len(),
@@ -2345,9 +2366,12 @@ impl gpui::Element for AfYamlEditorHook {
                 underline: None,
                 strikethrough: None,
             }];
-            let num_shaped = window
-                .text_system()
-                .shape_line(num_text, px(10.5), &num_runs, None);
+            let num_shaped = window.text_system().shape_line(
+                num_text,
+                px(type_scale::legacy::T10_5),
+                &num_runs,
+                None,
+            );
             if caret_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
                 let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
                 let col = floor_char_boundary(&clean_line, raw_col);
@@ -2402,12 +2426,12 @@ impl gpui::Element for AfYamlEditorHook {
         window.paint_quad(gpui::fill(
             Bounds::new(
                 gpui::point(bounds.left() + px(YAML_GUTTER_WIDTH_PX), bounds.top()),
-                size(px(1.0), bounds.size.height),
+                size(px(space::legacy::PX1), bounds.size.height),
             ),
             rgba(self.palette.line),
         ));
         let text_x = bounds.left() + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX);
-        let gutter_right = bounds.left() + px(YAML_GUTTER_WIDTH_PX - 8.0);
+        let gutter_right = bounds.left() + px(YAML_GUTTER_WIDTH_PX - space::S2U);
         for (idx, (line, num_line)) in prepaint
             .lines
             .iter()
@@ -2415,9 +2439,9 @@ impl gpui::Element for AfYamlEditorHook {
             .enumerate()
         {
             let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(idx as f32 * YAML_LINE_HEIGHT_PX);
-            let num_x = (gutter_right - num_line.width).max(bounds.left() + px(4.0));
+            let num_x = (gutter_right - num_line.width).max(bounds.left() + px(space::S1U));
             let _ = num_line.paint(
-                gpui::point(num_x, y + px(1.0)),
+                gpui::point(num_x, y + px(space::legacy::PX1)),
                 px(YAML_LINE_HEIGHT_PX),
                 window,
                 cx,
@@ -2430,7 +2454,7 @@ impl gpui::Element for AfYamlEditorHook {
             && let Some(pos) = prepaint.caret_pos
         {
             window.paint_quad(gpui::fill(
-                Bounds::new(pos, size(px(2.0), px(15.0))),
+                Bounds::new(pos, size(px(space::S0_5U), px(space::legacy::PX15))),
                 rgb(self.palette.term_cursor),
             ));
         }
@@ -2634,7 +2658,7 @@ fn layer_ime_over_runs(
                 background_color: Some(rgba(palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(palette.term_cursor).into()),
-                    thickness: px(2.0),
+                    thickness: px(border::THICK),
                     wavy: false,
                 }),
                 strikethrough: run.strikethrough,
@@ -2732,33 +2756,15 @@ impl Render for AfWorkflowModal {
         let on_install_kit = self.callbacks.on_install_kit.clone();
         let project_id_for_kit = self.state.project_id.clone();
 
-        let header = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let header = render_fixed_row_between()
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child("작업 흐름 편집"),
-                    )
+                render_fill_row()
+                    .child(render_body_title_bold(palette).child("작업 흐름 편집"))
                     .when(!self.state.project_name.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex_shrink_0()
-                                .max_w(px(240.0))
+                                .max_w(px(dim::legacy::D240))
                                 .truncate()
                                 .px(px(space::legacy::PX7))
                                 .py(px(space::S0_5U))
@@ -2855,7 +2861,7 @@ impl Render for AfWorkflowModal {
                 .gap(px(space::S2U))
                 .child(
                     div()
-                        .min_w(px(140.0))
+                        .min_w(px(dim::legacy::D140))
                         .max_w_full()
                         .flex_1()
                         .text_size(px(type_scale::legacy::T11_5))
@@ -2969,19 +2975,13 @@ impl Render for AfWorkflowModal {
             .flex_col()
             .gap(px(space::S2U));
 
-        let mut builtin_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("내장 흐름 (읽기 전용)"),
-            );
+        let mut builtin_row = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("내장 흐름 (읽기 전용)"),
+        );
         if self.state.selected_is_builtin
             && let Some(cur_builtin) = self.state.selected_id.clone()
         {
@@ -3059,19 +3059,13 @@ impl Render for AfWorkflowModal {
         }
         selector_col = selector_col.child(builtin_row);
 
-        let mut custom_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("이 저장소의 흐름"),
-            );
+        let mut custom_row = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("이 저장소의 흐름"),
+        );
         if self.state.customs.is_empty() {
             custom_row = custom_row.child(
                 div()
@@ -3426,7 +3420,7 @@ impl Render for AfWorkflowModal {
                 .gap(px(space::S2U))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -3507,7 +3501,7 @@ impl Render for AfWorkflowModal {
                             d.child(
                                 div()
                                     .flex_shrink_0()
-                                    .max_w(px(220.0))
+                                    .max_w(px(dim::legacy::D220))
                                     .truncate()
                                     .px(px(space::S1_5U))
                                     .py(px(space::legacy::PX1_5))
@@ -3792,7 +3786,7 @@ impl Render for AfWorkflowModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(dim::legacy::D720))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -4212,12 +4206,7 @@ impl AfWorkflowModal {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, _) = danger_pill_colors(palette);
-        let mut container = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U));
+        let mut container = render_fixed_column_md();
 
         if let Some(graph) = &self.state.parsed_graph {
             let mut list = div()
@@ -4269,20 +4258,9 @@ impl AfWorkflowModal {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
+                                render_wrap_row_tight_clamped()
                                     .when_some(self.layout_probe.clone(), |el, probe| {
                                         el.on_children_prepainted(move |children, _, _| {
                                             const TITLE_KEYS: [&str; 6] = [
@@ -4922,42 +4900,36 @@ impl AfWorkflowModal {
         let (save_def_bg, save_def_fg) = primary_action_style(palette, !self.state.busy);
 
         let follow_active = self.state.model_default_provider.is_none();
-        let mut provider_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .id("af-wf-default-provider-follow")
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX4_5))
-                    .rounded(px(radius::MD))
-                    .bg(if follow_active {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .border_1()
-                    .border_color(if follow_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .text_color(if follow_active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.select_default_provider(None);
-                        cx.notify();
-                    }))
-                    .child("기본값 따름"),
-            );
+        let mut provider_row = render_wrap_row_tight().child(
+            div()
+                .id("af-wf-default-provider-follow")
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX4_5))
+                .rounded(px(radius::MD))
+                .bg(if follow_active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if follow_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(type_scale::XS2))
+                .text_color(if follow_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.select_default_provider(None);
+                    cx.notify();
+                }))
+                .child("기본값 따름"),
+        );
         let provider_chips = collect_af_provider_chips(
             &self.state.registry,
             &self.state.picker_providers,
@@ -5136,17 +5108,10 @@ impl AfWorkflowModal {
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_clamped()
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .max_w_full()
                             .flex_1()
                             .flex()
@@ -5502,7 +5467,7 @@ impl AfWorkflowModal {
                         )
                         .child(
                             div()
-                                .min_w(px(36.0))
+                                .min_w(px(space::legacy::PX36))
                                 .max_w_full()
                                 .truncate()
                                 .text_color(if is_configured {

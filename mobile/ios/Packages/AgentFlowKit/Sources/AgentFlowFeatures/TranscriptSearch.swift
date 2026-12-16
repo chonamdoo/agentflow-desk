@@ -110,7 +110,7 @@ struct TranscriptSearch: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .frame(minHeight: AgentFlowLayout.controlMinHeight)
             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
     @ViewBuilder

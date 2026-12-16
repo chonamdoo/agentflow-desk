@@ -470,6 +470,7 @@ final class MobileDesignTests: XCTestCase {
         }
 
         for (isDark, palette) in [(true, AgentFlowPalette.dark), (false, AgentFlowPalette.light)] {
+            XCTAssertEqual(Set(palette.agents).count, palette.agents.count)
             let s1 = srgb(palette.s1)
             for tone in StatusTone.allCases {
                 let pillBg = blend(srgb(palette.color(for: tone)), over: s1, alpha: 0.15)
@@ -538,12 +539,12 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#70cfe8")
         XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#6dd4a0")
         XCTAssertEqual(hex(AgentFlowPalette.dark.failed), "#ff8b90")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#9793a6")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#9aa2ae")
         XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#a6cafd")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#c9afff")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#9dbaff")
         XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#d4bafa")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f29be0")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#73e2c8")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f290a6")
         XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f7fa")
         XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeff3")
         XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
@@ -569,10 +570,10 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.done), "#0d6e3b")
         XCTAssertEqual(hex(AgentFlowPalette.light.failed), "#b91c22")
         XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#3d526b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#533d85")
+        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#2c4f9c")
         XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
-        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#5d389e")
-        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#9b1f6c")
+        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#006b68")
+        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#a3214b")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#606876")
         XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
         XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")

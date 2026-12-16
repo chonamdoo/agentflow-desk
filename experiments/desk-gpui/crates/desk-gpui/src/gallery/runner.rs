@@ -307,7 +307,13 @@ fn render_group(
             ));
         }
         for wanted in entry.expect.map(|expect| expect()).unwrap_or_default() {
-            if let Some(id) = wanted.strip_prefix("id:") {
+            if let Some(id) = wanted.strip_prefix("svg-button:") {
+                if !drawn.has_svg_button(id) {
+                    failures.push(format!(
+                        "FAIL fixture-expect-svg-button {key} expected one interactive button {id:?} with a visible SVG"
+                    ));
+                }
+            } else if let Some(id) = wanted.strip_prefix("id:") {
                 if !drawn.has_id(id) {
                     failures.push(format!(
                         "FAIL fixture-expect-id {key} missing element id {id:?}"
@@ -390,6 +396,30 @@ impl Rendered {
         self.nodes
             .iter()
             .any(|node| node.id.as_deref() == Some(wanted))
+    }
+
+    pub(super) fn has_svg_button(&self, id: &str) -> bool {
+        let mut matches = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.id.as_deref() == Some(id));
+        let Some((index, button)) = matches.next() else {
+            return false;
+        };
+        if !button.interactive || matches.next().is_some() {
+            return false;
+        }
+        let visible = self.frame.intersect(&button.bounds).intersect(&button.clip);
+        self.nodes.iter().enumerate().any(|(i, node)| {
+            if node.kind != tree::NodeKind::Svg
+                || !tree::ancestors(&self.nodes, i).any(|parent| parent == index)
+            {
+                return false;
+            }
+            let icon = visible.intersect(&node.bounds).intersect(&node.clip);
+            icon.w > 0. && icon.h > 0.
+        })
     }
 
     pub fn violations(&self) -> Vec<Violation> {

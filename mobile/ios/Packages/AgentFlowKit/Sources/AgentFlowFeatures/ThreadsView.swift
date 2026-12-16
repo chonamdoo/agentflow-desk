@@ -117,7 +117,7 @@ public struct ThreadsView: View {
                     } else {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: "list.bullet")
-                                .font(.system(size: 16, weight: .medium))
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                 .foregroundStyle(palette.fg3)
                             TextField("봇 또는 그룹 이름", text: $searchQuery)
                                 .font(AgentFlowFont.body)
@@ -143,7 +143,7 @@ public struct ThreadsView: View {
                         .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
                         .frame(minHeight: 47)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                         .contentShape(Rectangle())
                         .onTapGesture { searchFocused = true }
 
@@ -175,7 +175,7 @@ public struct ThreadsView: View {
                                 } label: {
                                     HStack(spacing: AgentFlowSpace.u1) {
                                         Image(systemName: "plus")
-                                            .font(.system(size: 12, weight: .semibold))
+                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                         Text(UserFacingCopy.createRoomTitle)
                                             .font(AgentFlowFont.ui.weight(.medium))
                                     }
@@ -256,7 +256,7 @@ public struct ThreadsView: View {
                                             CardStateBadge(state: bot.cardState)
                                         }
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 12, weight: .semibold))
+                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                             .foregroundStyle(palette.fg4)
                                     }
                                     .padding(.horizontal, AgentFlowSpace.u3)
@@ -296,7 +296,7 @@ public struct ThreadsView: View {
                                     } label: {
                                         HStack(spacing: AgentFlowSpace.u3) {
                                             Image(systemName: "bubble.left.and.bubble.right")
-                                                .font(.system(size: 15, weight: .medium))
+                                                .font(.system(size: AgentFlowTypeSize.ui, weight: .medium))
                                                 .foregroundStyle(palette.running)
                                                 .frame(width: 34, height: 34)
                                                 .background(
@@ -313,7 +313,7 @@ public struct ThreadsView: View {
                                             }
                                             Spacer(minLength: 0)
                                             Image(systemName: "chevron.right")
-                                                .font(.system(size: 12, weight: .semibold))
+                                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                                 .foregroundStyle(palette.fg4)
                                         }
                                         .padding(.horizontal, AgentFlowSpace.u3)
@@ -409,7 +409,7 @@ public struct ThreadsView: View {
                                         }
                                         Spacer(minLength: 0)
                                         Image(systemName: "chevron.right")
-                                            .font(.system(size: 12, weight: .semibold))
+                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                             .foregroundStyle(palette.fg4)
                                     }
                                     .padding(.horizontal, AgentFlowSpace.u3)
@@ -910,7 +910,7 @@ public struct BotLiveRunView: View {
                         size: 38,
                         groundColor: palette.bg
                     )
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(botName).font(AgentFlowFont.title).foregroundStyle(palette.fg)
                         Text(connectionLabel(state.connectionStatus))
                             .font(AgentFlowFont.xxs)
@@ -1097,7 +1097,7 @@ public struct BotLiveRunView: View {
                     SectionHeading(text: "최근 결과")
                     ForEach(deliverables) { receipt in
                         HStack(spacing: AgentFlowSpace.u2) {
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                 Text(receipt.primaryActionLabelKo)
                                     .font(AgentFlowFont.ui.weight(.semibold))
                                     .foregroundStyle(palette.fg)
@@ -1576,7 +1576,7 @@ public struct BotLiveRunView: View {
             }
             .padding(AgentFlowSpace.u3)
             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
-            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
 
         case .system:
             let isFailed = message.phase == .failed || message.statusCode?.lowercased() == "failed"
@@ -1706,7 +1706,7 @@ public struct BotLiveRunView: View {
                     currentlyPaused: routine.isPaused
                 )
                 HStack(spacing: AgentFlowSpace.u3) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                         Text(routine.displayTitleKo)
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.fg)
@@ -1740,7 +1740,7 @@ public struct BotLiveRunView: View {
                         .padding(.horizontal, AgentFlowSpace.u2_5)
                         .frame(minHeight: 36)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                         .disabled(!canToggle || busy)
                         .opacity(canToggle && !busy ? 1.0 : 0.36)
                         .accessibilityIdentifier("bot-routine-toggle-\(routine.routineId)")
@@ -1819,9 +1819,9 @@ public struct BotLiveRunView: View {
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(textColor)
                             .padding(.horizontal, AgentFlowSpace.u2)
-                            .padding(.vertical, 3)
+                            .padding(.vertical, AgentFlowLegacySpace.v3)
                             .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+                            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: AgentFlowBorder.hairline))
                     }
                     .padding(AgentFlowSpace.u3)
                     .agentFlowCard()
@@ -1857,7 +1857,7 @@ public struct BotLiveRunView: View {
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.badgeTextColor(for: run.status.tone, isDark: colorScheme == .dark))
                             .padding(.horizontal, AgentFlowSpace.u2)
-                            .padding(.vertical, 3)
+                            .padding(.vertical, AgentFlowLegacySpace.v3)
                             .background(Capsule(style: .continuous).fill(palette.color(for: run.status.tone).opacity(0.15)))
                     }
                     HStack(spacing: AgentFlowSpace.u2) {
@@ -2295,7 +2295,7 @@ public struct BotThreadQaCardView: View {
             if request.state != .draft, let approvedBy = request.approvedBy, !approvedBy.isEmpty {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                         .foregroundStyle(palette.fg3)
                     Text("\(approvedBy) 승인함 · \(request.shortPayloadSha)")
                         .font(AgentFlowFont.xxxs)
@@ -2308,7 +2308,7 @@ public struct BotThreadQaCardView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "checkmark.shield")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                         .foregroundStyle(palette.fg2)
                     Text(Self.appSourceBadgeText)
                         .font(AgentFlowFont.xxxs.weight(.bold))
@@ -2316,7 +2316,7 @@ public struct BotThreadQaCardView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, 9)
+                .padding(.vertical, AgentFlowLegacySpace.v9)
                 .background(palette.s2)
 
                 Rectangle().fill(palette.line).frame(height: 1)
@@ -2330,7 +2330,7 @@ public struct BotThreadQaCardView: View {
             .clipShape(shape)
             .background(shape.fill(palette.s1))
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-            .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+            .overlay(shape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
         }
     }
 
@@ -2428,7 +2428,7 @@ public struct BotThreadQaCardView: View {
                         : "\(passed) / \(total)"
                     HStack(spacing: AgentFlowSpace.u2) {
                         Image(systemName: platform.symbolName)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                         Text(platform.displayName)
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -2443,7 +2443,7 @@ public struct BotThreadQaCardView: View {
                         QaVerdictBadge(status: attempt?.effectiveStatus ?? .queued)
                     }
                     .padding(.horizontal, AgentFlowSpace.u2_5)
-                    .padding(.vertical, 7)
+                    .padding(.vertical, AgentFlowLegacySpace.v7)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
                 }
             }
@@ -2531,7 +2531,7 @@ public struct ResumableSessionsBanner: View {
                 let busy = busySessionIds.contains(session.id)
                 HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "arrow.clockwise.circle")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                         .foregroundStyle(palette.needs)
                     Text(session.displayTitleKo)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -2604,7 +2604,7 @@ public struct PreSendMcpPreviewCard: View {
                                 .padding(.horizontal, AgentFlowSpace.u2)
                                 .padding(.vertical, AgentFlowSpace.u0_5)
                                 .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+                                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: AgentFlowBorder.hairline))
                         }
                     }
                 }

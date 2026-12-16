@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,7 +47,9 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -158,28 +162,48 @@ internal fun ChatModelPicker(
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ComposerPickerChip(
-            label = labelText,
-            actionLabel = "모델 선택",
-            enabled = chipEnabled,
-            background = tokens.sunk,
-            modifier = Modifier.weight(1f, fill = false),
-            onClick = { open = true },
-        )
-        if (selected != null && selected.efforts.isNotEmpty()) {
+    BoxWithConstraints(modifier) {
+        val showEffort = maxWidth >= AgentFlowComponentSize.composerButton * 4
+        val actionLabel = if (!showEffort && !selected?.efforts.isNullOrEmpty()) {
+            "모델 및 추론 강도 선택, ${formatEffortLabelKo(selected?.effort)}"
+        } else {
+            "모델 선택"
+        }
+        if (maxWidth < AgentFlowComponentSize.composerCompactButton * 2) {
+            Box(
+                modifier = Modifier
+                    .size(AgentFlowComponentSize.composerCompactButton)
+                    .clickable(enabled = chipEnabled, role = Role.Button) { open = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    DsIcons.Layers,
+                    contentDescription = "$actionLabel, $labelText",
+                    tint = if (chipEnabled) tokens.fg2 else tokens.fg4,
+                )
+            }
+        } else Row(
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             ComposerPickerChip(
-                label = formatEffortLabelKo(selected.effort),
-                actionLabel = "추론 강도 선택",
+                label = labelText,
+                actionLabel = actionLabel,
                 enabled = chipEnabled,
-                background = tokens.s2,
-                highlighted = selected.effort != null,
-                onClick = { effortSheetOpen = true },
+                background = tokens.sunk,
+                modifier = Modifier.weight(1f, fill = false),
+                onClick = { open = true },
             )
+            if (showEffort && selected != null && selected.efforts.isNotEmpty()) {
+                ComposerPickerChip(
+                    label = formatEffortLabelKo(selected.effort),
+                    actionLabel = "추론 강도 선택",
+                    enabled = chipEnabled,
+                    background = tokens.s2,
+                    highlighted = selected.effort != null,
+                    onClick = { effortSheetOpen = true },
+                )
+            }
         }
     }
 
@@ -264,7 +288,7 @@ internal fun ChatModelPicker(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = AgentFlowSpacing.s3u, horizontal = AgentFlowSpacing.s1u),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     CircularProgressIndicator(
@@ -481,7 +505,7 @@ private fun EffortSelectorSection(
             .fillMaxWidth()
             .clip(cardShape)
             .background(tokens.s1, cardShape)
-            .border(1.dp, tokens.line, cardShape)
+            .border(AgentFlowBorder.hairline, tokens.line, cardShape)
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
@@ -521,7 +545,7 @@ private fun EffortSelectorSection(
                             .clip(pillShape)
                             .background(if (isSelected) tokens.action else tokens.s2, pillShape)
                             .border(
-                                1.dp,
+                                AgentFlowBorder.hairline,
                                 if (isSelected) tokens.action else tokens.line2,
                                 pillShape,
                             )
@@ -559,7 +583,7 @@ private fun ModelOptionCard(
             .clip(cardShape)
             .background(if (isSelected) tokens.s2 else tokens.s1, cardShape)
             .border(
-                width = 1.dp,
+                width = AgentFlowBorder.hairline,
                 color = if (isSelected) tokens.ember.copy(alpha = 0.55f) else tokens.line,
                 shape = cardShape,
             )
@@ -568,13 +592,13 @@ private fun ModelOptionCard(
                 role = selectionRole,
                 onClick = onClick,
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
             Text(
                 text = title,

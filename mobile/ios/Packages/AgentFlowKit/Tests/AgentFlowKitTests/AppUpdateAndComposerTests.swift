@@ -428,6 +428,11 @@ final class AppUpdateAndComposerTests: XCTestCase {
                 starterPrompt: nil
             )
             XCTAssertFalse(room.id.isEmpty)
+            for sessionID in ["room:\(room.id)", "bot:room-release-check"] {
+                let usage = try await liveRepo.fetchContextUsage(for: ComposerUsageScope(profile: profile, sessionID: sessionID))
+                XCTAssertNotNil(usage, "Usage session id mismatch: \(sessionID)")
+            }
+
 
             let draftReply = "실서버 답장 전송 첫 줄\n재진입 저장 확인 둘째 줄"
             var updatesRequest = URLRequest(url: baseURL.appendingPathComponent("api/updates"))
@@ -663,6 +668,33 @@ final class AppUpdateAndComposerTests: XCTestCase {
         #endif
     }
 
+    func testContextKeyKeepsRoomBotAndConversationWithSameIdentifierSeparate() {
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .session("42"), roomID: nil), "42")
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .bot("42"), roomID: nil), "bot:42")
+        XCTAssertEqual(ComposerUsageSource.sessionID(for: .bot("42"), roomID: "42"), "room:42")
+        XCTAssertNil(ComposerUsageSource.sessionID(for: .bot(""), roomID: nil))
+        XCTAssertNil(ComposerUsageSource.sessionID(for: nil, roomID: ""))
+        XCTAssertNil(ComposerUsageSource.sessionID(for: nil, roomID: nil))
+    }
+
+    func testModelSheetRetainsEffortChoicesWithOrWithoutStandaloneChip() throws {
+        let selection = ComposerModel(accountId: "a", provider: "local", model: "m", label: "Model")
+        let model = ComposerModel(accountId: "a", provider: "local", model: "m", label: "Model", efforts: ["low", "high"])
+        let loaded = try XCTUnwrap(ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: [model]))
+        XCTAssertEqual(loaded.efforts, ["low", "high"])
+        let selected = loaded.withEffort("high")
+        XCTAssertEqual(ComposerModelFormatters.activeModelWithEfforts(selection: selected, models: nil)?.effort, "high")
+        XCTAssertNil(ComposerModelFormatters.activeModelWithEfforts(selection: selected, models: [selection]))
+    }
+
+    func testContextUsageSeparatesUnknownAndObservedZero() throws {
+        let decoder = JSONDecoder()
+        let unknown = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"unknown","usedPercent":0}"#.utf8))
+        XCTAssertNil(unknown.percent)
+        let zero = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"observed","usedTokens":0,"usedPercent":0}"#.utf8))
+        XCTAssertEqual(zero.percent, 0)
+    }
+
     func testRoomOfflineConnectionErrorClassificationAndReplyTargetContextLabels() {
         XCTAssertTrue(RoomDetailView.isOfflineConnectionError("Could not connect to the server."))
         XCTAssertTrue(RoomDetailView.isOfflineConnectionError("The network connection was lost."))
@@ -695,7 +727,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
-    func testSingleRowRoomComposerAlignsToolsInputSendAndPreservesVoiceWhenEmpty() throws {
+    func testRoomComposerAlignsToolsInputSendAndPreservesVoiceWhenEmpty() throws {
         let attachment = ChatAttachmentDraft(
             id: "att-1",
             name: "note.txt",
@@ -703,7 +735,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             dataBase64: Data("hello".utf8).base64EncodedString(),
             sizeBytes: 5
         )
-        let draftFrames = Self.measureSingleRowRoomComposerFrames(
+        let draftFrames = Self.measureRoomComposerFrames(
             text: "@PR 리뷰 재연결 테스트를 확인해 줘.",
             attachments: [attachment],
             scheme: .dark
@@ -714,11 +746,11 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(plusRect.width, 44)
         XCTAssertGreaterThanOrEqual(sendRect.width, 44)
         XCTAssertLessThanOrEqual(abs(plusRect.midY - sendRect.midY), 1.0)
-        XCTAssertLessThanOrEqual(abs(plusRect.midY - fieldRect.midY), 14.0)
-        XCTAssertLessThanOrEqual(plusRect.maxX, fieldRect.minX + 1.0)
-        XCTAssertLessThanOrEqual(fieldRect.maxX, sendRect.minX + 1.0)
+        XCTAssertLessThanOrEqual(fieldRect.maxY, min(plusRect.minY, sendRect.minY))
+        XCTAssertLessThanOrEqual(fieldRect.minX, plusRect.maxX)
+        XCTAssertGreaterThanOrEqual(fieldRect.maxX, sendRect.minX)
 
-        let emptyFrames = Self.measureSingleRowRoomComposerFrames(
+        let emptyFrames = Self.measureRoomComposerFrames(
             text: "",
             attachments: [],
             scheme: .dark
@@ -737,7 +769,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertGreaterThan(chipRect.width, removeRect.width)
         XCTAssertLessThanOrEqual(nameRect.maxX, removeRect.minX + 1.0)
 
-        let disabledEmptyMenuFrames = Self.measureSingleRowRoomComposerFrames(
+        let disabledEmptyMenuFrames = Self.measureRoomComposerFrames(
             text: "",
             attachments: [],
             isInputDisabled: true,
@@ -854,7 +886,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
-    private static func measureSingleRowRoomComposerFrames(
+    private static func measureRoomComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],
         isInputDisabled: Bool = false,
@@ -864,7 +896,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             var frames: [String: CGRect] = [:]
         }
         let box = Box()
-        let view = SingleRowRoomComposerGeometryHarness(
+        let view = RoomComposerGeometryHarness(
             initialText: text,
             initialAttachments: attachments,
             isInputDisabled: isInputDisabled
@@ -885,7 +917,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
     #endif
 }
 
-private struct SingleRowRoomComposerGeometryHarness: View {
+private struct RoomComposerGeometryHarness: View {
     @State private var text: String
     @State private var attachments: [ChatAttachmentDraft]
     let isInputDisabled: Bool

@@ -56,6 +56,7 @@ import {
   type BotGenUiBlockRow,
   type BotRunSummaryRow,
   type BotsStatusPayload,
+  type BotUpload,
   type BotWriteMode,
   deleteBot,
   dispatchCardTicket,
@@ -153,6 +154,7 @@ export async function dispatchBotMessageOrFallback(
   opts: {
     readonly conversationId?: string;
     readonly clientMessageId: string;
+    readonly attachments?: BotUpload["attachments"];
     readonly projectId?: string;
     readonly materialRef?: import("@codeden/contracts").MaterialRef;
   },
@@ -177,21 +179,21 @@ export async function dispatchBotMessageOrFallback(
     content: prompt,
     conversationId: opts.conversationId,
     clientMessageId: opts.clientMessageId,
+    ...(opts.attachments?.length ? { attachments: opts.attachments } : {}),
     ...(opts.projectId ? { projectId: opts.projectId } : {}),
     ...(opts.materialRef ? { materialRef: opts.materialRef } : {}),
   });
   if (chatResult.ok) {
     return { kind: "chat", result: chatResult };
   }
-  if (!chatResult.fallbackToRuns || opts.materialRef) {
+  if (!chatResult.fallbackToRuns || opts.materialRef || opts.attachments?.length) {
     return {
       kind: "error",
       error: chatResult.error,
-      code: opts.materialRef && chatResult.fallbackToRuns ? "route_unsupported" : chatResult.code,
-      statusCode:
-        opts.materialRef && chatResult.fallbackToRuns
-          ? (chatResult.statusCode ?? 501)
-          : chatResult.statusCode,
+      code: chatResult.fallbackToRuns ? "route_unsupported" : chatResult.code,
+      statusCode: chatResult.fallbackToRuns
+        ? (chatResult.statusCode ?? 501)
+        : chatResult.statusCode,
       fromChat: true,
     };
   }
@@ -1288,21 +1290,25 @@ function ScopedBotsPage({
       prompt: string,
       projectId?: string,
       materialRef?: import("@codeden/contracts").MaterialRef,
+      upload?: BotUpload,
     ): Promise<true | false | { ok: false; error: string; code?: string; statusCode?: number }> => {
       const trimmed = prompt.trim();
-      if (!trimmed || runBusyByBotIdRef.current[botId]) return false;
+      if ((!trimmed && !upload?.attachments.length) || runBusyByBotIdRef.current[botId])
+        return false;
       setBotRunBusy(botId, true);
       setDispatchError(null);
       const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        upload?.clientMessageId ??
+        (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
-          : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          : `web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
       try {
         const currentConversationId = botTranscriptsRef.current[botId]?.conversationId ?? undefined;
         const outcome = await dispatchBotMessageOrFallback(botId, trimmed, {
           conversationId: currentConversationId,
           clientMessageId,
+          attachments: upload?.attachments,
           projectId,
           materialRef,
         });

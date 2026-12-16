@@ -24,8 +24,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 @Immutable
@@ -323,7 +325,7 @@ fun MarkdownBlocks(
     val tokens = AgentFlowTokens.colors
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         blocks.forEach { block ->
             when (block) {
@@ -340,8 +342,8 @@ fun MarkdownBlocks(
                 is MarkdownBlock.ListItem -> Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = (block.indentLevel * 14).dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .padding(start = AgentFlowSpacing.s3_5u * block.indentLevel),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     Text(
                         text = block.marker,
@@ -366,8 +368,8 @@ fun MarkdownBlocks(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(tokens.s2, shape)
-                            .border(1.dp, tokens.line, shape)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .border(AgentFlowBorder.hairline, tokens.line, shape)
+                            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
                     )
                 }
             }
@@ -390,16 +392,16 @@ private fun MarkdownTableCards(
     val shape = RoundedCornerShape(AgentFlowRadius.sm)
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         cards.forEach { fields ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(tokens.s2, shape)
-                    .border(1.dp, tokens.line, shape)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .border(AgentFlowBorder.hairline, tokens.line, shape)
+                    .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 fields.forEach { (label, value) ->
                     Column {

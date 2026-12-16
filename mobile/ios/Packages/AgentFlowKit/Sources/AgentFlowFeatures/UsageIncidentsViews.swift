@@ -22,7 +22,7 @@ public struct UsageView: View {
                 if let usage = state.overview {
                     Text(Self.rangeLabel(usage))
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                         Text("API 환산 비용")
                             .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
                         Text(usage.costLabel)
@@ -35,7 +35,7 @@ public struct UsageView: View {
                             Text("구독 로그인이라 이 금액은 같은 작업을 API 크레딧으로 돌렸을 때의 값이지 청구액이 아닙니다.")
                                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, 4)
+                                .padding(.top, AgentFlowSpace.u1)
                         }
                     }
                     .padding(AgentFlowSpace.u4)
@@ -43,7 +43,7 @@ public struct UsageView: View {
                     .agentFlowCard()
 
                     SectionHeading(text: "지난 \(usage.dailyUsd.count)일")
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                         chart(usage, palette: palette)
                         HStack {
                             Text(usage.dailyLabels.first ?? "").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
@@ -123,9 +123,9 @@ public struct UsageView: View {
 
     private func chart(_ usage: UsageOverview, palette: AgentFlowPalette) -> some View {
         let maxValue = max(usage.dailyUsd.max() ?? 0, 0.0001)
-        return HStack(alignment: .bottom, spacing: 4) {
+        return HStack(alignment: .bottom, spacing: AgentFlowSpace.u1) {
             ForEach(Array(usage.dailyUsd.enumerated()), id: \.offset) { _, value in
-                RoundedRectangle(cornerRadius: 3)
+                RoundedRectangle(cornerRadius: AgentFlowLegacyRadius.v3)
                     .fill(palette.running)
                     .frame(height: max(2, 100 * value / maxValue))
             }
@@ -176,7 +176,7 @@ public struct UsageView: View {
         caption: String?,
         palette: AgentFlowPalette
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             HStack {
                 Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
@@ -187,7 +187,7 @@ public struct UsageView: View {
                     ZStack(alignment: .leading) {
                         Capsule()
                             .fill(palette.sunk)
-                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                         Capsule()
                             .fill(barColor)
                             .frame(width: proxy.size.width * min(max(fraction, 0), 1))
@@ -257,7 +257,7 @@ public struct IncidentsView: View {
                     }
                     ForEach(overview.privateDrafts) { draft in draftRow(draft, palette: palette) }
                     SectionHeading(text: "미관측 / 환경 오류")
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                         HStack {
                             Text("미관측(unobserved)")
                                 .font(AgentFlowFont.ui)
@@ -306,7 +306,7 @@ private struct IncidentDraftCardView: View {
     @State private var diagnosticsExpanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             HStack {
                 Text(draft.ownerRepoLabel)
                     .font(AgentFlowFont.ui.weight(.semibold))
@@ -316,9 +316,9 @@ private struct IncidentDraftCardView: View {
                     Text("전송 차단")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.failed)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .padding(.horizontal, AgentFlowSpace.u2).padding(.vertical, AgentFlowLegacySpace.v3)
                         .background(Capsule(style: .continuous).fill(palette.failed.opacity(0.14)))
-                        .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: 1))
+                        .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.4), lineWidth: AgentFlowBorder.hairline))
                 } else {
                     KindTag(draft.statusLabelKo)
                 }
@@ -332,7 +332,7 @@ private struct IncidentDraftCardView: View {
                     .foregroundStyle(palette.fg3)
             }
             DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text("초안 ID: \(draft.id)")
                         .font(AgentFlowFont.monoSmall)
                         .foregroundStyle(palette.fg2)
@@ -341,7 +341,7 @@ private struct IncidentDraftCardView: View {
                         .foregroundStyle(palette.fg3)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
+                .padding(.top, AgentFlowSpace.u1)
             } label: {
                 Text(UserFacingCopy.diagnosticsSectionTitle)
                     .font(AgentFlowFont.xxs.weight(.semibold))

@@ -27,11 +27,9 @@ await start('writing&t=light&wire');await shot('17')
 await start('writing');await click('idea0','send','device','loss');assert(await id('confirm').isDisabled());await click('device');assert.equal((await trace()).length,0);await p.keyboard.press('Escape');assert((await input().inputValue()).includes('원고'));await click('send','confirm');await saved('recover','빵집','글 다듬기')
 await p.close()
 p=await b.newPage({offline:true,viewport:{width:1440,height:980}});p.on('pageerror',e=>errors.push(e.message));p.setDefaultTimeout(3000);await p.goto('file://'+__dirname+'/index.html');await p.getByRole('button',{name:d,exact:true}).click()
-for(const v of ['확정안과 비교','직전안과 비교','최종 D안']){
-await p.getByRole('button',{name:v,exact:true}).click();await p.waitForTimeout(200)
-for(const f of p.mainFrame().childFrames().slice(0,-1))assert((await f.locator('body').innerText()).length>30)
+assert.equal(await p.locator('main iframe').count(),1)
+await p.selectOption('#scene','writing')
 const live=p.frameLocator('main iframe').last().frameLocator('#stage iframe');await live.locator('[data-k=idea0]').click();assert((await live.locator('textarea').first().inputValue()).includes('원고'))
-}
 await p.goto('file://'+__dirname+'/report.html')
 await p.getByRole('button',{name:d,exact:true}).click()
 assert.equal(await p.evaluate(async()=>{await Promise.all([...document.images].map(i=>i.decode()));return document.images.length}),20)

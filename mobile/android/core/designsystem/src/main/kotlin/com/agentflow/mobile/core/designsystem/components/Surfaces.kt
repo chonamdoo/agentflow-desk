@@ -86,6 +86,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -157,14 +158,14 @@ fun BackHeader(
                 .clickable(role = Role.Button, onClick = onBack)
                 .padding(end = AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             Box(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(CircleShape)
                     .background(tokens.s1, CircleShape)
-                    .border(1.dp, tokens.line, CircleShape),
+                    .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -182,7 +183,7 @@ fun BackHeader(
             Column(
                 modifier = Modifier.weight(1f),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = title,
@@ -205,7 +206,7 @@ fun BackHeader(
         if (trailing != null) {
             trailing()
         } else if (title != null) {
-            Spacer(modifier = Modifier.width(56.dp))
+            Spacer(modifier = Modifier.width(AgentFlowLegacySpacing.dp56))
         }
     }
 }
@@ -315,7 +316,7 @@ fun EmptyStateCard(
             PrimaryActionButton(
                 label = actionLabel,
                 onClick = onAction,
-                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = AgentFlowSpacing.s1_5u),
             )
         }
         if (secondaryActionLabel != null && onSecondaryAction != null) {
@@ -365,7 +366,7 @@ fun NoticeBox(
         }
     } else {
         Modifier.border(
-            1.dp,
+            AgentFlowBorder.hairline,
             when (tone) {
                 NoticeTone.DANGER -> tokens.failed.copy(alpha = 0.32f)
                 NoticeTone.WARN -> tokens.needs.copy(alpha = 0.32f)
@@ -384,11 +385,11 @@ fun NoticeBox(
             .fillMaxWidth()
             .background(color.copy(alpha = fillAlpha), shape)
             .then(borderModifier)
-            .padding(14.dp),
+            .padding(AgentFlowSpacing.s3_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         Icon(resolvedIcon, null, tint = resolvedTint, modifier = Modifier.size(22.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u), modifier = Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             if (body.isNotBlank()) Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
         }
@@ -435,12 +436,12 @@ fun SettingsRow(
             .fillMaxWidth()
             .heightIn(min = 64.dp)
             .let { if (onClick != null && !locked) it.clickable(role = Role.Button, onClick = onClick) else it }
-            .padding(vertical = 10.dp),
+            .padding(vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u),
     ) {
         if (leading != null) Icon(leading, null, tint = if (locked) tokens.fg4 else tokens.fg2, modifier = Modifier.size(22.dp))
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = if (locked) tokens.fg4 else tokens.fg)
             if (subtitle != null) {
                 Text(
@@ -539,18 +540,18 @@ fun CollapsibleDiagnosticsCard(
         modifier = modifier
             .fillMaxWidth()
             .background(tokens.sunk, shape)
-            .border(1.dp, tokens.line, shape),
+            .border(AgentFlowBorder.hairline, tokens.line, shape),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clickable(role = Role.Button) { expanded = !expanded }
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(title, style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
                 Text(subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
             }
@@ -564,7 +565,7 @@ fun CollapsibleDiagnosticsCard(
         if (expanded) {
             HorizontalDivider(thickness = 1.dp, color = tokens.line)
             Column(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier.padding(AgentFlowSpacing.s3_5u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 entries.forEach { entry ->
@@ -589,7 +590,7 @@ fun HeaderActionButton(
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
-    val horizontalPadding = if (label != null) 14.dp else 13.dp
+    val horizontalPadding = if (label != null) AgentFlowSpacing.s3_5u else AgentFlowLegacySpacing.dp13
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scaleState = animateFloatAsState(
@@ -616,7 +617,7 @@ fun HeaderActionButton(
             )
             .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(18.dp))
         if (label != null) {
@@ -731,7 +732,7 @@ private fun FloatingDockTabItem(
             )
             .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3, Alignment.CenterVertically),
     ) {
         if (tab.badgeCount > 0) {
             BadgedBox(

@@ -1,3 +1,4 @@
+use crate::theme::{component_size, space};
 use std::ops::Range;
 
 use gpui::{
@@ -127,7 +128,7 @@ impl FieldLayout {
             window.paint_quad(fill(
                 Bounds::new(
                     point(start, self.origin.y),
-                    size(px(1.0), px(type_scale::LH_UI)),
+                    size(px(space::legacy::PX1), px(type_scale::LH_UI)),
                 ),
                 rgb(palette.term_cursor),
             ));
@@ -183,7 +184,7 @@ impl Render for BrowserField {
             )
             .flex_1()
             .min_w_0()
-            .h(px(28.0))
+            .h(px(component_size::CONTROL_SM))
             .overflow_hidden()
             .rounded(px(radius::SM))
             .border_1()
@@ -204,13 +205,14 @@ impl Render for BrowserField {
                         );
                         let caret = line.x_for_index(selected.end);
                         let offset = if focused {
-                            (caret - bounds.size.width + px(9.0)).max(px(0.0))
+                            (caret - bounds.size.width + px(space::legacy::PX9)).max(px(0.0))
                         } else {
                             px(0.0)
                         };
+                        let text_y = (bounds.size.height - px(type_scale::LH_UI)) / 2.0;
                         let origin = point(
-                            bounds.left() + px(6.0) - offset,
-                            bounds.top() + (bounds.size.height - px(type_scale::LH_UI)) / 2.0,
+                            bounds.left() + px(space::S1_5U) - offset,
+                            bounds.top() + text_y,
                         );
                         let layout = FieldLayout { line, origin };
                         measure_field.update(cx, |this, _| this.layout = Some(layout.clone()));
@@ -312,7 +314,7 @@ impl EntityInputHandler for BrowserField {
         let caret = layout.origin.x + layout.line.x_for_index(self.buffer.selected_range().end);
         Some(Bounds::new(
             point(caret, layout.origin.y),
-            size(px(1.0), element_bounds.size.height),
+            size(px(space::legacy::PX1), element_bounds.size.height),
         ))
     }
 

@@ -43,7 +43,13 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
         "Ask Home to plan an idea or explain how AgentFlow works…",
       );
       await expect(page.getByRole("group", { name: "Message composer" })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Attach files" })).toBeVisible();
+      const attachBtn = page.getByRole("button", { name: "Attach files" });
+      await expect(attachBtn).toBeVisible();
+      await expect(attachBtn).toHaveText("");
+      await attachBtn.focus();
+      await expect(page.getByRole("tooltip", { name: "Add", exact: true })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("tooltip", { name: "Add", exact: true })).toHaveCount(0);
 
       await page.getByRole("button", { name: "Organize next steps" }).click();
       await expect(enComposer).toHaveValue(
@@ -68,8 +74,11 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       await expect(page.getByRole("group", { name: "메시지 입력창" })).toBeVisible();
       const attachBtn = page.getByRole("button", { name: "파일 첨부" });
       await expect(attachBtn).toBeVisible();
+      await expect(attachBtn).toHaveText("");
       await attachBtn.hover();
-      await expect(page.getByText("파일을 첨부하거나 이미지를 붙여넣으세요")).toBeVisible();
+      await expect(page.getByRole("tooltip", { name: "추가", exact: true })).toBeVisible();
+      await page.mouse.move(640, 350, { steps: 12 });
+      await expect(page.getByRole("tooltip", { name: "추가", exact: true })).toHaveCount(0);
       await expect(
         page.getByRole("button", {
           name: /^(받아쓰기 ·|이 브라우저에서는 음성 받아쓰기를 사용할 수 없습니다)/,
@@ -100,9 +109,7 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
         "placeholder",
         "Ask Home to check project progress, review status, or plan work…",
       );
-      await expect(
-        page.getByRole("button", { name: "Continue a project" }),
-      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "Continue a project" })).toBeVisible();
     });
   } finally {
     await server.stop();

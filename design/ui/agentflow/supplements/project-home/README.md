@@ -2,7 +2,7 @@
 
 [직접 조작](index.html) · [검증 보고서](report.html) · [동일 요청 비교](Android-next.png) · [동작 기록](flows.json) · [레이아웃 기록](layout.json)
 
-홈과 프로젝트 시작 화면의 최종 기준은 **D안**이다. [전체 시안 목록](../../index.html)에서도 첫 링크로 연다. A안과 C안은 이전 상태를 확인하는 비교 자료다. 기존 홈의 고정 예시와 문구가 D안과 다르면 D안을 따른다. 기존 제품의 다른 화면과 동작은 유지한다.
+홈과 프로젝트 시작 화면의 최종 기준은 **D안**이다. [전체 시안 목록](../../index.html)에서도 첫 링크로 연다. 홈에는 최종안만 표시한다. 기존 제품의 다른 화면과 동작은 유지한다.
 
 ## 로컬 작업에 전달할 프롬프트
 
@@ -36,14 +36,13 @@
 
 ## 시안 재현
 
-index.html은 브라우저에서 바로 열 수 있다. home.js와 home.css가 D안의 편집 원본이다. deck.html은 비교 화면 원본이다. build.cjs로 home.html과 index.html을 생성한다. previous.html은 비교용 C안이다. 보고서 캡처와 수치는 HTML 시안에서만 확인했다. 실제 제품의 성능·권한·서버 전송·사용자 만족도는 미확인이다.
+index.html은 브라우저에서 바로 열 수 있다. home.js와 home.css가 D안의 편집 원본이다. deck.html은 기기와 테마 선택 화면이다. build.cjs로 home.html과 index.html을 생성한다. 공통 입력창은 [final-composer.js](../../../../../docs/design/agentflow-1215/final-composer.js)에서 관리한다. 보고서 캡처와 수치는 HTML 시안에서만 확인했다. 실제 제품의 성능·권한·서버 전송·사용자 만족도는 미확인이다.
 
 저장소 웹 의존성과 Playwright Chromium을 준비한 뒤 저장소 루트에서 실행한다. 이 명령은 시안과 검사 결과를 다시 쓴다.
 
 ```sh
 cd design/ui/agentflow/supplements/project-home
 node build.cjs
-node before.cjs
 node flows.cjs
 node gallery.cjs
 node layout.cjs

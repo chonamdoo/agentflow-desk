@@ -77,11 +77,11 @@ public struct BotCatalogView: View {
                                     size: 32,
                                     groundColor: palette.s1
                                 )
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                     Text(bot.displayName)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
-                                    AgentFlowWrapLayout(spacing: 6) {
+                                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                                         KindTag(UserFacingCopy.botRoleLabelKo(bot.role))
                                     }
                                 }
@@ -93,10 +93,10 @@ public struct BotCatalogView: View {
                                         Text(isDeleting ? "삭제 중…" : UserFacingCopy.deleteBotLabel)
                                             .font(AgentFlowFont.xxs.weight(.semibold))
                                             .foregroundStyle(palette.failed)
-                                            .padding(.horizontal, 10)
+                                            .padding(.horizontal, AgentFlowSpace.u2_5)
                                             .frame(minHeight: 36)
                                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.14)))
-                                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+                                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isDeleting)
@@ -189,7 +189,7 @@ public struct BotCatalogView: View {
     private func templateCard(_ template: BotTemplateSummary, palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text(template.titleKo)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -204,7 +204,7 @@ public struct BotCatalogView: View {
                 KindTag(template.categoryLabelKo)
             }
 
-            AgentFlowWrapLayout(spacing: 7) {
+            AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                 if let trigger = template.defaultTriggerWhenKo, !trigger.isEmpty {
                     KindTag(trigger)
                 }
@@ -216,7 +216,7 @@ public struct BotCatalogView: View {
                 }
             }
         }
-        .padding(13)
+        .padding(AgentFlowLegacySpace.v13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(cornerRadius: AgentFlowRadius.xl, elevation: .lift1)
     }
@@ -243,7 +243,7 @@ public struct BotCatalogView: View {
 
                     if !template.firstStepsKo.isEmpty {
                         SectionHeading(text: "시작 안내")
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             ForEach(Array(template.firstStepsKo.enumerated()), id: \.offset) { idx, step in
                                 Text("\(idx + 1). \(step)")
                                     .font(AgentFlowFont.xxs)
@@ -257,7 +257,7 @@ public struct BotCatalogView: View {
 
                     if !template.bundledSkillNamesKo.isEmpty {
                         SectionHeading(text: "포함된 스킬")
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             ForEach(template.bundledSkillNamesKo, id: \.self) { name in
                                 Text("• \(name)")
                                     .font(AgentFlowFont.xxs)

@@ -561,9 +561,55 @@ pub fn run() -> i32 {
     run_in_hidden_window(DEFAULT_VIEWPORTS[0], evaluate_planted)
 }
 
+fn check_svg_button(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
+    let view = || {
+        let button = |id, disabled| {
+            crate::composer::render_attach_button(
+                id,
+                crate::composer::ComposerLayout::for_width(
+                    crate::theme::thread_layout::READING_MAX_WIDTH_PX,
+                ),
+                ThemePalette::for_mode(ThemeMode::Dark),
+                disabled,
+                |_, _| {},
+            )
+        };
+        themed_surface()
+            .flex()
+            .child(button("enabled", false))
+            .child(button("disabled", true))
+            .child(
+                div()
+                    .id("no-icon")
+                    .size(px(space::S8U))
+                    .on_click(|_, _, _| {}),
+            )
+            .into_any_element()
+    };
+    let drawn = render_view(
+        Frame::Center,
+        DEFAULT_VIEWPORTS[0],
+        ThemeMode::Dark,
+        &view,
+        window,
+        cx,
+    );
+    for (id, expected) in [
+        ("enabled", true),
+        ("disabled", false),
+        ("no-icon", false),
+        ("missing", false),
+    ] {
+        if drawn.has_svg_button(id) != expected {
+            failures.push(format!("svg-button {id:?} expected {expected}"));
+        }
+    }
+}
+
 fn evaluate_planted(window: &mut Window, cx: &mut App) -> i32 {
     let viewport = DEFAULT_VIEWPORTS[0];
     let mut failures = coverage_gaps(RULES, PLANTED);
+    check_svg_button(window, cx, &mut failures);
     let (mut detected, mut clean) = (0usize, 0usize);
     for case in PLANTED {
         let bad = render_view(
