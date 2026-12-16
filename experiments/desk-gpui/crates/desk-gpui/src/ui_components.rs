@@ -773,6 +773,43 @@ pub(crate) fn quota_reading(
     }
 }
 
+pub(crate) fn usage_ring(
+    percent: Option<f32>,
+    color: u32,
+    size: f32,
+    palette: &'static ThemePalette,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = (f32::from(bounds.size.width) - space::S1U) / 2.;
+            for (fraction, color) in [
+                (1.0, rgba(palette.line2)),
+                (percent.unwrap_or(0.) / 100., rgb(color)),
+            ] {
+                if fraction <= 0. {
+                    continue;
+                }
+                let mut arc = gpui::PathBuilder::stroke(px(space::S0_5U));
+                for step in 0..=48 {
+                    let a = std::f32::consts::TAU * fraction * step as f32 / 48.;
+                    let pt =
+                        bounds.center() + gpui::point(px(radius * a.sin()), px(-radius * a.cos()));
+                    if step == 0 {
+                        arc.move_to(pt)
+                    } else {
+                        arc.line_to(pt)
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(size))
+}
+
 pub(crate) fn render_quota_meter(remaining: u8, fill_color: u32, palette: &ThemePalette) -> Div {
     div()
         .w_full()
