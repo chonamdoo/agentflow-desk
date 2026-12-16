@@ -247,14 +247,33 @@ def git(root, *args):
 
 class ChangeSelection(unittest.TestCase):
     def test_web_change_runs_web_and_repo_wide_server_gates_only(self):
-        self.assertEqual(API["select"](["app/apps/web/src/main.tsx"]), ["web", "server"])
+        self.assertEqual(API["select"](["app/apps/web/src/main.tsx"]), ["web", "web-shared", "server"])
+
+    def test_contract_and_app_script_changes_run_the_shared_web_suite(self):
+        for path in ("app/packages/contracts/test/api.test.ts", "app/scripts/lint-renderer-memory.test.mjs"):
+            with self.subTest(path=path):
+                self.assertIn("web-shared", API["select"]([path]))
+
+    def test_shared_web_suite_runs_contract_and_app_script_tests(self):
+        lane, directory, command = API["TASKS"]["web-shared"]
+        self.assertEqual((lane, directory), ("client", "app"))
+        contracts = json.loads((ROOT / "app" / "packages" / "contracts" / "package.json").read_text())["name"]
+        projects = [command[n + 1] for n, arg in enumerate(command) if arg == "--project"]
+        self.assertEqual(projects, [contracts, "scripts"])
+        self.assertIn('name: "scripts", root: "scripts", include: ["**/*.test.mjs"]',
+                      (ROOT / "app" / "vitest.config.ts").read_text())
+        self.assertTrue(list((ROOT / "app" / "packages" / "contracts" / "test").glob("*.test.ts")))
+        self.assertTrue(list((ROOT / "app" / "scripts").glob("*.test.mjs")))
+        self.assertTrue(API["cacheable"]("web-shared", []))
+        self.assertEqual(API["TOOLCHAINS"]["web-shared"], API["TOOLCHAINS"]["web"])
 
     def test_server_change_skips_web(self):
         self.assertEqual(API["select"](["server-rs/crates/af-protocol/src/lib.rs"]),
                          ["ios", "android", "gpui", "server"])
 
     def test_shared_fixture_and_unowned_paths(self):
-        self.assertEqual(API["select"](["design/tokens/colors.json"]), ["web", "ios", "android", "gpui", "server"])
+        self.assertEqual(API["select"](["design/tokens/colors.json"]),
+                         ["web", "web-shared", "ios", "android", "gpui", "server"])
         self.assertEqual(API["select"](["mobile/android/app/build.gradle.kts"]), ["android", "server"])
         self.assertEqual(API["select"](["appendix.md", "tools/dev-check.py"]), ["server"])
         self.assertEqual(API["select"]([]), [])
@@ -292,9 +311,10 @@ class ChangeSelection(unittest.TestCase):
             with patch.dict(API, run=fake, changed_files=lambda base: files), contextlib.redirect_stderr(output):
                 self.assertEqual(API["main"](), 3)
         android = API["CHANGED_ARGS"]["android"]
-        self.assertEqual(calls, [("web", [], 9, False, False), ("android", android, 9, False, False)])
+        self.assertEqual(calls, [("web", [], 9, False, False), ("web-shared", [], 9, False, False),
+                                 ("android", android, 9, False, False)])
         plan = json.loads(output.getvalue().splitlines()[0])
-        self.assertEqual(plan["tasks"], ["web", "android", "server"])
+        self.assertEqual(plan["tasks"], ["web", "web-shared", "android", "server"])
         self.assertEqual(plan["files"], 2)
         self.assertNotIn("main", output.getvalue())
 
@@ -326,7 +346,7 @@ class ChangeSelection(unittest.TestCase):
             with patch.dict(API, run=fake, changed_files=lambda base: ["design/x"]):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(API["main"](), 0)
-        self.assertEqual(waits, [10, 6, 2, 0, 0])
+        self.assertEqual(waits, [10, 6, 2, 0, 0, 0])
 
     def test_changed_mode_rejects_option_like_base(self):
         for argv in [["changed", "--force"], ["changed", "-x"]]:
@@ -531,6 +551,79 @@ class SameContentRuns(unittest.TestCase):
             self.assertTrue(self.check()[1]["cached"])
             os.utime(binary, ns=(1, 1))
             self.assertFalse(self.check()[1]["cached"])
+
+    def test_relative_binary_is_resolved_from_the_task_folder(self):
+        (self.root / "app" / "web").mkdir()
+        (self.root / ".gitignore").write_text("tool-bin\n")
+        git(self.root, "add", ".gitignore")
+        self.tasks["trial"] = ("client", "app/web", self.tasks["trial"][2])
+        binary = self.root / "app" / "web" / "tool-bin"
+        binary.write_text("one")
+        with patch.dict(os.environ, AF_DESK_TOOL_BIN="tool-bin"):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            binary.write_text("other")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+
+    def test_state_lock_is_read_once_for_its_hash_and_binary(self):
+        state = self.folder / "state"
+        state.mkdir()
+        lock = state / "tools.lock.json"
+        binary = self.folder / "af"
+        binary.write_text("af")
+        lock.write_text(json.dumps({"af": {"path": str(binary)}}))
+        reads = []
+        original = Path.read_bytes
+
+        def counted(path):
+            if path == lock:
+                reads.append(path)
+            return original(path)
+
+        with patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(state)), \
+                patch.object(Path, "read_bytes", autospec=True, side_effect=counted):
+            found = API["state_inputs"]()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(found[:2], [str(lock), API["content"](lock)])
+        self.assertEqual(found[2], [str(binary), API["shape"](binary)])
+        with patch.dict(os.environ, AGENT_FLOW_STATE_ROOT=str(self.folder / "missing")):
+            self.assertEqual(API["state_inputs"](), [str(self.folder / "missing" / "tools.lock.json"),
+                                                     "FileNotFoundError"])
+
+    def test_prune_does_not_recreate_a_record_removed_by_another_prune(self):
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        stale = records / ("2" * 64)
+        stale.write_text("pass 0")
+        os.utime(stale, (0, 0))
+        original = os.scandir
+
+        def raced(path):
+            with original(path) as listing:
+                entries = list(listing)
+            for entry in entries:
+                entry.stat(follow_symlinks=False)
+            stale.unlink()
+            return iter(entries)
+
+        with patch.object(API["os"], "scandir", side_effect=raced):
+            API["prune"](records)
+        self.assertFalse(stale.exists())
+        self.assertEqual(list(records.iterdir()), [])
+
+    def test_claim_retry_stops_at_the_deadline(self):
+        calls = []
+
+        def replaced(path, handle):
+            calls.append(path)
+            if len(calls) > 10000:
+                raise AssertionError("claim retried past its deadline")
+            return False
+
+        with patch.dict(API, live=replaced), self.assertRaisesRegex(TimeoutError, "same-check"):
+            API["claim"](contextlib.ExitStack(), self.folder, "3" * 64, time.monotonic() + 0.2)
+        self.assertTrue(calls)
 
     def test_agent_flow_state_lock_and_its_binary_are_keyed(self):
         state = self.folder / "state"

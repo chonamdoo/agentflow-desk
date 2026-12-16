@@ -19,10 +19,13 @@ TASKS = {
     "android": ("client", "mobile/android", ["./gradlew", "--no-daemon", "--max-workers=4"]),
     "ios": ("client", "mobile/ios/Packages/AgentFlowKit", ["swift", "test", "--jobs", "4"]),
     "web": ("client", "app/apps/web", ["pnpm", "exec", "vitest", "run", "--maxWorkers=4"]),
+    "web-shared": ("client", "app", ["pnpm", "exec", "vitest", "run", "--maxWorkers=4",
+                                     "--project", "@codeden/contracts", "--project", "scripts"]),
 }
 
 READS = {
     "web": ("app", "design", "docs"),
+    "web-shared": ("app", "design", "docs"),
     "ios": ("mobile/ios", "design", "server-rs"),
     "android": ("mobile/android", "design", "docs", "server-rs"),
     "gpui": ("experiments/desk-gpui", "server-rs", "design", "tests", "skills"),
@@ -33,6 +36,7 @@ CHANGED_ARGS = {"android": ["testDebugUnitTest", ":core:agui:test", ":core:model
 
 TOOLCHAINS = {
     "web": [["node", "--version"], ["pnpm", "--version"]],
+    "web-shared": [["node", "--version"], ["pnpm", "--version"]],
     "ios": [["swift", "--version"], ["xcodebuild", "-version"]],
     "android": [["java", "-version"]],
     "gpui": [["rustc", "-vV"], ["cargo", "-V"]],
@@ -63,8 +67,9 @@ def pressure():
         return None
 
 
-def lock_file(path):
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+def lock_file(path, create=True):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT if create else 0)
+    fd = os.open(path, flags, 0o600)
     handle = os.fdopen(fd, "r+b", buffering=0)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
@@ -241,10 +246,14 @@ def state_inputs():
     if root is None:
         return None
     lock = root / "tools.lock.json"
-    found = [str(lock), content(lock)]
     try:
-        binary = json.loads(lock.read_bytes())["af"]["path"]
-    except (OSError, ValueError, TypeError, KeyError):
+        data = lock.read_bytes()
+    except OSError as exc:
+        return [str(lock), type(exc).__name__]
+    found = [str(lock), hashlib.sha256(data).hexdigest()]
+    try:
+        binary = json.loads(data)["af"]["path"]
+    except (ValueError, TypeError, KeyError):
         return found
     if isinstance(binary, str):
         found.append([binary, shape(binary)])
@@ -254,8 +263,8 @@ def state_inputs():
 def surroundings(task):
     variables = sorted((name, value) for name, value in os.environ.items()
                        if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
-    binaries = [[name, shape(value)] for name, value in variables if name.endswith("_BIN") and value]
     folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    binaries = [[name, shape(folder / value)] for name, value in variables if name.endswith("_BIN") and value]
     folders = [ROOT, *[parent for parent in reversed(folder.parents) if ROOT in parent.parents], folder]
     env_files = [[str(path), content(path)]
                  for directory in dict.fromkeys(folders) for path in sorted(directory.glob(".env*"))]
@@ -308,7 +317,7 @@ def prune(records):
             info = entry.stat(follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mtime >= limit:
                 continue
-            with lock_file(Path(entry.path)) as handle:
+            with lock_file(Path(entry.path), create=False) as handle:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held = os.fstat(handle.fileno())
                 live = os.lstat(entry.path)
@@ -355,6 +364,8 @@ def claim(stack, folder, key, deadline):
             held.close()
             raise
         held.close()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("same-check")
 
 
 def reserve(stack, folder, task, args, tools, deadline):
