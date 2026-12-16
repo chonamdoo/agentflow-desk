@@ -404,6 +404,10 @@ impl DeskClient {
         Ok(Self { config, http, gate })
     }
 
+    pub fn is_session_revoked(&self) -> bool {
+        self.gate.is_revoked()
+    }
+
     /// Probes `GET /api/health` on a loopback URL without reading or sending credentials.
     pub async fn probe_health(base_url: &str) -> Result<HealthResponse, DeskError> {
         let base = parse_loopback_http_url(base_url)?;

@@ -164,6 +164,7 @@ fn build_settings_view(fx: &mut FixtureCx, tab: SettingsTab, caps: Capabilities)
         created_at: "2026-01-01T00:00:00Z".to_string(),
         updated_at: "2026-01-01T00:00:00Z".to_string(),
         archived_at: None,
+        kill_switch: false,
     }];
     let pane = fx.app.new(|cx| {
         let mut pane = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
