@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -46,6 +48,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -158,28 +161,37 @@ internal fun ChatModelPicker(
     val chipEnabled = enabled && threadId.isNotBlank()
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ComposerPickerChip(
-            label = labelText,
-            actionLabel = "모델 선택",
-            enabled = chipEnabled,
-            background = tokens.sunk,
-            modifier = Modifier.weight(1f, fill = false),
-            onClick = { open = true },
-        )
-        if (selected != null && selected.efforts.isNotEmpty()) {
+    BoxWithConstraints(modifier) {
+        val showEffort = maxWidth >= AgentFlowComponentSize.composerButton * 4
+        if (maxWidth < AgentFlowComponentSize.composerCompactButton * 2) {
+            Box(
+                modifier = Modifier.size(AgentFlowComponentSize.composerCompactButton).clickable(enabled = chipEnabled) { open = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(DsIcons.Layers, contentDescription = "모델 선택, $labelText", tint = tokens.fg2)
+            }
+        } else Row(
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             ComposerPickerChip(
-                label = formatEffortLabelKo(selected.effort),
-                actionLabel = "추론 강도 선택",
+                label = labelText,
+                actionLabel = "모델 선택",
                 enabled = chipEnabled,
-                background = tokens.s2,
-                highlighted = selected.effort != null,
-                onClick = { effortSheetOpen = true },
+                background = tokens.sunk,
+                modifier = Modifier.weight(1f, fill = false),
+                onClick = { open = true },
             )
+            if (showEffort && selected != null && selected.efforts.isNotEmpty()) {
+                ComposerPickerChip(
+                    label = formatEffortLabelKo(selected.effort),
+                    actionLabel = "추론 강도 선택",
+                    enabled = chipEnabled,
+                    background = tokens.s2,
+                    highlighted = selected.effort != null,
+                    onClick = { effortSheetOpen = true },
+                )
+            }
         }
     }
 

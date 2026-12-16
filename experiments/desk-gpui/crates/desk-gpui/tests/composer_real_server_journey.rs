@@ -459,6 +459,39 @@ fn noop_callbacks() -> BotsPaneCallbacks {
     }
 }
 
+#[cfg(feature = "gallery-observe")]
+fn capture_composer(
+    window: AnyWindowHandle,
+    tag: &str,
+    cx: &mut App,
+    mut apply: impl FnMut(ThemeMode, &mut App),
+) {
+    let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR") else {
+        return;
+    };
+    for (name, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        apply(mode, cx);
+        let (width, height, mut bytes) = window
+            .update(cx, |_, win, cx| {
+                win.draw(cx).clear();
+                win.draw(cx).clear();
+                win.observe_render_image().expect("Metal frame")
+            })
+            .unwrap();
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        image::save_buffer(
+            Path::new(&folder).join(format!("{tag}-{name}.png")),
+            &bytes,
+            width,
+            height,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
 fn draw_focused_bots(
     any_win: AnyWindowHandle,
     pane: &Entity<BotsPane>,
@@ -568,6 +601,10 @@ fn verify_bots_composer_surface(
         point(px(0.0), px(0.0)),
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
+    #[cfg(feature = "gallery-observe")]
+    capture_composer(any_win, tag, cx, |mode, cx| {
+        pane.update(cx, |p, cx| p.set_theme(mode, cx));
+    });
     let map = draw_focused_bots(any_win, pane, probe, cx);
     let card = anchored_card(&map, card_key);
     if px_f(card.size.height) <= 40.0 {
@@ -803,6 +840,13 @@ fn verify_thread_composer_surface(
         point(px(0.0), px(0.0)),
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
+    #[cfg(feature = "gallery-observe")]
+    capture_composer(any_win, tag, cx, |mode, cx| {
+        pane.update(cx, |p, cx| {
+            p.theme_mode = mode;
+            cx.notify();
+        });
+    });
     let map = draw_focused_thread(any_win, pane, probe, cx);
     let card = anchored_card(&map, "thread-composer-card");
     let input_bounds = map
@@ -1409,7 +1453,7 @@ pub fn run() {
     let server_guard_slot = std::cell::RefCell::new(Some(server_guard));
     let head_sha_run = head_sha.clone();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(crate::icons::DeskAssets).run(move |cx: &mut App| {
         let fixture = fixture_slot
             .borrow_mut()
             .take()
@@ -1458,6 +1502,7 @@ pub fn run() {
             pane.layout_probe = Some(Arc::clone(&thread_probe));
             pane.set_send_connection(1, server_tag);
             pane.begin_new_task_draft(project_name);
+            pane.set_model_picker_state(crate::thread_pane::PickerScope::Home, Some(sample_picker_providers()), None, false, cx);
             pane
         });
 

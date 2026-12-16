@@ -29,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -36,6 +37,8 @@ import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -70,6 +73,53 @@ class UnifiedChatComposerReplySpecTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun toolbarKeepsModelUsageAndSendInsideTheCardWhileResizing() {
+        var width by mutableStateOf(360)
+        val source = ComposerUsageSource("host", "local", 1L) { id ->
+            assertEquals("session", id)
+            Result.success(ComposerUsage(0, 200_000, 200_000, 0.0))
+        }
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                CompositionLocalProvider(LocalComposerUsage provides source) {
+                    Box(Modifier.width(width.dp)) {
+                        UnifiedChatComposer(
+                            value = "초안",
+                            placeholder = "메시지",
+                            canSend = true,
+                            isSending = false,
+                            onEdit = {},
+                            onSend = {},
+                            onOpenPlus = {},
+                            modelTargetId = "session",
+                            currentModel = "긴 모델 이름과 추론 강도",
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                        )
+                    }
+                }
+            }
+        }
+        for (size in listOf(360, 320, 239)) {
+            width = size
+            composeRule.waitForIdle()
+            fun bounds(tag: String) = composeRule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
+            val card = bounds("composer-container")
+            val model = bounds("composer-model-picker")
+            val usage = bounds("composer-usage")
+            val send = bounds("composer-primary-action")
+            assertTrue(bounds("composer-plus-button").right <= model.left)
+            assertTrue(model.right <= usage.left && usage.right <= send.left)
+            assertTrue(send.right <= card.right && card.right <= size.dp)
+            assertTrue(card.bottom - card.top >= 108.dp)
+            assertTrue(usage.right - usage.left >= 44.dp)
+            assertTrue(send.right - send.left >= 44.dp)
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").performClick()
+        composeRule.onNodeWithText("컨텍스트 · 0%").assertIsDisplayed()
+    }
 
     @Test
     fun composerMeasuresTouchTargetsGapsFocusStateAndTwoFourFiveLineScrollCaps() {
@@ -132,11 +182,11 @@ class UnifiedChatComposerReplySpecTest {
             val sendH = (send.bottom - send.top).value
             val micW = (mic.right - mic.left).value
             val micH = (mic.bottom - mic.top).value
-            val leftGap = (input.left - plus.right).value
-            val rightGap = (send.left - input.right).value
+            val plusGap = (plus.top - input.bottom).value
+            val sendGap = (send.top - input.bottom).value
             val twoLineH = (input.bottom - input.top).value
 
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} mic=${micW}x${micH} leftGap=$leftGap rightGap=$rightGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
+            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} mic=${micW}x${micH} plusGap=$plusGap sendGap=$sendGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
 
             assertEquals(44f, plusW, 0.5f)
             assertEquals(44f, plusH, 0.5f)
@@ -144,8 +194,10 @@ class UnifiedChatComposerReplySpecTest {
             assertEquals(44f, sendH, 0.5f)
             assertEquals(44f, micW, 0.5f)
             assertEquals(44f, micH, 0.5f)
-            assertEquals(10f, leftGap, 0.5f)
-            assertEquals(10f, rightGap, 0.5f)
+            assertTrue(plusGap >= 0f)
+            assertTrue(sendGap >= 0f)
+            assertTrue(input.left <= plus.right && input.right >= send.left)
+            assertTrue(plus.right <= mic.left && mic.right <= send.left)
             assertEquals(48f, twoLineH, 1.5f)
             assertTrue((container.right - container.left).value <= 333f)
 

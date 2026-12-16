@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.model.EvidenceDetail
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.McpPreviewServer
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
@@ -197,6 +198,7 @@ interface AfActionRepository {
 }
 
 interface UsageRepository {
+    suspend fun sessionUsage(id: String): Result<ComposerUsage>
     suspend fun load(): Result<UsageSnapshot>
 }
 

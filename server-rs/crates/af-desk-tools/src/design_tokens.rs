@@ -79,7 +79,7 @@ const REQUIRED_DURATION_IDS: [&str; 4] = ["dur_1", "dur_2", "dur_3", "dur_4"];
 
 const REQUIRED_OPACITY_IDS: [&str; 5] = ["tint_bg", "tint_border", "disabled", "muted", "scrim"];
 
-const REQUIRED_COMPONENT_SIZE_IDS: [&str; 8] = [
+const REQUIRED_COMPONENT_SIZE_IDS: [&str; 14] = [
     "icon_sm",
     "icon_md",
     "icon_lg",
@@ -88,6 +88,12 @@ const REQUIRED_COMPONENT_SIZE_IDS: [&str; 8] = [
     "control_lg",
     "avatar_sm",
     "avatar_md",
+    "composer_max_width",
+    "composer_min_height",
+    "composer_radius",
+    "composer_button",
+    "composer_compact_button",
+    "composer_panel",
 ];
 
 const VALID_COLOR_GROUPS: [&str; 7] = [

@@ -189,7 +189,7 @@ test.use({ hasTouch: true });
 for (const displayName of ["Discovered Claude", "Lite"]) {
   test(`#1042 role chat keeps the model picker and send controls on one line for ${displayName}`, async ({
     page,
-  }) => {
+  }, info) => {
     const server = await startE2eServer({
       pinPath: true,
       env: (base, env) => withClaudeDiscovery(base, env, displayName),
@@ -219,10 +219,53 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
+        await page.locator(".message-body").fill("이번 주 진행 상황을 정리해 주세요.");
         for (const width of [320, 360, 390, 1280]) {
           await page.setViewportSize({ width, height: 740 });
           await expectToolbarRow(tools);
           const trigger = await readableBox(model);
+          const context = tools.locator('[data-composer-picker="context"]');
+          const meter = await readableBox(context);
+          const send = await readableBox(tools.locator("[data-composer-submit]"));
+          expect(trigger.right).toBeLessThanOrEqual(meter.left);
+          expect(meter.right).toBeLessThanOrEqual(send.left);
+          const capture = displayName === "Discovered Claude" && path === "/";
+          if (capture) {
+            await page.locator(".message-box").screenshot({
+              path: info.outputPath(`home-${width}.png`),
+              animations: "disabled",
+            });
+          }
+          if (capture && width === 1280) {
+            const attach = tools.getByRole("button", { name: /^(Attach files|파일 첨부)$/ });
+            await expect(attach).toHaveText("");
+            await attach.hover();
+            const hint = page.getByRole("tooltip", { name: /^(추가|Add)$/ });
+            await expect(hint).toBeVisible();
+            await page.screenshot({
+              path: info.outputPath("attach-hover-1280.png"),
+              animations: "disabled",
+            });
+            await page.keyboard.press("Escape");
+            await expect(hint).toHaveCount(0);
+          }
+          await context.click();
+          const popover = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+          await expect(popover).toBeVisible();
+          await expect(popover).toBeInViewport({ ratio: 1 });
+          if (capture) {
+            await page.screenshot({
+              path: info.outputPath(`context-${width}.png`),
+              animations: "disabled",
+            });
+          }
+          await page.keyboard.press("Escape");
+          await expect(context).toBeFocused();
+          if (await model.locator(".model-compact-icon").isVisible()) {
+            await expect(model.locator(".truncate")).toBeHidden();
+            expect(trigger.right - trigger.left).toBeGreaterThanOrEqual(44);
+            continue;
+          }
           const arrow = await model.locator(":scope > svg:last-child").boundingBox();
           if (!arrow) throw new Error("Missing model picker chevron");
           expect(trigger.right - arrow.x - arrow.width).toBeCloseTo(12);

@@ -251,6 +251,20 @@ pub mod component_size {
     pub use super::generated_tokens::component_size::*;
 }
 
+pub mod composer_layout {
+    use super::{component_size, space};
+    pub const MIN_HEIGHT: f32 = component_size::COMPOSER_MIN_HEIGHT;
+    pub const SEND: f32 = component_size::COMPOSER_BUTTON;
+    pub const COMPACT_SEND: f32 = component_size::COMPOSER_COMPACT_BUTTON;
+    pub const TEXT_MIN: f32 = COMPACT_SEND;
+    pub const ACTION_GAP: f32 = space::S1_5U;
+    pub const INSET: f32 = space::S3_5U;
+    pub const FULL: f32 = 557.0;
+    pub const PERCENT: f32 = 337.0;
+    pub const MODEL: f32 = 284.0;
+    pub const PANEL: f32 = component_size::COMPOSER_PANEL;
+}
+
 pub mod spacing {
     pub const CHAT_TAIL_BREATHING_PX: f32 = 28.0;
     pub const COMPOSER_TOP_GAP_PX: f32 = 16.0;
@@ -279,7 +293,7 @@ pub mod settings_layout {
 }
 
 pub mod thread_layout {
-    pub const READING_MAX_WIDTH_PX: f32 = 780.0;
+    pub const READING_MAX_WIDTH_PX: f32 = super::component_size::COMPOSER_MAX_WIDTH;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
     pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
     pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;

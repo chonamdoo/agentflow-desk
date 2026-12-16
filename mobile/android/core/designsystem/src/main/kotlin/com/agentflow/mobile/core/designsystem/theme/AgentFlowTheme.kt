@@ -72,6 +72,12 @@ object AgentFlowComponentSize {
     val controlLg = GeneratedAgentFlowComponentSize.controlLg
     val avatarSm = GeneratedAgentFlowComponentSize.avatarSm
     val avatarMd = GeneratedAgentFlowComponentSize.avatarMd
+    val composerMaxWidth = GeneratedAgentFlowComponentSize.composerMaxWidth
+    val composerMinHeight = GeneratedAgentFlowComponentSize.composerMinHeight
+    val composerRadius = GeneratedAgentFlowComponentSize.composerRadius
+    val composerButton = GeneratedAgentFlowComponentSize.composerButton
+    val composerCompactButton = GeneratedAgentFlowComponentSize.composerCompactButton
+    val composerPanel = GeneratedAgentFlowComponentSize.composerPanel
 }
 
 object AgentFlowDockMetrics {

@@ -45,6 +45,12 @@ enum GeneratedAgentFlowComponentSize {
     static let controlLg: CGFloat = 48
     static let avatarSm: CGFloat = 24
     static let avatarMd: CGFloat = 34
+    static let composerMaxWidth: CGFloat = 780
+    static let composerMinHeight: CGFloat = 108
+    static let composerRadius: CGFloat = 16
+    static let composerButton: CGFloat = 44
+    static let composerCompactButton: CGFloat = 44
+    static let composerPanel: CGFloat = 342
 }
 
 enum GeneratedAgentFlowTypeSize {

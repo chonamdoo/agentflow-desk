@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   CheckCircle2,
   FileText,
-  ImagePlus,
   Lock,
   RotateCcw,
   Send,
@@ -11,6 +10,7 @@ import {
   Square,
 } from "lucide-react";
 import { type ChangeEvent, useRef, useState } from "react";
+import { ComposerAttachButton } from "../composer/composer-frame";
 import { Button } from "../ui/button";
 
 export type StudioCategory =
@@ -716,16 +716,11 @@ export function StudioSessionView({
               disabled={readOnly}
               onChange={handleFileChange}
             />
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
+            <ComposerAttachButton
+              aria-label="이미지 첨부"
               disabled={readOnly}
               onClick={() => fileInputRef.current?.click()}
-            >
-              <ImagePlus className="size-3.5" />
-              이미지 첨부
-            </Button>
+            />
           </div>
 
           <div className="flex items-center gap-2">

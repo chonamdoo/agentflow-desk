@@ -94,7 +94,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(desktopMetrics.barFontSize).toBe("14px");
   expect(desktopMetrics.footerGap).toBe("8px");
   expect(desktopMetrics.starterJustify).toBe("flex-start");
-  expect(desktopMetrics.starterTextareaHeight).toBe(76);
+  expect(desktopMetrics.starterTextareaHeight).toBe(38);
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`, {
     waitUntil: "networkidle",
@@ -103,7 +103,13 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     page.locator(".message-body").first(),
     "session textarea",
   );
-  expect(Math.round(sessionTextareaBox.height)).toBe(72);
+  const panelWidth = await page
+    .locator(".message-box")
+    .first()
+    .evaluate((box) => box.getBoundingClientRect().width);
+  expect(Math.round(sessionTextareaBox.height)).toBe(
+    panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
+  );
 
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
@@ -128,8 +134,8 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
   expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
   expect(mobileComposerStyle.boxRowGap).toBe("6px");
-  expect(mobileComposerStyle.boxBorderRadius).toBe("22px");
-  expect(mobileComposerStyle.bodyMinHeight).toBe("48px");
+  expect(mobileComposerStyle.boxBorderRadius).toBe("16px");
+  expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
   expect(mobileComposerStyle.bodyPaddingTop).toBe("0px");
   await mobileTextarea.click();
   await mobileTextarea.fill("모바일 초안 보존");

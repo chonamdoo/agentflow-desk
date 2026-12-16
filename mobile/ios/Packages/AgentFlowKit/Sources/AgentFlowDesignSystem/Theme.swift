@@ -249,6 +249,12 @@ public enum AgentFlowComponentSize {
     public static let controlLg: CGFloat = GeneratedAgentFlowComponentSize.controlLg
     public static let avatarSm: CGFloat = GeneratedAgentFlowComponentSize.avatarSm
     public static let avatarMd: CGFloat = GeneratedAgentFlowComponentSize.avatarMd
+    public static let composerMaxWidth: CGFloat = GeneratedAgentFlowComponentSize.composerMaxWidth
+    public static let composerMinHeight: CGFloat = GeneratedAgentFlowComponentSize.composerMinHeight
+    public static let composerRadius: CGFloat = GeneratedAgentFlowComponentSize.composerRadius
+    public static let composerButton: CGFloat = GeneratedAgentFlowComponentSize.composerButton
+    public static let composerCompactButton: CGFloat = GeneratedAgentFlowComponentSize.composerCompactButton
+    public static let composerPanel: CGFloat = GeneratedAgentFlowComponentSize.composerPanel
 }
 
 public enum AgentFlowFont {

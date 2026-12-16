@@ -81,6 +81,12 @@
   --sz-control-lg: 44px;
   --sz-avatar-sm: 24px;
   --sz-avatar-md: 32px;
+  --sz-composer-max-width: 780px;
+  --sz-composer-min-height: 108px;
+  --sz-composer-radius: 16px;
+  --sz-composer-button: 36px;
+  --sz-composer-compact-button: 40px;
+  --sz-composer-panel: 342px;
   --press-scale: 0.985;
 }
 

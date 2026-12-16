@@ -181,6 +181,8 @@ struct ComposerModelPicker: View {
     let target: ComposerModelTarget
     let currentModel: String?
     @Binding var selection: ComposerModel?
+    var compact = false
+    var showEffort = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -197,15 +199,24 @@ struct ComposerModelPicker: View {
                 error = nil
                 presented = true
             } label: {
-                ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
-                    .contentShape(Capsule(style: .continuous))
+                if compact {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(
+                            width: AgentFlowComponentSize.composerCompactButton,
+                            height: AgentFlowComponentSize.composerCompactButton
+                        )
+                        .contentShape(Rectangle())
+                } else {
+                    ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
+                        .contentShape(Capsule(style: .continuous))
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("대화 모델")
             .accessibilityValue(chipTitle)
             .accessibilityIdentifier("composer-model-chip")
 
-            if let activeSelection = selection, !activeSelection.efforts.isEmpty {
+            if showEffort, let activeSelection = selection, !activeSelection.efforts.isEmpty {
                 let effortTitle = ComposerModelFormatters.effortLabelKo(activeSelection.effort)
                 Button {
                     effortPresented = true
@@ -450,7 +461,7 @@ private struct ComposerModelSheet: View {
                                     Capsule(style: .continuous)
                                         .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: 1)
                                 )
-                                .frame(minHeight: 44)
+                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .contentShape(Capsule(style: .continuous))
                         }
                         .buttonStyle(TactilePillButtonStyle())

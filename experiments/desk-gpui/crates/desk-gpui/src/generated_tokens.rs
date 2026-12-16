@@ -47,6 +47,12 @@ pub mod component_size {
     pub const CONTROL_LG: f32 = 44.0;
     pub const AVATAR_SM: f32 = 24.0;
     pub const AVATAR_MD: f32 = 32.0;
+    pub const COMPOSER_MAX_WIDTH: f32 = 780.0;
+    pub const COMPOSER_MIN_HEIGHT: f32 = 108.0;
+    pub const COMPOSER_RADIUS: f32 = 16.0;
+    pub const COMPOSER_BUTTON: f32 = 36.0;
+    pub const COMPOSER_COMPACT_BUTTON: f32 = 40.0;
+    pub const COMPOSER_PANEL: f32 = 342.0;
 }
 
 pub mod type_scale {

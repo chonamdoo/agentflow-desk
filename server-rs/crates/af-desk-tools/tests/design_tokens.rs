@@ -87,7 +87,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
     assert_eq!(bundle.primitives.borders.len(), 2);
     assert_eq!(bundle.primitives.durations.len(), 4);
     assert_eq!(bundle.primitives.opacity.len(), 5);
-    assert_eq!(bundle.primitives.component_sizes.len(), 8);
+    assert_eq!(bundle.primitives.component_sizes.len(), 14);
 
     let drift = check_design_tokens(&root, &bundle, &[TokenTarget::Web], CheckOptions::default())
         .expect("check live design tokens");

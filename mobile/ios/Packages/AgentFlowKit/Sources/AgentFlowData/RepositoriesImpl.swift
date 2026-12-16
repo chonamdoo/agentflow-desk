@@ -197,7 +197,7 @@ public struct EmptyBody: Encodable, Sendable {
     public init() {}
 }
 
-public final class LiveAgentFlowRepository: ComposerModelRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
+public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     let apiClient: AgentFlowAPIClient
     let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
@@ -1075,6 +1075,20 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             bearerToken: token
         )
         return DtoMapper.mapDiffFiles(dto)
+    }
+
+    public func fetchContextUsage(sessionID: String) async throws -> ComposerUsage? {
+        struct UsageResponse: Decodable, Sendable {
+            let contextUsage: ComposerUsage?
+        }
+        let (profile, token) = try await activeContext()
+        let key = try encodedSegment(sessionID, field: "sessionId").replacingOccurrences(of: "%3A", with: ":")
+        let response: UsageResponse = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/usage/sessions/\(key)",
+            bearerToken: token
+        )
+        return response.contextUsage
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {

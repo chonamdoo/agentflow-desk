@@ -1,5 +1,5 @@
 import type { ProviderInfo, ReasoningEffort } from "@codeden/contracts";
-import { ChevronDown, Sparkles } from "lucide-react";
+import { ChevronDown, SlidersHorizontal, Sparkles } from "lucide-react";
 import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
@@ -81,6 +81,7 @@ export function PickerTrigger({
       className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
     >
+      <SlidersHorizontal className="model-compact-icon hidden" aria-hidden />
       {providerId ? (
         <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
           <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />

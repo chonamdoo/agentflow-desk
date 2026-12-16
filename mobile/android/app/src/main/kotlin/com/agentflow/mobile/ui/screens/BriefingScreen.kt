@@ -447,6 +447,7 @@ fun BriefingScreen(
             currentModel = state.currentModel,
             selectedModel = state.selectedModel,
             showModelPicker = canSelectModel,
+            usageSessionId = sessionId.orEmpty().takeIf { canSelectModel }.orEmpty(),
             modelEnabled = canSelectModel && !state.isSending && !sessionId.isNullOrBlank(),
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,

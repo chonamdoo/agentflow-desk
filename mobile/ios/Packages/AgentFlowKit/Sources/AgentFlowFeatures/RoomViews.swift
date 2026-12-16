@@ -1515,6 +1515,7 @@ public struct RoomDetailView: View {
                 ),
                 onAttachmentError: { store.send(.reportAttachmentError($0)) },
                 roomTools: composerRoomTools,
+                roomUsageID: "room:\(roomId)",
                 replyTargetConfig: UnifiedComposerReplyTargetConfig(
                     selection: store.state.replyTarget,
                     candidates: activeReplyCandidates(for: room, from: candidates),

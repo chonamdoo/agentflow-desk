@@ -71,6 +71,7 @@ import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
+import com.agentflow.mobile.core.network.dto.SessionUsageDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunStepsResponseDto
@@ -340,6 +341,9 @@ interface AgentFlowApiService {
         @Path("bindingId") bindingId: String,
         @Body request: ConfirmHomeProjectRequestDto,
     ): Response<HomeProjectRequestResponseDto>
+
+    @GET("/api/usage/sessions/{id}")
+    suspend fun getSessionUsage(@Path("id") id: String): Response<SessionUsageDto>
 
     @GET("/api/usage/report")
     suspend fun getUsageReport(

@@ -92,3 +92,20 @@ public enum ComposerModelTarget: Equatable, Sendable {
     case bot(String)
     case session(String)
 }
+
+public struct ComposerUsage: Decodable, Sendable {
+    public let usageStatus: String
+    public let usedTokens: Int?
+    public let remainingTokens: Int?
+    public let contextWindowTokens: Int?
+    public let usedPercent: Double?
+
+    public var percent: Double? {
+        guard usageStatus == "observed", let usedPercent, usedPercent.isFinite, usedPercent >= 0 else { return nil }
+        return usedPercent
+    }
+}
+
+public protocol ComposerUsageRepository: Sendable {
+    func fetchContextUsage(sessionID: String) async throws -> ComposerUsage?
+}
