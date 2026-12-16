@@ -131,6 +131,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await expect(page.getByTestId("bot-chat-progress")).toBeVisible({ timeout: 10_000 });
     await page.getByTestId("bot-c10-global-settings-link").click();
     await expect(page).toHaveURL(/\/settings/);
+    await expect(page.getByTestId("settings-shell")).toBeVisible();
 
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`/bots/${botId}`));
@@ -164,7 +165,12 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     expect(firstPromptLines.at(-1)).toContain("BOT_INSTR_C10");
     expect(firstPromptLines.at(-1)).toContain("TONE_MARKER_C10");
 
-    await page.getByTestId("toggle-inspector-btn").click();
+    const inspectorToggle = page.getByTestId("toggle-inspector-btn");
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", /^(true|false)$/);
+    if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+      await inspectorToggle.click();
+    }
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByTestId("bot-c10-persona-panel")).toBeVisible();
     await page.getByTestId("bot-c10-instructions-input").fill("");
     await page.getByTestId("bot-c10-persona-save-btn").click();
