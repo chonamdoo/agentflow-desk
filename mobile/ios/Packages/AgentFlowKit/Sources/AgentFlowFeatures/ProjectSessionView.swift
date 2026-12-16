@@ -123,6 +123,13 @@ public struct ProjectSessionView: View {
                     )
                 }
 
+                if !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                    SessionProgressObservationCard(
+                        reportedTodoLists: state.reportedTodoLists,
+                        observedSubagents: state.observedSubagents
+                    )
+                }
+
                 if let errorMessage = state.errorMessage {
                     RefusalNoticeBanner(title: "대화를 불러오지 못했습니다", detail: errorMessage)
                     if state.messages.isEmpty {
@@ -539,6 +546,125 @@ public struct ProjectSessionView: View {
                         }
                     }
                 )
+            }
+        }
+    }
+}
+
+public struct SessionProgressObservationCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let reportedTodoLists: [SessionReportedTodoList]
+    private let observedSubagents: [SessionObservedSubagent]
+
+    public init(
+        reportedTodoLists: [SessionReportedTodoList],
+        observedSubagents: [SessionObservedSubagent]
+    ) {
+        self.reportedTodoLists = reportedTodoLists
+        self.observedSubagents = observedSubagents
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
+            if !reportedTodoLists.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("보고된 진행 체크리스트")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        if let latest = reportedTodoLists.last {
+                            StatusPill(
+                                text: "완료 \(latest.completedCount)/\(latest.totalCount)",
+                                tone: latest.completedCount == latest.totalCount && latest.totalCount > 0 ? .done : .running
+                            )
+                            .accessibilityIdentifier("session-reported-todo-progress")
+                        }
+                    }
+                    Text("에이전트가 보고한 계획 목록이며 실제 하위 작업 수명·run.done 판정과 별개입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let latest = reportedTodoLists.last {
+                        ForEach(latest.todos) { todo in
+                            HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
+                                StatusPill(text: todo.status.labelKo, tone: todo.status.tone)
+                                Text(todo.text)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .accessibilityIdentifier("session-reported-todo-\(todo.id)")
+                        }
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-reported-todo-section")
+            }
+
+            if !observedSubagents.isEmpty {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        Text("제공자 관찰 하위 에이전트")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .foregroundStyle(palette.fg)
+                        Spacer(minLength: 0)
+                        KindTag("\(observedSubagents.count)개 관찰")
+                    }
+                    Text("제공자 스트림에서 실제로 관찰된 하위 작업의 시작·종료·연결 단절 수명입니다.")
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(observedSubagents) { child in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                                StatusPill(text: child.status.labelKo, tone: child.status.tone)
+                                if let agentType = child.agentType, !agentType.isEmpty {
+                                    KindTag(agentType)
+                                }
+                                KindTag(child.childThreadId)
+                            }
+                            if let desc = child.description, !desc.isEmpty {
+                                Text(desc)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let summary = child.summary, !summary.isEmpty {
+                                Text(summary)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let stats = child.stats {
+                                let parts = [
+                                    stats.totalTokens.map { "\($0.formatted()) 토큰" },
+                                    stats.toolUses.map { "도구 \($0)회" },
+                                    stats.durationMs.map { "\($0)ms" }
+                                ].compactMap { $0 }
+                                if !parts.isEmpty {
+                                    Text(parts.joined(separator: " · "))
+                                        .font(AgentFlowFont.monoXxs)
+                                        .foregroundStyle(palette.fg3)
+                                }
+                            }
+                        }
+                        .padding(AgentFlowSpace.u2_5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                .fill(palette.s2)
+                        )
+                        .accessibilityIdentifier("session-observed-subagent-\(child.childThreadId)")
+                    }
+                }
+                .padding(AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .agentFlowCard()
+                .accessibilityIdentifier("session-observed-subagents-section")
             }
         }
     }

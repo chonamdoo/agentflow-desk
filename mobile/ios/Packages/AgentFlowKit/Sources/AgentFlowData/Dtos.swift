@@ -1891,7 +1891,7 @@ extension DtoMapper {
             afRunSnake: nil
         )
         let session = mapProjectSession(sessionDto)
-        let messages = (dto.items ?? [])
+        let sortedItems = (dto.items ?? [])
             .sorted { lhs, rhs in
                 let lp = lhs.position ?? 0
                 let rp = rhs.position ?? 0
@@ -1903,8 +1903,15 @@ extension DtoMapper {
                 let rid = rhs.item?.objectValue?["id"]?.stringValue ?? "\(rhs.turnId ?? "")-\(rp)"
                 return lid < rid
             }
-            .compactMap(mapSessionItem)
-        return ProjectSessionDetail(session: session, messages: messages)
+        let messages = sortedItems.compactMap(mapSessionItem)
+        let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
+        let observedSubagents = sortedItems.compactMap(mapSessionSubagent)
+        return ProjectSessionDetail(
+            session: session,
+            messages: messages,
+            reportedTodoLists: reportedTodoLists,
+            observedSubagents: observedSubagents
+        )
     }
 
     private static func extractAttachmentSummary(_ value: JsonValue?) -> String? {
@@ -2080,6 +2087,73 @@ extension DtoMapper {
         default:
             return nil
         }
+    }
+
+    private static func mapSessionTodoList(_ entry: SessionItemDTO) -> SessionReportedTodoList? {
+        guard let obj = entry.item?.objectValue else { return nil }
+        let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind == "todo_list" else { return nil }
+        let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? obj["id"]!.stringValue!
+            : "\(entry.turnId ?? "turn")-todo-\(entry.position ?? 0)"
+        let turnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTurnId = (turnId?.isEmpty == false) ? turnId : nil
+        let status = obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "in_progress"
+        let rawTodos = obj["todos"]?.arrayValue ?? []
+        let todos: [SessionReportedTodoEntry] = rawTodos.enumerated().compactMap { index, raw in
+            guard let itemObj = raw.objectValue else { return nil }
+            let text = (itemObj["text"]?.stringValue ?? itemObj["content"]?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let todoId = itemObj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? itemObj["id"]!.stringValue!
+                : "\(id)-\(index)"
+            let todoStatus = SessionReportedTodoStatus(rawOptional: itemObj["status"]?.stringValue)
+            return SessionReportedTodoEntry(id: todoId, text: text, status: todoStatus)
+        }
+        return SessionReportedTodoList(id: id, turnId: cleanTurnId, status: status, todos: todos)
+    }
+
+    private static func mapSessionSubagent(_ entry: SessionItemDTO) -> SessionObservedSubagent? {
+        guard let obj = entry.item?.objectValue else { return nil }
+        let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind == "subagent" else { return nil }
+        let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? obj["id"]!.stringValue!
+            : "\(entry.turnId ?? "turn")-subagent-\(entry.position ?? 0)"
+        let turnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTurnId = (turnId?.isEmpty == false) ? turnId : nil
+        let childThreadId = obj["childThreadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? obj["child_thread_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? id
+        let status = SessionSubagentLifecycleStatus(rawOptional: obj["status"]?.stringValue)
+        let agentType = obj["agentType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let description = obj["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = obj["summary"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let statsObj = obj["stats"]?.objectValue
+        let stats: SessionSubagentStats?
+        if let statsObj {
+            let totalTokens = statsObj["totalTokens"]?.intValue
+            let toolUses = statsObj["toolUses"]?.intValue
+            let durationMs = statsObj["durationMs"]?.intValue
+            if totalTokens != nil || toolUses != nil || durationMs != nil {
+                stats = SessionSubagentStats(totalTokens: totalTokens, toolUses: toolUses, durationMs: durationMs)
+            } else {
+                stats = nil
+            }
+        } else {
+            stats = nil
+        }
+        return SessionObservedSubagent(
+            id: id,
+            turnId: cleanTurnId,
+            childThreadId: childThreadId,
+            status: status,
+            agentType: (agentType?.isEmpty == false) ? agentType : nil,
+            description: (description?.isEmpty == false) ? description : nil,
+            summary: (summary?.isEmpty == false) ? summary : nil,
+            stats: stats
+        )
     }
 }
 

@@ -603,6 +603,12 @@ public struct BotLiveRunView: View {
     private let onDismissResumableNotice: (() -> Void)?
     private let onLoadPreSendContext: (() -> Void)?
     private let onRefreshMessages: (() -> Void)?
+    private let hostId: String?
+    private let dashboardAuthContextKey: String?
+    private let dashboardMemoryClient: (any BotDashboardMemoryClientProtocol)?
+    private let recallClient: (any ConversationRecallClientProtocol)?
+    private let onOpenSettings: (() -> Void)?
+    private let onUnauthorized: (@MainActor () -> Void)?
     private let modelRepository: (any ComposerModelRepository)?
     private let currentModel: String?
     private let sending: Bool
@@ -631,7 +637,17 @@ public struct BotLiveRunView: View {
     @State private var lastSubmittedPrompt: String?
     @State private var lastSubmittedAttachments: [ChatAttachmentDraft] = []
     @State private var deleteAlertPresented = false
+    @State private var dashboardMemoryViewModel = BotDashboardMemoryViewModel()
+    @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
+    @State private var evidencePageSummary: BotPageSummary?
+    @State private var evidenceDetailNotice: BotDashboardEvidenceLink?
     @FocusState private var composerFocused: Bool
+
+    private struct WorkspaceSheetPresentation: Identifiable {
+        let id = UUID()
+        let tab: BotDetailWorkspaceTab
+        let highlightedNoteId: String?
+    }
 
     public init(
         botId: String,
@@ -718,6 +734,12 @@ public struct BotLiveRunView: View {
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
         onRefreshMessages: (() -> Void)? = nil,
+        hostId: String? = nil,
+        dashboardAuthContextKey: String? = nil,
+        dashboardMemoryClient: (any BotDashboardMemoryClientProtocol)? = nil,
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
+        onUnauthorized: (@MainActor () -> Void)? = nil,
         onSendPrompt: @escaping (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
@@ -804,6 +826,12 @@ public struct BotLiveRunView: View {
         self.onDismissResumableNotice = onDismissResumableNotice
         self.onLoadPreSendContext = onLoadPreSendContext
         self.onRefreshMessages = onRefreshMessages
+        self.hostId = hostId
+        self.dashboardAuthContextKey = dashboardAuthContextKey
+        self.dashboardMemoryClient = dashboardMemoryClient
+        self.recallClient = recallClient
+        self.onOpenSettings = onOpenSettings
+        self.onUnauthorized = onUnauthorized
         self.modelRepository = modelRepository
         self.currentModel = currentModel
         self.sending = sending
@@ -932,6 +960,48 @@ public struct BotLiveRunView: View {
                     }
 
                     botStateControlSection(botSummary, palette: palette)
+                }
+
+                if dashboardMemoryClient != nil {
+                    let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
+                        scope: sessionScope,
+                        estopActive: estopActive,
+                        hostMode: hostMode,
+                        isConnected: hostId != nil
+                    )
+                    let dashboardDisabledReason = BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                        scope: sessionScope,
+                        estopActive: estopActive,
+                        hostMode: hostMode,
+                        isConnected: hostId != nil
+                    )
+                    BotDashboardSectionView(
+                        botId: botId,
+                        botName: botName,
+                        hostId: hostId,
+                        authContextKey: dashboardAuthContextKey,
+                        canMutate: canMutateDashboard,
+                        mutationDisabledReason: dashboardDisabledReason,
+                        currentDraft: draft,
+                        viewModel: dashboardMemoryViewModel,
+                        client: dashboardMemoryClient,
+                        recallClient: recallClient,
+                        onApplyDraft: { nextDraft in
+                            draft = nextDraft
+                            composerFocused = true
+                        },
+                        onNavigateEvidence: { link in
+                            handleEvidenceNavigation(link)
+                        },
+                        onOpenWorkspaceTab: { tab, noteId in
+                            workspaceSheetPresentation = WorkspaceSheetPresentation(
+                                tab: tab,
+                                highlightedNoteId: noteId
+                            )
+                        },
+                        onOpenSettings: onOpenSettings,
+                        onUnauthorized: onUnauthorized
+                    )
                 }
 
                 // BB-6: Built-in browser activity card
@@ -1232,6 +1302,9 @@ public struct BotLiveRunView: View {
         }
         .refreshable {
             onRefreshMessages?()
+            if dashboardMemoryClient != nil {
+                await loadDashboardAndMemory()
+            }
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -1374,6 +1447,89 @@ public struct BotLiveRunView: View {
         } message: {
             Text("\(botName) 봇을 삭제합니다. 이 작업은 되돌릴 수 없습니다.")
         }
+        .sheet(item: $workspaceSheetPresentation) { presentation in
+            let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
+                scope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                isConnected: hostId != nil
+            )
+            let dashboardDisabledReason = BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                scope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                isConnected: hostId != nil
+            )
+            BotDetailWorkspaceSheet(
+                botId: botId,
+                botName: botName,
+                initialTab: presentation.tab,
+                highlightedNoteId: presentation.highlightedNoteId,
+                canMutate: canMutateDashboard,
+                mutationDisabledReason: dashboardDisabledReason,
+                viewModel: dashboardMemoryViewModel,
+                client: dashboardMemoryClient,
+                recallClient: recallClient,
+                onOpenSettings: onOpenSettings,
+                onUnauthorized: onUnauthorized
+            )
+        }
+        .sheet(item: $evidencePageSummary) { page in
+            let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
+                scope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                isConnected: hostId != nil
+            )
+            let dashboardDisabledReason = BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                scope: sessionScope,
+                estopActive: estopActive,
+                hostMode: hostMode,
+                isConnected: hostId != nil
+            )
+            BotPageBundleViewerSheet(
+                botName: botName,
+                pageSummary: page,
+                canMutate: canMutateDashboard,
+                mutationDisabledReason: dashboardDisabledReason,
+                viewModel: dashboardMemoryViewModel,
+                client: dashboardMemoryClient,
+                onUnauthorized: onUnauthorized
+            )
+        }
+        .sheet(item: $evidenceDetailNotice) { link in
+            evidenceDetailSheet(link, palette: palette)
+        }
+        .task(id: "\(botId)-\(hostId ?? "offline")-\(dashboardAuthContextKey ?? "")") {
+            if dashboardMemoryClient != nil {
+                await loadDashboardAndMemory()
+            }
+        }
+        .onChange(of: dashboardAuthContextKey) { _, _ in
+            workspaceSheetPresentation = nil
+            evidencePageSummary = nil
+            evidenceDetailNotice = nil
+        }
+        .onChange(of: hostId) { _, nextHostId in
+            workspaceSheetPresentation = nil
+            evidencePageSummary = nil
+            evidenceDetailNotice = nil
+            dashboardMemoryViewModel.resetForConnectionChange(
+                hostId: nextHostId,
+                canMutate: BotDashboardMemoryPolicy.canMutate(
+                    scope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isConnected: nextHostId != nil
+                ),
+                mutationDisabledReason: BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                    scope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isConnected: nextHostId != nil
+                )
+            )
+        }
         .onAppear {
             draft = Self.applyStagedInitialDraft(
                 currentDraft: draft,
@@ -1431,6 +1587,112 @@ public struct BotLiveRunView: View {
                 continue
             }
             onLoadResultChecklist(block.id)
+        }
+    }
+
+    private func loadDashboardAndMemory() async {
+        let canMutateDashboard = BotDashboardMemoryPolicy.canMutate(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: hostId != nil
+        )
+        let dashboardDisabledReason = BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+            scope: sessionScope,
+            estopActive: estopActive,
+            hostMode: hostMode,
+            isConnected: hostId != nil
+        )
+        await dashboardMemoryViewModel.loadAll(
+            botId: botId,
+            hostId: hostId,
+            authContextKey: dashboardAuthContextKey,
+            canMutate: canMutateDashboard,
+            mutationDisabledReason: dashboardDisabledReason,
+            client: dashboardMemoryClient,
+            recallClient: recallClient,
+            onUnauthorized: onUnauthorized
+        )
+    }
+
+    private func handleEvidenceNavigation(_ link: BotDashboardEvidenceLink) {
+        switch link.kind {
+        case .approval:
+            onOpenApproval(link.targetId)
+        case .memoryNote:
+            workspaceSheetPresentation = WorkspaceSheetPresentation(
+                tab: .memory,
+                highlightedNoteId: link.targetId
+            )
+        case .botPage:
+            let matchedPage = dashboardMemoryViewModel.pages.first { $0.pageId == link.targetId }
+                ?? BotPageSummary(pageId: link.targetId, botId: botId, title: link.label)
+            evidencePageSummary = matchedPage
+            Task {
+                await dashboardMemoryViewModel.openPageBundle(
+                    pageId: link.targetId,
+                    client: dashboardMemoryClient,
+                    onUnauthorized: onUnauthorized
+                )
+            }
+        case .botRun:
+            diagnosticsExpanded = true
+            evidenceDetailNotice = link
+        case .botMessage, .workItem, .unknown:
+            evidenceDetailNotice = link
+        }
+    }
+
+    private func evidenceDetailSheet(_ link: BotDashboardEvidenceLink, palette: AgentFlowPalette) -> some View {
+        let matchedMessage = link.kind == .botMessage
+            ? chatMessages.first { $0.messageId == link.targetId }
+            : nil
+        return NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
+                        KindTag(link.kind.labelKo)
+                        StatusPill(
+                            text: link.verified ? "저장본 확인됨" : "근거 미확인",
+                            tone: link.verified ? .done : .failed
+                        )
+                    }
+                    Text(link.label)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                    Text("대상 ID: \(link.targetId)")
+                        .font(AgentFlowFont.monoXxs)
+                        .foregroundStyle(palette.fg3)
+                    if let matchedMessage {
+                        MarkdownText(
+                            matchedMessage.content,
+                            font: AgentFlowFont.ui,
+                            color: palette.fg,
+                            lineSpacing: AgentFlowSpace.u1
+                        )
+                        .textSelection(.enabled)
+                        .padding(AgentFlowSpace.u3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .agentFlowCard()
+                    } else if !link.verified {
+                        RefusalNoticeBanner(
+                            title: "저장본에서 근거를 찾지 못했습니다",
+                            detail: "철회되었거나 삭제된 항목일 수 있습니다."
+                        )
+                    }
+                }
+                .padding(AgentFlowSpace.u4)
+            }
+            .screenBackground(palette)
+            .navigationTitle("근거 원문")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { evidenceDetailNotice = nil }
+                }
+            }
         }
     }
 

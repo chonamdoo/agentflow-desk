@@ -2604,6 +2604,8 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var projectName: String
     public var session: ProjectSessionSummary?
     public var messages: [ProjectSessionMessage]
+    public var reportedTodoLists: [SessionReportedTodoList]
+    public var observedSubagents: [SessionObservedSubagent]
     public var selectedModel: ComposerModel?
     public var composerText: String
     public var attachments: [ChatAttachmentDraft]
@@ -2637,6 +2639,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         projectName: String = "",
         session: ProjectSessionSummary? = nil,
         messages: [ProjectSessionMessage] = [],
+        reportedTodoLists: [SessionReportedTodoList] = [],
+        observedSubagents: [SessionObservedSubagent] = [],
         composerText: String = "",
         attachments: [ChatAttachmentDraft] = [],
         attachedMaterial: AttachedMaterialDraft? = nil,
@@ -2668,6 +2672,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.projectName = projectName
         self.session = session
         self.messages = messages
+        self.reportedTodoLists = reportedTodoLists
+        self.observedSubagents = observedSubagents
         self.composerText = composerText
         self.attachments = attachments
         self.attachedMaterial = attachedMaterial
@@ -2824,6 +2830,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.projectName = projectName
                 next.session = cachedSession
                 next.messages = []
+                next.reportedTodoLists = []
+                next.observedSubagents = []
                 next.composerText = restored.text
                 next.attachments = restored.attachments
                 next.attachedMaterial = restored.attachedMaterial
@@ -2902,6 +2910,8 @@ public struct ProjectSessionReducer: MviReducer {
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
             next.messages = detail.messages
+            next.reportedTodoLists = detail.reportedTodoLists
+            next.observedSubagents = detail.observedSubagents
             if next.session?.isActiveTurn == true {
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil

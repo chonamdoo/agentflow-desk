@@ -146,8 +146,8 @@ public final class AgentFlowAPIClient: Sendable {
         return try await execute(request)
     }
 
-    func put<Body: Encodable & Sendable, Response: Decodable & Sendable>(
-        baseURL: URL, path: String, body: Body, bearerToken: String?
+    public func put<Body: Encodable & Sendable, Response: Decodable & Sendable>(
+        baseURL: URL, path: String, body: Body, bearerToken: String? = nil
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL, path: path, method: "PUT", queryItems: [],
@@ -159,17 +159,35 @@ public final class AgentFlowAPIClient: Sendable {
     public func delete(
         baseURL: URL,
         path: String,
+        queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil
     ) async throws {
         let request = try buildRequest(
             baseURL: baseURL,
             path: path,
             method: "DELETE",
-            queryItems: [],
+            queryItems: queryItems,
             bearerToken: bearerToken,
             bodyData: nil
         )
         _ = try await send(request)
+    }
+
+    public func delete<Response: Decodable & Sendable>(
+        baseURL: URL,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        bearerToken: String? = nil
+    ) async throws -> Response {
+        let request = try buildRequest(
+            baseURL: baseURL,
+            path: path,
+            method: "DELETE",
+            queryItems: queryItems,
+            bearerToken: bearerToken,
+            bodyData: nil
+        )
+        return try await execute(request)
     }
 
     private func buildRequest(

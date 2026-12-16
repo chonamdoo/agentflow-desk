@@ -197,7 +197,7 @@ public struct EmptyBody: Encodable, Sendable {
     public init() {}
 }
 
-public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
+public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsageRepository, SessionCompactionPolicyRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
     let apiClient: AgentFlowAPIClient
     let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
@@ -1114,6 +1114,76 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             throw DomainError.invalidInput("컨텍스트 사용량을 확인할 수 없어요.")
         }
         return usage
+    }
+
+    public func updateCompactionPolicy(
+        for scope: ComposerUsageScope,
+        mode: SessionCompactionUpdateMode,
+        thresholdPercent: Int?
+    ) async throws {
+        struct CompactionPatchBody: Encodable, Sendable {
+            let autoCompactMode: String
+            let autoCompactThresholdPercent: Int?
+        }
+        let sessionID = scope.sessionID
+        guard !sessionID.isEmpty, !sessionID.hasPrefix("bot:"), !sessionID.hasPrefix("room:") else {
+            throw DomainError.invalidInput("세션 압축 정책은 프로젝트 세션에서만 설정할 수 있습니다.")
+        }
+        if mode == .custom {
+            guard let thresholdPercent, (1...100).contains(thresholdPercent) else {
+                throw DomainError.invalidInput("자동 압축 임계값은 1에서 100 사이 정수여야 합니다.")
+            }
+        }
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용 연결에서는 압축 정책을 바꿀 수 없습니다.")
+        }
+        let encoded = try encodedSegment(sessionID, field: "sessionId")
+        let body = CompactionPatchBody(
+            autoCompactMode: mode.rawValue,
+            autoCompactThresholdPercent: mode == .custom ? thresholdPercent : nil
+        )
+        let _: SnapshotResponseDTO.SessionDTO = try await apiClient.patch(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encoded)",
+            body: body,
+            bearerToken: token
+        )
+        guard let active = await profileStore.activeProfile(),
+              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+    }
+
+    public func compactSessionNow(for scope: ComposerUsageScope) async throws {
+        struct CompactReceipt: Decodable, Sendable {
+            let ok: Bool?
+        }
+        let sessionID = scope.sessionID
+        guard !sessionID.isEmpty, !sessionID.hasPrefix("bot:"), !sessionID.hasPrefix("room:") else {
+            throw DomainError.invalidInput("수동 문맥 압축은 프로젝트 세션에서만 실행할 수 있습니다.")
+        }
+        let (profile, token) = try await profileStore.roomCredentials()
+        guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용 연결에서는 문맥 압축을 실행할 수 없습니다.")
+        }
+        let encoded = try encodedSegment(sessionID, field: "sessionId")
+        let _: CompactReceipt = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encoded)/compact",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        guard let active = await profileStore.activeProfile(),
+              ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {
+            throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
+        }
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {
