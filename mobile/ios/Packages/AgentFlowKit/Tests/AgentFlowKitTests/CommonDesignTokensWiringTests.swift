@@ -66,6 +66,32 @@ final class CommonDesignTokensWiringTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.line), hex(GeneratedAgentFlowLightColors.line))
     }
 
+    @MainActor
+    func testDecoupledSemanticRolesPreserveExpectedValuesAndCutoff() {
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.stopFg), "#ffc3be")
+        XCTAssertEqual(hex(AgentFlowPalette.light.stopFg), "#b91c22")
+
+        XCTAssertEqual(hex(AgentFlowPalette.dark.ring), hex(GeneratedAgentFlowDarkColors.ring))
+        XCTAssertEqual(hex(AgentFlowPalette.light.ring), hex(GeneratedAgentFlowLightColors.ring))
+        XCTAssertEqual(hex(AgentFlowPalette.dark.tileFg), hex(GeneratedAgentFlowDarkColors.tileFg))
+        XCTAssertEqual(hex(AgentFlowPalette.light.tileFg), hex(GeneratedAgentFlowLightColors.tileFg))
+        XCTAssertEqual(hex(AgentFlowPalette.dark.failed), hex(GeneratedAgentFlowDarkColors.failed))
+        XCTAssertEqual(hex(AgentFlowPalette.light.failed), hex(GeneratedAgentFlowLightColors.failed))
+
+        let darkLift3 = AgentFlowElevation.lift3.shadowColor(isDark: true).resolve(in: EnvironmentValues())
+        XCTAssertEqual(Double(darkLift3.opacity), 0.68, accuracy: 0.001)
+        let lightLift3 = AgentFlowElevation.lift3.shadowColor(isDark: false).resolve(in: EnvironmentValues())
+        XCTAssertEqual(Double(lightLift3.opacity), 0.18, accuracy: 0.001)
+
+        XCTAssertEqual(AgentFlowComponentSize.avatarOpticalCutoff, 20)
+        XCTAssertTrue(BotCharacterView(seed: "optical-cutoff", size: 20).isSmallOpticalMaster)
+        XCTAssertFalse(BotCharacterView(seed: "optical-cutoff", size: 21).isSmallOpticalMaster)
+    }
+
     #if os(macOS)
     @MainActor
     private func renderImage<Content: View>(
