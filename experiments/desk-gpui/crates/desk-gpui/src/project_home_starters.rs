@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    ParentElement, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+    ParentElement, Radians, SharedString, Styled, Svg, Transformation, Window, div, prelude::*, px,
+    radians, rgb, rgba,
 };
 
 #[cfg(feature = "test-support")]
@@ -12,8 +13,8 @@ pub use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBu
 use crate::composer::{ComposerAttachment, ComposerBuffer};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, modal_layout, primary_action_style, project_home_layout, radius,
-    space, type_scale,
+    StatusTone, ThemePalette, component_size, modal_layout, primary_action_style,
+    project_home_layout, radius, space, type_scale,
 };
 #[cfg(feature = "test-support")]
 pub use crate::thread_pane::chat_send::{Chat, Origin};
@@ -983,6 +984,37 @@ pub(crate) struct DraftProtectionCallbacks {
     pub on_cancel: SimpleWindowAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StarterTrailingGlyph {
+    pub icon: IconName,
+    pub rotation: Radians,
+}
+
+pub const STARTER_NORTH_EAST_TURN: f32 = std::f32::consts::FRAC_PI_4;
+
+pub fn starter_trailing_glyph(action: StarterAction) -> StarterTrailingGlyph {
+    match action {
+        StarterAction::FillDraft { .. } => StarterTrailingGlyph {
+            icon: IconName::ArrowUp,
+            rotation: radians(STARTER_NORTH_EAST_TURN),
+        },
+        StarterAction::OpenProjectResumePicker => StarterTrailingGlyph {
+            icon: IconName::ChevronRight,
+            rotation: radians(0.),
+        },
+    }
+}
+
+fn render_starter_trailing(action: StarterAction, palette: &'static ThemePalette) -> Svg {
+    let glyph = starter_trailing_glyph(action);
+    icon_svg(
+        glyph.icon,
+        component_size::ICON_LG,
+        Hsla::from(rgb(palette.fg3)),
+    )
+    .with_transformation(Transformation::rotate(glyph.rotation))
+}
+
 fn render_starter_cards_grid(
     cards: &'static [StarterCardSpec; 3],
     layout: StarterGridLayout,
@@ -1007,13 +1039,15 @@ fn render_starter_cards_grid(
     });
     for (index, starter) in cards.iter().enumerate() {
         let on_select = on_select.clone();
-        let trailing_icon = match starter.action {
-            StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
-            StarterAction::FillDraft { .. } => IconName::ArrowUp,
-        };
         let probe = layout_probe.filter(|_| index == 0);
         let card = match layout {
             StarterGridLayout::ThreeColumn => div()
+                .when_some(probe, |el, probe| {
+                    el.on_children_prepainted(record_children(
+                        probe,
+                        &["project-starter-top", "project-starter-label"],
+                    ))
+                })
                 .id(starter.id)
                 .flex_1()
                 .min_w_0()
@@ -1035,7 +1069,10 @@ fn render_starter_cards_grid(
         .tab_index(index as isize)
         .focus(|s| s.border_color(rgb(palette.ring)))
         .px(px(space::S4U))
-        .py(px(space::S3U))
+        .py(px(match layout {
+            StarterGridLayout::ThreeColumn => space::S4U,
+            StarterGridLayout::SingleColumn => space::S3U,
+        }))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .hover(|s| s.bg(rgb(palette.s2)))
@@ -1045,7 +1082,7 @@ fn render_starter_cards_grid(
         .flex()
         .gap(px(space::S3U))
         .when(layout == StarterGridLayout::ThreeColumn, |d| {
-            d.flex_col().items_start().justify_center()
+            d.flex_col().items_start().justify_between()
         })
         .when(layout == StarterGridLayout::SingleColumn, |d| {
             d.items_center()
@@ -1067,39 +1104,36 @@ fn render_starter_cards_grid(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .p(px(space::S2U))
+                        .size(px(component_size::AVATAR_MD))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .child(icon_svg(
                             starter.icon,
-                            type_scale::BODY,
+                            component_size::ICON_LG,
                             Hsla::from(rgb(palette.fg2)),
                         )),
                 )
                 .when(layout == StarterGridLayout::ThreeColumn, |d| {
-                    d.child(icon_svg(
-                        trailing_icon,
-                        crate::theme::component_size::ICON_LG,
-                        Hsla::from(rgb(palette.fg3)),
-                    ))
+                    d.child(render_starter_trailing(starter.action, palette))
                 }),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(type_scale::BODY))
-                .line_height(px(type_scale::LH_BODY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(starter.title),
+            match layout {
+                StarterGridLayout::ThreeColumn => div().w_full(),
+                StarterGridLayout::SingleColumn => div().flex_1(),
+            }
+            .min_w_0()
+            .text_size(px(type_scale::BODY))
+            .line_height(px(type_scale::LH_BODY))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(starter.title),
         )
         .when(layout == StarterGridLayout::SingleColumn, |d| {
-            d.child(icon_svg(
-                trailing_icon,
-                crate::theme::component_size::ICON_LG,
-                Hsla::from(rgb(palette.fg3)),
-            ))
+            d.child(render_starter_trailing(starter.action, palette))
         });
 
         grid = grid.child(card);
@@ -2811,6 +2845,35 @@ mod tests {
             resolve_starter_grid_layout(699.0),
             StarterGridLayout::SingleColumn
         );
+    }
+
+    #[test]
+    fn draft_starter_arrows_point_north_east_and_resume_keeps_chevron() {
+        let north_east = StarterTrailingGlyph {
+            icon: IconName::ArrowUp,
+            rotation: radians(std::f32::consts::FRAC_PI_4),
+        };
+        let chevron = StarterTrailingGlyph {
+            icon: IconName::ChevronRight,
+            rotation: radians(0.),
+        };
+        let glyphs = |cards: &[StarterCardSpec; 3]| {
+            cards
+                .iter()
+                .map(|c| starter_trailing_glyph(c.action))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            glyphs(home_starter_cards()),
+            vec![north_east, north_east, chevron]
+        );
+        assert_eq!(glyphs(project_neutral_starter_cards()), vec![north_east; 3]);
+        let up = gpui::point(0., -1.);
+        let turned = gpui::point(
+            up.x * north_east.rotation.0.cos() - up.y * north_east.rotation.0.sin(),
+            up.x * north_east.rotation.0.sin() + up.y * north_east.rotation.0.cos(),
+        );
+        assert!(turned.x > 0. && turned.y < 0. && (turned.x + turned.y).abs() < 1e-6);
     }
 
     #[test]

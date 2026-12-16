@@ -394,7 +394,7 @@ pub mod project_home_layout {
     pub const HEADLINE: f32 = 32.0;
     pub const DESKTOP_RAIL_MIN: f32 = 970.0;
     pub fn rail_width(viewport: f32) -> f32 {
-        (viewport * 0.18).clamp(228.0, 266.0)
+        (viewport * 0.21).clamp(270.0, 312.0)
     }
 }
 

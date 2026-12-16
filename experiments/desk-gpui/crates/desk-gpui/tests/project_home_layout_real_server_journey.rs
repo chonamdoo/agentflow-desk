@@ -412,6 +412,22 @@ async fn assert_empty_project_layout(
     .expect("install project layout probe");
     #[cfg(feature = "gallery-observe")]
     capture_product(cx, app, window, "project").await;
+    {
+        use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
+        assert_eq!(DESKTOP_RAIL_MIN, 970.0, "desktop rail threshold");
+        for (viewport, expected) in [
+            (1024.0, 270.0),
+            (1280.0, 270.0),
+            (1440.0, 302.4),
+            (1600.0, 312.0),
+        ] {
+            assert!(
+                (rail_width(viewport) - expected).abs() <= 0.05,
+                "rail width at {viewport}: {} vs {expected}",
+                rail_width(viewport)
+            );
+        }
+    }
     for (width, height) in [(1280.0, 800.0), (900.0, 640.0), (640.0, 640.0)] {
         let target = size(px(width), px(height));
         window
@@ -425,6 +441,30 @@ async fn assert_empty_project_layout(
         .await;
         probe.lock().expect("clear old geometry").clear();
         settle_and_draw(cx, window).await;
+        let (rail, sidebar, narrow_open) = app
+            .read_with(cx, |app, _| {
+                (
+                    app.workspace_rail_width(width),
+                    app.show_sidebar,
+                    app.narrow_start_rail_expanded,
+                )
+            })
+            .expect("read workspace rail");
+        let expected_rail = if width < crate::theme::project_home_layout::DESKTOP_RAIL_MIN {
+            if narrow_open {
+                crate::theme::project_home_layout::rail_width(width)
+            } else {
+                0.
+            }
+        } else if sidebar {
+            270.
+        } else {
+            0.
+        };
+        assert_eq!(
+            rail, expected_rail,
+            "{width}x{height}: workspace rail width"
+        );
         let geometry = probe.lock().expect("read geometry");
         let visible = |key| {
             let b = *geometry
@@ -483,6 +523,40 @@ async fn assert_empty_project_layout(
                 <= 1.,
             "starter arrow right inset: {starter:?} / {arrow:?}"
         );
+        let inset = crate::theme::space::S4U + border;
+        let near = |actual: gpui::Pixels, expected: f32| (f32::from(actual) - expected).abs() <= 1.;
+        let tile = visible("project-starter-icon");
+        let avatar = px(crate::theme::component_size::AVATAR_MD);
+        assert_eq!(tile.size, size(avatar, avatar), "starter leading tile size");
+        assert!(
+            near(tile.left() - starter.left(), inset),
+            "starter tile left inset: {starter:?} / {tile:?}"
+        );
+        assert!(
+            near(tile.center().y - arrow.center().y, 0.),
+            "starter tile and arrow share a row: {tile:?} / {arrow:?}"
+        );
+        if width == 640. {
+            assert!(
+                near(starter.center().y - tile.center().y, 0.),
+                "single-column tile centered: {starter:?} / {tile:?}"
+            );
+        } else {
+            let label = visible("project-starter-label");
+            assert!(
+                starter.size.height >= px(crate::theme::project_home_layout::STARTER_HEIGHT),
+                "starter card height: {starter:?}"
+            );
+            assert!(
+                near(tile.top() - starter.top(), inset),
+                "starter tile top inset: {starter:?} / {tile:?}"
+            );
+            assert!(
+                near(starter.bottom() - label.bottom(), inset)
+                    && label.top() - tile.bottom() >= px(crate::theme::space::S3U),
+                "starter title sits on the bottom inset: {starter:?} / {label:?}"
+            );
+        }
         assert!(
             (f32::from(composer.bottom() - send.bottom()) - crate::theme::space::S3U - border)
                 .abs()
