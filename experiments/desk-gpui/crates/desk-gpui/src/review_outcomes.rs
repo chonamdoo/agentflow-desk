@@ -499,7 +499,7 @@ impl DeskApp {
                                 true,
                             )
                             .min_h(px(space::legacy::PX40 + space::S0_5U))
-                            .px(px(space::S4U))
+                            .px(px(space::legacy::PX15))
                             .text_size(px(type_scale::BODY))
                             .gap(px(space::S2U))
                             .child(icon_svg(
@@ -714,8 +714,10 @@ impl DeskApp {
                             .flex()
                             .flex_col()
                             .gap(px(space::S1U))
+                            .line_height(px(type_scale::LH_UI))
                             .child(
                                 render_row_title_semibold(palette)
+                                    .line_height(px(type_scale::LH_BODY))
                                     .child(format!("{}일 후 수정", row["days"])),
                             )
                             .child(label),
