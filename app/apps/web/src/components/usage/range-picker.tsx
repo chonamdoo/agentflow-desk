@@ -45,7 +45,7 @@ export function RangePicker({
   const valid = Boolean(from && to && from <= to);
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-[var(--s1_5u)]">
       <fieldset aria-label="Time range" className="seg">
         {PRESETS.map((p) => (
           <button
@@ -82,8 +82,11 @@ export function RangePicker({
               : "Custom"}
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 space-y-3">
-          <div className="grid grid-cols-2 gap-2">
+        <PopoverContent
+          align="start"
+          className="w-64 max-h-[var(--radix-popover-content-available-height)] space-y-[var(--s3u)] overflow-y-auto"
+        >
+          <div className="grid gap-[var(--s2u)]">
             <div className="space-y-1">
               <Label htmlFor="usage-from" className="text-2xs">
                 From
