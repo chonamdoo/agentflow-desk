@@ -58,20 +58,17 @@ class ComposerFocusRingRealServerE2eTest {
         val density = context.resources.displayMetrics.density
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        composeRule.withRealServerMainActivity(launchIntent) { launched ->
+        composeRule.withRealServerMainActivity(launchIntent) {
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
+            val resumed = waitForResumedMainActivity(timeoutMs = 15_000L)
             var isDarkTheme = false
             InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                val activity = ActivityLifecycleMonitorRegistry.getInstance()
-                    .getActivitiesInStage(Stage.RESUMED)
-                    .filterIsInstance<MainActivity>()
-                    .lastOrNull() ?: launched
                 val systemDark =
-                    (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-                isDarkTheme = when (activity.devicePrefs.state.value.displayMode) {
+                    (resumed.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                isDarkTheme = when (resumed.devicePrefs.state.value.displayMode) {
                     DisplayMode.SYSTEM -> systemDark
                     DisplayMode.LIGHT -> false
                     DisplayMode.DARK -> true
@@ -153,6 +150,22 @@ class ComposerFocusRingRealServerE2eTest {
         waitForScrollableText("홈으로", timeoutMs = 15_000L)
         scrollToAndClick("홈으로")
         logSafeScreen("after_home_cta")
+    }
+
+    private fun waitForResumedMainActivity(timeoutMs: Long): MainActivity {
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadlineMs) {
+            var matched: MainActivity? = null
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                matched = ActivityLifecycleMonitorRegistry.getInstance()
+                    .getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MainActivity>()
+                    .lastOrNull { !it.isFinishing && !it.isDestroyed }
+            }
+            matched?.let { return it }
+            Thread.sleep(150L)
+        }
+        throw AssertionError("No RESUMED MainActivity after pairing within ${timeoutMs}ms")
     }
 
     private fun waitForComposer(timeoutMs: Long) {
