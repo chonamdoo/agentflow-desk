@@ -39,6 +39,9 @@ pub(super) struct Service {
 }
 
 fn primary(meter: &StatusBarQuotaMeter) -> Option<&StatusBarQuotaWindow> {
+    if let Some(blocked) = meter.windows.iter().find(|w| w.is_limited) {
+        return Some(blocked);
+    }
     let mut readings = meter
         .windows
         .iter()
@@ -52,7 +55,7 @@ fn primary(meter: &StatusBarQuotaMeter) -> Option<&StatusBarQuotaWindow> {
 pub(super) fn groups(
     state: &ProviderAccountsViewState,
     meters: &mut Vec<StatusBarQuotaMeter>,
-    active: Option<&str>,
+    active: Option<(&str, &str)>,
 ) -> Vec<Service> {
     let defaults = state.active_account_ids_by_provider();
     let mut result: Vec<Service> = Vec::new();
@@ -69,7 +72,9 @@ pub(super) fn groups(
             result.push(Service {
                 title: format_provider_display_name(&state.registry, &id),
                 default: defaults.get(&id).cloned(),
-                active: active.map(str::to_owned),
+                active: active
+                    .filter(|(provider, _)| state.registry.normalize_or_raw(provider) == id)
+                    .map(|(_, key)| key.to_owned()),
                 id,
                 accounts: Vec::new(),
             });
@@ -81,11 +86,16 @@ pub(super) fn groups(
     for group in &mut result {
         group.accounts.sort_by_key(|m| {
             (
-                Some(m.account_key.as_str()) != active,
+                Some(m.account_key.as_str()) != group.active.as_deref(),
                 defaults.get(&group.id) != Some(&m.account_key),
             )
         });
     }
+    result.sort_by_key(|g| {
+        !g.accounts
+            .iter()
+            .any(|m| g.active.as_ref() == Some(&m.account_key))
+    });
     result
 }
 
@@ -246,6 +256,7 @@ impl DeskApp {
             .bg(rgb(palette.sunk));
         let button = |key: Selection, label: String| {
             let selected = self.open_subscription.as_ref() == Some(&key);
+            let keyboard_key = key.clone();
             div()
                 .id(gpui::SharedString::from(match &key {
                     Selection::Provider(id) => format!("subscription-service-{id}"),
@@ -261,9 +272,18 @@ impl DeskApp {
                 .when(selected, |d| d.bg(rgb(palette.s3)))
                 .hover(|style| style.bg(rgb(palette.s2)))
                 .tooltip(build_room_hint_tooltip(label, palette))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_subscription = (!selected).then(|| key.clone());
-                    cx.notify();
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_subscription = (!selected).then(|| key.clone());
+                        cx.notify();
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        this.open_subscription = (!selected).then(|| keyboard_key.clone());
+                        cx.notify();
+                    }
                 }))
         };
         for group in &groups[..visible] {
@@ -271,8 +291,13 @@ impl DeskApp {
             let current = primary(meter);
             let percent = current.and_then(|w| w.remaining_percent);
             let rest = current
-                .zip(percent)
-                .map(|(w, p)| format!("{} {}% 남음", quota_period_name(&w.window_id).1, p))
+                .filter(|w| w.is_limited)
+                .map(|w| format!("{} 한도 도달", quota_period_name(&w.window_id).1))
+                .or_else(|| {
+                    current
+                        .zip(percent)
+                        .map(|(w, p)| format!("{} {}% 남음", quota_period_name(&w.window_id).1, p))
+                })
                 .unwrap_or_else(|| {
                     meter
                         .status_label_ko
@@ -284,7 +309,14 @@ impl DeskApp {
                 meter.label,
                 group.accounts.len()
             );
-            let color = if current.is_some_and(|w| w.is_limited || w.is_warning) {
+            let color = if current.is_some_and(|w| w.is_limited) || percent == Some(0) {
+                palette.failed
+            } else if group
+                .accounts
+                .iter()
+                .flat_map(|a| &a.windows)
+                .any(|w| w.is_warning || w.is_limited)
+            {
                 palette.needs
             } else {
                 palette.ring
@@ -493,6 +525,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(primary(&meter).and_then(|w| w.remaining_percent), Some(76));
+        meter.windows[0].is_limited = true;
+        assert_eq!(
+            primary(&meter).map(|w| w.window_id.as_str()),
+            Some("weekly")
+        );
+        meter.windows[0].is_limited = false;
         meter.windows[1].remaining_percent = None;
         assert_eq!(primary(&meter).and_then(|w| w.remaining_percent), Some(12));
         meter.windows[0].remaining_percent = None;

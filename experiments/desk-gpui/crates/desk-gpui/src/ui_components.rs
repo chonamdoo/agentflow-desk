@@ -784,7 +784,14 @@ pub(crate) fn usage_ring(
         move |bounds, _, window, _| {
             let radius = (f32::from(bounds.size.width) - space::S1U) / 2.;
             for (fraction, color) in [
-                (1.0, rgba(palette.line2)),
+                (
+                    1.0,
+                    if color == palette.failed && percent.unwrap_or_default() == 0. {
+                        rgb(color)
+                    } else {
+                        rgba(palette.line2)
+                    },
+                ),
                 (percent.unwrap_or(0.) / 100., rgb(color)),
             ] {
                 if fraction <= 0. {

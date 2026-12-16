@@ -20727,7 +20727,7 @@ impl Render for DeskApp {
                 self.active_session_id
                     .as_ref()
                     .and_then(|id| self.sessions_meta.get(id))
-                    .and_then(|s| s.account_id.as_deref()),
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
             )
         } else {
             Vec::new()

@@ -2824,7 +2824,7 @@ mod tests {
             ..Default::default()
         };
         let mut meters = state.status_bar_meters();
-        let groups = crate::subscription_rail::groups(&state, &mut meters, Some("two"));
+        let groups = crate::subscription_rail::groups(&state, &mut meters, Some(("claude", "two")));
         assert_eq!(groups.len(), 2);
         assert_eq!(
             groups[0]
@@ -2835,6 +2835,12 @@ mod tests {
             ["two", "one"]
         );
         assert_eq!(groups[1].accounts[0].account_key, "three");
+        let reordered = crate::subscription_rail::groups(
+            &state,
+            &mut state.status_bar_meters(),
+            Some(("codex", "three")),
+        );
+        assert_eq!(reordered[0].accounts[0].account_key, "three");
         assert_eq!(meters.len(), 1);
         assert_eq!(meters[0].account_key, "api");
         assert_eq!(
