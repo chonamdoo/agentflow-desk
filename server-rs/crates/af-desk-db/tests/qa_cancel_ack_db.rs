@@ -497,3 +497,81 @@ fn stale_lease_cancel_probe_is_false_while_running_lease_is_live() {
         "running"
     );
 }
+
+#[test]
+fn foreign_lease_or_node_stale_report_and_heartbeat_get_no_cancel_flag() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-cancel-mismatch";
+    let lease_id = start_running(&db, rid);
+    db.cancel_qa_attempt(rid, "android", 1)
+        .expect("user cancel");
+    db.sweep_expired_qa_leases_at(now_mono_ms() + 100_000)
+        .expect("expire running lease");
+
+    let owned = json!({
+        "leaseId": lease_id,
+        "nodeId": NODE,
+        "verdict": "BLOCKED",
+        "code": "device_unavailable",
+        "reasonCode": "device_unavailable"
+    });
+    let mut foreign_lease = owned.clone();
+    foreign_lease["leaseId"] = json!("lease-not-held");
+    let mut other_node = owned.clone();
+    other_node["nodeId"] = json!("node-other");
+
+    let assert_pending = |label: &str| {
+        let attempt = &db.get_qa_request(rid).expect("get")["attempts"][0];
+        assert_eq!(attempt["state"], "unknown", "{label}");
+        assert_eq!(attempt["verdict"], "unknown", "{label}");
+        assert!(attempt["cancelRequestedAt"].is_string(), "{label}");
+    };
+    let probe = |rid_opt: Option<&str>, body: &Value| {
+        db.qa_stale_lease_cancel_requested(
+            rid_opt,
+            rid_opt.map(|_| "android"),
+            rid_opt.map(|_| 1),
+            body,
+        )
+        .expect("stale lease cancel probe")
+    };
+
+    for (label, body, want) in [
+        ("foreign lease", &foreign_lease, "stale_lease"),
+        ("other node", &other_node, "lease_owner_mismatch"),
+    ] {
+        let report = db.report_qa_attempt_with_evidence_files(
+            Some(rid),
+            Some("android"),
+            Some(1),
+            body,
+            &no_evidence_root(),
+        );
+        let heartbeat = db.heartbeat_qa_job_lease(Some(rid), Some("android"), Some(1), body);
+        for (verb, res) in [("report", report), ("heartbeat", heartbeat)] {
+            let code = match res {
+                Err(DbError::Conflict { code, .. } | DbError::Forbidden { code, .. }) => code,
+                other => panic!("{label} {verb}: {other:?}"),
+            };
+            assert_eq!(code, want, "{label} {verb}");
+        }
+        assert!(!probe(Some(rid), body), "{label} jobs probe");
+        assert!(!probe(None, body), "{label} flat probe");
+        assert_pending(label);
+        assert!(
+            db.cancel_ack_qa_job_lease(Some(rid), Some("android"), Some(1), body)
+                .is_err(),
+            "{label} cancel-ack"
+        );
+        assert_pending(label);
+    }
+
+    assert!(probe(Some(rid), &owned));
+    assert!(probe(None, &owned));
+    let acked = db
+        .cancel_ack_qa_job_lease(Some(rid), Some("android"), Some(1), &owned)
+        .expect("cancel-ack by lease owner");
+    assert_eq!(acked["state"], "cancelled");
+    assert!(acked["verdict"].is_null());
+}
