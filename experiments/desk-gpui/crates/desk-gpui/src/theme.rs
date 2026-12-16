@@ -258,7 +258,7 @@ pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_s
 pub mod border {
     pub use super::generated_tokens::border::*;
     pub mod legacy {
-        pub const W1_5: f32 = 1.5;
+        pub const W1_5: f32 = super::FOCUS;
     }
 }
 
@@ -1551,6 +1551,8 @@ mod tests {
         assert_eq!(space::S2_5U, 10.0);
         assert_eq!(space::S3_5U, 14.0);
         assert_eq!(border::HAIRLINE, 1.0);
+        assert_eq!(border::FOCUS, 1.5);
+        assert_eq!(border::legacy::W1_5, border::FOCUS);
         assert_eq!(RADIUS_SCALE, [5.0, 7.0, 9.0, 12.0, 16.0, 22.0, 999.0]);
         assert_eq!(
             TYPE_SCALE,

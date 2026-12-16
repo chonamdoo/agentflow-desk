@@ -73,7 +73,7 @@ const REQUIRED_RADIUS_IDS: [&str; 7] = ["xs", "sm", "md", "lg", "xl", "xxl", "pi
 const REQUIRED_TYPOGRAPHY_IDS: [&str; 8] =
     ["hero", "display", "h2", "title", "body", "ui", "xs2", "xs3"];
 
-const REQUIRED_BORDER_IDS: [&str; 2] = ["hairline", "thick"];
+const REQUIRED_BORDER_IDS: [&str; 3] = ["hairline", "focus", "thick"];
 
 const REQUIRED_DURATION_IDS: [&str; 4] = ["dur_1", "dur_2", "dur_3", "dur_4"];
 
@@ -337,11 +337,11 @@ pub struct TypographyToken {
     pub values: TypographyValues,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BorderToken {
     pub id: String,
-    pub px: u32,
+    pub px: f64,
     pub symbols: PlatformSymbols,
 }
 
@@ -782,7 +782,7 @@ fn validate_borders(borders: &[BorderToken]) -> Result<(), String> {
     let mut seen_rust = BTreeSet::new();
     let mut seen_kotlin = BTreeSet::new();
     let mut seen_swift = BTreeSet::new();
-    let mut prev_px = 0u32;
+    let mut prev_px = 0.0_f64;
 
     for token in borders {
         if !is_valid_ascii_ident(&token.id)
@@ -800,9 +800,9 @@ fn validate_borders(borders: &[BorderToken]) -> Result<(), String> {
         {
             return Err(format!("duplicate symbol in border token {:?}", token.id));
         }
-        if token.px == 0 || token.px <= prev_px {
+        if !is_positive_finite(token.px) || token.px <= prev_px {
             return Err(format!(
-                "border token {:?} px={} must be strictly ascending > 0",
+                "border token {:?} px={} must be finite and strictly ascending > 0",
                 token.id, token.px
             ));
         }
@@ -1128,6 +1128,14 @@ fn format_swift_cgfloat(v: f64) -> String {
     }
 }
 
+fn format_kotlin_dp(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}.dp", v as i64)
+    } else {
+        format!("{v}.dp")
+    }
+}
+
 fn format_kotlin_sp(v: f64) -> String {
     if v.fract() == 0.0 {
         format!("{}.sp", v as i64)
@@ -1235,7 +1243,11 @@ pub fn render_web_css(bundle: &DesignTokensBundle) -> String {
         ));
     }
     for token in &bundle.primitives.borders {
-        out.push_str(&format!("  {}: {}px;\n", token.symbols.css, token.px));
+        out.push_str(&format!(
+            "  {}: {}px;\n",
+            token.symbols.css,
+            format_css_num(token.px)
+        ));
     }
     for token in &bundle.primitives.durations {
         out.push_str(&format!("  {}: {}ms;\n", token.symbols.css, token.ms));
@@ -1290,8 +1302,9 @@ pub fn render_gpui_rs(bundle: &DesignTokensBundle) -> Result<String, String> {
     out.push_str("pub mod border {\n");
     for token in &bundle.primitives.borders {
         out.push_str(&format!(
-            "    pub const {}: f32 = {}.0;\n",
-            token.symbols.rust, token.px
+            "    pub const {}: f32 = {};\n",
+            token.symbols.rust,
+            format_rust_f32(token.px)
         ));
     }
     out.push_str("}\n\n");
@@ -1480,8 +1493,9 @@ pub fn render_android_kt(bundle: &DesignTokensBundle) -> Result<String, String> 
     out.push_str("internal object GeneratedAgentFlowBorder {\n");
     for token in &bundle.primitives.borders {
         out.push_str(&format!(
-            "    val {} = {}.dp\n",
-            token.symbols.kotlin, token.px
+            "    val {} = {}\n",
+            token.symbols.kotlin,
+            format_kotlin_dp(token.px)
         ));
     }
     out.push_str("}\n\n");
@@ -1579,7 +1593,8 @@ pub fn render_ios_swift(bundle: &DesignTokensBundle) -> Result<String, String> {
     for token in &bundle.primitives.borders {
         out.push_str(&format!(
             "    static let {}: CGFloat = {}\n",
-            token.symbols.swift, token.px
+            token.symbols.swift,
+            format_swift_cgfloat(token.px)
         ));
     }
     out.push_str("}\n\n");
@@ -1905,6 +1920,9 @@ fn check_gpui_wiring(
         strict_wiring,
         drift,
     );
+    if let Some(block) = extract_braced_block(&content, "pub mod border") {
+        check_gpui_border_no_duplicate_literals(block, &bundle.primitives.borders, drift);
+    }
 
     let mut type_syms = Vec::with_capacity(bundle.primitives.typography.len() * 2);
     for token in &bundle.primitives.typography {
@@ -2119,6 +2137,63 @@ fn check_gpui_block_no_manual_consts(
                 });
             }
         }
+    }
+}
+
+fn check_gpui_border_no_duplicate_literals(
+    block: &str,
+    borders: &[BorderToken],
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if block[i..].starts_with("pub const ") && is_ident_boundary_before(bytes, i) {
+            let mut cur = i + "pub const ".len();
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            let name_start = cur;
+            while cur < bytes.len() && (bytes[cur].is_ascii_alphanumeric() || bytes[cur] == b'_') {
+                cur += 1;
+            }
+            let name = &block[name_start..cur];
+            if !name.is_empty() && !borders.iter().any(|t| t.symbols.rust == name) {
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if cur < bytes.len() && bytes[cur] == b':' {
+                    let rest = &block[cur + 1..];
+                    if let Some(eq_rel) = rest.find('=') {
+                        let rhs_start = cur + 1 + eq_rel + 1;
+                        let rhs_end = block[rhs_start..]
+                            .find(';')
+                            .map(|rel| rhs_start + rel)
+                            .unwrap_or(block.len());
+                        let rhs_trimmed = block[rhs_start..rhs_end].trim();
+                        let numeric_raw = rhs_trimmed
+                            .strip_suffix("f32")
+                            .or_else(|| rhs_trimmed.strip_suffix("f64"))
+                            .unwrap_or(rhs_trimmed)
+                            .trim_end_matches('_');
+                        if let Ok(val) = numeric_raw.parse::<f64>()
+                            && let Some(token) =
+                                borders.iter().find(|t| (t.px - val).abs() <= f64::EPSILON)
+                        {
+                            drift.push(TokenDriftEntry {
+                                path: GPUI_WIRING_REL.to_string(),
+                                kind: TokenDriftKind::WiringDrift,
+                                detail: format!(
+                                    "manual border literal {name} = {rhs_trimmed} duplicates generated border token {:?}; delegate to generated_tokens::border::{}",
+                                    token.id, token.symbols.rust
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
     }
 }
 

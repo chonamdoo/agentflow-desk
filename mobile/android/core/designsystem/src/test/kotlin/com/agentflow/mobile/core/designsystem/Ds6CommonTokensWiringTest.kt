@@ -54,6 +54,7 @@ class Ds6CommonTokensWiringTest {
         assertEquals(GeneratedAgentFlowRadius.pill, AgentFlowRadius.pill)
 
         assertEquals(GeneratedAgentFlowBorder.hairline, AgentFlowBorder.hairline)
+        assertEquals(GeneratedAgentFlowBorder.focus, AgentFlowBorder.focus)
         assertEquals(GeneratedAgentFlowBorder.thick, AgentFlowBorder.thick)
 
         assertEquals(GeneratedAgentFlowDuration.dur1Ms, AgentFlowDuration.dur1Ms)
