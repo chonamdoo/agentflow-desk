@@ -1,0 +1,5 @@
+iOS { base: 414, setup: 18, flow: 6 }
+Android { base: 420, setup: 18, flow: 6 }
+Web { base: 422, setup: 18, flow: 6 }
+Mac { base: 422, setup: 24, flow: 6 }
+1780 light and dark gallery routes passed
