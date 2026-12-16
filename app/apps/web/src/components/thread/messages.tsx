@@ -254,7 +254,7 @@ export function UserMessage({
       ) : (
         <>
           {text && (
-            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
+            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[length:var(--t-message)] leading-[var(--lh-message)] whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
               {text}
             </div>
           )}

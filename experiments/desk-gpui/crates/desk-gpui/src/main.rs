@@ -5871,7 +5871,7 @@ impl DeskApp {
                 .gap(px(space::S3_5U))
                 .child(
                     div()
-                        .text_size(px(type_scale::legacy::T16))
+                        .text_size(px(type_scale::MESSAGE))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child(copy.title),
@@ -20105,23 +20105,9 @@ pub(crate) fn render_workspace_empty_surface(
                 .flex_col()
                 .items_center()
                 .gap(px(space::S4U))
-                .child(
-                    div()
-                        .size(px(crate::theme::workspace_empty::BRAND_TILE_SIZE_PX))
-                        .rounded(px(radius::XL))
-                        .bg(rgb(palette.brand_tile_bg))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .shadow(palette.lift_2())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_svg(
-                            IconName::BrandMark,
-                            crate::theme::workspace_empty::BRAND_MARK_ICON_PX,
-                            Hsla::from(rgb(palette.brand_amber)),
-                        )),
-                )
+                .child(crate::icons::brand_logo(
+                    crate::theme::workspace_empty::BRAND_TILE_SIZE_PX,
+                ))
                 .child(
                     div()
                         .flex()

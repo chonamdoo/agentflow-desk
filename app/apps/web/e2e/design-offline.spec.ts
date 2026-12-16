@@ -1,6 +1,6 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type FrameLocator, test } from "@playwright/test";
 
-async function expectConnection(page: Page, online: boolean) {
+async function expectConnection(page: FrameLocator, online: boolean) {
   const device = page.locator(".bar .device");
   const status = page.locator(".status").getByRole("status");
   const label = online ? "연결됨" : "오프라인";
@@ -36,26 +36,27 @@ async function expectConnection(page: Page, online: boolean) {
 }
 
 for (const [platform, width, height] of [
-  ["웹", 1280, 800],
+  ["Web", 1280, 800],
   ["Mac", 1440, 900],
 ] as const) {
   for (const theme of ["light", "dark"]) {
-    test(`offline preview: ${platform} ${theme}`, async ({ page }) => {
-      await page.setViewportSize({ width, height });
+    test(`offline preview: ${platform} ${theme}`, async ({ page: preview }) => {
+      await preview.setViewportSize({ width, height });
+      const page = preview.frameLocator("#viewport iframe");
       const url = new URL(
-        `../../../../design/ui/agentflow/AgentFlow.html?p=${platform}&theme=${theme}`,
+        `../../../../design/ui/agentflow/index.html?embed&device=${platform}&theme=${theme}`,
         import.meta.url,
       );
-      await page.goto(`${url}&flow=addressed`);
+      await preview.goto(`${url}&screen=flow-addressed`);
       await expectConnection(page, true);
       await page.locator('[data-path="network"]').click();
       await page.locator('[data-path="sever"]').click();
       await expectConnection(page, false);
       await page.locator(".bar .device").click();
       await expectConnection(page, true);
-      await page.goto(`${url}&flow=offline`);
+      await preview.goto(`${url}&screen=flow-offline`);
       const reply = page.getByRole("textbox", { name: "답장" });
-      const receipts = page.getByRole("log").getByText(/요청을 받았습니다\./);
+      const receipts = page.getByRole("log").getByText("PR 리뷰에게 답장 요청", { exact: true });
       await expect(page.locator(".path-send")).toBeDisabled();
       await reply.press("Enter");
       await expect(receipts).toHaveCount(0);
@@ -67,7 +68,8 @@ for (const [platform, width, height] of [
       await expect(page.locator(".path-file")).toContainText("재연결.txt");
       await page.locator('.path-notice [data-path="send"]').click();
       await expect(receipts).toHaveCount(1);
-      await page.goto(`${url}&flow=offline&s=review`);
+      await expect(page.getByRole("log").getByText(/지정 답장 · 예시 1\/1/)).toHaveCount(1);
+      await preview.goto(`${url}&s=review&screen=flow-offline`);
       await page.getByRole("button", { name: "확인", exact: true }).click();
       await page.getByRole("button", { name: "변경 승인", exact: true }).click();
       await expect(page.getByText("연결 후 다시 시도하세요.")).toBeVisible();

@@ -1315,23 +1315,7 @@ pub(crate) fn render_home_starter_surface(
                 .items_center()
                 .gap(px(space::S1_5U))
                 .when(!compact_vertical, |row| {
-                    row.child(
-                        div()
-                            .size(px(project_home_layout::HERO_TILE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .child(icon_svg(
-                                IconName::BrandMark,
-                                space::S5U,
-                                Hsla::from(rgb(palette.ring)),
-                            )),
-                    )
+                    row.child(crate::icons::brand_logo(project_home_layout::HERO_TILE))
                 })
                 .child(
                     div()

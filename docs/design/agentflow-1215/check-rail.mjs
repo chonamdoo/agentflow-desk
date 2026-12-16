@@ -1,3 +1,4 @@
+import { preview } from "./preview.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
@@ -14,30 +15,26 @@ try {
       page.setDefaultTimeout(5000);
       page.on("pageerror", error => errors.push(error.message));
       for (const id of ["d-start", "base-home"]) {
-        const url = new URL("wireframes.html", import.meta.url);
-        url.searchParams.set("device", device);
-        url.hash = id;
-        await page.goto(url.href);
-        await page.selectOption("#theme", theme);
-        const screen = page.frameLocator("#stage iframe").first();
-        const add = screen.locator("[data-project-heading] button").first();
+        const frame = await preview(page, device, theme, id);
+        const screen = frame;
+        const add = screen.getByRole("button", {name:"프로젝트 추가", exact:true}).first();
         await add.click();
         const input = screen.locator("#projectName,#pname").first();
         await input.fill(name);
         await input.press("Enter");
-        const row = screen.locator("[data-project-row]").filter({ hasText: name }).first();
+        const row = screen.locator(".scroll .row").filter({ hasText: name }).first();
         await row.scrollIntoViewIfNeeded();
-        assert.equal(await row.locator("[data-project-name]").getAttribute("title"), name);
+        assert.equal(await row.locator("button.main").getAttribute("title"), name);
         const expected = await page.evaluate(([platform, mode]) => window.afDesignTokens[platform][mode], [device, theme]);
         const valid = await row.evaluate((el, expected) => {
-          const label = el.querySelector("[data-project-name]");
-          const add = el.ownerDocument.querySelector("[data-project-heading] button");
+          const label = el.querySelector(".name");
+          const add = el.getRootNode().querySelector('[aria-label="프로젝트 추가"]');
           const bounds = add.parentElement.getBoundingClientRect();
           const rect = add.getBoundingClientRect();
           const buttons = [...el.children];
           const tokens = getComputedStyle(el);
           const probe = el.ownerDocument.createElement("span");
-          probe.style.color = expected.s3;
+          probe.style.color = expected.selected;
           el.append(probe);
           const background = getComputedStyle(probe).color;
           probe.remove();
@@ -63,9 +60,9 @@ try {
   }
   const project = await browser.newPage({ viewport: { width: 1440, height: 900 }, offline: true });
   project.setDefaultTimeout(5000);
-  await project.goto(new URL("project-flow.html", import.meta.url).href);
-  await project.locator("[data-project-heading] button").click();
-  await project.frameLocator("#stage iframe").first().locator("#pname").waitFor();
+  const frame = await preview(project, "Web", "light", "project-flow");
+  await frame.getByRole("button", {name:"프로젝트 추가", exact:true}).click();
+  await project.frameLocator("#viewport iframe").first().locator("#pname").waitFor();
   assert.deepEqual(errors, []);
   console.log(samples, "project additions and standalone navigation passed");
 } finally {

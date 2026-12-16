@@ -1574,8 +1574,8 @@ impl UserMessageBubbleStyle {
         pad_x_px: 16.0,
         pad_y_px: 10.0,
         corner_radius_px: 18.0,
-        text_size_px: 14.0,
-        line_height_px: 22.0,
+        text_size_px: type_scale::MESSAGE,
+        line_height_px: type_scale::LH_MESSAGE,
     };
 
     pub const BOTS: Self = Self {
@@ -1583,8 +1583,8 @@ impl UserMessageBubbleStyle {
         pad_x_px: 14.0,
         pad_y_px: 10.0,
         corner_radius_px: radius::XL,
-        text_size_px: 13.0,
-        line_height_px: 21.0,
+        text_size_px: type_scale::MESSAGE,
+        line_height_px: type_scale::LH_MESSAGE,
     };
 }
 

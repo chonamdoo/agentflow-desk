@@ -329,10 +329,29 @@ pub struct TypographyValues {
     pub ios: SizeOnly,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrimitiveTargets {
+    #[default]
+    All,
+    WebGpui,
+}
+
+impl PrimitiveTargets {
+    fn validate(self, id: &str, required: &[&str]) -> Result<(), String> {
+        if self != Self::All && required.contains(&id) {
+            return Err(format!("required token {id:?} must target all platforms"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TypographyToken {
     pub id: String,
+    #[serde(default)]
+    pub targets: PrimitiveTargets,
     pub symbols: TypographySymbols,
     pub values: TypographyValues,
 }
@@ -349,6 +368,8 @@ pub struct BorderToken {
 #[serde(deny_unknown_fields)]
 pub struct DurationToken {
     pub id: String,
+    #[serde(default)]
+    pub targets: PrimitiveTargets,
     pub ms: u64,
     pub symbols: PlatformSymbols,
 }
@@ -365,6 +386,8 @@ pub struct OpacityToken {
 #[serde(deny_unknown_fields)]
 pub struct ComponentSizeToken {
     pub id: String,
+    #[serde(default)]
+    pub targets: PrimitiveTargets,
     pub symbols: PlatformSymbols,
     pub values: PlatformU32Values,
 }
@@ -393,6 +416,26 @@ pub struct PrimitivesSpec {
     pub opacity: Vec<OpacityToken>,
     pub component_sizes: Vec<ComponentSizeToken>,
     pub motion: MotionSpec,
+}
+
+impl PrimitivesSpec {
+    pub fn mobile_typography(&self) -> impl Iterator<Item = &TypographyToken> {
+        self.typography
+            .iter()
+            .filter(|t| t.targets == PrimitiveTargets::All)
+    }
+
+    pub fn mobile_durations(&self) -> impl Iterator<Item = &DurationToken> {
+        self.durations
+            .iter()
+            .filter(|t| t.targets == PrimitiveTargets::All)
+    }
+
+    pub fn mobile_component_sizes(&self) -> impl Iterator<Item = &ComponentSizeToken> {
+        self.component_sizes
+            .iter()
+            .filter(|t| t.targets == PrimitiveTargets::All)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -721,6 +764,9 @@ fn validate_typography(typography: &[TypographyToken]) -> Result<(), String> {
     let mut seen_swift = BTreeSet::new();
 
     for token in typography {
+        token
+            .targets
+            .validate(&token.id, &REQUIRED_TYPOGRAPHY_IDS)?;
         if !is_valid_ascii_ident(&token.id)
             || !is_valid_css_var(&token.symbols.css_size)
             || !is_valid_css_var(&token.symbols.css_line_height)
@@ -825,6 +871,7 @@ fn validate_durations(durations: &[DurationToken]) -> Result<(), String> {
     let mut prev_ms = 0u64;
 
     for token in durations {
+        token.targets.validate(&token.id, &REQUIRED_DURATION_IDS)?;
         if !is_valid_ascii_ident(&token.id)
             || !is_valid_css_var(&token.symbols.css)
             || !is_valid_rust_const(&token.symbols.rust)
@@ -910,6 +957,9 @@ fn validate_component_sizes(sizes: &[ComponentSizeToken]) -> Result<(), String> 
     let mut seen_swift = BTreeSet::new();
 
     for token in sizes {
+        token
+            .targets
+            .validate(&token.id, &REQUIRED_COMPONENT_SIZE_IDS)?;
         if !is_valid_ascii_ident(&token.id)
             || !is_valid_css_var(&token.symbols.css)
             || !is_valid_rust_const(&token.symbols.rust)
@@ -1501,7 +1551,7 @@ pub fn render_android_kt(bundle: &DesignTokensBundle) -> Result<String, String> 
     out.push_str("}\n\n");
 
     out.push_str("internal object GeneratedAgentFlowDuration {\n");
-    for token in &bundle.primitives.durations {
+    for token in bundle.primitives.mobile_durations() {
         out.push_str(&format!(
             "    const val {} = {}\n",
             token.symbols.kotlin, token.ms
@@ -1528,7 +1578,7 @@ pub fn render_android_kt(bundle: &DesignTokensBundle) -> Result<String, String> 
     out.push_str("}\n\n");
 
     out.push_str("internal object GeneratedAgentFlowComponentSize {\n");
-    for token in &bundle.primitives.component_sizes {
+    for token in bundle.primitives.mobile_component_sizes() {
         out.push_str(&format!(
             "    val {} = {}.dp\n",
             token.symbols.kotlin, token.values.android
@@ -1537,7 +1587,7 @@ pub fn render_android_kt(bundle: &DesignTokensBundle) -> Result<String, String> 
     out.push_str("}\n\n");
 
     out.push_str("internal object GeneratedAgentFlowTypeScale {\n");
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         out.push_str(&format!(
             "    val {}Size = {}\n",
             token.symbols.kotlin,
@@ -1600,7 +1650,7 @@ pub fn render_ios_swift(bundle: &DesignTokensBundle) -> Result<String, String> {
     out.push_str("}\n\n");
 
     out.push_str("enum GeneratedAgentFlowDuration {\n");
-    for token in &bundle.primitives.durations {
+    for token in bundle.primitives.mobile_durations() {
         out.push_str(&format!(
             "    static let {}: TimeInterval = {}\n",
             token.symbols.swift,
@@ -1628,7 +1678,7 @@ pub fn render_ios_swift(bundle: &DesignTokensBundle) -> Result<String, String> {
     out.push_str("}\n\n");
 
     out.push_str("enum GeneratedAgentFlowComponentSize {\n");
-    for token in &bundle.primitives.component_sizes {
+    for token in bundle.primitives.mobile_component_sizes() {
         out.push_str(&format!(
             "    static let {}: CGFloat = {}\n",
             token.symbols.swift, token.values.ios
@@ -1637,7 +1687,7 @@ pub fn render_ios_swift(bundle: &DesignTokensBundle) -> Result<String, String> {
     out.push_str("}\n\n");
 
     out.push_str("enum GeneratedAgentFlowTypeSize {\n");
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         out.push_str(&format!(
             "    static let {}: CGFloat = {}\n",
             token.symbols.swift,
@@ -2277,8 +2327,7 @@ fn check_android_wiring(
 
     let duration_syms: Vec<&str> = bundle
         .primitives
-        .durations
-        .iter()
+        .mobile_durations()
         .map(|t| t.symbols.kotlin.as_str())
         .collect();
     check_android_object_delegations(
@@ -2315,8 +2364,7 @@ fn check_android_wiring(
 
     let size_syms: Vec<&str> = bundle
         .primitives
-        .component_sizes
-        .iter()
+        .mobile_component_sizes()
         .map(|t| t.symbols.kotlin.as_str())
         .collect();
     check_android_object_delegations(
@@ -2527,8 +2575,7 @@ fn check_ios_wiring(
 
     let duration_syms: Vec<&str> = bundle
         .primitives
-        .durations
-        .iter()
+        .mobile_durations()
         .map(|t| t.symbols.swift.as_str())
         .collect();
     check_ios_enum_delegations(
@@ -2579,8 +2626,7 @@ fn check_ios_wiring(
 
     let size_syms: Vec<&str> = bundle
         .primitives
-        .component_sizes
-        .iter()
+        .mobile_component_sizes()
         .map(|t| t.symbols.swift.as_str())
         .collect();
     check_ios_enum_delegations(
@@ -2598,8 +2644,7 @@ fn check_ios_wiring(
 
     let type_syms: Vec<&str> = bundle
         .primitives
-        .typography
-        .iter()
+        .mobile_typography()
         .map(|t| t.symbols.swift.as_str())
         .collect();
     check_ios_enum_delegations(
@@ -2617,7 +2662,7 @@ fn check_ios_wiring(
 
     match extract_braced_block(&content, "public enum AgentFlowFont") {
         Some(block) => {
-            for token in &bundle.primitives.typography {
+            for token in bundle.primitives.mobile_typography() {
                 let sym = token.symbols.swift.as_str();
                 let decl_prefix = format!("public static let {sym} =");
                 let expected_ref = format!("GeneratedAgentFlowTypeSize.{sym}");
@@ -2756,7 +2801,7 @@ fn check_android_type_scale(
         return;
     };
     let declarations = normalize_ws(block);
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         let k = token.symbols.kotlin.as_str();
         for suffix in ["Size", "LineHeight"] {
             let expected = format!("{k}{suffix} = GeneratedAgentFlowTypeScale.{k}{suffix}");
@@ -2787,7 +2832,7 @@ fn check_android_material_typography(
         }
         return;
     };
-    for token in &bundle.primitives.typography {
+    for token in bundle.primitives.mobile_typography() {
         let k = token.symbols.kotlin.as_str();
         let Some((_, role)) = ANDROID_MATERIAL_TYPE_ROLES
             .iter()

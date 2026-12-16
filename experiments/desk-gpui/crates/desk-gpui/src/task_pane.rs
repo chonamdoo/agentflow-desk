@@ -1464,24 +1464,7 @@ impl Render for TaskListPane {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(move |_, _, _| on_brand_home())
-                    .child(
-                        div()
-                            .relative()
-                            .size(px(space::legacy::PX23))
-                            .rounded(px(radius::legacy::R6_5))
-                            .bg(rgb(palette.brand_tile_bg))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_svg(
-                                IconName::BrandMark,
-                                14.0,
-                                Hsla::from(rgb(palette.brand_amber)),
-                            )),
-                    )
+                    .child(crate::icons::brand_logo(space::legacy::PX23))
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))

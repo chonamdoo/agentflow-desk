@@ -1,3 +1,4 @@
+import { preview } from "./preview.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
@@ -18,20 +19,16 @@ try {
       "supp-composer-dialog": '[data-measure="model-picker-btn"]',
       ...(mobile ? { "flow-session": ".mobile-model" } : { "d-start": ".modelToggle" })
     };
-    const page = await browser.newPage({ viewport: { width: 1700, height: 1070 }, offline: true });
+    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1700, height: mobile ? 844 : 1070 }, offline: true });
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
     for (const theme of ["dark", "light"]) {
       for (const [id, selector] of Object.entries(scenes)) {
         const label = [device, theme, id].join(" ");
-        const url = new URL("wireframes.html", import.meta.url);
-        url.searchParams.set("device", device);
-        url.hash = id;
-        await page.goto(url.href);
-        await page.selectOption("#theme", theme);
+        const frame = await preview(page, device, theme, id);
         assert.equal(await page.locator("#dev").inputValue(), device, label);
-        assert.equal(new URL(page.url()).hash, url.hash, label);
-        const picker = page.frameLocator("#stage iframe").locator(selector + ":visible");
+        assert.equal(new URL(page.url()).hash, "#" + id, label);
+        const picker = frame.locator(selector + ":visible");
         await picker.waitFor();
         const metrics = await picker.evaluate(button => {
           const arrow = button.querySelector(":scope > svg:last-child");

@@ -90,6 +90,24 @@
       }
     },
     {
+      "id": "message",
+      "targets": "web_gpui",
+      "symbols": {
+        "css_size": "--t-message",
+        "css_line_height": "--lh-message",
+        "rust_size": "MESSAGE",
+        "rust_line_height": "LH_MESSAGE",
+        "kotlin": "message",
+        "swift": "message"
+      },
+      "values": {
+        "web": { "size": 16.0, "line_height": 26.4 },
+        "gpui": { "size": 16.0, "line_height": 26.4 },
+        "android": { "size": 16.0, "line_height": 26.4 },
+        "ios": { "size": 16.0 }
+      }
+    },
+    {
       "id": "title",
       "symbols": {
         "css_size": "--t-title",
@@ -199,9 +217,21 @@
       "symbols": { "css": "--dur-1", "rust": "DUR_1", "kotlin": "dur1Ms", "swift": "d1" }
     },
     {
+      "id": "dur_exit",
+      "targets": "web_gpui",
+      "ms": 150,
+      "symbols": { "css": "--dur-exit", "rust": "DUR_EXIT", "kotlin": "durExitMs", "swift": "exit" }
+    },
+    {
       "id": "dur_2",
       "ms": 180,
       "symbols": { "css": "--dur-2", "rust": "DUR_2", "kotlin": "dur2Ms", "swift": "d2" }
+    },
+    {
+      "id": "dur_enter",
+      "targets": "web_gpui",
+      "ms": 220,
+      "symbols": { "css": "--dur-enter", "rust": "DUR_ENTER", "kotlin": "durEnterMs", "swift": "enter" }
     },
     {
       "id": "dur_3",
@@ -291,6 +321,12 @@
       "id": "composer_min_height",
       "symbols": { "css": "--sz-composer-min-height", "rust": "COMPOSER_MIN_HEIGHT", "kotlin": "composerMinHeight", "swift": "composerMinHeight" },
       "values": { "web": 108, "gpui": 108, "android": 108, "ios": 108 }
+    },
+    {
+      "id": "r_button",
+      "targets": "web_gpui",
+      "symbols": { "css": "--r-button", "rust": "BUTTON_RADIUS", "kotlin": "buttonRadius", "swift": "buttonRadius" },
+      "values": { "web": 12, "gpui": 12, "android": 12, "ios": 12 }
     },
     {
       "id": "composer_radius",

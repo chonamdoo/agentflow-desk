@@ -1,9 +1,11 @@
+import { readScreens } from "./preview.mjs";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
 const read = name => JSON.parse(readFileSync(new URL(`../../../design/tokens/${name}.json`, import.meta.url), "utf8"));
 const colors = read("colors");
 const primitives = read("primitives");
 const spacing = read("spacing");
+const preview = read("preview");
 const platforms = { Mac: "gpui", Web: "web", Android: "android", iOS: "ios" };
 
 function cssColor(value) {
@@ -17,19 +19,31 @@ function measurements(value, unit = "") {
   return String(value) + unit;
 }
 
+function previewColor(palette, platform) {
+  const mobile = platform === "android" || platform === "ios";
+  const shared = palette.web === palette.gpui.replace(/^(#[a-f0-9]{6})ff$/i, "$1");
+  return mobile && shared ? palette.web : palette[platform];
+}
+
+function previewValues(token, platform) {
+  const mobile = platform === "android" || platform === "ios";
+  const source = mobile && token.targets === "web_gpui" ? "web" : platform;
+  return token.values[source];
+}
+
 function themeTokens(platform, theme) {
   const tokens = Object.create(null);
   for (const color of colors.tokens) {
-    const value = color[theme][platform];
+    const value = previewColor(color[theme], platform);
     if (!value) throw new Error(`Missing color ${platform}.${theme}.${color.id}`);
-    tokens[color.id] = cssColor(value);
+    tokens[color.id] = cssColor(value).toLowerCase();
   }
   for (const token of spacing.tokens) tokens[token.id] = measurements(token.px, "px");
-  for (const token of primitives.component_sizes) tokens[token.id] = measurements(token.values[platform], "px");
-  for (const token of primitives.radii) tokens[`r_${token.id}`] = measurements(token.values[platform], "px");
+  for (const token of primitives.component_sizes) tokens[token.id] = measurements(previewValues(token, platform), "px");
+  for (const token of primitives.radii) tokens[`r_${token.id}`] = measurements(previewValues(token, platform), "px");
   for (const token of primitives.borders) tokens[`border_${token.id}`] = measurements(token.px, "px");
   for (const token of primitives.typography) {
-    const { size, line_height } = token.values[platform];
+    const { size, line_height } = previewValues(token, platform);
     tokens[`type_${token.id}`] = measurements(size, "px");
     tokens[`line_${token.id}`] = platform === "ios" && line_height === undefined
       ? "normal"
@@ -38,6 +52,18 @@ function themeTokens(platform, theme) {
   for (const token of primitives.durations) tokens[token.id] = measurements(token.ms, "ms");
   for (const token of primitives.opacity) tokens[token.id] = measurements(token.value);
   for (const [id, token] of Object.entries(primitives.motion)) tokens[id] = measurements(token.value);
+  const message = primitives.typography.find(item => item.id === "message");
+  const defaults = previewValues(message, platform);
+  const selected = defaults.line_height === undefined ? message.values.web : defaults;
+  tokens.line_message = measurements(selected.line_height / selected.size);
+  for (const [id, from] of Object.entries(preview.aliases)) {
+    if (!tokens[from]) throw new Error("Missing theme token " + from);
+    tokens[id] = tokens[from].replace(/^(#[a-f0-9]{6})ff$/, "$1");
+  }
+  for (const [id, value] of Object.entries(preview[theme])) {
+    if (id in tokens) throw new Error("Duplicate theme token " + id);
+    tokens[id] = value;
+  }
   return tokens;
 }
 
@@ -46,62 +72,46 @@ for (const [device, platform] of Object.entries(platforms)) {
   tokens[device] = { dark: themeTokens(platform, "dark"), light: themeTokens(platform, "light") };
 }
 
-const target = new URL("./tokens.js", import.meta.url);
-const output = `window.afDesignTokens = ${JSON.stringify(tokens, null, 2)};\n`;
+const target = new URL("../../../design/ui/agentflow/index.html", import.meta.url);
+const html = readFileSync(target, "utf8");
+const output = `window.afDesignTokens = ${JSON.stringify(tokens, null, 2)};`;
+const block = /^window\.afDesignTokens = \{[\s\S]*?^\};/gm;
+const matches = [...html.matchAll(block)];
+if (matches.length !== 1) throw new Error("Expected one shared theme block");
 const args = process.argv.slice(2);
 if (!args.length) {
-  writeFileSync(target, output);
+  writeFileSync(target, html.replace(block, () => output));
 } else if (args.length === 1 && args[0] === "--check") {
-  const dir = new URL("./", import.meta.url);
-  for (const file of readdirSync(dir).filter(name => name.endsWith(".html"))) {
-    const source = readFileSync(new URL(file, dir), "utf8");
-    const shared = ["tokens.js", "theme.js"];
-    if (file === "project-flow.html" || file === "wireframes.html") shared.push("project-rail.js", "composer-candidates.js");
-    if (file === "wireframes.html") shared.push("final-composer.js");
-    if (shared.includes("composer-candidates.js")) {
-      const embedded = [...source.matchAll(/"[\w-]+":"([A-Za-z0-9+/]{512,}={0,2})"/g)];
-      const pages = [source, ...embedded.map(match => Buffer.from(match[1], "base64").toString())];
-      if (pages.some(page => /(?:menu\.id\s*=\s*["']af-candidates|function mountComposerCandidates\s*\()/.test(page))) {
-        throw new Error(file + " must use the shared composer instead of an inline copy");
-      }
-      if (!source.includes("mountComposerCandidates")) throw new Error(file + " does not mount the composer");
-    }
-    let previous = -1;
-    for (const component of shared) {
-      readFileSync(new URL(component, dir), "utf8");
-      const tag = `<script src="${component}"></script>`;
-      const index = source.indexOf(tag);
-      if (index <= previous || source.lastIndexOf(tag) !== index) throw new Error(`${file} must load ${shared.join(", ")} in order`);
-      previous = index;
+  const entries = readdirSync(new URL("./", target), { recursive: true }).filter(n => n.endsWith(".html"));
+  if (entries.length !== 1 || entries[0] !== "index.html") throw new Error("Expected a single design gallery");
+  if (matches[0][0] !== output) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
+  for (const name of ["afVariables", "mountProjectRail", "mountAgentSidebar", "mountComposerCandidates", "mountFinalComposer", "reviewRender", "openScreen"]) {
+    const definition = "function " + name + "(";
+    const start = html.indexOf(definition);
+    if (start < matches[0].index || html.lastIndexOf(definition) !== start) throw new Error("Missing or duplicate " + name);
+    if (html.split(name).length < 3) throw new Error("Unused component " + name);
+  }
+  for (const match of html.matchAll(/"[\w-]+":"([A-Za-z0-9+/]{512,}={0,2})"/g)) {
+    const page = Buffer.from(match[1], "base64").toString();
+    if (/menu\.id\s*=\s*["']af-candidates|function mountComposerCandidates\s*\(/.test(page)) {
+      throw new Error("Embedded pages must use the shared composer");
     }
   }
-  const previewRoot = new URL("../../../design/ui/agentflow/", dir);
-  const sharedEntries = [
-    "index", "all", "compare", "checks", "AgentFlow", "Mobile", "journeys",
-    "supplements/project-home/index", "supplements/project-home/home", "supplements/project-home/report",
-    "supplements/approval-review/index", "supplements/approval-review/screen", "supplements/approval-review/report",
-    "supplements/task-navigation/index", "supplements/task-navigation/report",
-    "supplements/viewers-and-states", "supplements/a2ui-and-composer"
-  ];
-  for (const name of sharedEntries) {
-    const file = new URL(name + ".html", previewRoot);
-    const html = readFileSync(file, "utf8");
-    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g), m => new URL(m[1], file).href);
-    if (scripts[0] !== target.href || scripts[1] !== new URL("theme.js", dir).href) {
-      throw new Error(name + " must start with shared preview tokens and theme");
-    }
-    if (["index", "all"].includes(name) && !scripts.includes(new URL("gallery.js", previewRoot).href)) {
-      throw new Error(name + " must route through the shared gallery");
+  const screens = readScreens(html);
+  const seen = new Set();
+  const files = JSON.parse(html.match(/,files=(\{.+\}),views=/m)[1]);
+  for (const { id, views } of screens) {
+    if (seen.has(id) || !Object.keys(views).length) throw new Error("Invalid screen " + id);
+    seen.add(id);
+    for (const [platform, [kind]] of Object.entries(views)) {
+      const content = files[kind === "base" ? "final" : kind];
+      if (!(platform in platforms) || !content || !Buffer.from(content, "base64").toString().includes("<html")) throw new Error("Broken screen " + id);
     }
   }
-  const deck = readFileSync(new URL("supplements/project-home/index.html", previewRoot), "utf8");
-  if (!deck.includes("wireframes.html?embed") || deck.includes("prev:version")) {
-    throw new Error("Home D must open the current wireframe");
+  for (const id of ["d-start", "d-writing", "base-home", "flow-addressed", "flow-offline", "usage-ok"]) {
+    if (!seen.has(id)) throw new Error("Missing screen " + id);
   }
-  if (readFileSync(target, "utf8") !== output) {
-    console.error("tokens.js is stale. Run node docs/design/agentflow-1215/generate-tokens.mjs");
-    process.exitCode = 1;
-  }
+  console.log(screens.length, "design screens linked to the shared theme");
 } else {
   console.error("Usage: node generate-tokens.mjs [--check]");
   process.exitCode = 2;

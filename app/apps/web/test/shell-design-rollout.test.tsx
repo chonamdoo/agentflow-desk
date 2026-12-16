@@ -25,19 +25,21 @@ afterEach(() => {
 });
 
 describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () => {
-  it("renders the official A-monogram Logo with standard, optical small, and tile variants", () => {
-    const standard = renderWithClient(<Logo className="size-6" />);
-    const svg = standard.container.querySelector("svg");
-    expect(svg?.getAttribute("viewBox")).toBe("0 0 1024 1024");
-    expect(svg?.querySelector("path")?.getAttribute("stroke-width")).toBeNull();
-    standard.unmount();
-
-    const small = renderWithClient(<Logo className="size-4" small />);
-    expect(small.container.querySelector("path")?.getAttribute("stroke-width")).toBe("36");
-    small.unmount();
-
-    const tiled = renderWithClient(<Logo className="size-12" tile />);
-    expect(tiled.container.querySelector("span")?.className).toContain("bg-[var(--tile-bg)]");
+  it("keeps the common logo at full size in the shell, rail, and sidebar tile", () => {
+    const view = renderWithClient(
+      <>
+        <Logo className="size-6" />
+        <Logo className="size-4" small />
+        <Logo className="size-12" tile />
+      </>,
+    );
+    const logos = view.container.querySelectorAll('img[data-slot="brand-logo"]');
+    expect(logos).toHaveLength(3);
+    for (const [index, size] of ["size-6", "size-4", "size-12"].entries()) {
+      expect(logos[index]?.classList.contains(size)).toBe(true);
+      expect(logos[index]?.getAttribute("src")).toBe("/favicon.svg");
+      expect(logos[index]?.getAttribute("aria-hidden")).toBe("true");
+    }
   });
 
   it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {
