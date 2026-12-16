@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -210,6 +212,7 @@ internal fun ChatAttachmentSheet(
     onTakePhoto: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
+    onOpenRecallQuote: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     ModalBottomSheet(
@@ -257,6 +260,18 @@ internal fun ChatAttachmentSheet(
                     onPickFile()
                 },
             )
+            if (onOpenRecallQuote != null) {
+                AttachmentSheetOption(
+                    icon = Icons.Rounded.FormatQuote,
+                    title = "이전 지시 인용",
+                    subtitle = "내가 전에 말한 원문을 확인해 이번 요청에만 인용합니다",
+                    modifier = Modifier.testTag("composer-recall-quote-option"),
+                    onClick = {
+                        onDismiss()
+                        onOpenRecallQuote()
+                    },
+                )
+            }
         }
     }
 }
@@ -267,11 +282,12 @@ private fun AttachmentSheetOption(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.s2, shape)

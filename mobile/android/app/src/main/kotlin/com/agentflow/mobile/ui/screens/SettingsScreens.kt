@@ -64,6 +64,7 @@ import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.PrimaryUiLabels
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.domain.mvi.Loadable
@@ -126,6 +127,7 @@ fun SettingsScreen(
     updatesState: UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
     onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
+    projects: List<RegisteredProject> = emptyList(),
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -171,6 +173,17 @@ fun SettingsScreen(
     BackHandler { page = null }
     if (current == SettingsPage.REVIEW) {
         CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier)
+        return
+    }
+    if (current == SettingsPage.APPROVED_MEMORY) {
+        ApprovedMemoriesRoute(
+            host = host,
+            projects = projects,
+            writable = writable,
+            onBack = { page = null },
+            onOpenPairing = onOpenPairing,
+            modifier = modifier,
+        )
         return
     }
     ScreenList(modifier = modifier, spacing = AgentFlowSpacing.s3u) {

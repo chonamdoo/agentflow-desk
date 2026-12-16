@@ -46,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.MonoTag
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
@@ -66,6 +67,7 @@ import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
+import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
@@ -128,6 +130,7 @@ fun ProjectSessionScreen(
     onBack: () -> Unit,
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
+    recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -191,6 +194,13 @@ fun ProjectSessionScreen(
                         session?.provider?.let { MonoTag(it) }
                         session?.model?.let { MonoTag(it) }
                     }
+                    if (state.sessionId.isNotBlank()) {
+                        SecondaryActionButton(
+                            label = "이전 지시 찾기",
+                            onClick = recallActions.onOpenSearchSheet,
+                            modifier = Modifier.testTag("project-session-recall-search-button"),
+                        )
+                    }
                 }
             }
             if (state.sessionId.isNotBlank()) {
@@ -236,6 +246,14 @@ fun ProjectSessionScreen(
                         )
                     }
                 } else {
+                    item(key = "project-session-next-memories") {
+                        NextSessionApprovedMemoriesCard(
+                            recall = state.recall,
+                            canEdit = canSendRole,
+                            isSending = state.isSending,
+                            actions = recallActions,
+                        )
+                    }
                     item(key = "project-session-starter") {
                         ProjectSessionStarterSection(
                             sessionId = state.sessionId,
@@ -357,6 +375,17 @@ fun ProjectSessionScreen(
                             .testTag("starter_send_block_notice"),
                     )
                 }
+                val lockedRecallBlock = state.recall.sendBlockReason
+                if (lockedRecallBlock != null) {
+                    NoticeBox(
+                        title = "인용·기억 확인 후 전송을 멈췄어요",
+                        body = lockedRecallBlock.userFacingMessageKo,
+                        tone = NoticeTone.WARN,
+                        modifier = Modifier
+                            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u)
+                            .testTag("recall-send-block-notice"),
+                    )
+                }
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 Text(
                     text = projectSessionLockNoticeText(lockReason),
@@ -371,8 +400,13 @@ fun ProjectSessionScreen(
                 onAttachmentReady = onAddAttachment,
                 onError = onAttachmentError,
             )
-            val composerBusy = state.isSending || state.starter.isRevalidatingForSend
+            val composerBusy = state.isSending ||
+                state.starter.isRevalidatingForSend ||
+                state.recall.isVerifyingForSend
             val selectedIssueRef = state.starter.selectedIssueRef
+            val showRecallBanner = state.recall.attachedQuotes.isNotEmpty() ||
+                state.recall.sendBlockReason != null ||
+                state.recall.isVerifyingForSend
             val starterNoticeBanner: (@Composable () -> Unit)? = when {
                 state.starter.sendBlockNotice != null -> {
                     {
@@ -427,6 +461,20 @@ fun ProjectSessionScreen(
                         )
                     }
                 },
+                recallContextSlot = if (showRecallBanner) {
+                    {
+                        AttachedQuotesComposerBanner(
+                            quotes = state.recall.attachedQuotes,
+                            sendBlockReason = state.recall.sendBlockReason,
+                            isVerifying = state.recall.isVerifyingForSend,
+                            isSending = state.isSending,
+                            onRemoveQuote = recallActions.onRemoveAttachedQuote,
+                            onDismissSendBlock = recallActions.onDismissSendBlock,
+                        )
+                    }
+                } else {
+                    null
+                },
                 onImeComposingChanged = starterActions.onImeComposingChanged,
             )
             if (showAttachmentSheet) {
@@ -435,8 +483,19 @@ fun ProjectSessionScreen(
                     onTakePhoto = picker.launchCamera,
                     onPickPhoto = picker.launchPhotoPicker,
                     onPickFile = picker.launchFilePicker,
+                    onOpenRecallQuote = recallActions.onOpenSearchSheet,
                 )
             }
+        }
+        if (state.recall.isSearchSheetOpen) {
+            OwnerRecallSearchSheet(
+                recall = state.recall,
+                scope = scope,
+                isOffline = effectiveOffline,
+                authExpired = authExpired,
+                targetProjectId = session?.projectId,
+                actions = recallActions,
+            )
         }
     }
 }

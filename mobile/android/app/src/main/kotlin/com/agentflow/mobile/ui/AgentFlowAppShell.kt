@@ -844,6 +844,7 @@ fun AgentFlowAppShell(
                         onBack = ::pop,
                         workItemsActions = projectSessionViewModel.workItemsActions,
                         starterActions = projectSessionViewModel.starterActions,
+                        recallActions = projectSessionViewModel.recallActions,
                         onOpenExistingSession = openSession,
                     )
                 }
@@ -1302,6 +1303,7 @@ fun AgentFlowAppShell(
                         onMoveBackupAccount = settingsViewModel::moveBackupAccount,
                         onAddBackupAccount = settingsViewModel::addBackupAccount,
                         onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
+                        projects = snapshot?.projects.orEmpty(),
                     )
                 }
                 entry<AppDestination.Reference> { key ->

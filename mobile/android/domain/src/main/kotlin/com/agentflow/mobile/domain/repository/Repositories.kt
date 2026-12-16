@@ -279,6 +279,23 @@ interface ProjectSessionRepository {
         selection: ChatModelOption? = null,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<String> = sendMessage(sessionId, text, selection)
+    suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        quoteRefs: List<com.agentflow.mobile.core.model.QuoteRef>,
+        excludeMemoryIds: List<String>,
+        clientMessageId: String?,
+    ): Result<String> = if (
+        quoteRefs.isNotEmpty() ||
+        excludeMemoryIds.isNotEmpty() ||
+        !clientMessageId.isNullOrBlank()
+    ) {
+        Result.failure(UnsupportedOperationException("대화 회상 인용 또는 기억 제외 전송을 지원하지 않는 저장소입니다."))
+    } else {
+        sendMessage(sessionId, text, selection, attachments)
+    }
     suspend fun interruptSession(sessionId: String): Result<String> =
         Result.failure(UnsupportedOperationException("중단 기능을 지원하지 않습니다"))
 }

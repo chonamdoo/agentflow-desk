@@ -3,15 +3,24 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.agentflow.mobile.core.model.ApproveRecallMemoryInput
+import com.agentflow.mobile.core.model.AttachedQuoteDraft
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConversationRecallBlockReason
+import com.agentflow.mobile.core.model.ConversationRecallContract
+import com.agentflow.mobile.core.model.ConversationRecallPolicy
 import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OwnerItemSource
+import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.QuoteRef
+import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
@@ -27,6 +36,7 @@ import com.agentflow.mobile.core.model.StarterIssuesListResult
 import com.agentflow.mobile.core.model.StarterIssuesStatus
 import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
 import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
+import com.agentflow.mobile.domain.recall.ConversationRecallRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
@@ -48,7 +58,9 @@ import java.util.UUID
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -147,6 +159,7 @@ data class ProjectSessionUiState(
     val submittedChoiceMessageId: String? = null,
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
+    val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -165,6 +178,7 @@ class ProjectSessionViewModel internal constructor(
     private val hostRepository: HostConnectionRepository? = null,
     private val sessionExpiry: SessionExpiry? = null,
     private val starterIssuesRepository: StarterIssuesRepository? = null,
+    private val recallRepository: ConversationRecallRepository? = null,
     private val activePollIntervalMs: Long = ACTIVE_POLL_INTERVAL_MS,
     private val idlePollIntervalMs: Long = IDLE_POLL_INTERVAL_MS,
     private val maxActivePolls: Int = MAX_ACTIVE_POLLS,
@@ -179,6 +193,7 @@ class ProjectSessionViewModel internal constructor(
         hostRepository: HostConnectionRepository,
         sessionExpiry: SessionExpiry,
         starterIssuesRepository: StarterIssuesRepository,
+        recallRepository: ConversationRecallRepository,
     ) : this(
         repository = repository,
         realtimeRepository = realtimeRepository,
@@ -186,6 +201,7 @@ class ProjectSessionViewModel internal constructor(
         hostRepository = hostRepository,
         sessionExpiry = sessionExpiry,
         starterIssuesRepository = starterIssuesRepository,
+        recallRepository = recallRepository,
         activePollIntervalMs = ACTIVE_POLL_INTERVAL_MS,
         idlePollIntervalMs = IDLE_POLL_INTERVAL_MS,
         maxActivePolls = MAX_ACTIVE_POLLS,
@@ -218,6 +234,14 @@ class ProjectSessionViewModel internal constructor(
         val verbatimConstraint: String?,
     )
 
+    private data class PendingRecallSendFingerprint(
+        val sessionId: String,
+        val text: String,
+        val attachmentIds: Set<String>,
+        val quoteRefs: List<QuoteRef>,
+        val excludeMemoryIds: List<String>,
+    )
+
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
@@ -228,12 +252,23 @@ class ProjectSessionViewModel internal constructor(
     private var workItemsHistoryJob: Job? = null
     private var starterIssuesJob: Job? = null
     private var starterRevalidationJob: Job? = null
+    private var recallCapabilitiesJob: Job? = null
+    private var recallSearchJob: Job? = null
+    private var recallSourceJob: Job? = null
+    private var recallApproveJob: Job? = null
+    private var recallMemoriesJob: Job? = null
+    private var recallRevokeJob: Job? = null
+    private var recallVerifyJob: Job? = null
     private val starterRequestGuard = StarterIssuesRequestGuard()
     private var workItemsGeneration: Long = 0L
     private var workItemsHistoryGeneration: Long = 0L
     private var workItemsSessionEpoch: Long = 0L
+    private var recallEpoch: Long = 0L
+    private var recallVerifySeq: Long = 0L
     private var pendingCreateFingerprint: PendingCreateFingerprint? = null
     private var pendingCreateIdempotencyKey: String? = null
+    private var pendingRecallFingerprint: PendingRecallSendFingerprint? = null
+    private var pendingRecallClientMessageId: String? = null
     private var visibleSessionId: String? = null
 
     val workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(
@@ -253,6 +288,30 @@ class ProjectSessionViewModel internal constructor(
         onRefreshIssues = ::refreshStarterIssues,
         onDismissNotice = ::dismissStarterNotice,
         onImeComposingChanged = ::setImeComposing,
+    )
+    val recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(
+        onOpenSearchSheet = ::openRecallSearchSheet,
+        onDismissSearchSheet = ::dismissRecallSearchSheet,
+        onEditSearchQuery = ::editRecallSearchQuery,
+        onSelectSearchRole = ::selectRecallSearchRole,
+        onToggleIncludeArchived = ::toggleRecallIncludeArchived,
+        onSubmitSearch = ::submitRecallSearch,
+        onLoadMoreSearch = ::loadMoreRecallSearch,
+        onInspectHit = ::inspectRecallSearchHit,
+        onCloseSourceDetail = ::closeRecallSourceDetail,
+        onAttachQuoteOnce = ::attachQuoteFromSource,
+        onRemoveAttachedQuote = ::removeAttachedQuote,
+        onOpenApproveDialog = ::openRecallApproveDialog,
+        onDismissApproveDialog = ::dismissRecallApproveDialog,
+        onToggleApprovePinned = ::toggleRecallApprovePinned,
+        onConfirmApproveMemory = ::confirmApproveMemory,
+        onToggleExcludeMemory = ::toggleExcludeMemoryForSend,
+        onRequestRevokeMemory = ::requestRevokeNextSessionMemory,
+        onDismissRevokeMemoryDialog = ::dismissRevokeNextSessionMemoryDialog,
+        onConfirmRevokeMemory = ::confirmRevokeNextSessionMemory,
+        onRefreshMemories = ::refreshNextSessionMemories,
+        onDismissSendBlock = ::dismissRecallSendBlock,
+        onDismissNotice = ::dismissRecallNotice,
     )
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
@@ -288,6 +347,7 @@ class ProjectSessionViewModel internal constructor(
         starterIssuesJob = null
         starterRevalidationJob?.cancel()
         starterRevalidationJob = null
+        cancelRecallJobs(resetIdempotency = true)
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
@@ -295,6 +355,29 @@ class ProjectSessionViewModel internal constructor(
         pendingCreateFingerprint = null
         pendingCreateIdempotencyKey = null
         mutableState.value = ProjectSessionUiState()
+    }
+
+    private fun cancelRecallJobs(resetIdempotency: Boolean) {
+        recallCapabilitiesJob?.cancel()
+        recallCapabilitiesJob = null
+        recallSearchJob?.cancel()
+        recallSearchJob = null
+        recallSourceJob?.cancel()
+        recallSourceJob = null
+        recallApproveJob?.cancel()
+        recallApproveJob = null
+        recallMemoriesJob?.cancel()
+        recallMemoriesJob = null
+        recallRevokeJob?.cancel()
+        recallRevokeJob = null
+        recallVerifyJob?.cancel()
+        recallVerifyJob = null
+        recallEpoch += 1L
+        recallVerifySeq += 1L
+        if (resetIdempotency) {
+            pendingRecallFingerprint = null
+            pendingRecallClientMessageId = null
+        }
     }
 
     private fun saveCurrentSessionDraft() {
@@ -349,6 +432,7 @@ class ProjectSessionViewModel internal constructor(
             starterIssuesJob = null
             starterRevalidationJob?.cancel()
             starterRevalidationJob = null
+            cancelRecallJobs(resetIdempotency = true)
             starterRequestGuard.invalidate()
             workItemsGeneration += 1L
             workItemsHistoryGeneration += 1L
@@ -395,10 +479,50 @@ class ProjectSessionViewModel internal constructor(
         starterIssuesJob = null
         starterRevalidationJob?.cancel()
         starterRevalidationJob = null
+        cancelRecallJobs(resetIdempotency = false)
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
         workItemsSessionEpoch += 1L
+        val current = mutableState.value
+        if (sessionId == null || current.sessionId == sessionId) {
+            if (current.workItems.isMutating ||
+                current.workItems.isLoading ||
+                current.workItems.isLoadingHistory ||
+                current.starter.isLoading ||
+                current.starter.isRevalidatingForSend ||
+                current.recall.isVerifyingForSend ||
+                current.recall.isSearching ||
+                current.recall.isLoadingSource ||
+                current.recall.isLoadingMemories ||
+                current.recall.isLoadingCapabilities ||
+                current.recall.isApprovingMemory ||
+                current.recall.revokingMemoryId != null ||
+                current.recall.pendingRevokeMemory != null
+            ) {
+                mutableState.value = current.copy(
+                    workItems = current.workItems.copy(
+                        isMutating = false,
+                        isLoading = false,
+                        isLoadingHistory = false,
+                    ),
+                    starter = current.starter.copy(
+                        isLoading = false,
+                        isRevalidatingForSend = false,
+                    ),
+                    recall = current.recall.copy(
+                        isVerifyingForSend = false,
+                        isSearching = false,
+                        isLoadingSource = false,
+                        isLoadingMemories = false,
+                        isLoadingCapabilities = false,
+                        isApprovingMemory = false,
+                        revokingMemoryId = null,
+                        pendingRevokeMemory = null,
+                    ),
+                )
+            }
+        }
     }
 
     fun setVisible(sessionId: String, visible: Boolean) {
@@ -423,12 +547,27 @@ class ProjectSessionViewModel internal constructor(
                 starterIssuesJob = null
                 starterRevalidationJob?.cancel()
                 starterRevalidationJob = null
+                cancelRecallJobs(resetIdempotency = false)
                 starterRequestGuard.invalidate()
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
                 val current = mutableState.value
-                if (current.sessionId == sessionId && (current.workItems.isMutating || current.workItems.isLoading || current.workItems.isLoadingHistory || current.starter.isLoading || current.starter.isRevalidatingForSend)) {
+                if (current.sessionId == sessionId && (
+                        current.workItems.isMutating ||
+                            current.workItems.isLoading ||
+                            current.workItems.isLoadingHistory ||
+                            current.starter.isLoading ||
+                            current.starter.isRevalidatingForSend ||
+                            current.recall.isVerifyingForSend ||
+                            current.recall.isSearching ||
+                            current.recall.isLoadingSource ||
+                            current.recall.isLoadingMemories ||
+                            current.recall.isLoadingCapabilities ||
+                            current.recall.isApprovingMemory ||
+                            current.recall.revokingMemoryId != null
+                        )
+                ) {
                     mutableState.value = current.copy(
                         workItems = current.workItems.copy(
                             isMutating = false,
@@ -438,6 +577,15 @@ class ProjectSessionViewModel internal constructor(
                         starter = current.starter.copy(
                             isLoading = false,
                             isRevalidatingForSend = false,
+                        ),
+                        recall = current.recall.copy(
+                            isVerifyingForSend = false,
+                            isSearching = false,
+                            isLoadingSource = false,
+                            isLoadingMemories = false,
+                            isLoadingCapabilities = false,
+                            isApprovingMemory = false,
+                            revokingMemoryId = null,
                         ),
                     )
                 }
@@ -453,6 +601,10 @@ class ProjectSessionViewModel internal constructor(
             loadWorkItemsInternal(sessionId, preserveError = false)
             if (mutableState.value.workItems.showHistory) {
                 loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+            }
+            val currentProjectId = mutableState.value.session?.projectId?.trim().orEmpty()
+            if (mutableState.value.messages.isEmpty() && currentProjectId.isNotEmpty() && mutableState.value.session?.isArchived != true) {
+                loadNextSessionMemoriesInternal(sessionId, currentProjectId)
             }
         }
     }
@@ -546,6 +698,7 @@ class ProjectSessionViewModel internal constructor(
                         val currentProjectId = mutableState.value.session?.projectId?.trim().orEmpty()
                         if (mutableState.value.messages.isEmpty() && currentProjectId.isNotEmpty() && mutableState.value.session?.isArchived != true) {
                             loadStarterIssuesInternal(sessionId, currentProjectId)
+                            loadNextSessionMemoriesInternal(sessionId, currentProjectId)
                         }
                     }
                     else -> Unit
@@ -628,6 +781,7 @@ class ProjectSessionViewModel internal constructor(
         val projectId = current.session?.projectId?.trim().orEmpty()
         if (current.messages.isEmpty() && projectId.isNotEmpty() && current.session?.isArchived != true) {
             loadStarterIssuesInternal(sid, projectId)
+            loadNextSessionMemoriesInternal(sid, projectId)
         }
     }
 
@@ -758,7 +912,7 @@ class ProjectSessionViewModel internal constructor(
 
     private fun currentHostSessionKey(sessionId: String): String {
         val host = hostRepository?.activeProfile?.value
-        val hostKey = host?.let { "${it.id}:${it.baseUrl}:${it.scope}" } ?: "no-host"
+        val hostKey = host?.let { "${it.id}:${it.baseUrl}:${it.scope}:${it.pairedAtEpochMs}" } ?: "no-host"
         return "$hostKey|$sessionId"
     }
 
@@ -1291,13 +1445,14 @@ class ProjectSessionViewModel internal constructor(
         if (current.sessionId.isBlank() ||
             (sentText.isEmpty() && sentAttachments.isEmpty()) ||
             current.isSending ||
-            current.starter.isRevalidatingForSend
+            current.starter.isRevalidatingForSend ||
+            current.recall.isVerifyingForSend
         ) {
             return
         }
         val selectedRef = current.starter.selectedIssueRef
         if (selectedRef == null) {
-            send(sentText, sentAttachments)
+            verifyRecallAndSend(current, sentText, sentAttachments)
             return
         }
         revalidateSelectedIssueAndSend(current, selectedRef)
@@ -1381,14 +1536,15 @@ class ProjectSessionViewModel internal constructor(
             )
             when (val outcome = StarterIssuesDraftPolicy.applyPreSendRevalidation(composerState, revalidation)) {
                 is StarterPreSendOutcome.Allowed -> {
-                    mutableState.value = latest.copy(
+                    val updated = latest.copy(
                         starter = latest.starter.copy(
                             isRevalidatingForSend = false,
                             sendBlockStatus = null,
                             sendBlockNotice = null,
                         ),
                     )
-                    send(latestTrimmed, latest.attachments)
+                    mutableState.value = updated
+                    verifyRecallAndSend(updated, latestTrimmed, latest.attachments)
                 }
                 is StarterPreSendOutcome.BlockedPreservingDraft -> {
                     applyBlockedPreSendOutcome(latest, revalidation, outcome)
@@ -1426,12 +1582,1083 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
+    private fun verifyRecallAndSend(
+        snapshot: ProjectSessionUiState,
+        sentText: String,
+        sentAttachments: List<ChatAttachmentDraft>,
+    ) {
+        val sessionId = snapshot.sessionId
+        val attachedQuotes = snapshot.recall.attachedQuotes
+        val isFirstTurn = snapshot.messages.isEmpty() && snapshot.session?.isArchived != true
+        val rawExcludedIds = if (isFirstTurn) snapshot.recall.excludedMemoryIds else emptySet()
+        if (attachedQuotes.isEmpty() && rawExcludedIds.isEmpty()) {
+            send(sentText, sentAttachments)
+            return
+        }
+        val host = hostRepository?.activeProfile?.value
+        if (host != null && sessionExpiry?.isExpired(host) == true) {
+            reportRecallSendBlocked(ConversationRecallBlockReason.Unauthorized)
+            return
+        }
+        if (host == null || snapshot.isConnectionLost) {
+            reportRecallSendBlocked(ConversationRecallBlockReason.Offline)
+            return
+        }
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            reportRecallSendBlocked(ConversationRecallBlockReason.Readonly)
+            return
+        }
+        val repo = recallRepository
+        if (repo == null) {
+            reportRecallSendBlocked(ConversationRecallBlockReason.OldServer)
+            return
+        }
+        val startHostSessionKey = currentHostSessionKey(sessionId)
+        val startHostId = host.id
+        val startProjectId = snapshot.session?.projectId?.trim()?.takeIf { it.isNotEmpty() }
+        val epoch = recallEpoch
+        val verifySeq = ++recallVerifySeq
+        mutableState.value = snapshot.copy(
+            recall = snapshot.recall.copy(
+                isVerifyingForSend = true,
+                sendBlockReason = null,
+            ),
+            errorMessage = null,
+        )
+        recallVerifyJob?.cancel()
+        recallVerifyJob = viewModelScope.launch {
+            val capsResult = repo.loadCapabilities()
+            if (epoch != recallEpoch ||
+                verifySeq != recallVerifySeq ||
+                visibleSessionId != sessionId ||
+                mutableState.value.sessionId != sessionId
+            ) {
+                return@launch
+            }
+            if (currentHostSessionKey(sessionId) != startHostSessionKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            val liveCaps = capsResult.getOrElse { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                reportRecallSendBlocked(reason)
+                return@launch
+            }
+            mutableState.value = mutableState.value.copy(
+                recall = mutableState.value.recall.copy(
+                    capabilities = liveCaps,
+                    capabilitiesError = null,
+                ),
+            )
+            if (rawExcludedIds.isNotEmpty()) {
+                val memoryGate = ConversationRecallPolicy.evaluateApprovedRecallGate(
+                    capabilities = liveCaps,
+                    isConnected = true,
+                    authExpired = false,
+                    scope = host.scope,
+                )
+                memoryGate.blockReason?.let { reason ->
+                    reportRecallSendBlocked(reason)
+                    return@launch
+                }
+                val latestForExcludes = mutableState.value.recall
+                if (latestForExcludes.isLoadingMemories) {
+                    reportRecallSendBlocked(ConversationRecallBlockReason.Checking)
+                    return@launch
+                }
+                latestForExcludes.memoriesError?.let { reason ->
+                    reportRecallSendBlocked(reason)
+                    return@launch
+                }
+                val excludeValidation = runCatching {
+                    ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
+                        excluded = rawExcludedIds,
+                        plannedIds = latestForExcludes.nextSessionPlan?.memoryIds.orEmpty(),
+                    )
+                }
+                if (excludeValidation.isFailure) {
+                    reportRecallSendBlocked(
+                        ConversationRecallPolicy.classifyError(excludeValidation.exceptionOrNull()!!),
+                    )
+                    return@launch
+                }
+            }
+            val verifiedRefs = ArrayList<QuoteRef>(attachedQuotes.size)
+            if (attachedQuotes.isNotEmpty()) {
+                val quoteGate = ConversationRecallPolicy.evaluateQuoteGate(
+                    capabilities = liveCaps,
+                    isConnected = true,
+                    authExpired = false,
+                    scope = host.scope,
+                    forWrite = true,
+                )
+                quoteGate.blockReason?.let { reason ->
+                    reportRecallSendBlocked(reason)
+                    return@launch
+                }
+                if (attachedQuotes.size > ConversationRecallContract.MAX_QUOTE_REFS) {
+                    reportRecallSendBlocked(ConversationRecallBlockReason.RecallBudgetExceeded)
+                    return@launch
+                }
+                for (draft in attachedQuotes) {
+                    if (draft.hostId != startHostId) {
+                        handleRecallHostContextChanged(sessionId)
+                        return@launch
+                    }
+                    val sourceResult = repo.fetchItemSource(draft.ref.sessionId, draft.ref.itemId)
+                    if (epoch != recallEpoch ||
+                        verifySeq != recallVerifySeq ||
+                        visibleSessionId != sessionId ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@launch
+                    }
+                    if (currentHostSessionKey(sessionId) != startHostSessionKey) {
+                        handleRecallHostContextChanged(sessionId)
+                        return@launch
+                    }
+                    val source = sourceResult.getOrElse { error ->
+                        if (error is CancellationException) throw error
+                        val reason = ConversationRecallPolicy.classifyError(error)
+                        if (reason == ConversationRecallBlockReason.Unauthorized) {
+                            sessionExpiry?.expire(host)
+                        }
+                        reportRecallSendBlocked(reason)
+                        return@launch
+                    }
+                    if (!source.matchesRevision(draft.ref)) {
+                        reportRecallSendBlocked(ConversationRecallBlockReason.RevisionChanged)
+                        return@launch
+                    }
+                    if (source.isSharedRoom || (startProjectId != null && source.projectId != startProjectId)) {
+                        reportRecallSendBlocked(ConversationRecallBlockReason.CrossScopeRecallForbidden)
+                        return@launch
+                    }
+                    verifiedRefs.add(source.quoteRef)
+                }
+            }
+            val latest = mutableState.value
+            if (epoch != recallEpoch ||
+                verifySeq != recallVerifySeq ||
+                visibleSessionId != sessionId ||
+                latest.sessionId != sessionId
+            ) {
+                return@launch
+            }
+            if (currentHostSessionKey(sessionId) != startHostSessionKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            val finalQuotes = ConversationRecallPolicy.intersectVerifiedQuotesWithConsent(
+                verified = verifiedRefs,
+                currentAttached = latest.recall.attachedQuotes,
+            )
+            val finalExcludes = if (latest.messages.isEmpty() && latest.session?.isArchived != true) {
+                runCatching {
+                    ConversationRecallPolicy.validatedSendableExcludeMemoryIds(
+                        excluded = latest.recall.excludedMemoryIds,
+                        plannedIds = latest.recall.nextSessionPlan?.memoryIds.orEmpty(),
+                    )
+                }.getOrElse { error ->
+                    reportRecallSendBlocked(ConversationRecallPolicy.classifyError(error))
+                    return@launch
+                }
+            } else {
+                emptyList()
+            }
+            mutableState.value = latest.copy(
+                recall = latest.recall.copy(
+                    isVerifyingForSend = false,
+                    sendBlockReason = null,
+                ),
+            )
+            val latestText = latest.inputText.trim()
+            if (latestText.isEmpty() && latest.attachments.isEmpty()) {
+                return@launch
+            }
+            val clientMessageId = if (finalQuotes.isNotEmpty() || finalExcludes.isNotEmpty()) {
+                resolveRecallClientMessageId(
+                    sessionId = sessionId,
+                    text = latestText,
+                    attachmentIds = latest.attachments.mapTo(HashSet()) { it.id },
+                    quoteRefs = finalQuotes,
+                    excludeMemoryIds = finalExcludes,
+                )
+            } else {
+                null
+            }
+            send(
+                sentText = latestText,
+                sentAttachments = latest.attachments,
+                quoteRefs = finalQuotes,
+                excludeMemoryIds = finalExcludes,
+                clientMessageId = clientMessageId,
+            )
+        }
+    }
+
+    private fun resolveRecallClientMessageId(
+        sessionId: String,
+        text: String,
+        attachmentIds: Set<String>,
+        quoteRefs: List<QuoteRef>,
+        excludeMemoryIds: List<String>,
+    ): String {
+        val fingerprint = PendingRecallSendFingerprint(
+            sessionId = sessionId,
+            text = text,
+            attachmentIds = attachmentIds,
+            quoteRefs = quoteRefs,
+            excludeMemoryIds = excludeMemoryIds,
+        )
+        val existing = pendingRecallClientMessageId
+        if (pendingRecallFingerprint == fingerprint && existing != null) {
+            return existing
+        }
+        val created = "and-recall-${UUID.randomUUID()}"
+        pendingRecallFingerprint = fingerprint
+        pendingRecallClientMessageId = created
+        return created
+    }
+
+    private fun reportRecallSendBlocked(reason: ConversationRecallBlockReason) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isVerifyingForSend = false,
+                sendBlockReason = reason,
+            ),
+        )
+    }
+
+    private fun handleRecallHostContextChanged(sessionId: String) {
+        val current = mutableState.value
+        if (current.sessionId != sessionId) return
+        pendingRecallFingerprint = null
+        pendingRecallClientMessageId = null
+        mutableState.value = current.copy(
+            recall = ProjectSessionRecallUiState(
+                sendBlockReason = ConversationRecallBlockReason.HostContextChanged,
+            ),
+        )
+    }
+
+    fun openRecallSearchSheet() {
+        val current = mutableState.value
+        if (current.sessionId.isBlank()) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isSearchSheetOpen = true,
+                searchError = null,
+                sourceError = null,
+                approveError = null,
+                approveNotice = null,
+            ),
+        )
+        loadRecallCapabilitiesInternal(current.sessionId)
+    }
+
+    fun dismissRecallSearchSheet() {
+        val current = mutableState.value
+        recallSearchJob?.cancel()
+        recallSearchJob = null
+        recallSourceJob?.cancel()
+        recallSourceJob = null
+        recallApproveJob?.cancel()
+        recallApproveJob = null
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isSearchSheetOpen = false,
+                isSearching = false,
+                isLoadingSource = false,
+                isApproveDialogOpen = false,
+                isApprovingMemory = false,
+                inspectedHit = null,
+                inspectedSource = null,
+                sourceError = null,
+                approveError = null,
+            ),
+        )
+    }
+
+    fun editRecallSearchQuery(query: String) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                searchQuery = query,
+                searchError = null,
+            ),
+        )
+    }
+
+    fun selectRecallSearchRole(role: String?) {
+        val clean = role?.trim()?.takeIf { it in ConversationRecallContract.ALLOWED_SEARCH_ROLES }
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                searchRoleFilter = clean,
+                searchError = null,
+            ),
+        )
+    }
+
+    fun toggleRecallIncludeArchived(includeArchived: Boolean) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                includeArchived = includeArchived,
+                searchError = null,
+            ),
+        )
+    }
+
+    fun submitRecallSearch() {
+        executeRecallSearch(appendCursor = null)
+    }
+
+    fun loadMoreRecallSearch() {
+        val cursor = mutableState.value.recall.searchNextCursor ?: return
+        executeRecallSearch(appendCursor = cursor)
+    }
+
+    private fun executeRecallSearch(appendCursor: String?) {
+        val current = mutableState.value
+        val sessionId = current.sessionId
+        val query = current.recall.searchQuery.trim()
+        if (sessionId.isBlank() || query.isEmpty()) return
+        val host = hostRepository?.activeProfile?.value
+        if (host != null && sessionExpiry?.isExpired(host) == true) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(searchError = ConversationRecallBlockReason.Unauthorized),
+            )
+            return
+        }
+        if (host == null || current.isConnectionLost) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(searchError = ConversationRecallBlockReason.Offline),
+            )
+            return
+        }
+        val repo = recallRepository
+        if (repo == null) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(searchError = ConversationRecallBlockReason.OldServer),
+            )
+            return
+        }
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        val projectId = current.session?.projectId?.trim()?.takeIf { it.isNotEmpty() }
+        val role = current.recall.searchRoleFilter
+        val includeArchived = current.recall.includeArchived
+        recallSearchJob?.cancel()
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isSearching = true,
+                searchError = null,
+                inspectedHit = if (appendCursor == null) null else current.recall.inspectedHit,
+                inspectedSource = if (appendCursor == null) null else current.recall.inspectedSource,
+                sourceError = if (appendCursor == null) null else current.recall.sourceError,
+            ),
+        )
+        recallSearchJob = viewModelScope.launch {
+            val existingCaps = mutableState.value.recall.capabilities
+            val resolvedCaps = existingCaps ?: repo.loadCapabilities().getOrElse { error ->
+                if (error is CancellationException) throw error
+                if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        isSearching = false,
+                        capabilitiesError = reason,
+                        searchError = reason,
+                    ),
+                )
+                return@launch
+            }
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            val gate = ConversationRecallPolicy.evaluateQuoteGate(
+                capabilities = resolvedCaps,
+                isConnected = true,
+                authExpired = false,
+                scope = host.scope,
+                forWrite = false,
+            )
+            gate.blockReason?.let { reason ->
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        capabilities = resolvedCaps,
+                        isSearching = false,
+                        searchError = reason,
+                    ),
+                )
+                return@launch
+            }
+            val result = repo.searchOwnerTranscripts(
+                query = query,
+                projectId = projectId,
+                sessionId = null,
+                role = role,
+                includeArchived = includeArchived,
+                limit = ConversationRecallContract.DEFAULT_SEARCH_LIMIT,
+                cursor = appendCursor,
+            )
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            result.onSuccess { response ->
+                val latest = mutableState.value
+                val mergedHits = if (appendCursor == null) {
+                    response.hits
+                } else {
+                    (latest.recall.searchHits + response.hits).distinctBy { it.id }
+                }
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        capabilities = resolvedCaps,
+                        isSearching = false,
+                        hasSearchedOnce = true,
+                        searchHits = mergedHits.toImmutableList(),
+                        searchNextCursor = response.nextCursor,
+                        searchError = null,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        capabilities = resolvedCaps,
+                        isSearching = false,
+                        searchError = reason,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun inspectRecallSearchHit(hit: OwnerTranscriptSearchHit) {
+        val current = mutableState.value
+        val sessionId = current.sessionId
+        val host = hostRepository?.activeProfile?.value
+        val repo = recallRepository ?: return
+        if (sessionId.isBlank() || host == null) return
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        recallSourceJob?.cancel()
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                inspectedHit = hit,
+                inspectedSource = null,
+                isLoadingSource = true,
+                sourceError = null,
+                approveError = null,
+                approveNotice = null,
+            ),
+        )
+        recallSourceJob = viewModelScope.launch {
+            val result = repo.fetchItemSource(hit.sessionId, hit.itemId)
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            result.onSuccess { source ->
+                val latest = mutableState.value
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        inspectedHit = hit,
+                        inspectedSource = source,
+                        isLoadingSource = false,
+                        sourceError = null,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        inspectedHit = hit,
+                        inspectedSource = null,
+                        isLoadingSource = false,
+                        sourceError = reason,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun closeRecallSourceDetail() {
+        recallSourceJob?.cancel()
+        recallSourceJob = null
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                inspectedHit = null,
+                inspectedSource = null,
+                isLoadingSource = false,
+                sourceError = null,
+                isApproveDialogOpen = false,
+                approveError = null,
+            ),
+        )
+    }
+
+    fun attachQuoteFromSource(source: OwnerItemSource) {
+        val current = mutableState.value
+        val host = hostRepository?.activeProfile?.value
+        if (host == null || current.isConnectionLost) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(sourceError = ConversationRecallBlockReason.Offline),
+            )
+            return
+        }
+        if (sessionExpiry?.isExpired(host) == true) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(sourceError = ConversationRecallBlockReason.Unauthorized),
+            )
+            return
+        }
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(sourceError = ConversationRecallBlockReason.Readonly),
+            )
+            return
+        }
+        val targetProjectId = current.session?.projectId?.trim()?.takeIf { it.isNotEmpty() }
+        if (source.isSharedRoom || (targetProjectId != null && source.projectId != targetProjectId)) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(sourceError = ConversationRecallBlockReason.CrossScopeRecallForbidden),
+            )
+            return
+        }
+        val existing = current.recall.attachedQuotes
+        val draft = AttachedQuoteDraft.fromSource(source = source, hostId = host.id)
+        val withoutDup = existing.filterNot { it.id == draft.id }
+        if (withoutDup.size >= ConversationRecallContract.MAX_QUOTE_REFS) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(sourceError = ConversationRecallBlockReason.RecallBudgetExceeded),
+            )
+            return
+        }
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                attachedQuotes = (withoutDup + draft).toImmutableList(),
+                isSearchSheetOpen = false,
+                inspectedHit = null,
+                inspectedSource = null,
+                sourceError = null,
+                sendBlockReason = null,
+            ),
+        )
+    }
+
+    fun removeAttachedQuote(sessionId: String, itemId: String) {
+        val current = mutableState.value
+        if (current.isSending) return
+        val targetKey = "$sessionId::$itemId"
+        val updated = current.recall.attachedQuotes.filterNot { it.id == targetKey }
+        if (updated.size == current.recall.attachedQuotes.size) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                attachedQuotes = updated.toImmutableList(),
+                sendBlockReason = null,
+            ),
+        )
+    }
+
+    fun openRecallApproveDialog() {
+        val current = mutableState.value
+        val source = current.recall.inspectedSource ?: return
+        val host = hostRepository?.activeProfile?.value
+        if (host == null || current.isConnectionLost) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(approveError = ConversationRecallBlockReason.Offline),
+            )
+            return
+        }
+        if (sessionExpiry?.isExpired(host) == true) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(approveError = ConversationRecallBlockReason.Unauthorized),
+            )
+            return
+        }
+        val gate = ConversationRecallPolicy.evaluateApprovedRecallGate(
+            capabilities = current.recall.capabilities,
+            isConnected = true,
+            authExpired = false,
+            scope = host.scope,
+        )
+        gate.blockReason?.let { reason ->
+            mutableState.value = current.copy(
+                recall = current.recall.copy(approveError = reason),
+            )
+            return
+        }
+        if (source.isSharedRoom) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(approveError = ConversationRecallBlockReason.CrossScopeRecallForbidden),
+            )
+            return
+        }
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isApproveDialogOpen = true,
+                approvePinned = false,
+                approveError = null,
+                approveNotice = null,
+            ),
+        )
+    }
+
+    fun dismissRecallApproveDialog() {
+        val current = mutableState.value
+        if (current.recall.isApprovingMemory) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(isApproveDialogOpen = false),
+        )
+    }
+
+    fun toggleRecallApprovePinned(pinned: Boolean) {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(approvePinned = pinned),
+        )
+    }
+
+    fun confirmApproveMemory() {
+        val current = mutableState.value
+        val sessionId = current.sessionId
+        val source = current.recall.inspectedSource ?: return
+        if (current.recall.isApprovingMemory) return
+        val host = hostRepository?.activeProfile?.value
+        val repo = recallRepository
+        if (host == null || repo == null || current.isConnectionLost) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(
+                    isApproveDialogOpen = false,
+                    approveError = ConversationRecallBlockReason.Offline,
+                ),
+            )
+            return
+        }
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(
+                    isApproveDialogOpen = false,
+                    approveError = ConversationRecallBlockReason.Readonly,
+                ),
+            )
+            return
+        }
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        val pinned = current.recall.approvePinned
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                isApprovingMemory = true,
+                approveError = null,
+                approveNotice = null,
+            ),
+        )
+        recallApproveJob?.cancel()
+        recallApproveJob = viewModelScope.launch {
+            val result = repo.approveMemory(
+                ApproveRecallMemoryInput.fromSource(source = source, pinned = pinned),
+            )
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            result.onSuccess { outcome ->
+                val latest = mutableState.value
+                val notice = if (outcome.duplicate) {
+                    "이미 승인된 기억입니다. 새 대화 첫 요청에 한 번 적용됩니다."
+                } else {
+                    "다음 새 대화에서도 사용할 기억으로 승인했습니다."
+                }
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        isApprovingMemory = false,
+                        isApproveDialogOpen = false,
+                        approveError = null,
+                        approveNotice = notice,
+                    ),
+                )
+                val projectId = latest.session?.projectId?.trim().orEmpty()
+                if (latest.messages.isEmpty() && latest.session?.isArchived != true && projectId.isNotEmpty()) {
+                    loadNextSessionMemoriesInternal(sessionId, projectId)
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        isApprovingMemory = false,
+                        isApproveDialogOpen = false,
+                        approveError = reason,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun toggleExcludeMemoryForSend(memoryId: String) {
+        val current = mutableState.value
+        if (current.isSending || current.recall.isVerifyingForSend) return
+        val trimmed = memoryId.trim()
+        if (trimmed.isEmpty()) return
+        val existing = current.recall.excludedMemoryIds
+        val next = if (trimmed in existing) {
+            (existing - trimmed).toImmutableSet()
+        } else {
+            (existing + trimmed).toImmutableSet()
+        }
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                excludedMemoryIds = next,
+                sendBlockReason = null,
+            ),
+        )
+    }
+
+    fun requestRevokeNextSessionMemory(memory: RecallMemory) {
+        val current = mutableState.value
+        if (current.sessionId.isBlank() || current.recall.revokingMemoryId != null || current.isSending) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                pendingRevokeMemory = memory,
+                memoryNotice = null,
+            ),
+        )
+    }
+
+    fun dismissRevokeNextSessionMemoryDialog() {
+        val current = mutableState.value
+        if (current.recall.revokingMemoryId != null) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(pendingRevokeMemory = null),
+        )
+    }
+
+    fun confirmRevokeNextSessionMemory() {
+        val current = mutableState.value
+        val target = current.recall.pendingRevokeMemory ?: return
+        revokeNextSessionMemory(target.memoryId)
+    }
+
+    fun revokeNextSessionMemory(memoryId: String) {
+        val current = mutableState.value
+        val sessionId = current.sessionId
+        val host = hostRepository?.activeProfile?.value
+        val repo = recallRepository
+        if (sessionId.isBlank() || current.recall.revokingMemoryId != null) return
+        if (host == null || repo == null || current.isConnectionLost) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(
+                    pendingRevokeMemory = null,
+                    memoriesError = ConversationRecallBlockReason.Offline,
+                ),
+            )
+            return
+        }
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            mutableState.value = current.copy(
+                recall = current.recall.copy(
+                    pendingRevokeMemory = null,
+                    memoriesError = ConversationRecallBlockReason.Readonly,
+                ),
+            )
+            return
+        }
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                revokingMemoryId = memoryId,
+                memoryNotice = null,
+            ),
+        )
+        recallRevokeJob?.cancel()
+        recallRevokeJob = viewModelScope.launch {
+            val result = repo.revokeMemory(memoryId)
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            result.onSuccess { outcome ->
+                val latest = mutableState.value
+                val notice = if (outcome.alreadyRevoked) {
+                    "이미 철회된 기억입니다."
+                } else {
+                    "기억을 영구 철회했습니다. 이후 새 대화에 포함되지 않습니다."
+                }
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        pendingRevokeMemory = null,
+                        revokingMemoryId = null,
+                        excludedMemoryIds = (latest.recall.excludedMemoryIds - memoryId).toImmutableSet(),
+                        memoryNotice = notice,
+                    ),
+                )
+                val projectId = latest.session?.projectId?.trim().orEmpty()
+                if (projectId.isNotEmpty()) {
+                    loadNextSessionMemoriesInternal(sessionId, projectId)
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        pendingRevokeMemory = null,
+                        revokingMemoryId = null,
+                        memoriesError = reason,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun refreshNextSessionMemories() {
+        val current = mutableState.value
+        val sid = current.sessionId
+        val projectId = current.session?.projectId?.trim().orEmpty()
+        if (sid.isBlank() || projectId.isEmpty() || current.messages.isNotEmpty() || current.session?.isArchived == true) {
+            return
+        }
+        loadNextSessionMemoriesInternal(sid, projectId)
+    }
+
+    fun dismissRecallSendBlock() {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(sendBlockReason = null),
+        )
+    }
+
+    fun dismissRecallNotice() {
+        val current = mutableState.value
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                approveNotice = null,
+                approveError = null,
+                memoryNotice = null,
+            ),
+        )
+    }
+
+    private fun loadRecallCapabilitiesInternal(sessionId: String) {
+        val repo = recallRepository ?: return
+        val host = hostRepository?.activeProfile?.value ?: return
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        recallCapabilitiesJob?.cancel()
+        mutableState.value = mutableState.value.copy(
+            recall = mutableState.value.recall.copy(
+                isLoadingCapabilities = true,
+                capabilitiesError = null,
+            ),
+        )
+        recallCapabilitiesJob = viewModelScope.launch {
+            val result = repo.loadCapabilities()
+            if (epoch != recallEpoch || mutableState.value.sessionId != sessionId) return@launch
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            result.onSuccess { caps ->
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        capabilities = caps,
+                        capabilitiesError = null,
+                        isLoadingCapabilities = false,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        capabilitiesError = reason,
+                        isLoadingCapabilities = false,
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun loadNextSessionMemoriesInternal(sessionId: String, projectId: String) {
+        val repo = recallRepository ?: return
+        val host = hostRepository?.activeProfile?.value ?: return
+        val cleanProjectId = projectId.trim()
+        if (cleanProjectId.isEmpty()) return
+        if (!MobileScope.isMobileOwner(host.scope)) {
+            mutableState.value = mutableState.value.copy(
+                recall = mutableState.value.recall.copy(
+                    nextSessionMemories = persistentListOf(),
+                    nextSessionPlan = null,
+                    excludedMemoryIds = persistentSetOf(),
+                    isLoadingMemories = false,
+                    isLoadedMemoriesOnce = true,
+                    loadedMemoriesProjectId = cleanProjectId,
+                    memoriesError = null,
+                ),
+            )
+            return
+        }
+        val startHostKey = currentHostSessionKey(sessionId)
+        val epoch = recallEpoch
+        recallMemoriesJob?.cancel()
+        mutableState.value = mutableState.value.copy(
+            recall = mutableState.value.recall.copy(
+                isLoadingMemories = true,
+                loadedMemoriesProjectId = cleanProjectId,
+                memoriesError = null,
+            ),
+        )
+        recallMemoriesJob = viewModelScope.launch {
+            val capsResult = repo.loadCapabilities()
+            if (epoch != recallEpoch ||
+                visibleSessionId != sessionId ||
+                mutableState.value.sessionId != sessionId
+            ) {
+                return@launch
+            }
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            val caps = capsResult.getOrElse { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        isLoadingMemories = false,
+                        isLoadedMemoriesOnce = true,
+                        capabilitiesError = reason,
+                    ),
+                )
+                return@launch
+            }
+            val gate = ConversationRecallPolicy.evaluateApprovedRecallGate(
+                capabilities = caps,
+                isConnected = true,
+                authExpired = sessionExpiry?.isExpired(host) == true,
+                scope = host.scope,
+            )
+            if (!gate.isAllowed) {
+                mutableState.value = mutableState.value.copy(
+                    recall = mutableState.value.recall.copy(
+                        capabilities = caps,
+                        nextSessionMemories = persistentListOf(),
+                        nextSessionPlan = null,
+                        excludedMemoryIds = persistentSetOf(),
+                        isLoadingMemories = false,
+                        isLoadedMemoriesOnce = true,
+                        loadedMemoriesProjectId = cleanProjectId,
+                        memoriesError = null,
+                    ),
+                )
+                return@launch
+            }
+            val listResult = repo.listMemories(projectId = cleanProjectId, excludeMemoryIds = emptyList())
+            if (epoch != recallEpoch ||
+                visibleSessionId != sessionId ||
+                mutableState.value.sessionId != sessionId
+            ) {
+                return@launch
+            }
+            if (currentHostSessionKey(sessionId) != startHostKey) {
+                handleRecallHostContextChanged(sessionId)
+                return@launch
+            }
+            val latest = mutableState.value
+            if (latest.messages.isNotEmpty() || latest.session?.isArchived == true) {
+                return@launch
+            }
+            listResult.onSuccess { response ->
+                val validPlannedIds = response.nextSession?.memoryIds?.toSet().orEmpty()
+                val keptExcludes = latest.recall.excludedMemoryIds.filter { it in validPlannedIds }.toImmutableSet()
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        capabilities = caps,
+                        nextSessionMemories = response.items.toImmutableList(),
+                        nextSessionPlan = response.nextSession,
+                        excludedMemoryIds = keptExcludes,
+                        isLoadingMemories = false,
+                        isLoadedMemoriesOnce = true,
+                        loadedMemoriesProjectId = cleanProjectId,
+                        memoriesError = null,
+                    ),
+                )
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val reason = ConversationRecallPolicy.classifyError(error)
+                if (reason == ConversationRecallBlockReason.Unauthorized) {
+                    sessionExpiry?.expire(host)
+                }
+                mutableState.value = latest.copy(
+                    recall = latest.recall.copy(
+                        capabilities = caps,
+                        nextSessionMemories = persistentListOf(),
+                        nextSessionPlan = null,
+                        isLoadingMemories = false,
+                        isLoadedMemoriesOnce = true,
+                        loadedMemoriesProjectId = cleanProjectId,
+                        memoriesError = reason,
+                    ),
+                )
+            }
+        }
+    }
+
     fun submitChoice(optionText: String) {
         if (!mutableState.value.canSubmitChoice) return
         send(optionText.trim(), persistentListOf(), preservesDraft = true, choiceMessageId = mutableState.value.messages.lastOrNull()?.messageId)
     }
 
-    private fun send(sentText: String, sentAttachments: List<ChatAttachmentDraft>, preservesDraft: Boolean = false, choiceMessageId: String? = null) {
+    private fun send(
+        sentText: String,
+        sentAttachments: List<ChatAttachmentDraft>,
+        preservesDraft: Boolean = false,
+        choiceMessageId: String? = null,
+        quoteRefs: List<QuoteRef> = emptyList(),
+        excludeMemoryIds: List<String> = emptyList(),
+        clientMessageId: String? = null,
+    ) {
         val current = mutableState.value
         val sentSessionId = current.sessionId
         if (sentSessionId.isBlank() || (sentText.isEmpty() && sentAttachments.isEmpty()) || current.isSending) return
@@ -1452,13 +2679,32 @@ class ProjectSessionViewModel internal constructor(
             scrollToLatestSignal = current.scrollToLatestSignal + 1,
             errorMessage = null,
         )
+        val usesRecallPayload = quoteRefs.isNotEmpty() || excludeMemoryIds.isNotEmpty() || clientMessageId != null
+        val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
-            repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
+            val sendResult = if (usesRecallPayload) {
+                repository.sendMessage(
+                    sessionId = sentSessionId,
+                    text = sentText,
+                    selection = current.selectedModel,
+                    attachments = sentAttachments,
+                    quoteRefs = quoteRefs,
+                    excludeMemoryIds = excludeMemoryIds,
+                    clientMessageId = clientMessageId,
+                )
+            } else {
+                repository.sendMessage(sentSessionId, sentText, current.selectedModel, sentAttachments)
+            }
+            sendResult
                 .onSuccess {
                     val pending = pendingSendsById.remove(sendId) ?: return@onSuccess
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
+                        if (!pending.preservesDraft) {
+                            pendingRecallFingerprint = null
+                            pendingRecallClientMessageId = null
+                        }
                         val shouldClearInput = !pending.preservesDraft && latest.inputText.trim() == pending.submittedText
                         mutableState.value = latest.copy(
                             inputText = if (shouldClearInput) "" else latest.inputText,
@@ -1481,6 +2727,16 @@ class ProjectSessionViewModel internal constructor(
                                     sendBlockNotice = null,
                                 )
                             },
+                            recall = if (pending.preservesDraft) {
+                                latest.recall
+                            } else {
+                                latest.recall.copy(
+                                    attachedQuotes = persistentListOf(),
+                                    excludedMemoryIds = persistentSetOf(),
+                                    sendBlockReason = null,
+                                    isVerifyingForSend = false,
+                                )
+                            },
                         )
                         saveCurrentSessionDraft()
                         if (visibleSessionId == pending.sessionId) {
@@ -1492,6 +2748,8 @@ class ProjectSessionViewModel internal constructor(
                             )
                         }
                     } else if (!pending.preservesDraft) {
+                        pendingRecallFingerprint = null
+                        pendingRecallClientMessageId = null
                         if (latest.sessionId == pending.sessionId) {
                             if (!latest.isSending) {
                                 val remainingText = if (latest.inputText.trim() == pending.submittedText) "" else latest.inputText
@@ -1501,6 +2759,11 @@ class ProjectSessionViewModel internal constructor(
                                 mutableState.value = latest.copy(
                                     inputText = remainingText,
                                     attachments = remainingAttachments,
+                                    recall = latest.recall.copy(
+                                        attachedQuotes = persistentListOf(),
+                                        excludedMemoryIds = persistentSetOf(),
+                                        sendBlockReason = null,
+                                    ),
                                 )
                                 saveCurrentSessionDraft()
                             }
@@ -1526,19 +2789,41 @@ class ProjectSessionViewModel internal constructor(
                 }
                 .onFailure { error ->
                     if (error is CancellationException) throw error
+                    if (error is UnauthorizedSessionException) {
+                        originatingHost?.let { sessionExpiry?.expire(it) }
+                    }
                     val pending = pendingSendsById.remove(sendId) ?: return@onFailure
                     val latest = mutableState.value
                     if (latest.sessionId == pending.sessionId && activeSendId == sendId) {
                         activeSendId = null
-                        val msg = error.message ?: "메시지를 보내지 못했습니다"
-                        val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
-                        mutableState.value = latest.copy(
-                            isSending = false,
-                            sendingAttachmentCount = 0,
-                            errorMessage = msg,
-                            isConnectionLost = offlineError,
+                        val isRecallError = ConversationRecallPolicy.isRecallSendError(
+                            error = error,
+                            sentQuotes = quoteRefs.isNotEmpty(),
+                            sentExcludes = excludeMemoryIds.isNotEmpty(),
                         )
-                        effectChannel.trySend(msg)
+                        if (isRecallError) {
+                            val reason = ConversationRecallPolicy.classifyError(error)
+                            if (reason == ConversationRecallBlockReason.IdempotencyKeyConflict) {
+                                pendingRecallFingerprint = null
+                                pendingRecallClientMessageId = null
+                            }
+                            mutableState.value = latest.copy(
+                                isSending = false,
+                                sendingAttachmentCount = 0,
+                                recall = latest.recall.copy(sendBlockReason = reason),
+                            )
+                            effectChannel.trySend(reason.userFacingMessageKo)
+                        } else {
+                            val msg = error.message ?: "메시지를 보내지 못했습니다"
+                            val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+                            mutableState.value = latest.copy(
+                                isSending = false,
+                                sendingAttachmentCount = 0,
+                                errorMessage = msg,
+                                isConnectionLost = offlineError,
+                            )
+                            effectChannel.trySend(msg)
+                        }
                     }
                 }
         }
@@ -1650,6 +2935,19 @@ class ProjectSessionViewModel internal constructor(
         } else {
             current.starter
         }
+        val nextRecall = if (shouldClearStarters) {
+            recallMemoriesJob?.cancel()
+            recallMemoriesJob = null
+            current.recall.copy(
+                nextSessionMemories = persistentListOf(),
+                nextSessionPlan = null,
+                excludedMemoryIds = persistentSetOf(),
+                isLoadingMemories = false,
+                memoriesError = null,
+            )
+        } else {
+            current.recall
+        }
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
@@ -1660,6 +2958,7 @@ class ProjectSessionViewModel internal constructor(
             errorMessage = null,
             isConnectionLost = false,
             starter = nextStarter,
+            recall = nextRecall,
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
@@ -1669,6 +2968,12 @@ class ProjectSessionViewModel internal constructor(
                 starterIssuesJob?.isActive != true
             ) {
                 loadStarterIssuesInternal(activeSessionId, projectId)
+            }
+            if (projectId.isNotEmpty() &&
+                (!nextRecall.isLoadedMemoriesOnce || nextRecall.loadedMemoriesProjectId != projectId) &&
+                recallMemoriesJob?.isActive != true
+            ) {
+                loadNextSessionMemoriesInternal(activeSessionId, projectId)
             }
         }
     }
@@ -1752,6 +3057,7 @@ class ProjectSessionViewModel internal constructor(
         workItemsHistoryJob?.cancel()
         starterIssuesJob?.cancel()
         starterRevalidationJob?.cancel()
+        cancelRecallJobs(resetIdempotency = true)
         starterRequestGuard.invalidate()
         super.onCleared()
     }

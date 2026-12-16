@@ -138,6 +138,7 @@ internal fun UnifiedChatComposer(
     focusRequester: FocusRequester? = null,
     cursorToEndRevision: Int = 0,
     headerContextSlot: (@Composable () -> Unit)? = null,
+    recallContextSlot: (@Composable () -> Unit)? = null,
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
     showVoiceButton: Boolean = true,
@@ -284,6 +285,19 @@ internal fun UnifiedChatComposer(
                         ),
                 ) {
                     headerContextSlot()
+                }
+            }
+            if (recallContextSlot != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = AgentFlowSpacing.s3u,
+                            end = AgentFlowSpacing.s3u,
+                            top = AgentFlowSpacing.s1u,
+                        ),
+                ) {
+                    recallContextSlot()
                 }
             }
             VoiceListeningStrip(
