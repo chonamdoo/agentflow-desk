@@ -199,19 +199,25 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 
 ## 11. 병합 전 확인 목록 적용 대조 (#1494)
 
-기준: [`REVIEW.md`](../../REVIEW.md) §9 네 칸. 대상은 2026-12-16 `main`에 병합된 PR 4건이다. 근거는 `gh pr view <번호> --json body,files,headRefOid,mergeCommit` 출력과 PR 본문만 쓴다.
+기준: [`REVIEW.md`](../../REVIEW.md) §9 네 칸. 네 PR 모두 §9 도입 전에 병합됐다. 아래 결과는 위반 판정이 아니라 기준을 시범 적용한 결과다.
+
+- **표본**: 2026-12-16(UTC) `main`에 병합된 PR 중 영역이 서로 다른 4건(웹 UI, QA 서버·노드, 백업 복원 서버, Android)을 골랐다. 그날 병합된 PR 전체가 아니다. 예를 들어 `#1595`, `#1600`도 같은 날 병합됐다.
+- **근거 출처**: `gh pr view <번호> --json body,files,headRefOid,mergeCommit,reviews` 출력, PR 본문, 병합 커밋의 시험 코드(`git show <병합 커밋>:<경로>`), GitHub compare API(`gh api repos/<owner>/<repo>/compare/<head>...<증거 커밋>`), 현재 `main`의 클라이언트 코드 검색.
+- **용어**: `기록 누락`은 PR 본문에 적어야 할 내용이 없다는 뜻이다. `근거 누락`은 확인 근거가 없거나 §9 기준으로 무효라는 뜻이다. `일부`는 근거가 있으나 §9 필수 요소가 빠졌다는 뜻이다.
+- **연관 경로 회귀 공통 기준**: 바꾼 파일의 시험 출력이 있어도 찾아본 호출자 목록과 이 문서 해당 행이 없으면 `일부`다. 네 PR 모두 둘 다 적지 않았다.
 
 | PR | head → 병합 커밋 | 바꾼 영역 | 실제 화면 표시 | 동작 | 권한 | 연관 경로 회귀 |
 |---|---|---|---|---|---|---|
-| #1599 | `fbff1ed06` → `8c79afbf5` | `app/apps/web` 홈·사이드바 9개 파일 | 있음: 두 테마·다섯 너비 캡처와 실측표. **누락**: 증거 링크 커밋 `80c10025d`가 head의 조상이 아님(GitHub compare: `diverged`, ahead 4·behind 4) | 있음: `e2e/home-start-layout.spec.ts` 1건, 마우스·터치·가로 320px | 해당 없음(인증·권한 경로 변경 없음). **누락**: 사유 기록 없음 | 있음: 웹 단위 39건, `tsc --noEmit`, `vite build` |
-| #1597 | `70e12158a` → `77e1f3407` | 계약 `§27.5`·모델·DB·서버·`af-qa-node` 11개 파일 | 해당 없음(클라이언트 파일 변경 없음). **누락**: 사유 기록 없음 | 있음: 실서버 HTTP + 실제 `af-qa-node` E2E `qa_node_report_evidence_real_node_e2e` 10건 | 일부: 같은 `leaseId`·`nodeId` 조건을 계약에 명시. 다른 `leaseId`·`nodeId` 거부 사례는 본문과 시험 이름에서 찾지 못함 [미확인] | 있음: 모델 반례 0·변이 16/16, `qa_node_lease_and_room_dedup` 2건 |
-| #1593 | `477b890e4` → `a680f2eb5` | 백업 복원 서버 3개 파일 | 해당 없음(클라이언트 파일 변경 없음). **누락**: 사유 기록 없음 | 있음: `bots_backup_onboarding_e2e` 4건 | 있음: 복원 시 MCP 토큰 폐기·키 등록 초기화 단위 시험과 E2E | 일부: 바꾼 파일의 시험만 기록. 다른 복원 호출자 확인 기록 없음 |
-| #1590 | `4732d287f` → `527334944` | Android `:domain`·`:data` 3개 파일 | **누락**: 오프라인 승인 목록 표시가 바뀌는데 실기기·에뮬레이터 화면 근거 없음 | **누락**: 실서버 여정 없이 JVM 단위 시험(`ApprovalFeedOfflineCacheTest` 6건)만 있음(`REVIEW.md` §8 `BLOCKING` 조건) | 있음: `401` 비우기 시험 | 있음: `:app:testDebugUnitTest` 392건 |
+| #1599 | `fbff1ed06` → `8c79afbf5` | `app/apps/web` 홈·사이드바 9개 파일 | **근거 누락(무효)**: 두 테마·다섯 너비 캡처와 실측표가 있으나 링크 커밋 `80c10025d`가 head에서 갈라짐(compare `diverged`, ahead 4·behind 4). `merge-base < evidence_sha <= head` 불충족 | 있음: `e2e/home-start-layout.spec.ts` 1건, 마우스·터치·가로 320px | 해당 없음 판단은 맞음(파일 목록에 인증·권한 경로 없음). **기록 누락**: 사유 | 일부: 웹 단위 39건, `tsc --noEmit`, `vite build`. **기록 누락**: 찾아본 호출자 목록·해당 행 |
+| #1597 | `70e12158a` → `77e1f3407` | 계약 `§27.5`·모델·DB·서버·`af-qa-node` 11개 파일 | **근거 누락**: 클라이언트 파일 변경은 없음(파일 목록 확인). 그러나 늦은 보고의 최종 상태가 취소 요청 시 `unknown`에서 `cancelled`로 바뀌고, 웹 QA 카드는 두 상태를 다르게 표시함(`app/apps/web/src/components/qa/qa-platform-card.tsx:47`, `:56`). §9 해당 없음 조건 2 불충족. 화면 근거 없음 | 있음: 실서버 HTTP + 실제 `af-qa-node` E2E `qa_node_report_evidence_real_node_e2e` 10건 | 일부: 같은 `leaseId`·`nodeId` 허용 사례와 취소 요청 없는 대조 사례 있음. 다른 `leaseId`·`nodeId` 거부 사례는 본문과 시험 이름에서 찾지 못함 [미확인] | 일부: 모델 반례 0·변이 16/16, `qa_node_lease_and_room_dedup` 2건. **기록 누락**: 찾아본 호출자 목록·해당 행 |
+| #1593 | `477b890e4` → `a680f2eb5` | 백업 복원 서버 3개 파일 | 해당 없음 조건 1 충족(클라이언트 파일 변경 없음, 파일 목록 확인). 조건 2 [미확인]: 복원 때 보관 처리된 계정이 웹 설정 계정 목록(`app/apps/web/src/components/settings/provider-accounts.tsx`)에서 바뀌어 보이는지 확인 안 함. **기록 누락**: 사유 | 있음: `bots_backup_onboarding_e2e` 4건 | 있음: E2E `c38_offline_restore_does_not_revive_revoked_accounts_keys_or_mcp_tokens`가 유지 계정(허용)과 보관 계정·폐기 MCP 토큰(거부)을 함께 확인 | 일부: 바꾼 파일의 단위·E2E 시험. **기록 누락**: 찾아본 호출자 목록·해당 행 |
+| #1590 | `4732d287f` → `527334944` | Android `:domain`·`:data` 3개 파일 | **근거 누락**: UI 파일 변경은 없으나 오프라인 승인 목록 상태(`Loaded` → `Error`)가 바뀜. 실기기·에뮬레이터 화면 근거 없음 | **근거 누락**: 실서버 여정 없이 JVM 단위 시험(`ApprovalFeedOfflineCacheTest` 6건)만 있음(`REVIEW.md` §8 `BLOCKING` 조건) | 있음: `401` 비우기(거부)와 실패 뒤 복구(허용) 시험 | 일부: `:app:testDebugUnitTest` 392건. **기록 누락**: 찾아본 호출자 목록·해당 행 |
 
-공통 누락:
+공통 기록 누락:
 
 - 4건 모두 PR 양식의 `미실행 항목과 사유` 칸이 본문에 없다.
 - 4건 모두 `af-arch-lint` 출력이 본문에 없다.
-- 4건 모두 GitHub 리뷰 기록이 비어 있다. 리뷰 결과는 PR 본문 문장으로만 남았다.
 
-후속: #1590의 실서버 여정·화면 근거는 #1606, #1597의 다른 `leaseId`·`nodeId` 거부 사례는 #1607에서 추적한다.
+관찰: 4건 모두 GitHub 리뷰 기록(`reviews`)이 0건이고, 리뷰 결과는 PR 본문 문장에만 있다. §9 요구 사항은 아니다.
+
+후속: #1590의 실서버 여정·화면 근거는 #1606, #1597의 다른 `leaseId`·`nodeId` 거부 사례는 #1607에서 추적한다. #1597의 QA 카드 화면 근거와 #1593의 계정 목록 화면 확인은 추적 이슈가 아직 없다.
