@@ -15,6 +15,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.model.journey.AndroidCounterexampleArtifact
 import com.agentflow.mobile.core.model.journey.AndroidCounterexampleShrinker
+import com.agentflow.mobile.core.model.journey.AndroidCurrentRunProvenance
 import com.agentflow.mobile.core.model.journey.AndroidJourneyActor
 import com.agentflow.mobile.core.model.journey.AndroidJourneyApprovalAction
 import com.agentflow.mobile.core.model.journey.AndroidJourneyCommand
@@ -234,6 +235,22 @@ object AndroidStateJourneyRealServerRunner {
     private fun sha256File(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun sha256RunnerClassBytes(): String {
+        val stream = requireNotNull(
+            AndroidStateJourneyRealServerRunner::class.java.getResourceAsStream("AndroidStateJourneyRealServerRunner.class"),
+        ) { "Unable to read AndroidStateJourneyRealServerRunner.class bytes" }
+        val md = MessageDigest.getInstance("SHA-256")
+        stream.use { input ->
             val buf = ByteArray(8192)
             while (true) {
                 val n = input.read(buf)
@@ -890,15 +907,32 @@ object AndroidStateJourneyRealServerRunner {
                         approvalBotId = botId,
                         guardControl = AndroidJourneyGuardControl.ObserveFault(mutation),
                     )
+                    val currentRun = AndroidCurrentRunProvenance.createSigned(
+                        commitSha = commitSha,
+                        buildId = "real-srv-${server.serverBinSha256.take(12)}",
+                        serverBinSha256 = server.serverBinSha256,
+                        runnerBinSha256 = sha256RunnerClassBytes(),
+                        signingKey = signingKey,
+                    )
                     val verdict = AndroidJourneyReplayJudge.judge(
                         recorded = artifact,
-                        currentServerBinSha256 = server.serverBinSha256,
+                        currentRun = currentRun,
                         replayFailure = replayFailure,
                         mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                         signingKey = signingKey,
                     )
                     require(verdict == AndroidJourneyReplayVerdict.REPRODUCED && verdict.exitCode == 1) {
                         "Expected REPRODUCED(1) for ${mutation.wire}, got $verdict"
+                    }
+                    val tamperedCurrentVerdict = AndroidJourneyReplayJudge.judge(
+                        recorded = artifact,
+                        currentRun = currentRun.copy(buildId = "tampered"),
+                        replayFailure = replayFailure,
+                        mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
+                        signingKey = signingKey,
+                    )
+                    require(tamperedCurrentVerdict == AndroidJourneyReplayVerdict.SIGNATURE_REJECTED && tamperedCurrentVerdict.exitCode == 5) {
+                        "Expected SIGNATURE_REJECTED(5) on tampered currentRun for ${mutation.wire}, got $tamperedCurrentVerdict"
                     }
 
                     val serialized = artifactJson.encodeToString(artifact)
