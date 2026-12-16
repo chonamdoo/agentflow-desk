@@ -663,11 +663,7 @@ fn mask_non_mention_regions(prompt: &str) -> String {
     String::from_utf8(masked).unwrap_or_else(|_| prompt.to_string())
 }
 
-pub fn resolve_room_mentioned_bots<'a>(
-    prompt: &str,
-    member_bots: &'a [Value],
-) -> (Vec<&'a Value>, String) {
-    let masked = mask_non_mention_regions(prompt);
+fn room_mention_candidates(member_bots: &[Value]) -> Vec<(&Value, String)> {
     let mut candidates: Vec<(&Value, String)> = Vec::new();
     for bot in member_bots
         .iter()
@@ -686,6 +682,75 @@ pub fn resolve_room_mentioned_bots<'a>(
         }
     }
     candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
+    candidates
+}
+
+pub(crate) fn room_mention_rejection(prompt: &str, member_bots: &[Value]) -> Option<DbError> {
+    let masked = mask_non_mention_regions(prompt);
+    let candidates = room_mention_candidates(member_bots);
+    let mut cursor = 0usize;
+    while let Some(rel_at) = masked[cursor..].find('@') {
+        let index = cursor + rel_at;
+        cursor = index + 1;
+        if masked[..index].ends_with(|ch: char| !is_mention_prefix_boundary(ch)) {
+            continue;
+        }
+        let suffix = &masked[index + 1..];
+        let mut best_len: Option<usize> = None;
+        let mut matched_ids: Vec<&str> = Vec::new();
+        for (bot, name) in &candidates {
+            let name_len = name.chars().count();
+            if best_len.is_some_and(|len| name_len < len) {
+                break;
+            }
+            if strip_prefix_case_insensitive(suffix, name)
+                .and_then(strip_mention_boundary)
+                .is_none()
+            {
+                continue;
+            }
+            best_len = Some(name_len);
+            let bot_id = bot["botId"].as_str().unwrap_or_default();
+            if !matched_ids.contains(&bot_id) {
+                matched_ids.push(bot_id);
+            }
+        }
+        match matched_ids.as_slice() {
+            [] => {
+                let token: String = suffix
+                    .chars()
+                    .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+                    .collect();
+                let token = token.trim_end_matches('.');
+                if !token.is_empty() {
+                    return Some(DbError::InvalidInput {
+                        code: "invalid_reply_target",
+                        message: format!(
+                            "@{token}은(는) 이 그룹방의 활성 멤버가 아닙니다. 멤버를 다시 지정하세요."
+                        ),
+                    });
+                }
+            }
+            [_] => {}
+            [first, second, ..] => {
+                return Some(DbError::InvalidInput {
+                    code: "ambiguous_bot_mention",
+                    message: format!(
+                        "같은 이름의 봇이 있어요. 봇 ID로 한 명만 지정하세요. 예: @{first}, @{second}"
+                    ),
+                });
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_room_mentioned_bots<'a>(
+    prompt: &str,
+    member_bots: &'a [Value],
+) -> (Vec<&'a Value>, String) {
+    let masked = mask_non_mention_regions(prompt);
+    let candidates = room_mention_candidates(member_bots);
 
     let mut matched_bots: Vec<&Value> = Vec::new();
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -1884,6 +1949,12 @@ pub(crate) fn room_opening_rejection(
         if bot["state"] == "active" {
             bots.push(bot);
         }
+    }
+    if matches!(opening.reply, RoomReplyTarget::Auto)
+        && opening.explicit.is_none()
+        && let Some(err) = room_mention_rejection(opening.content, &bots)
+    {
+        return Err(err);
     }
     let mode = room["mode"].as_str().unwrap_or("coordinator");
     let ids: Vec<_> = bots.iter().filter_map(|b| b["botId"].as_str()).collect();
@@ -6761,6 +6832,59 @@ mod tests {
 
         let (ignored, _) = resolve_room_mentioned_bots("`@beta` `https://x/@alpha` 텍스트", &bots);
         assert!(ignored.is_empty());
+    }
+
+    #[test]
+    fn room_mention_rejection_refuses_unknown_and_ambiguous_targets_but_keeps_plain_text() {
+        let bots = vec![
+            json!({ "botId": "bot-alpha", "state": "active", "slug": "alpha", "displayName": "Same" }),
+            json!({ "botId": "bot-beta", "state": "active", "slug": "beta", "displayName": "Same" }),
+            json!({ "botId": "bot-gamma", "state": "active", "slug": "gamma", "displayName": "감마 봇" }),
+            json!({ "botId": "bot-paused", "state": "paused", "slug": "paused", "displayName": "Paused" }),
+        ];
+        let code = |prompt: &str| match room_mention_rejection(prompt, &bots) {
+            Some(DbError::InvalidInput { code, .. }) => Some(code),
+            Some(other) => panic!("unexpected error for {prompt}: {other:?}"),
+            None => None,
+        };
+
+        for prompt in [
+            "@does-not-exist ping",
+            "@beta @does-not-exist ping",
+            "(@ghost) 확인",
+            "@paused 다시 해줘",
+            "@everyone 모두 답해줘",
+            "@없는봇에게 부탁해",
+        ] {
+            assert_eq!(code(prompt), Some("invalid_reply_target"), "{prompt}");
+        }
+        for prompt in ["@Same 검토해줘", "@same, 확인", "@alpha @Same 비교"] {
+            assert_eq!(code(prompt), Some("ambiguous_bot_mention"), "{prompt}");
+        }
+        for prompt in [
+            "@beta @alpha @beta 보안 검토해줘",
+            "@감마 봇 정리해줘",
+            "@감마봇 정리해줘",
+            "@gamma에게 맡겨",
+            "메일은 owner@example.com 으로 보내",
+            "`@ghost` 와 https://x.test/@ghost 는 예시",
+            "> @ghost 인용\n@alpha 실제 지시",
+            "```\n@ghost\n```\n@beta 진행",
+            "@ 기호만 쓴 문장",
+            "아무 멘션 없는 문장",
+        ] {
+            assert_eq!(code(prompt), None, "{prompt}");
+        }
+        if let Some(DbError::InvalidInput { message, .. }) =
+            room_mention_rejection("@Same 검토", &bots)
+        {
+            assert!(
+                message.contains("@bot-alpha") && message.contains("@bot-beta"),
+                "{message}"
+            );
+        } else {
+            panic!("ambiguous mention must be rejected");
+        }
     }
 
     #[test]

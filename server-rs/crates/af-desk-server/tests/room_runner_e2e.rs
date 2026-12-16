@@ -3724,6 +3724,233 @@ async fn room_selected_nonlocal_member_is_not_dropped_or_replaced_by_ready_coord
 }
 
 #[tokio::test]
+async fn room_mentions_reject_unknown_ambiguous_and_stop_and_send_hits_named_bot() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (status, twin) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-twin",
+                "slug": "bot-twin",
+                "displayName": "클로드 리뷰봇",
+                "role": "reviewer",
+                "agentHarness": "claude",
+                "model": "claude-test-model"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{twin}");
+    assert_eq!(twin["bot"]["displayName"], "클로드 리뷰봇 2", "{twin}");
+    let (status, renamed) = fixture
+        .request(
+            Method::PATCH,
+            "/api/bots/bot-twin",
+            json!({ "displayName": "클로드 리뷰봇" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    let (status, twin) = fixture
+        .request(Method::GET, "/api/bots/bot-twin", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{twin}");
+    assert_eq!(twin["bot"]["displayName"], "클로드 리뷰봇", "{twin}");
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-c12",
+                "name": "C12 Mentions",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-a",
+                "memberBotIds": ["bot-a", "bot-b", "bot-twin"]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let path = "/api/bots/rooms/room-c12/messages";
+    let (_, baseline) = fixture
+        .request(Method::GET, "/api/rooms/room-c12", Value::Null)
+        .await;
+
+    for (content, code) in [
+        ("@does-not-exist ping", "invalid_reply_target"),
+        ("@bot-claude @does-not-exist ping", "invalid_reply_target"),
+        ("@everyone 모두 답해줘", "invalid_reply_target"),
+        ("@클로드 리뷰봇 검토해줘", "ambiguous_bot_mention"),
+        ("@클로드리뷰봇 검토해줘", "ambiguous_bot_mention"),
+    ] {
+        let (status, error) = fixture
+            .request(Method::POST, path, json!({ "content": content }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{content}: {error}");
+        assert_eq!(error["error"]["code"], code, "{content}: {error}");
+        let (_, current) = fixture
+            .request(Method::GET, "/api/rooms/room-c12", Value::Null)
+            .await;
+        for field in ["state", "turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], baseline[field], "{content} {field}");
+        }
+        assert_eq!(fixture.call_count(), 0, "{content}");
+    }
+
+    let (status, explicit) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({
+                "content": "@does-not-exist 명시 대상 우선",
+                "replyTarget": { "mode": "bot", "botId": "bot-b" }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{explicit}");
+    let explicit_done = fixture.wait_for_room_state("room-c12", "COMPLETED").await;
+    assert_eq!(fixture.call_count(), 1);
+    assert_eq!(fixture.invocation(1, "provider"), "claude");
+    let explicit_messages = explicit_done["messages"].as_array().expect("messages");
+    assert_eq!(explicit_messages.len(), 2);
+    assert_eq!(explicit_messages[1]["senderBotId"], "bot-b");
+
+    let (status, plain) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({ "content": "@bot-claude 메일 owner@example.com 과 `@ghost` 예시만 확인" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let plain_done = fixture.wait_for_room_state("room-c12", "COMPLETED").await;
+    assert_eq!(fixture.call_count(), 2);
+    assert_eq!(fixture.invocation(2, "provider"), "claude");
+    let plain_messages = plain_done["messages"].as_array().expect("messages");
+    assert_eq!(plain_messages.len(), 4);
+    assert_eq!(plain_messages[3]["senderBotId"], "bot-b");
+
+    let (status, slow_sent) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({ "content": "@bot-codex SLOW_TURN stuck run" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{slow_sent}");
+    let slow_chain = slow_sent["activeChainId"]
+        .as_str()
+        .expect("slow chain")
+        .to_string();
+    let slow_turn_seq = slow_sent["turnSeq"].as_i64().expect("slow turnSeq");
+    let pid_file = fixture.root.join("slow.pid");
+    tokio::time::timeout(TIMEOUT, async {
+        while !pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("slow CLI started");
+    assert_eq!(fixture.call_count(), 3);
+    assert_eq!(fixture.invocation(3, "provider"), "codex");
+    let slow_pid = fs::read_to_string(&pid_file)
+        .expect("read slow pid")
+        .trim()
+        .to_string();
+    let (_, before_bad_stop) = fixture
+        .request(Method::GET, "/api/rooms/room-c12", Value::Null)
+        .await;
+
+    for content in [
+        "@does-not-exist Fresh topic after stop_and_send",
+        "@클로드 리뷰봇 Fresh topic after stop_and_send",
+    ] {
+        let (status, rejected) = fixture
+            .request(
+                Method::POST,
+                path,
+                json!({
+                    "content": content,
+                    "sendMode": "stop_and_send",
+                    "turnSeq": slow_turn_seq
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{content}: {rejected}");
+        let still_alive = std::process::Command::new("kill")
+            .args(["-0", &slow_pid])
+            .status()
+            .expect("check slow pid")
+            .success();
+        assert!(
+            still_alive,
+            "rejected stop_and_send must not stop the running target: {content}"
+        );
+        let (_, current) = fixture
+            .request(Method::GET, "/api/rooms/room-c12", Value::Null)
+            .await;
+        for field in ["turnSeq", "activeChainId", "messages"] {
+            assert_eq!(current[field], before_bad_stop[field], "{content} {field}");
+        }
+        assert_eq!(fixture.call_count(), 3, "{content}");
+    }
+
+    let (status, restarted) = fixture
+        .request(
+            Method::POST,
+            path,
+            json!({
+                "content": "@bot-claude Fresh topic after stop_and_send",
+                "sendMode": "stop_and_send",
+                "turnSeq": slow_turn_seq
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restarted}");
+    assert_eq!(restarted["steered"], false);
+    assert_ne!(restarted["activeChainId"], slow_chain);
+    let restarted_done = fixture.wait_for_room_state("room-c12", "COMPLETED").await;
+    assert_eq!(fixture.call_count(), 4);
+    assert_eq!(fixture.invocation(4, "provider"), "claude");
+    let fresh_prompt = fixture.invocation(4, "prompt");
+    assert!(
+        fresh_prompt.contains("Fresh topic after stop_and_send"),
+        "{fresh_prompt}"
+    );
+    let messages = restarted_done["messages"].as_array().expect("messages");
+    let fresh_index = messages
+        .iter()
+        .rposition(|m| {
+            m["senderRole"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Fresh topic after stop_and_send"))
+        })
+        .expect("fresh owner message");
+    let after_fresh: Vec<&Value> = messages[fresh_index + 1..]
+        .iter()
+        .filter(|m| m["senderRole"] != "system")
+        .collect();
+    assert!(!after_fresh.is_empty(), "{restarted_done}");
+    for reply in &after_fresh {
+        assert_eq!(reply["senderBotId"], "bot-b", "{reply}");
+    }
+    let fresh_replies = after_fresh
+        .iter()
+        .filter(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("FRESH_BOT_B_REPLY"))
+        })
+        .count();
+    assert_eq!(fresh_replies, 1, "{restarted_done}");
+    assert!(
+        messages.iter().all(|m| m["senderBotId"] != "bot-twin"),
+        "{restarted_done}"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn agy_coordinator_hands_off_through_desk_mcp_tool_and_ignores_tags() {
     let fixture = Fixture::start().await;
     fixture.create_two_bots().await;
