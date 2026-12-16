@@ -395,7 +395,7 @@ for f in $(find tests/journeys -name '*.journey.json' ! -name 'TEMPLATE.journey.
 |---|---|---|
 | `:1526` PASS는 필수 시험이 모두 통과하고 결속 사슬이 맞을 때만 | 승인하지 않았고 노드가 가져간 적도 없는 요청에 `{"verdict":"pass"}`만 보내도 `PASS`로 기록된다. 저장소의 시험이 이 동작을 단언한다(`af-desk-server/tests/mobile_qa_contract.rs:262-285`). 실패 여정 `x06-qa-pass-requires-lease-and-evidence`: `status 200 != 409`, 응답은 `"verdict":"PASS"`, `"leaseId":null`, `"bindingChain":null`, `"tests":[]`이고 `builtCommitSha`에는 요청한 커밋이 그대로 채워져 있다 | 연결 — 임대와 증거가 없는 보고는 거부 |
 | `:1508` 승인은 사람만, 두 번 승인은 한 번과 같다 | 승인자는 요청 본문의 문자열이고 없으면 `"local-human"`이다(`routes_batch2/automations_github_qa.rs:2443-2447`). 로그인한 세션에서 가져오지 않는다 | 연결 — 승인자는 세션에서 (P6과 같은 원칙) |
-| `:1517` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:225-243`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다 |
+| `:1517` QA 전용 체크아웃에서 `HEAD == commit_sha`일 때만 빌드 | 노드가 외부 실행기에 넘기는 인자에 커밋이 없다(`af-qa-node/src/executor.rs:232-250`) | 숨김 — 결속이 집행될 때까지 "원격 PR 검증" 카드를 능력 깃발로 숨긴다 |
 | `:1502` 커밋 SHA는 서버가 가진 `af` 투영에서만 | 서버는 본문의 `commitSha`를 필수로 받는다(`af-desk-db/src/write.rs:3030-3037`). 웹의 요청 본문 형식에는 그 필드가 없다(`app/packages/contracts/src/qa.ts:117-123`). 웹에서 만든 QA 요청은 400이 된다(코드를 읽어 확인, 실행은 안 함) | 연결 — 서버가 투영에서 채운다 |
 | `:1501` QA 결과는 완료·병합을 승인하지 않는다 | 계약 형식에서 `isAfRunDone`이 항상 거짓이다(`app/packages/contracts/src/qa.ts:114`). 위 시험 `:285`도 이를 단언한다 | 지켜지고 있다 |
 

@@ -206,3 +206,38 @@ fn af_run_blocked_and_downgraded_reports_need_no_evidence_files() {
     assert_eq!(downgraded["verdict"], "BLOCKED");
     assert_eq!(downgraded["code"], "binding_mismatch");
 }
+
+#[test]
+fn lease_that_expires_while_evidence_is_verified_is_stale_and_not_recorded() {
+    let rid = "req-ev-expire-mid-verify";
+    let db = setup(rid);
+    let lease = claim_and_start(&db, rid, 1);
+    let root = evidence_root("expire-mid-verify");
+    write_evidence(&db, &root, rid, 1, "summary.json", br#"{"ok":true}"#);
+    write_evidence(&db, &root, rid, 1, "report.html", b"<html>report</html>");
+    let now = af_desk_db::qa_nodes_leases::now_mono_ms();
+
+    let late = af_desk_db::test_support::report_qa_attempt_with_evidence_files_at(
+        &db,
+        Some(rid),
+        Some("android"),
+        Some(1),
+        &bound_report(rid, 1, &lease, "PASS"),
+        &root,
+        (now, now + 3_600_000),
+    );
+    assert!(
+        matches!(
+            late,
+            Err(DbError::Conflict {
+                code: "stale_lease",
+                ..
+            })
+        ),
+        "a lease that expired before the result is written must be stale, got {late:?}"
+    );
+    let attempt = db.get_qa_request(rid).expect("request")["attempts"][0].clone();
+    assert_ne!(attempt["state"], "reported", "attempt: {attempt}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

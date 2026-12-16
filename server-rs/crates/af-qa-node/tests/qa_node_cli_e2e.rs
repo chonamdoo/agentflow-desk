@@ -87,6 +87,7 @@ enum HeartbeatMode {
     Ok,
     CancelRequested,
     StaleLease409,
+    Unavailable503,
 }
 
 struct MockDeskState {
@@ -300,6 +301,15 @@ async fn handle_mock_request(
                         "state": "running",
                         "cancelRequested": true,
                         "leaseExpiresInMs": 60000
+                    }),
+                ),
+                HeartbeatMode::Unavailable503 => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "error": {
+                            "code": "unavailable",
+                            "message": "try again"
+                        }
                     }),
                 ),
                 HeartbeatMode::StaleLease409 => (
@@ -2332,6 +2342,92 @@ async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
 
     srv.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn run_gate_job_with_heartbeat(
+    tag: &str,
+    mode: HeartbeatMode,
+) -> (RunOnceOutcome, bool, Vec<RecordedRequest>) {
+    let root = temp_dir(tag);
+    let secret_token = "cds_gate_heartbeat_token_778800";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs.push_back(make_claimed_job(
+            &format!("req-{tag}"),
+            &format!("lease-{tag}"),
+        ));
+        st.heartbeat_mode = mode;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&script)),
+        opts,
+    )
+    .expect("create runner");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+        .await
+        .expect("run_once finishes")
+        .expect("run_once");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ran = touched.exists();
+    let requests = state.lock().expect("lock").requests.clone();
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+    (outcome, ran, requests)
+}
+
+#[tokio::test]
+async fn gate_stays_closed_while_the_server_cannot_confirm_the_lease() {
+    let (outcome, ran, requests) =
+        run_gate_job_with_heartbeat("gate-503", HeartbeatMode::Unavailable503).await;
+    assert!(
+        !ran,
+        "app-qa must not touch the device without a confirmed lease"
+    );
+    assert!(
+        matches!(&outcome, RunOnceOutcome::Reported { verdict, .. } if verdict == "BLOCKED"),
+        "outcome: {outcome:?}"
+    );
+    let report = requests
+        .iter()
+        .find(|r| r.path.ends_with("/report"))
+        .expect("the withheld run is reported");
+    assert_eq!(report.json()["code"], "infra_error");
+    assert_eq!(report.json()["failedStep"], "lease_check_unavailable");
+    assert!(
+        !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
+        "nobody asked to cancel"
+    );
+}
+
+#[tokio::test]
+async fn gate_lease_lost_reports_interrupted_instead_of_acknowledging_a_cancel() {
+    let (outcome, ran, requests) =
+        run_gate_job_with_heartbeat("gate-stale", HeartbeatMode::StaleLease409).await;
+    assert!(!ran, "app-qa must not start on a lost lease");
+    assert!(
+        !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
+        "a lost lease is not a cancel request: {outcome:?}"
+    );
+    let report = requests
+        .iter()
+        .find(|r| r.path.ends_with("/report"))
+        .expect("the lost lease is reported as interrupted");
+    assert_eq!(report.json()["verdict"], "BLOCKED");
+    assert_eq!(report.json()["code"], "interrupted");
 }
 
 #[test]

@@ -201,6 +201,13 @@ impl ExecutionHandle {
             .gate_failure
             .take()
             .unwrap_or("process_identity_unavailable");
+        self.withhold(failed_step);
+    }
+
+    pub fn withhold(&mut self, failed_step: &'static str) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.go.take();
+        }
         let withheld = std::mem::replace(&mut self.result, Box::pin(std::future::pending()));
         self.result = Box::pin(async move {
             let mut output = withheld.await;

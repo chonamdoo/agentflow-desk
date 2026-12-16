@@ -25,6 +25,15 @@ pub const DEFAULT_POLL_MS: u64 = 2_000;
 pub const DEFAULT_HEARTBEAT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
 const STARTED_RETRY_ATTEMPTS: usize = 3;
+const GATE_LEASE_CHECK_ATTEMPTS: usize = 3;
+const GATE_LEASE_CHECK_BACKOFF: Duration = Duration::from_millis(200);
+
+enum GateCheck {
+    Open,
+    CancelRequested,
+    LeaseLost,
+    Unconfirmed,
+}
 const STARTED_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
@@ -503,6 +512,37 @@ impl QaNodeRunner {
             .unwrap_or_else(|| ClientError::Transport("started failed after retries".to_string())))
     }
 
+    async fn confirm_lease_before_gate(&self, job: &ClaimedJob) -> GateCheck {
+        for attempt in 0..GATE_LEASE_CHECK_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(GATE_LEASE_CHECK_BACKOFF).await;
+            }
+            match self
+                .client
+                .heartbeat(
+                    &job.request_id,
+                    &job.platform,
+                    job.attempt,
+                    &job.lease_id,
+                    &self.config.node_id,
+                    self.options.lease_ttl_ms,
+                )
+                .await
+            {
+                Ok(hb) if hb.should_cancel() => return GateCheck::CancelRequested,
+                Ok(_) => return GateCheck::Open,
+                Err(ClientError::HttpStatus {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code == "attempt_cancelled" => return GateCheck::CancelRequested,
+                Err(ref err) if is_lease_abort_error(err) => return GateCheck::LeaseLost,
+                Err(_) => {}
+            }
+        }
+        GateCheck::Unconfirmed
+    }
+
     async fn execute_claimed_job(
         &self,
         job: ClaimedJob,
@@ -613,32 +653,38 @@ impl QaNodeRunner {
         let process = handle.wait_ready().await;
         let started_entry = starting_entry.with_started(job.lease_id.clone(), process);
         self.journal.update_atomic(&started_entry)?;
-        let still_leased = match self
-            .client
-            .heartbeat(
-                &job.request_id,
-                &job.platform,
-                job.attempt,
-                &job.lease_id,
-                &self.config.node_id,
-                self.options.lease_ttl_ms,
-            )
-            .await
-        {
-            Ok(hb) => !hb.should_cancel(),
-            Err(ref err) => !is_lease_abort_error(err),
-        };
-        if !still_leased {
-            handle.cancel().await;
-            self.finish_cancel(&started_entry, &job.lease_id).await?;
-            return Ok(RunOnceOutcome::Cancelled {
-                request_id: job.request_id,
-                platform: job.platform,
-                attempt: job.attempt,
-                lease_id: job.lease_id,
-            });
+        match self.confirm_lease_before_gate(&job).await {
+            GateCheck::Open => handle.release().await,
+            GateCheck::Unconfirmed => handle.withhold("lease_check_unavailable"),
+            GateCheck::CancelRequested => {
+                handle.cancel().await;
+                self.finish_cancel(&started_entry, &job.lease_id).await?;
+                return Ok(RunOnceOutcome::Cancelled {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
+                });
+            }
+            GateCheck::LeaseLost => {
+                handle.cancel().await;
+                let delivered = self
+                    .journal_interrupted_report(&started_entry, job.lease_id.clone())
+                    .await?;
+                return Ok(if delivered {
+                    RunOnceOutcome::Reported {
+                        request_id: job.request_id,
+                        platform: job.platform,
+                        attempt: job.attempt,
+                        lease_id: job.lease_id,
+                        verdict: "BLOCKED".to_string(),
+                        artifacts_uploaded: 0,
+                    }
+                } else {
+                    RunOnceOutcome::Idle
+                });
+            }
         }
-        handle.release().await;
 
         let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
         hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
