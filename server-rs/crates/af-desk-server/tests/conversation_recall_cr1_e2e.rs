@@ -74,6 +74,14 @@ fn set_conversation_quote_enabled(data_dir: &Path, enabled: bool) {
 }
 
 async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {
+    spawn_test_server_on_port(root, 0, fake_cli).await
+}
+
+async fn spawn_test_server_on_port(
+    root: &Path,
+    port: u16,
+    fake_cli: Option<PathBuf>,
+) -> RunningServer {
     let data_dir = root.join("data");
     let lock_home = root.join("lock");
     fs::create_dir_all(&data_dir).expect("data dir");
@@ -81,7 +89,7 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
 
     let cfg = Config {
         host: "127.0.0.1".to_string(),
-        port: 0,
+        port,
         attach_port: None,
         token: TEST_TOKEN.to_string(),
         host_mode: HostMode::Normal,
@@ -100,6 +108,40 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
     let server = spawn_server(cfg, None).await.expect("spawn server");
     server.set_test_provider_bin(fake_cli);
     server
+}
+
+fn write_scoped_mobile_devices(
+    data_dir: &Path,
+    port: u16,
+    devices: &[(&str, &str, &str, &[&str])],
+) {
+    use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+    use sha2::{Digest, Sha256};
+
+    let expires_at =
+        (Utc::now() + ChronoDuration::hours(2)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let mut records = Vec::with_capacity(devices.len());
+    for (id, raw_token, scope, project_ids) in devices {
+        let digest = Sha256::digest(raw_token.as_bytes());
+        let mut hash_hex = String::with_capacity(64);
+        for b in digest {
+            hash_hex.push_str(&format!("{b:02x}"));
+        }
+        records.push(json!({
+            "id": id,
+            "tokenHash": hash_hex,
+            "label": id,
+            "scope": scope,
+            "boundHost": format!("127.0.0.1:{port}"),
+            "expiresAt": expires_at,
+            "projectIds": project_ids
+        }));
+    }
+    fs::write(
+        data_dir.join("remote-access.json"),
+        serde_json::to_vec(&json!({ "devices": records })).expect("serialize remote-access"),
+    )
+    .expect("write remote-access");
 }
 
 async fn http_req_with_token(
@@ -3050,6 +3092,404 @@ async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filte
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{denied_non_wire}");
     assert_eq!(denied_non_wire["error"]["code"], "source_item_not_found");
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cr1_issue_1506_mobile_allowed_project_ids_scope_and_pre_validation_audit_hygiene() {
+    let root = temp_dir("issue-1506-mobile-scope");
+    let data_dir = root.join("data");
+    let proj_a_dir = root.join("proj-a");
+    let proj_b_dir = root.join("proj-b");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&proj_a_dir).expect("proj a dir");
+    fs::create_dir_all(&proj_b_dir).expect("proj b dir");
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let (cli_path, count_file, prompts_dir) = build_recording_fake_claude(&root, None);
+    let db_path = data_dir.join("agentflow.db");
+    let text_a = "SYNTH_1506_SHARED_NEEDLE project A allowed rule";
+    let text_b = "SYNTH_1506_SHARED_NEEDLE project B forbidden secret";
+
+    let (proj_a_id, proj_b_id, sess_a1, sess_a2, sess_b1, sess_b2, sess_none, item_a1, item_b1) = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        let (pa, _) = db
+            .create_project(&json!({
+                "name": "Scope Alpha",
+                "slug": "scope-alpha-1506",
+                "path": proj_a_dir.display().to_string()
+            }))
+            .expect("proj a");
+        let (pb, _) = db
+            .create_project(&json!({
+                "name": "Scope Beta",
+                "slug": "scope-beta-1506",
+                "path": proj_b_dir.display().to_string()
+            }))
+            .expect("proj b");
+        let (sa1, _) = db
+            .create_session(&json!({
+                "projectId": pa.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_a_dir.display().to_string()
+            }))
+            .expect("sa1");
+        let (sa2, _) = db
+            .create_session(&json!({
+                "projectId": pa.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_a_dir.display().to_string()
+            }))
+            .expect("sa2");
+        let (sb1, _) = db
+            .create_session(&json!({
+                "projectId": pb.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_b_dir.display().to_string()
+            }))
+            .expect("sb1");
+        let (sb2, _) = db
+            .create_session(&json!({
+                "projectId": pb.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_b_dir.display().to_string()
+            }))
+            .expect("sb2");
+        let (snone, _) = db
+            .create_session(&json!({
+                "role": "orchestrator",
+                "provider": "claude",
+                "cwd": proj_a_dir.display().to_string()
+            }))
+            .expect("snone");
+        let ta = db
+            .append_session_turn_message(
+                &sa1.id,
+                "messages",
+                &json!({ "text": text_a }),
+                TurnOrigin::Owner,
+            )
+            .expect("ta");
+        let tb = db
+            .append_session_turn_message(
+                &sb1.id,
+                "messages",
+                &json!({ "text": text_b }),
+                TurnOrigin::Owner,
+            )
+            .expect("tb");
+        (
+            pa.id,
+            pb.id,
+            sa1.id,
+            sa2.id,
+            sb1.id,
+            sb2.id,
+            snone.id,
+            ta["itemId"].as_str().expect("item a1").to_string(),
+            tb["itemId"].as_str().expect("item b1").to_string(),
+        )
+    };
+
+    let mobile_std_token = "cds_1506_mobile_std_proj_a_0123456789abcdef";
+    let mobile_ro_token = "cds_1506_mobile_ro_proj_a_0123456789abcdef";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+    let reserved_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    write_scoped_mobile_devices(
+        &data_dir,
+        reserved_port,
+        &[
+            (
+                "dev-1506-std-a",
+                mobile_std_token,
+                "mobile:standard",
+                &[proj_a_id.as_str()],
+            ),
+            (
+                "dev-1506-ro-a",
+                mobile_ro_token,
+                "mobile:readonly",
+                &[proj_a_id.as_str()],
+            ),
+        ],
+    );
+
+    let server = spawn_test_server_on_port(&root, reserved_port, Some(cli_path)).await;
+    let port = server.port();
+
+    let ref_a = json!({
+        "sessionId": sess_a1,
+        "itemId": item_a1,
+        "contentRevision": 1,
+        "contentSha256": af_desk_db::conversation_recall::compute_content_sha256(text_a)
+    });
+    let ref_b = json!({
+        "sessionId": sess_b1,
+        "itemId": item_b1,
+        "contentRevision": 1,
+        "contentSha256": af_desk_db::conversation_recall::compute_content_sha256(text_b)
+    });
+
+    let db_counts = || {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        let audits = db.list_recall_audit(1000).expect("list audits").len();
+        let (sessions, items) = db
+            .with_conn(|conn| {
+                let sessions: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+                let items: i64 = conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+                Ok((sessions, items))
+            })
+            .expect("counts");
+        (sessions, items, audits)
+    };
+    let before = db_counts();
+
+    for token in [mobile_std_token, mobile_ro_token] {
+        let (st, src_err, src_raw) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/sessions/{sess_b1}/items/{item_b1}/source"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{src_err}");
+        assert_eq!(src_err["error"]["code"], "cross_scope_recall_forbidden");
+        assert!(!src_raw.contains(text_b));
+
+        let (st, oracle_err, _) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/sessions/{sess_b1}/items/missing-item-probe/source"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{oracle_err}");
+        assert_eq!(oracle_err["error"]["code"], "cross_scope_recall_forbidden");
+
+        let (st, search_proj_err, search_proj_raw) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            &format!(
+                "/api/search/transcripts?speaker=owner&q=SYNTH_1506_SHARED_NEEDLE&projectId={proj_b_id}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{search_proj_err}");
+        assert_eq!(
+            search_proj_err["error"]["code"],
+            "cross_scope_recall_forbidden"
+        );
+        assert!(!search_proj_raw.contains(text_b));
+
+        let (st, search_sess_err, search_sess_raw) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            &format!(
+                "/api/search/transcripts?speaker=owner&q=SYNTH_1506_SHARED_NEEDLE&sessionId={sess_b1}"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{search_sess_err}");
+        assert_eq!(
+            search_sess_err["error"]["code"],
+            "cross_scope_recall_forbidden"
+        );
+        assert!(!search_sess_raw.contains(text_b));
+
+        let (st, search_all, search_all_raw) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            "/api/search/transcripts?speaker=owner&q=SYNTH_1506_SHARED_NEEDLE",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{search_all}");
+        assert!(search_all_raw.contains(text_a));
+        assert!(!search_all_raw.contains(text_b));
+    }
+
+    for (path, payload) in [
+        (
+            format!("/api/sessions/{sess_b2}/messages"),
+            json!({
+                "input": { "text": "Out-of-scope B to B message quote" },
+                "quoteRefs": [ref_b.clone()]
+            }),
+        ),
+        (
+            format!("/api/sessions/{sess_b2}/steer"),
+            json!({
+                "input": { "text": "Out-of-scope B to B steer quote" },
+                "quoteRefs": [ref_b.clone()]
+            }),
+        ),
+        (
+            "/api/sessions".to_string(),
+            json!({
+                "projectId": proj_b_id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_b_dir.display().to_string(),
+                "input": { "text": "Out-of-scope create B with B quote" },
+                "quoteRefs": [ref_b.clone()]
+            }),
+        ),
+        (
+            "/api/sessions".to_string(),
+            json!({
+                "role": "orchestrator",
+                "provider": "claude",
+                "cwd": proj_a_dir.display().to_string(),
+                "input": { "text": "Out-of-scope projectless create with quote" },
+                "quoteRefs": [ref_a.clone()]
+            }),
+        ),
+        (
+            format!("/api/sessions/{sess_none}/messages"),
+            json!({
+                "input": { "text": "Out-of-scope projectless message with quote" },
+                "quoteRefs": [ref_a.clone()]
+            }),
+        ),
+        (
+            format!("/api/sessions/{sess_a2}/messages"),
+            json!({
+                "input": { "text": "In-scope A with out-of-scope B quote" },
+                "quoteRefs": [ref_b.clone()]
+            }),
+        ),
+        (
+            "/api/sessions".to_string(),
+            json!({
+                "projectId": proj_a_id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": proj_a_dir.display().to_string(),
+                "input": { "text": "In-scope create A with out-of-scope B quote" },
+                "quoteRefs": [ref_b.clone()]
+            }),
+        ),
+    ] {
+        let (st, err, raw) =
+            http_req_with_token(port, mobile_std_token, Method::POST, &path, Some(payload)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(
+            err["error"]["code"], "cross_scope_recall_forbidden",
+            "{path}: {err}"
+        );
+        assert!(!raw.contains(text_b), "{path}: {raw}");
+    }
+
+    assert_eq!(db_counts(), before);
+    assert_eq!(provider_call_count(&count_file), 0);
+
+    let (st, src_a, _) = http_req_with_token(
+        port,
+        mobile_std_token,
+        Method::GET,
+        &format!("/api/sessions/{sess_a1}/items/{item_a1}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{src_a}");
+    assert_eq!(src_a["text"], text_a);
+
+    let (st, send_ok, _) = http_req_with_token(
+        port,
+        mobile_std_token,
+        Method::POST,
+        &format!("/api/sessions/{sess_a2}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-1506-allowed-a",
+            "input": { "text": "In-scope A to A message quote" },
+            "quoteRefs": [ref_a.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{send_ok}");
+    assert_eq!(send_ok["appliedQuotes"][0]["itemId"], item_a1);
+    wait_for_session_idle_with_turns(port, &sess_a2, 1).await;
+    assert_eq!(provider_call_count(&count_file), 1);
+    let p1 = fs::read_to_string(prompts_dir.join("prompt-1.txt")).expect("prompt-1");
+    assert!(p1.contains(text_a), "{p1}");
+    assert!(!p1.contains(text_b), "{p1}");
+
+    let (st, create_ok, _) = http_req_with_token(
+        port,
+        mobile_std_token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_a_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": proj_a_dir.display().to_string(),
+            "input": { "text": "In-scope A create with A quote" },
+            "quoteRefs": [ref_a]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{create_ok}");
+    assert_eq!(create_ok["appliedQuotes"][0]["itemId"], item_a1);
+    let created_a_sid = create_ok["sessionId"]
+        .as_str()
+        .expect("created session id")
+        .to_string();
+    wait_for_session_idle_with_turns(port, &created_a_sid, 1).await;
+    assert_eq!(provider_call_count(&count_file), 2);
+
+    let oversize_sid = format!("RAW_E2E_SID_{}", "z".repeat(240));
+    let oversize_iid = format!("RAW_E2E_IID_{}", "w".repeat(240));
+    let (st, malformed_err, _) = http_req_with_token(
+        port,
+        mobile_std_token,
+        Method::POST,
+        &format!("/api/sessions/{sess_a2}/messages"),
+        Some(json!({
+            "clientMessageId": "cmid-1506-raw-malformed",
+            "input": { "text": "Malformed quoteRef must not log raw ids" },
+            "quoteRefs": [{
+                "sessionId": oversize_sid,
+                "itemId": oversize_iid,
+                "contentRevision": 1,
+                "contentSha256": "invalid"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{malformed_err}");
+    assert_eq!(malformed_err["error"]["code"], "invalid_request");
+
+    let audits = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        db.list_recall_audit(100).expect("list audits")
+    };
+    let malformed_deny = audits
+        .iter()
+        .find(|a| a.client_message_id.as_deref() == Some("cmid-1506-raw-malformed"))
+        .expect("malformed deny audit");
+    assert_eq!(malformed_deny.decision, "deny");
+    assert!(malformed_deny.source_session_id.is_none());
+    assert!(malformed_deny.source_item_id.is_none());
+    let serialized = serde_json::to_string(&audits).expect("serialize audits");
+    assert!(!serialized.contains("RAW_E2E_SID_"));
+    assert!(!serialized.contains("RAW_E2E_IID_"));
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

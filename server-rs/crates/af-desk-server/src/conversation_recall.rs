@@ -13,6 +13,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::approved_recall::RecallProjectScope;
 use crate::capability::{
     CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, State, conversation_quote_state,
     conversation_quote_state_for_data_dir, unavailable_response,
@@ -189,6 +190,17 @@ pub async fn handle_owner_transcript_search(
                     .to_string(),
             });
         }
+        if let Some(sid) = req.session_id.as_deref()
+            && !matches!(scope, RecallProjectScope::Unrestricted)
+            && let Ok(session) = db.get_session(sid)
+            && !scope.allows(session.project_id.as_deref(), &aliases)
+        {
+            return Err(DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+                message: "This session is not permitted to search transcripts of this project."
+                    .to_string(),
+            });
+        }
         let search_scope = OwnerTranscriptSearchScope {
             project_id: project_id.as_deref(),
             session_id: req.session_id.as_deref(),
@@ -327,6 +339,16 @@ pub async fn handle_get_item_source(
     let actor = ctx.actor.to_string();
     let res = run_db(ctx.db, move |db| {
         let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+        if !matches!(scope, RecallProjectScope::Unrestricted)
+            && let Ok(session) = db.get_session(&sid)
+            && !scope.allows(session.project_id.as_deref(), &aliases)
+        {
+            return Err(DbError::Forbidden {
+                code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+                message: "This session is not permitted to access sources of this project."
+                    .to_string(),
+            });
+        }
         let outcome = db.get_owner_item_source(&sid, &iid);
         if let Ok(ref source) = outcome
             && !scope.allows(source.project_id.as_deref(), &aliases)
@@ -489,10 +511,20 @@ fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value
     payload
 }
 
+fn cross_scope_quote_denied(message: &str) -> RecallError {
+    RecallError {
+        status: StatusCode::FORBIDDEN,
+        code: ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
+        message: message.to_string(),
+        capability: None,
+    }
+}
+
 fn validate_and_prepare_quotes_inner(
     db: &DeskDb,
     gates: QuoteGates,
     actor: &str,
+    scope: &RecallProjectScope,
     target: QuoteGateTarget<'_>,
     body: &mut Value,
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
@@ -557,6 +589,31 @@ fn validate_and_prepare_quotes_inner(
         });
     }
 
+    let scope_aliases = if matches!(scope, RecallProjectScope::Unrestricted) {
+        None
+    } else {
+        let aliases = crate::features::read_api::registry::Registry::aliases(db)
+            .map_err(map_db_error_to_recall)?;
+        let target_project = match target {
+            QuoteGateTarget::ExistingSession(sid) => {
+                db.get_session(sid)
+                    .map_err(map_db_error_to_recall)?
+                    .project_id
+            }
+            QuoteGateTarget::NewSession { project_id, .. } => project_id.map(|pid| {
+                let mut storage = pid.to_string();
+                aliases.storage_id(&mut storage);
+                storage
+            }),
+        };
+        if !scope.allows(target_project.as_deref(), &aliases) {
+            return Err(cross_scope_quote_denied(
+                "This session is not permitted to quote messages into this project.",
+            ));
+        }
+        Some(aliases)
+    };
+
     let parsed_refs = parse_and_validate_quote_refs(&raw_quote_refs).map_err(|err| {
         let recall_err = map_db_error_to_recall(err);
         let mut entry = RecallAuditEntry::new(
@@ -570,6 +627,18 @@ fn validate_and_prepare_quotes_inner(
         record_audit_best_effort(db, &entry);
         recall_err
     })?;
+
+    if let Some(aliases) = scope_aliases.as_ref() {
+        for qref in &parsed_refs {
+            if let Ok(src_session) = db.get_session(&qref.session_id)
+                && !scope.allows(src_session.project_id.as_deref(), aliases)
+            {
+                return Err(cross_scope_quote_denied(
+                    "This session is not permitted to quote messages from this project.",
+                ));
+            }
+        }
+    }
 
     if matches!(
         target,
@@ -651,6 +720,16 @@ fn validate_and_prepare_quotes_inner(
         recall_err
     })?;
 
+    if let Some(aliases) = scope_aliases.as_ref()
+        && resolved
+            .iter()
+            .any(|item| !scope.allows(item.source.project_id.as_deref(), aliases))
+    {
+        return Err(cross_scope_quote_denied(
+            "This session is not permitted to quote messages from this project.",
+        ));
+    }
+
     let canonical_refs: Vec<QuoteRef> = canonicalize_quote_refs(parsed_refs);
     let applied_quotes: Vec<_> = resolved.iter().map(|r| r.applied.clone()).collect();
     if let Some(obj) = body.as_object_mut() {
@@ -680,6 +759,7 @@ pub fn validate_and_prepare_session_message_quotes_on_db(
     db: &DeskDb,
     data_dir: &Path,
     actor: &str,
+    scope: &RecallProjectScope,
     target_session_id: &str,
     body: &mut Value,
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
@@ -687,6 +767,7 @@ pub fn validate_and_prepare_session_message_quotes_on_db(
         db,
         QuoteGates::for_data_dir(data_dir),
         actor,
+        scope,
         QuoteGateTarget::ExistingSession(target_session_id),
         body,
     )
@@ -696,6 +777,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
     db: &DeskDb,
     data_dir: &Path,
     actor: &str,
+    scope: &RecallProjectScope,
     target_project_id: Option<&str>,
     has_initial_turn: bool,
     body: &mut Value,
@@ -704,6 +786,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
         db,
         QuoteGates::for_data_dir(data_dir),
         actor,
+        scope,
         QuoteGateTarget::NewSession {
             project_id: target_project_id,
             has_initial_turn,
@@ -1019,6 +1102,7 @@ mod tests {
             &db,
             gates(),
             "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
             QuoteGateTarget::ExistingSession(&target),
             &mut first,
         )
@@ -1036,6 +1120,7 @@ mod tests {
             &db,
             gates(),
             "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
             QuoteGateTarget::ExistingSession(&target),
             &mut resend,
         );
@@ -1046,6 +1131,7 @@ mod tests {
             &db,
             gates(),
             "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
             QuoteGateTarget::ExistingSession(&target),
             &mut changed,
         )
@@ -1059,6 +1145,7 @@ mod tests {
             &db,
             gates(),
             "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
             QuoteGateTarget::ExistingSession(&target),
             &mut malformed,
         )
@@ -1116,6 +1203,7 @@ mod tests {
                     approved_recall_enabled: false,
                 },
                 "desktop_owner:local-human",
+                &RecallProjectScope::Unrestricted,
                 QuoteGateTarget::ExistingSession("s-any"),
                 &mut body,
             )
@@ -1347,5 +1435,449 @@ mod tests {
             db.list_recall_audit(50).expect("audit").len(),
             audits_before
         );
+    }
+
+    #[test]
+    fn scoped_mobile_quote_enforces_allowed_project_ids_on_message_and_create_without_audit() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        let (proj_a, _) = db
+            .create_project(&json!({
+                "name": "Scope A",
+                "slug": "scope-a",
+                "path": "/tmp/af-1506-scope-a"
+            }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({
+                "name": "Scope B",
+                "slug": "scope-b",
+                "path": "/tmp/af-1506-scope-b"
+            }))
+            .expect("proj b");
+        let mk_sess = |pid: Option<&str>| {
+            let mut payload = json!({
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-1506-scope-a"
+            });
+            if let Some(id) = pid {
+                payload["projectId"] = json!(id);
+            }
+            db.create_session(&payload).expect("session").0.id
+        };
+        let sess_a1 = mk_sess(Some(&proj_a.id));
+        let sess_a2 = mk_sess(Some(&proj_a.id));
+        let sess_b1 = mk_sess(Some(&proj_b.id));
+        let sess_b2 = mk_sess(Some(&proj_b.id));
+        let sess_none = mk_sess(None);
+
+        let text_a = "SYNTH_1506_OWNER_A";
+        let text_b = "SYNTH_1506_OWNER_B";
+        let text_none = "SYNTH_1506_OWNER_NONE";
+        let turn_a = db
+            .append_session_turn_message(
+                &sess_a1,
+                "messages",
+                &json!({ "text": text_a }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn a");
+        let turn_b = db
+            .append_session_turn_message(
+                &sess_b1,
+                "messages",
+                &json!({ "text": text_b }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn b");
+        let turn_none = db
+            .append_session_turn_message(
+                &sess_none,
+                "messages",
+                &json!({ "text": text_none }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn none");
+        db.append_session_turn_message(
+            &sess_b2,
+            "messages",
+            &json!({
+                "text": "prior b message",
+                "clientMessageId": "cmid-1506-existing-b"
+            }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("prior b");
+
+        let ref_a = json!({
+            "sessionId": sess_a1,
+            "itemId": turn_a["itemId"],
+            "contentRevision": 1,
+            "contentSha256": compute_content_sha256(text_a)
+        });
+        let ref_b = json!({
+            "sessionId": sess_b1,
+            "itemId": turn_b["itemId"],
+            "contentRevision": 1,
+            "contentSha256": compute_content_sha256(text_b)
+        });
+        let ref_none = json!({
+            "sessionId": sess_none,
+            "itemId": turn_none["itemId"],
+            "contentRevision": 1,
+            "contentSha256": compute_content_sha256(text_none)
+        });
+        let scope_a = RecallProjectScope::Projects(vec![proj_a.id.clone()]);
+        let gates = || QuoteGates {
+            conversation_quote: State::Available,
+            approved_recall_enabled: false,
+        };
+
+        for mut body in [
+            json!({ "input": { "text": "quote B into B" }, "quoteRefs": [ref_b.clone()] }),
+            json!({
+                "input": { "text": "probe idempotency in B" },
+                "clientMessageId": "cmid-1506-existing-b",
+                "quoteRefs": [ref_b.clone()]
+            }),
+            json!({
+                "input": { "text": "malformed in B" },
+                "quoteRefs": [{ "sessionId": "bad", "itemId": "bad" }]
+            }),
+        ] {
+            let err = validate_and_prepare_quotes_inner(
+                &db,
+                gates(),
+                "mobile:standard",
+                &scope_a,
+                QuoteGateTarget::ExistingSession(&sess_b2),
+                &mut body,
+            )
+            .expect_err("out-of-scope target session must fail");
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, ERR_CROSS_SCOPE_RECALL_FORBIDDEN);
+            assert!(body.get("appliedQuotes").is_none());
+        }
+
+        let mut none_body = json!({
+            "input": { "text": "quote projectless into projectless" },
+            "quoteRefs": [ref_none.clone()]
+        });
+        let err = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "mobile:standard",
+            &scope_a,
+            QuoteGateTarget::ExistingSession(&sess_none),
+            &mut none_body,
+        )
+        .expect_err("projectless session outside project allowlist must fail");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, ERR_CROSS_SCOPE_RECALL_FORBIDDEN);
+
+        for (target_project, has_initial_turn, qref) in [
+            (Some(proj_b.id.as_str()), true, ref_b.clone()),
+            (Some(proj_b.id.as_str()), false, ref_b.clone()),
+            (None, true, ref_none.clone()),
+            (Some(proj_a.id.as_str()), true, ref_b.clone()),
+            (
+                Some(proj_a.id.as_str()),
+                true,
+                json!({
+                    "sessionId": sess_b1,
+                    "itemId": "nonexistent-item-oracle",
+                    "contentRevision": 1,
+                    "contentSha256": compute_content_sha256("probe")
+                }),
+            ),
+        ] {
+            let mut body = json!({
+                "input": { "text": "create with out-of-scope quote" },
+                "quoteRefs": [qref]
+            });
+            let err = validate_and_prepare_quotes_inner(
+                &db,
+                gates(),
+                "mobile:standard",
+                &scope_a,
+                QuoteGateTarget::NewSession {
+                    project_id: target_project,
+                    has_initial_turn,
+                },
+                &mut body,
+            )
+            .expect_err("out-of-scope create must fail");
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, ERR_CROSS_SCOPE_RECALL_FORBIDDEN);
+            assert!(body.get("appliedQuotes").is_none());
+        }
+
+        let mut cross_src_msg = json!({
+            "input": { "text": "probe missing item in B from A" },
+            "quoteRefs": [{
+                "sessionId": sess_b1,
+                "itemId": "missing-item-in-b",
+                "contentRevision": 1,
+                "contentSha256": compute_content_sha256("probe")
+            }]
+        });
+        let err = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "mobile:standard",
+            &scope_a,
+            QuoteGateTarget::ExistingSession(&sess_a2),
+            &mut cross_src_msg,
+        )
+        .expect_err("out-of-scope source session must fail before item lookup");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, ERR_CROSS_SCOPE_RECALL_FORBIDDEN);
+
+        assert!(db.list_recall_audit(50).expect("audit").is_empty());
+
+        let mut in_scope_msg = json!({
+            "input": { "text": "valid A to A" },
+            "quoteRefs": [ref_a.clone()]
+        });
+        let pending_msg = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "mobile:standard",
+            &scope_a,
+            QuoteGateTarget::ExistingSession(&sess_a2),
+            &mut in_scope_msg,
+        )
+        .expect("in-scope message quote");
+        assert!(pending_msg.is_some());
+        assert_eq!(
+            in_scope_msg["appliedQuotes"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            1
+        );
+
+        let mut in_scope_create = json!({
+            "input": { "text": "valid create in A" },
+            "quoteRefs": [ref_a]
+        });
+        let pending_create = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "mobile:standard",
+            &scope_a,
+            QuoteGateTarget::NewSession {
+                project_id: Some(&proj_a.id),
+                has_initial_turn: true,
+            },
+            &mut in_scope_create,
+        )
+        .expect("in-scope create quote");
+        assert!(pending_create.is_some());
+        assert_eq!(
+            in_scope_create["appliedQuotes"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_mobile_source_and_owner_search_reject_out_of_scope_session_without_oracle() {
+        let db = std::sync::Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let (proj_a, _) = db
+            .create_project(&json!({
+                "name": "Oracle A",
+                "slug": "oracle-a",
+                "path": "/tmp/af-1506-oracle-a"
+            }))
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(&json!({
+                "name": "Oracle B",
+                "slug": "oracle-b",
+                "path": "/tmp/af-1506-oracle-b"
+            }))
+            .expect("proj b");
+        let (sess_b, _) = db
+            .create_session(&json!({
+                "projectId": proj_b.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-1506-oracle-b"
+            }))
+            .expect("sess b");
+        db.append_session_turn_message(
+            &sess_b.id,
+            "messages",
+            &json!({ "text": "SYNTH_ORACLE_B_TEXT" }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("owner b");
+
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let settings = json!({ "sessions": { "conversationQuote": true } });
+        let scoped_ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "mobile:readonly",
+            db: &db,
+            af_attach: None,
+            data_dir: Path::new("."),
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: None,
+            capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
+            recall_scope: Ok(RecallProjectScope::Projects(vec![proj_a.id.clone()])),
+        };
+
+        let missing_src = handle_get_item_source(&sess_b.id, "nonexistent-item", &scoped_ctx).await;
+        assert_eq!(missing_src.status(), StatusCode::FORBIDDEN);
+
+        let search_by_proj = handle_owner_transcript_search(
+            &scoped_ctx,
+            OwnerTranscriptSearchRequest {
+                query_text: "SYNTH_ORACLE_B_TEXT".to_string(),
+                project_id: Some(proj_b.id.clone()),
+                session_id: None,
+                role: None,
+                exclude_archived: false,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await;
+        assert_eq!(search_by_proj.status(), StatusCode::FORBIDDEN);
+
+        let search_by_sess = handle_owner_transcript_search(
+            &scoped_ctx,
+            OwnerTranscriptSearchRequest {
+                query_text: "SYNTH_ORACLE_B_TEXT".to_string(),
+                project_id: None,
+                session_id: Some(sess_b.id.clone()),
+                role: None,
+                exclude_archived: false,
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await;
+        assert_eq!(search_by_sess.status(), StatusCode::FORBIDDEN);
+
+        assert!(db.list_recall_audit(50).expect("audit").is_empty());
+    }
+
+    #[tokio::test]
+    async fn pre_validation_raw_quote_identifiers_are_never_written_to_deny_audits() {
+        let db = std::sync::Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "Audit Hygiene",
+                "slug": "audit-hygiene",
+                "path": "/tmp/af-1506-audit"
+            }))
+            .expect("proj");
+        let (target, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-1506-audit"
+            }))
+            .expect("target");
+        let raw_oversize_sid = format!("RAW_OVERSIZE_SID_{}", "x".repeat(250));
+        let raw_oversize_iid = format!("RAW_OVERSIZE_IID_{}", "y".repeat(250));
+        let raw_body = json!({
+            "input": { "text": "raw id audit test" },
+            "clientMessageId": "cmid-1506-raw",
+            "quoteRefs": [{
+                "sessionId": raw_oversize_sid,
+                "itemId": raw_oversize_iid,
+                "contentRevision": 1,
+                "contentSha256": "not-a-valid-sha"
+            }]
+        });
+
+        let mut body_disabled = raw_body.clone();
+        let err = validate_and_prepare_quotes_inner(
+            &db,
+            QuoteGates {
+                conversation_quote: State::Unavailable(Reason::Disabled),
+                approved_recall_enabled: false,
+            },
+            "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
+            QuoteGateTarget::ExistingSession(&target.id),
+            &mut body_disabled,
+        )
+        .expect_err("disabled");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let mut body_actor = raw_body.clone();
+        let err = validate_and_prepare_quotes_inner(
+            &db,
+            QuoteGates {
+                conversation_quote: State::Available,
+                approved_recall_enabled: false,
+            },
+            "mobile:readonly",
+            &RecallProjectScope::Unrestricted,
+            QuoteGateTarget::ExistingSession(&target.id),
+            &mut body_actor,
+        )
+        .expect_err("readonly");
+        assert_eq!(err.code, ERR_RECALL_PERMISSION_DENIED);
+
+        let mut body_parse = raw_body.clone();
+        let err = validate_and_prepare_quotes_inner(
+            &db,
+            QuoteGates {
+                conversation_quote: State::Available,
+                approved_recall_enabled: false,
+            },
+            "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
+            QuoteGateTarget::ExistingSession(&target.id),
+            &mut body_parse,
+        )
+        .expect_err("invalid quoteRef");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        record_idempotency_conflict_deny_on_db(
+            &db,
+            "desktop_owner:local-human",
+            &target.id,
+            &raw_body,
+        );
+        let room_resp = maybe_reject_room_quote_promotion(
+            &db,
+            "desktop_owner:local-human",
+            "room-1506",
+            &raw_body,
+            None,
+            true,
+        )
+        .await;
+        assert!(room_resp.is_some());
+
+        let audits = db.list_recall_audit(50).expect("audits");
+        assert_eq!(audits.len(), 5);
+        assert!(audits.iter().all(|a| a.decision == "deny"
+            && a.source_session_id.is_none()
+            && a.source_item_id.is_none()));
+        let serialized = serde_json::to_string(&audits).expect("serialize");
+        assert!(!serialized.contains("RAW_OVERSIZE_SID_"));
+        assert!(!serialized.contains("RAW_OVERSIZE_IID_"));
     }
 }
