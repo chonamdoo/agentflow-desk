@@ -235,6 +235,17 @@ impl Fx {
         }
     }
 
+    fn c47_records(&self, prefix: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root).expect("read root").flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(prefix) {
+                out.push(fs::read_to_string(entry.path()).expect("read c47 record"));
+            }
+        }
+        out
+    }
+
     fn acp_permission_replies(&self) -> String {
         let mut out = String::new();
         for entry in fs::read_dir(&self.root).expect("read root").flatten() {
@@ -273,6 +284,13 @@ N=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
 N=$((N + 1))
 printf '%s\n' "$N" > "$COUNT_FILE"
 printf '%s\n' "$@" > "$ROOT/call-$N.argv"
+HERE=$(pwd -P)
+case "$HERE" in
+  *-workspaces/bots/[Cc]47*)
+    printf '%s\n' "$HERE" >> "$HERE/same-path.txt"
+    printf '%s\n' "$HERE" > "$ROOT/c47-cwd-$$.txt"
+    ;;
+esac
 if [ "${{1:-}}" = "acp" ]; then
   while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
@@ -282,6 +300,15 @@ if [ "${{1:-}}" = "acp" ]; then
         ;;
       *'"method":"session/new"'*)
         CWD=$(printf '%s' "$line" | sed -n 's/.*"cwd":"\([^"]*\)".*/\1/p')
+        case "$CWD" in
+          *-workspaces/bots/[Cc]47*)
+            CWD_REAL=$(cd "$CWD" && pwd -P)
+            if [ "$CWD_REAL" != "$HERE" ]; then
+              printf '%s\n' "$CWD_REAL" >> "$CWD_REAL/same-path.txt"
+            fi
+            printf '%s\n' "$CWD_REAL" > "$ROOT/c47-acp-cwd-$$.txt"
+            ;;
+        esac
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-ws-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
         ;;
       *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*|*'"method":"session/set_config_option"'*)
@@ -300,6 +327,16 @@ if [ "${{1:-}}" = "acp" ]; then
             *'"id":902'*) printf '%s\n' "$reply" >> "$ROOT/acp-permission-$N.log"; break ;;
           esac
         done
+        case "$CWD" in
+          *-workspaces/bots/[Cc]47*)
+            printf '{{"jsonrpc":"2.0","id":903,"method":"session/request_permission","params":{{"sessionId":"acp-ws-1","toolCall":{{"toolCallId":"tc-sibling","kind":"edit","locations":[{{"path":"%s/../c47-sibling-target/same-path.txt"}}]}},"options":[{{"optionId":"allow-sibling","kind":"allow_once"}},{{"optionId":"reject-sibling","kind":"reject_once"}}]}}}}\n' "$CWD"
+            while IFS= read -r reply; do
+              case "$reply" in
+                *'"id":903'*) printf '%s\n' "$reply" >> "$ROOT/c47-acp-permission-$$.log"; break ;;
+              esac
+            done
+            ;;
+        esac
         printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-ws-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_SCOPE_OK"}}}}}}}}\n'
         printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
         ;;
@@ -1240,4 +1277,140 @@ async fn bots_platform_delete_handler_syncs_realtime_directly() {
     assert!(db.list_bots().expect("list after delete").is_empty());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn legacy_hashed_workspace_segment(raw: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let digest = Sha256::digest(raw.as_bytes());
+    let suffix = digest[..4].iter().fold(String::new(), |mut acc, b| {
+        use std::fmt::Write;
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
+    format!("{cleaned}-{suffix}")
+}
+
+#[tokio::test]
+async fn c47_concurrent_bots_with_colliding_ids_keep_same_path_writes_and_approvals_in_their_own_workspace()
+ {
+    let fx = Fx::start().await;
+    let mut ids = Vec::new();
+    for harness in ["claude", "codex", "agy"] {
+        let dotted = format!("c47.dot.{harness}");
+        let group = [
+            format!("C47-Twin-{harness}"),
+            format!("c47-twin-{harness}"),
+            legacy_hashed_workspace_segment(&dotted),
+            dotted,
+        ];
+        for id in group {
+            let (st, created) = fx
+                .req(
+                    Method::POST,
+                    "/api/bots",
+                    Some(json!({
+                        "botId": id,
+                        "slug": format!("c47-slug-{}", ids.len()),
+                        "displayName": id,
+                        "role": "engineer",
+                        "agentHarness": harness,
+                        "model": "offline-model",
+                        "writeMode": "workspace_write"
+                    })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{id}: {created}");
+            assert_eq!(
+                created["bot"]["effectiveWriteScope"],
+                workspace_write(),
+                "{id}"
+            );
+            ids.push(id);
+        }
+    }
+
+    let sends = futures_util::future::join_all(ids.iter().map(|id| {
+        let fx = &fx;
+        async move {
+            let (st, sent) = fx
+                .req(
+                    Method::POST,
+                    &format!("/api/bots/{id}/messages"),
+                    Some(json!({ "content": "c47 same path write" })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{id}: {sent}");
+            let message_id = sent["assistantMessage"]["messageId"]
+                .as_str()
+                .expect("assistant message id")
+                .to_string();
+            (id.clone(), message_id)
+        }
+    }))
+    .await;
+    for (id, message_id) in &sends {
+        wait_for_assistant_message(&fx, id, message_id).await;
+    }
+
+    let ws_bots =
+        fs::canonicalize(fx.root.join("data-workspaces").join("bots")).expect("bot workspace root");
+    let mut dirs: Vec<String> = fx
+        .c47_records("c47-cwd-")
+        .into_iter()
+        .chain(fx.c47_records("c47-acp-cwd-"))
+        .map(|line| line.trim().to_string())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    assert_eq!(
+        dirs.len(),
+        ids.len(),
+        "every bot turn must run in its own workspace: {dirs:?}"
+    );
+
+    let mut snapshot = BTreeMap::new();
+    for dir in &dirs {
+        let path = PathBuf::from(dir);
+        assert!(
+            path.starts_with(&ws_bots),
+            "{dir} must stay under {}",
+            ws_bots.display()
+        );
+        let written = fs::read_to_string(path.join("same-path.txt")).expect("same-path.txt");
+        assert_eq!(
+            written,
+            format!("{dir}\n"),
+            "{dir}: a same-path write from another bot leaked into this workspace"
+        );
+        snapshot.insert(dir.clone(), written);
+    }
+
+    let sibling_replies = fx.c47_records("c47-acp-permission-");
+    assert_eq!(sibling_replies.len(), 4, "{sibling_replies:?}");
+    for reply in &sibling_replies {
+        assert!(reply.contains("reject-sibling"), "{reply}");
+        assert!(!reply.contains("allow-sibling"), "{reply}");
+    }
+    assert!(!ws_bots.join("c47-sibling-target").exists());
+
+    let (st, archived) = fx
+        .req(Method::DELETE, &format!("/api/bots/{}", ids[0]), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{archived}");
+    for (dir, written) in &snapshot {
+        assert_eq!(
+            fs::read_to_string(PathBuf::from(dir).join("same-path.txt"))
+                .ok()
+                .as_ref(),
+            Some(written),
+            "{dir}: archiving another bot must keep this workspace's uncommitted file"
+        );
+    }
+
+    fx.finish().await;
 }
