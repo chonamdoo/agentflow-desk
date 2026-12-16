@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    ParentElement, Radians, SharedString, Stateful, Styled, Svg, Transformation, Window, div,
-    prelude::*, px, radians, rgb, rgba,
+    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, Keystroke,
+    MouseButton, ParentElement, Radians, SharedString, Stateful, Styled, Svg, Transformation,
+    Window, div, prelude::*, px, radians, rgb, rgba,
 };
 
 #[cfg(feature = "test-support")]
@@ -13,7 +13,7 @@ pub use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBu
 use crate::composer::{ComposerAttachment, ComposerBuffer};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, component_size, modal_layout, primary_action_style,
+    StatusTone, ThemePalette, border, component_size, modal_layout, primary_action_style,
     project_home_layout, radius, space, type_scale,
 };
 #[cfg(feature = "test-support")]
@@ -184,7 +184,11 @@ pub fn resolve_focus_thread_target(
         };
     }
     let new_task_draft_mode = new_task_draft_project.is_some();
-    let on_orchestrator = active_session_id == orchestrator_session_id;
+    let on_orchestrator = match (active_session_id, orchestrator_session_id) {
+        (Some(active), Some(orchestrator)) => active == orchestrator,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
     if !new_task_draft_mode
         && !on_orchestrator
         && active_session_id.is_some()
@@ -1565,6 +1569,78 @@ pub(crate) fn render_project_starter_surface(
         .child(inner)
 }
 
+pub fn draft_protection_tab_step(
+    keystroke: &Keystroke,
+    focused: Option<usize>,
+    count: usize,
+) -> Option<usize> {
+    let modifiers = &keystroke.modifiers;
+    if keystroke.key != "tab"
+        || count == 0
+        || modifiers.control
+        || modifiers.alt
+        || modifiers.platform
+        || modifiers.function
+    {
+        return None;
+    }
+    Some(if modifiers.shift {
+        focused.map_or(count - 1, |i| (i + count - 1) % count)
+    } else {
+        focused.map_or(0, |i| (i + 1) % count)
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModalPrimaryActionBox {
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub border_width: f32,
+}
+
+impl ModalPrimaryActionBox {
+    pub fn outer_inset_x(self) -> f32 {
+        self.padding_x + self.border_width
+    }
+
+    pub fn outer_inset_y(self) -> f32 {
+        self.padding_y + self.border_width
+    }
+}
+
+pub const MODAL_PRIMARY_ACTION_BOX: ModalPrimaryActionBox = ModalPrimaryActionBox {
+    padding_x: space::S3_5U - border::HAIRLINE,
+    padding_y: space::S1_5U - border::HAIRLINE,
+    border_width: border::HAIRLINE,
+};
+
+fn render_modal_primary_action(
+    id: &'static str,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let frame = MODAL_PRIMARY_ACTION_BOX;
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(frame.padding_x))
+        .py(px(frame.padding_y))
+        .border(px(frame.border_width))
+        .border_color(action_bg)
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .rounded(px(radius::MD))
+        .bg(action_bg)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(action_fg)
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .child(label)
+}
+
 pub(crate) fn render_draft_protection_modal(
     pending: &PendingStarterPrompt,
     focus_handle: &FocusHandle,
@@ -1572,7 +1648,6 @@ pub(crate) fn render_draft_protection_modal(
     palette: &'static ThemePalette,
     callbacks: DraftProtectionCallbacks,
 ) -> Div {
-    let (action_bg, action_fg) = primary_action_style(palette, true);
     let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Needs);
     let cancel_on_key = callbacks.on_cancel.clone();
     let cancel_on_click = callbacks.on_cancel;
@@ -1586,23 +1661,20 @@ pub(crate) fn render_draft_protection_modal(
         .track_focus(focus_handle)
         .tab_group()
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "tab" {
-                let count = if show_append { 3 } else { 2 };
-                let index = handles[..count].iter().position(|handle| handle.is_focused(window));
-                let next = if event.keystroke.modifiers.shift { index.map_or(count - 1, |i| (i + count - 1) % count) } else { index.map_or(0, |i| (i + 1) % count) };
+            let count = if show_append { 3 } else { 2 };
+            let index = handles[..count]
+                .iter()
+                .position(|handle| handle.is_focused(window));
+            if let Some(next) = draft_protection_tab_step(&event.keystroke, index, count) {
                 handles[next].focus(window);
                 cx.stop_propagation();
             } else if event.keystroke.key == "escape" {
                 cancel_on_key(window, cx);
                 cx.stop_propagation();
-            } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                let count = if show_append { 3 } else { 2 };
-                if handles[..count]
-                    .iter()
-                    .any(|handle| handle.is_focused(window))
-                {
-                    cx.stop_propagation();
-                }
+            } else if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && index.is_some()
+            {
+                cx.stop_propagation();
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1709,6 +1781,7 @@ pub(crate) fn render_draft_protection_modal(
         .child(
             render_secondary_button("starter-draft-cancel", "취소", palette)
                 .track_focus(&action_focus[0])
+                .focus(|s| s.border_color(rgb(palette.ring)))
                 .on_click(move |_, window, cx| cancel_on_click(window, cx)),
         );
     if show_append {
@@ -1716,46 +1789,19 @@ pub(crate) fn render_draft_protection_modal(
             .child(
                 render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
                     .track_focus(&action_focus[1])
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
             )
             .child(
-                div()
-                    .id("starter-draft-append")
+                render_modal_primary_action("starter-draft-append", "이어 붙이기", palette)
                     .track_focus(&action_focus[2])
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px(px(space::S3_5U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::MD))
-                    .bg(action_bg)
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(action_fg)
-                    .shadow(palette.lift_1())
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| append_on_click(window, cx))
-                    .child("이어 붙이기"),
+                    .on_click(move |_, window, cx| append_on_click(window, cx)),
             );
     } else {
         actions = actions.child(
-            div()
-                .id("starter-draft-overwrite")
+            render_modal_primary_action("starter-draft-overwrite", "초안 채우기", palette)
                 .track_focus(&action_focus[1])
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px(px(space::S3_5U))
-                .py(px(space::S1_5U))
-                .rounded(px(radius::MD))
-                .bg(action_bg)
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(action_fg)
-                .shadow(palette.lift_1())
-                .cursor_pointer()
-                .on_click(move |_, window, cx| overwrite_on_click(window, cx))
-                .child("초안 채우기"),
+                .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
         );
     }
     dialog = dialog.child(actions);
@@ -1910,6 +1956,94 @@ mod tests {
                 reload_orchestrator: true
             }
         );
+    }
+
+    #[test]
+    fn focus_thread_reloads_only_when_no_thread_is_loaded_or_orchestrator_is_active() {
+        use super::FocusThreadTarget as T;
+        let r = super::resolve_focus_thread_target;
+        assert_eq!(
+            r(Some("p"), None, None, None, None),
+            T::Project {
+                reload_orchestrator: true
+            }
+        );
+        assert_eq!(
+            r(Some("p"), None, Some("o"), None, None),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), None, None, Some(Some("p"))),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), None, None, Some(Some("q"))),
+            T::Home
+        );
+        assert_eq!(
+            r(Some("p"), None, None, Some("p"), None),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+        assert_eq!(r(None, None, None, None, None), T::Home);
+    }
+
+    fn keystroke(key: &str, edit: impl FnOnce(&mut gpui::Modifiers)) -> gpui::Keystroke {
+        let mut modifiers = gpui::Modifiers::default();
+        edit(&mut modifiers);
+        gpui::Keystroke {
+            modifiers,
+            key: key.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn draft_protection_traps_only_plain_and_shift_tab() {
+        let step = super::draft_protection_tab_step;
+        let tab = keystroke("tab", |_| {});
+        assert_eq!(step(&tab, None, 3), Some(0));
+        assert_eq!(step(&tab, Some(0), 3), Some(1));
+        assert_eq!(step(&tab, Some(2), 3), Some(0));
+        assert_eq!(step(&tab, Some(1), 2), Some(0));
+
+        let back = keystroke("tab", |m| m.shift = true);
+        assert_eq!(step(&back, None, 3), Some(2));
+        assert_eq!(step(&back, Some(0), 3), Some(2));
+        assert_eq!(step(&back, Some(1), 2), Some(0));
+
+        for modified in [
+            keystroke("tab", |m| m.platform = true),
+            keystroke("tab", |m| m.control = true),
+            keystroke("tab", |m| m.alt = true),
+            keystroke("tab", |m| m.function = true),
+            keystroke("tab", |m| {
+                m.shift = true;
+                m.platform = true;
+            }),
+            keystroke("tab", |m| {
+                m.shift = true;
+                m.control = true;
+            }),
+        ] {
+            assert_eq!(step(&modified, Some(0), 3), None);
+        }
+        assert_eq!(step(&keystroke("enter", |_| {}), Some(0), 3), None);
+        assert_eq!(step(&tab, None, 0), None);
+    }
+
+    #[test]
+    fn modal_primary_actions_add_focus_border_without_changing_outer_geometry() {
+        let frame = super::MODAL_PRIMARY_ACTION_BOX;
+        assert!(frame.border_width > 0.0);
+        assert_eq!(frame.outer_inset_x(), space::S3_5U);
+        assert_eq!(frame.outer_inset_y(), space::S1_5U);
+        assert!(frame.padding_x > 0.0 && frame.padding_y > 0.0);
     }
 
     use std::path::PathBuf;

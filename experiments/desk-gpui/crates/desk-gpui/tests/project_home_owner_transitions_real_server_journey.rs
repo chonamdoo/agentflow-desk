@@ -321,6 +321,43 @@ async fn settle_and_draw(cx: &mut gpui::AsyncApp, any_win: AnyWindowHandle) {
         .await;
 }
 
+async fn drain_ui_queue(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    ui_tx: &async_channel::Sender<BackendMsg>,
+    label: &str,
+) {
+    let read_busy = |cx: &mut gpui::AsyncApp| {
+        app_entity
+            .read_with(cx, |app, cx| {
+                (
+                    app.inbox_pane.read(cx).bot_action_busy,
+                    app.bots_pane.read(cx).error_message().map(str::to_owned),
+                )
+            })
+            .expect("read queue marker")
+    };
+    let (busy_before, _) = read_busy(cx);
+    assert!(
+        !busy_before,
+        "queue marker must start cleared before draining: {label}"
+    );
+    ui_tx
+        .try_send(BackendMsg::BotsBusy(true))
+        .expect("enqueue queue completion marker");
+    wait_for_ui(cx, app_entity, label, |cx| read_busy(cx).0).await;
+    let (_, error_at_marker) = read_busy(cx);
+    ui_tx
+        .try_send(BackendMsg::BotsBusy(false))
+        .expect("enqueue queue marker reset");
+    wait_for_ui(cx, app_entity, label, |cx| !read_busy(cx).0).await;
+    assert_eq!(
+        read_busy(cx).1,
+        error_at_marker,
+        "queue marker reset changed the bot error state: {label}"
+    );
+}
+
 #[cfg(feature = "gallery-observe")]
 async fn capture_product(
     cx: &mut gpui::AsyncApp,
@@ -1215,10 +1252,7 @@ pub fn run() {
                 let _ = ui_tx_flow.try_send(BackendMsg::RoomsLoaded(Ok(
                     pre_archive_rooms.clone(),
                 )));
-                settle_and_draw(cx, any_win).await;
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "stale room detail and list processed").await;
                 settle_and_draw(cx, any_win).await;
 
                 let (
@@ -1687,7 +1721,7 @@ pub fn run() {
                     vec!["inflight-next.txt".to_string()],
                     "pre-reconnect send outcome replaced the next session B attachment"
                 );
-                let _ = ui_tx_flow.try_send(BackendMsg::ServerReady {
+                ui_tx_flow.try_send(BackendMsg::ServerReady {
                     generation: backend_flow.connection_generation(),
                     auto_discovered: false,
                     connection_mode: ConnectionMode::Local {
@@ -1695,18 +1729,8 @@ pub fn run() {
                         identity: None,
                     },
                     initial_host_mode: Some(HostMode::Normal),
-                });
-                wait_for_ui(cx, &app_entity, "Bot A selection after late ServerReady", |cx| {
-                    app_entity
-                        .read_with(cx, |app, cx| {
-                            app.bots_pane.read(cx).selected_bot_id() == Some(bot_a_id.as_str())
-                        })
-                        .expect("read bot selection after late ServerReady")
-                })
-                .await;
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
+                }).expect("enqueue late ServerReady");
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "late ServerReady processed").await;
                 settle_and_draw(cx, any_win).await;
                 app_entity.read_with(cx, |app, cx| {
                     assert_eq!(app.bots_pane.read(cx).selected_bot_id(), Some(bot_a_id.as_str()));
@@ -1953,17 +1977,18 @@ pub fn run() {
                 })
                 .await;
                 settle_and_draw(cx, any_win).await;
-                let _ = ui_tx_flow.try_send(BackendMsg::BotsLoaded {
+                ui_tx_flow.try_send(BackendMsg::BotsLoaded {
                     connection: gen_before_s1_return,
                     estop: false,
                     bots: Vec::new(),
                     requested_at: Instant::now(),
-                });
-                let _ = ui_tx_flow.try_send(BackendMsg::BotDeleted {
+                }).expect("enqueue stale roster result");
+                ui_tx_flow.try_send(BackendMsg::BotDeleted {
                     connection: gen_before_s1_return,
                     bot_id: bot_a_id.clone(),
                     result: Ok(()),
-                });
+                }).expect("enqueue stale delete result");
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "stale roster and delete results processed").await;
                 settle_and_draw(cx, any_win).await;
                 assert!(
                     app_entity
@@ -1985,17 +2010,71 @@ pub fn run() {
                         msg: Box::new(BackendMsg::BotsError(Some(error.to_owned()))),
                     }).expect("enqueue bot read result");
                 }
-                ui_tx_flow.try_send(BackendMsg::BotsBusy(true)).expect("mark completion of queued reads");
-                wait_for_ui(cx, &app_entity, "queued bot reads processed", |cx| {
-                    app_entity.read_with(cx, |app, cx| app.inbox_pane.read(cx).bot_action_busy)
-                        .expect("read queue completion")
-                }).await;
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "queued bot reads processed").await;
                 app_entity.read_with(cx, |app, cx| {
                     assert_eq!(app.bots_pane.read(cx).error_message(), Some("현재 연결 오류"));
                 }).expect("stale queued read must not replace current bot error");
-                ui_tx_flow.try_send(BackendMsg::BotsBusy(false)).expect("restore bot input");
                 ui_tx_flow.try_send(BackendMsg::BotsError(None)).expect("clear current bot error");
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "current bot error cleared").await;
+                app_entity.read_with(cx, |app, cx| {
+                    assert_eq!(app.bots_pane.read(cx).error_message(), None);
+                }).expect("current bot error cleared before inline replies");
                 println!("STALE_BOT_RESULTS_IGNORED stale_gen={gen_before_s1_return}");
+
+                let inline_block = "block-1242-same-bot";
+                app_entity.update(cx, |app, cx| {
+                    app.bots_pane.update(cx, |pane, _| {
+                        assert_eq!(pane.selected_bot_id(), Some(bot_a_id.as_str()));
+                        assert!(
+                            pane.submit_bot_inline_a2ui_for_test(inline_block, "새 선택"),
+                            "same bot inline choice was not accepted before replies"
+                        );
+                    });
+                }).expect("submit same bot inline choice");
+                ui_tx_flow.try_send(BackendMsg::Scoped {
+                    connection: gen_before_s1_return,
+                    msg: Box::new(BackendMsg::BotPromptResult(Err("이전 연결 실패".to_owned()))),
+                }).expect("enqueue stale inline failure");
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "stale inline failure processed").await;
+                app_entity.update(cx, |app, cx| {
+                    app.bots_pane.update(cx, |pane, _| {
+                        assert_eq!(
+                            pane.inline_a2ui_submitted_label(inline_block),
+                            Some("새 선택"),
+                            "old connection failure rolled back the same bot inline choice"
+                        );
+                        assert!(
+                            !pane.submit_bot_inline_a2ui_for_test("block-1242-blocked", "대기 중"),
+                            "old connection failure settled the pending same bot inline choice"
+                        );
+                        assert_eq!(
+                            pane.error_message(),
+                            None,
+                            "old connection failure surfaced an error on the current bot"
+                        );
+                    });
+                }).expect("stale inline failure must not settle the current choice");
+                ui_tx_flow.try_send(BackendMsg::Scoped {
+                    connection: current_connection,
+                    msg: Box::new(BackendMsg::BotPromptResult(Ok(()))),
+                }).expect("enqueue current inline reply");
+                drain_ui_queue(cx, &app_entity, &ui_tx_flow, "current inline reply processed").await;
+                app_entity.update(cx, |app, cx| {
+                    app.bots_pane.update(cx, |pane, cx| {
+                        assert_eq!(
+                            pane.inline_a2ui_submitted_label(inline_block),
+                            Some("새 선택"),
+                            "current reply did not keep the confirmed same bot choice"
+                        );
+                        assert!(
+                            pane.submit_bot_inline_a2ui_for_test("block-1242-next", "다음"),
+                            "current reply did not settle the pending same bot choice"
+                        );
+                        pane.settle_bot_inline_a2ui(true, cx);
+                        assert_eq!(pane.error_message(), None);
+                    });
+                }).expect("current inline reply settles the same bot choice");
+                println!("STALE_INLINE_FAILURE_IGNORED_CURRENT_REPLY_SETTLED stale_gen={gen_before_s1_return} current_gen={current_connection}");
                 let (bot_a_pre_rm_text, bot_a_pre_rm_files) = read_bots_draft(cx, &app_entity);
                 assert_eq!(bot_a_pre_rm_text, "봇 A 초안");
                 assert_eq!(bot_a_pre_rm_files, vec!["bot-a.txt".to_string()]);

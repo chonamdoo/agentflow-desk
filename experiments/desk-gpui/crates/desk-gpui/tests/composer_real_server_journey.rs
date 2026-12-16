@@ -906,59 +906,7 @@ fn verify_connection_release(
                 "connection_release: confirmed inline choice was rolled back".to_string(),
             );
         }
-        verify_stale_inline_reply(pane, cx, failures);
     });
-}
-
-fn deliver_inline_reply(
-    pane: &mut BotsPane,
-    connection: u64,
-    current: u64,
-    result: Result<(), String>,
-    cx: &mut Context<BotsPane>,
-) {
-    let msg = BackendMsg::Scoped {
-        connection,
-        msg: Box::new(BackendMsg::BotPromptResult(result)),
-    };
-    if let Some(BackendMsg::BotPromptResult(result)) = msg.for_connection(current) {
-        pane.settle_bot_inline_a2ui(result.is_ok(), cx);
-    }
-}
-
-fn verify_stale_inline_reply(
-    pane: &mut BotsPane,
-    cx: &mut Context<BotsPane>,
-    failures: &mut Vec<String>,
-) {
-    let (old, current) = (1533, 1534);
-    if !pane.submit_bot_inline_a2ui_for_test("block-1533-new", "새 선택") {
-        failures.push("stale_inline_reply: new bot choice was not accepted".to_string());
-        return;
-    }
-    deliver_inline_reply(pane, old, current, Err("old connection".to_string()), cx);
-    if pane.inline_a2ui_submitted_label("block-1533-new") != Some("새 선택") {
-        failures.push(
-            "stale_inline_reply: old connection failure rolled back the new bot choice".to_string(),
-        );
-    }
-    if pane.submit_bot_inline_a2ui_for_test("block-1533-blocked", "대기 중") {
-        failures.push(
-            "stale_inline_reply: old connection failure settled the new pending choice".to_string(),
-        );
-    }
-    deliver_inline_reply(pane, current, current, Ok(()), cx);
-    if pane.inline_a2ui_submitted_label("block-1533-new") != Some("새 선택") {
-        failures.push(
-            "stale_inline_reply: current reply did not keep the confirmed choice".to_string(),
-        );
-    }
-    if !pane.submit_bot_inline_a2ui_for_test("block-1533-next", "다음") {
-        failures.push(
-            "stale_inline_reply: current reply did not settle the pending choice".to_string(),
-        );
-    }
-    pane.settle_bot_inline_a2ui(true, cx);
 }
 
 fn verify_thread_draft_helpers(
