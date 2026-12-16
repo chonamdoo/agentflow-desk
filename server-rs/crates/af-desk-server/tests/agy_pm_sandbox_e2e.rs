@@ -143,6 +143,7 @@ fn read_only_plan(prompt: &str) -> AcpTurnPlan {
         effort: None,
         tool_profile: ToolProfile::ReadOnlyExplorer,
         permission_policy: TurnPermissionPolicy::ReadOnly,
+        web_url: false,
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,

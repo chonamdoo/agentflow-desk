@@ -575,7 +575,7 @@ impl TurnLauncher for CodexAdapter {
             != TurnPermissionPolicy::UnattendedReject
             && (request.permission.profile() == ToolProfile::ReadOnlyExplorer
                 || request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
-                || crate::chat_attachments::prompt_contains_http_url(request.prompt));
+                || request.permission.grants_web_url(request.prompt));
         if enable_web_search {
             args.push("--search".to_string());
         }

@@ -715,6 +715,10 @@ mod auto_mode_fallback {
             )
         }
 
+        pub fn uses_cached_fallback(&self) -> bool {
+            self.used_cached_fallback
+        }
+
         /// Clears any cached rejection for this turn's `(account_id, cli_version, model)` when `--permission-mode auto` succeeded.
         pub fn on_success(&self) {
             if !self.used_cached_fallback {
@@ -1172,7 +1176,7 @@ impl ClaudeAdapter {
             args.push(dir.display().to_string());
         }
         let has_attachments = !request.attachments.is_empty();
-        let has_web_url = crate::chat_attachments::prompt_contains_http_url(request.prompt);
+        let has_web_url = request.permission.grants_web_url(request.prompt);
         let has_extra_readable_dirs = !request.extra_readable_dirs.is_empty()
             && request.permission.profile() != ToolProfile::NoTools;
         if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {

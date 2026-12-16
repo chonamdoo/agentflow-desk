@@ -357,23 +357,6 @@ fn extract_incoming_message_text(body: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn first_raw_source_ids(raw_quote_refs: &Value) -> (Option<String>, Option<String>) {
-    let first = raw_quote_refs.as_array().and_then(|arr| arr.first());
-    let sid = first
-        .and_then(|v| v.get("sessionId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let iid = first
-        .and_then(|v| v.get("itemId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    (sid, iid)
-}
-
 fn body_requests_persistent_memory(
     body: &Value,
     approved_recall_enabled: bool,
@@ -407,10 +390,7 @@ fn body_requests_persistent_memory(
             .map_err(map_db_error_to_recall)?;
         return Ok(false);
     }
-    Ok(!matches!(
-        body.get("excludeMemoryIds"),
-        None | Some(Value::Null)
-    ))
+    Ok(body.get("excludeMemoryIds").is_some())
 }
 
 pub fn record_idempotency_conflict_deny_on_db(
@@ -425,11 +405,6 @@ pub fn record_idempotency_conflict_deny_on_db(
         "deny",
         Some(ERR_IDEMPOTENCY_KEY_CONFLICT.to_string()),
     );
-    if let Some(raw) = body.get("quoteRefs") {
-        let (sid, iid) = first_raw_source_ids(raw);
-        entry.source_session_id = sid;
-        entry.source_item_id = iid;
-    }
     entry.target_session_id = Some(target_session_id.to_string());
     entry.client_message_id = extract_optional_client_message_id(body);
     record_audit_best_effort(db, &entry);
@@ -499,8 +474,6 @@ fn validate_and_prepare_quotes_inner(
         Some(raw) => raw.clone(),
     };
 
-    let (raw_first_sid, raw_first_iid) = first_raw_source_ids(&raw_quote_refs);
-
     if let State::Unavailable(reason) = gates.conversation_quote {
         let mut entry = RecallAuditEntry::new(
             actor,
@@ -508,8 +481,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(CAPABILITY_UNAVAILABLE_CODE.to_string()),
         );
-        entry.source_session_id = raw_first_sid;
-        entry.source_item_id = raw_first_iid;
         entry.target_session_id = target_session_id;
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
@@ -526,8 +497,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
         );
-        entry.source_session_id = raw_first_sid;
-        entry.source_item_id = raw_first_iid;
         entry.target_session_id = target_session_id;
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
@@ -547,8 +516,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(recall_err.code.to_string()),
         );
-        entry.source_session_id = raw_first_sid.clone();
-        entry.source_item_id = raw_first_iid.clone();
         entry.target_session_id = target_session_id.clone();
         entry.client_message_id = client_message_id.clone();
         record_audit_best_effort(db, &entry);
@@ -568,8 +535,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some("invalid_request".to_string()),
         );
-        entry.source_session_id = parsed_refs.first().map(|r| r.session_id.clone());
-        entry.source_item_id = parsed_refs.first().map(|r| r.item_id.clone());
         entry.client_message_id = client_message_id;
         record_audit_best_effort(db, &entry);
         return Err(RecallError {
@@ -579,9 +544,6 @@ fn validate_and_prepare_quotes_inner(
             capability: None,
         });
     }
-
-    let first_source_sid = parsed_refs.first().map(|r| r.session_id.clone());
-    let first_source_iid = parsed_refs.first().map(|r| r.item_id.clone());
 
     if let QuoteGateTarget::ExistingSession(sid) = target
         && let Some(cmid) = client_message_id.as_deref()
@@ -610,8 +572,6 @@ fn validate_and_prepare_quotes_inner(
                     "deny",
                     Some(recall_err.code.to_string()),
                 );
-                entry.source_session_id = first_source_sid;
-                entry.source_item_id = first_source_iid;
                 entry.target_session_id = Some(sid.to_string());
                 entry.client_message_id = Some(cmid.to_string());
                 record_audit_best_effort(db, &entry);
@@ -636,8 +596,6 @@ fn validate_and_prepare_quotes_inner(
             "deny",
             Some(recall_err.code.to_string()),
         );
-        entry.source_session_id = first_source_sid.clone();
-        entry.source_item_id = first_source_iid.clone();
         entry.target_session_id = target_session_id.clone();
         entry.client_message_id = client_message_id.clone();
         record_audit_best_effort(db, &entry);
@@ -742,11 +700,6 @@ pub async fn maybe_reject_room_quote_promotion(
     );
     entry.target_session_id = Some(room_id.to_string());
     entry.client_message_id = extract_optional_client_message_id(body);
-    if let Some(raw) = body.get("quoteRefs") {
-        let (sid, iid) = first_raw_source_ids(raw);
-        entry.source_session_id = sid;
-        entry.source_item_id = iid;
-    }
     let _ = run_db(db, move |db| {
         record_audit_best_effort(db, &entry);
         Ok(())
@@ -1049,13 +1002,37 @@ mod tests {
         )
         .expect_err("changed exclusions conflict");
         assert_eq!(conflict.code, ERR_IDEMPOTENCY_KEY_CONFLICT);
+        let mut malformed = json!({
+            "input": { "text": "hi" },
+            "quoteRefs": [{ "sessionId": "unresolved-sid", "itemId": "unresolved-item" }]
+        });
+        validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut malformed,
+        )
+        .expect_err("malformed quote");
+        let denies: Vec<_> = db
+            .list_recall_audit(50)
+            .expect("audit")
+            .into_iter()
+            .filter(|a| a.decision == "deny")
+            .collect();
+        assert!(denies.len() >= 2);
+        assert!(
+            denies
+                .iter()
+                .all(|a| a.source_session_id.is_none() && a.source_item_id.is_none())
+        );
     }
 
     #[test]
     fn disabled_approved_recall_rejects_any_exclude_field_without_writing_audit() {
         let db =
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
-        for excludes in [json!([]), json!(["mem-a"]), json!("bad")] {
+        for excludes in [json!([]), json!(["mem-a"]), json!("bad"), Value::Null] {
             let mut body = json!({ "input": { "text": "hi" }, "excludeMemoryIds": excludes });
             let err = validate_and_prepare_quotes_inner(
                 &db,

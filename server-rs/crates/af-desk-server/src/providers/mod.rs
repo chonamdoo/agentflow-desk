@@ -1146,6 +1146,7 @@ pub struct ResolvedPermission {
     profile: ToolProfile,
     unattended_non_full: bool,
     allows_mutating_external_mcp: bool,
+    request_web_url: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1286,6 +1287,7 @@ impl ResolvedPermission {
                 profile: ToolProfile::ReadOnlyExplorer,
                 unattended_non_full: rejects_asks,
                 allows_mutating_external_mcp: false,
+                request_web_url: self.request_web_url,
             }
         } else {
             Self {
@@ -1306,6 +1308,7 @@ impl ResolvedPermission {
             profile: clamped_profile,
             unattended_non_full: false,
             allows_mutating_external_mcp: false,
+            request_web_url: None,
         }
     }
 
@@ -1325,6 +1328,7 @@ impl ResolvedPermission {
                     profile: ToolProfile::WriteWorker,
                     unattended_non_full: false,
                     allows_mutating_external_mcp: true,
+                    request_web_url: None,
                 },
                 BotWriteMode::ReadOnly => Self::for_bot(profile),
             },
@@ -1344,6 +1348,7 @@ impl ResolvedPermission {
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
                         allows_mutating_external_mcp: true,
+                        request_web_url: None,
                     }
                 } else {
                     Self::for_bot(profile)
@@ -1359,6 +1364,7 @@ impl ResolvedPermission {
                         profile: ToolProfile::WriteWorker,
                         unattended_non_full: false,
                         allows_mutating_external_mcp: true,
+                        request_web_url: None,
                     }
                 } else {
                     Self::for_bot(profile)
@@ -1398,7 +1404,20 @@ impl ResolvedPermission {
             profile,
             unattended_non_full,
             allows_mutating_external_mcp,
+            request_web_url: None,
         }
+    }
+
+    pub const fn with_request_web_url(self, request_prompt_has_web_url: bool) -> Self {
+        Self {
+            request_web_url: Some(request_prompt_has_web_url),
+            ..self
+        }
+    }
+
+    pub fn grants_web_url(self, prompt: &str) -> bool {
+        self.request_web_url
+            .unwrap_or_else(|| crate::chat_attachments::prompt_contains_http_url(prompt))
     }
 
     pub const fn policy(self) -> TurnPermissionPolicy {

@@ -643,7 +643,7 @@ async fn dispatch_session_turn_action_locked(
                 grant,
             });
             let mut val = val;
-            if origin == TurnOrigin::Owner {
+            if crate::approved_recall::turn_action_plans_recall(&act, origin) {
                 let planned_memory_ids = crate::approved_recall::plan_new_session_recall_on_db(
                     db,
                     &data_dir_for_db,
@@ -678,6 +678,7 @@ async fn dispatch_session_turn_action_locked(
                 let planned = crate::approved_recall::planned_memory_ids_on_db(
                     db,
                     &data_dir_for_db,
+                    &recall_scope_for_db,
                     &sid_c,
                     turn_id,
                 );

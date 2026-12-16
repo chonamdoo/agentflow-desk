@@ -136,6 +136,7 @@ pub struct AcpTurnPlan {
     pub effort: Option<String>,
     pub tool_profile: ToolProfile,
     pub permission_policy: TurnPermissionPolicy,
+    pub web_url: bool,
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
@@ -4206,7 +4207,7 @@ where
     }
     state.readable_dirs = readable_dirs;
     state.has_attachments = !request.plan.attachments.is_empty();
-    state.has_web_url = crate::chat_attachments::prompt_contains_http_url(&request.plan.prompt);
+    state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
@@ -4387,6 +4388,7 @@ mod tests {
             effort: None,
             tool_profile: profile,
             permission_policy: default_policy_for_profile(profile),
+            web_url: false,
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
@@ -5036,6 +5038,7 @@ mod tests {
             effort: None,
             tool_profile: ToolProfile::ReadOnlyExplorer,
             permission_policy: TurnPermissionPolicy::ReadOnly,
+            web_url: false,
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,

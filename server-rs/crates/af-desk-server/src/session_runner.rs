@@ -8347,7 +8347,8 @@ pub fn spawn_session_turn_with_provenance(
             &session_autonomy_input,
             enforced_autonomy,
             enforced_ask,
-        );
+        )
+        .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(&prompt));
         if let Err(err) = crate::providers::ensure_provider_supports_permission(
             Some(&data_dir),
             provider,
@@ -8932,6 +8933,9 @@ pub fn spawn_session_turn_with_provenance(
                 .ok()
                 .map(|transport| transport.with_trace(&trace))
         });
+        let memory_withheld_without_free_transport =
+            first_launch_prompt.is_some() && memory_free_transport.is_none();
+        let first_launch_prompt = first_launch_prompt.filter(|_| memory_free_transport.is_some());
         let launched_transport = match launch_session_turn(
             first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
         ) {
@@ -8958,7 +8962,7 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        let (mut active_transport, active_claude_auto_fallback) =
+        let prepare_claude_auto_fallback = |transport| {
             crate::providers::claude::ClaudeAutoFallbackSession::prepare(
                 crate::providers::claude::ClaudeAutoFallbackRequest {
                     provider,
@@ -8968,8 +8972,22 @@ pub fn spawn_session_turn_with_provenance(
                     cli_binary: &cli.binary,
                     model: effective_session_model.as_deref(),
                 },
+                transport,
+            )
+        };
+        let (mut active_transport, active_claude_auto_fallback, memory_still_injected) =
+            crate::approved_recall::prepare_first_launch_without_cached_fallback_memory(
                 launched_transport,
+                first_launch_prompt.is_some(),
+                memory_free_transport.as_ref(),
+                prepare_claude_auto_fallback,
             );
+        let memory_withheld = memory_withheld_without_free_transport
+            || (first_launch_prompt.is_some() && !memory_still_injected);
+        let first_launch_prompt = first_launch_prompt.filter(|_| memory_still_injected);
+        if memory_withheld {
+            crate::approved_recall::record_memory_withheld(&db, &session.id).await;
+        }
 
         if cancel_rx.try_recv().is_ok() {
             if let Some(active_mcp) = session_work_items_mcp {
@@ -10860,7 +10878,10 @@ async fn execute_session_failover_attempt(
         &ctx.autonomy_input,
         enforced_failover.autonomy,
         enforced_failover.ask,
-    );
+    )
+    .with_request_web_url(crate::chat_attachments::prompt_contains_http_url(
+        ctx.prompt,
+    ));
     let prepared = prepare_session_turn_context_for_permission(
         ctx.db,
         ctx.data_dir,

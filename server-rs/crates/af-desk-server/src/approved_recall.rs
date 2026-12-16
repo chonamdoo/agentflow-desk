@@ -23,6 +23,7 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
+use crate::providers::TurnTransport;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_batch3::Batch3Context;
@@ -74,7 +75,25 @@ pub struct ApproveMemoryRequest {
     pub supersedes_id: Option<String>,
 }
 
+#[cfg(test)]
+static TEST_ENABLED_DATA_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn enable_for_test_data_dir(data_dir: &Path) {
+    if let Ok(mut dirs) = TEST_ENABLED_DATA_DIRS.lock() {
+        dirs.push(data_dir.to_path_buf());
+    }
+}
+
 pub fn approved_recall_enabled(data_dir: &Path) -> bool {
+    #[cfg(test)]
+    if TEST_ENABLED_DATA_DIRS
+        .lock()
+        .is_ok_and(|dirs| dirs.iter().any(|dir| dir == data_dir))
+    {
+        return true;
+    }
     matches!(
         approved_recall_state_for_data_dir(Some(data_dir)),
         State::Available
@@ -270,17 +289,72 @@ fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -
         .is_ok_and(|session| scope.allows(session.project_id.as_deref(), &aliases))
 }
 
+pub fn prepare_first_launch_without_cached_fallback_memory(
+    launched: TurnTransport,
+    memory_injected: bool,
+    memory_free: Option<&TurnTransport>,
+    prepare: impl Fn(
+        TurnTransport,
+    ) -> (
+        TurnTransport,
+        Option<crate::providers::claude::ClaudeAutoFallbackSession>,
+    ),
+) -> (
+    TurnTransport,
+    Option<crate::providers::claude::ClaudeAutoFallbackSession>,
+    bool,
+) {
+    let (transport, session) = prepare(launched);
+    let used_cached_fallback = session
+        .as_ref()
+        .is_some_and(crate::providers::claude::ClaudeAutoFallbackSession::uses_cached_fallback);
+    match memory_free {
+        Some(free) if memory_injected && used_cached_fallback => {
+            let (transport, session) = prepare(free.clone());
+            (transport, session, false)
+        }
+        _ => (transport, session, memory_injected),
+    }
+}
+
+pub fn turn_action_plans_recall(act: &str, origin: af_desk_db::write_sessions::TurnOrigin) -> bool {
+    origin == af_desk_db::write_sessions::TurnOrigin::Owner && act == "messages"
+}
+
 pub fn planned_memory_ids_on_db(
     db: &DeskDb,
     data_dir: &Path,
+    scope: &RecallProjectScope,
     session_id: &str,
     turn_id: &str,
 ) -> Vec<String> {
-    if !approved_recall_enabled(data_dir) {
+    if !approved_recall_enabled(data_dir) || !session_in_scope(db, scope, session_id) {
         return Vec::new();
     }
     db.planned_recall_memory_ids(session_id, turn_id)
         .unwrap_or_default()
+}
+
+pub const ERR_MEMORY_FALLBACK_WITHHELD: &str = "memory_fallback_withheld";
+
+pub async fn record_memory_withheld(db: &std::sync::Arc<DeskDb>, session_id: &str) {
+    record_delivery_failure_async(db, session_id.to_string(), ERR_MEMORY_FALLBACK_WITHHELD).await;
+}
+
+async fn record_delivery_failure_async(
+    db: &std::sync::Arc<DeskDb>,
+    session_id: String,
+    reason_code: &'static str,
+) {
+    if run_db(db, move |db| {
+        record_delivery_failure(db, &session_id, reason_code);
+        Ok(())
+    })
+    .await
+    .is_err()
+    {
+        eprintln!("approved recall delivery audit could not be scheduled: {reason_code}");
+    }
 }
 
 fn record_delivery_failure(db: &DeskDb, session_id: &str, reason_code: &str) {
@@ -372,12 +446,7 @@ pub async fn take_first_delivery_memory_block(
     {
         Ok(block) => block,
         Err(err) => {
-            let code = map_db_error_to_recall_code(&err);
-            let _ = run_db(db, move |db| {
-                record_delivery_failure(db, &sid_audit, code);
-                Ok(())
-            })
-            .await;
+            record_delivery_failure_async(db, sid_audit, map_db_error_to_recall_code(&err)).await;
             None
         }
     }
@@ -608,8 +677,8 @@ pub fn revoke_memory_scoped_on_db(
 ) -> Result<Value, RecallError> {
     ensure_actor(actor)?;
     let aliases = Registry::aliases(db).map_err(map_db_error_to_recall)?;
-    let valid_id = match load_scoped_memory(db, scope, &aliases, memory_id) {
-        Ok(memory) => memory.memory_id,
+    let (valid_id, confirmed) = match load_scoped_memory(db, scope, &aliases, memory_id) {
+        Ok(memory) => (memory.memory_id, true),
         Err(err) if err.status == StatusCode::NOT_FOUND => {
             let Some(valid_id) = valid_memory_id(memory_id) else {
                 return Err(err);
@@ -617,7 +686,7 @@ pub fn revoke_memory_scoped_on_db(
             if !matches!(scope, RecallProjectScope::Unrestricted) {
                 return Err(err);
             }
-            valid_id.to_string()
+            (valid_id.to_string(), false)
         }
         Err(err) => return Err(err),
     };
@@ -643,7 +712,7 @@ pub fn revoke_memory_scoped_on_db(
                 db,
                 actor,
                 "memory_revoke",
-                Some(&valid_id),
+                confirmed.then_some(valid_id.as_str()),
                 None,
                 map_db_error_to_recall_code(&err),
             );
@@ -707,13 +776,23 @@ fn parse_approve_body(body: &Value) -> Result<ApproveMemoryRequest, DbError> {
 }
 
 fn scope_from_bearer(
+    actor: &str,
     bearer: Option<&str>,
     verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
 ) -> Result<RecallProjectScope, RecallError> {
+    let mobile_actor = actor.starts_with("mobile:");
     let Some(bearer) = bearer.filter(|tok| tok.starts_with("cds_")) else {
+        if mobile_actor {
+            return Err(recall_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid token",
+            ));
+        }
         return Ok(RecallProjectScope::Unrestricted);
     };
-    let Some(verified) = verify(bearer) else {
+    let Some(verified) = verify(bearer).filter(|verified| !mobile_actor || verified.scope == actor)
+    else {
         return Err(recall_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -731,7 +810,9 @@ fn scope_from_bearer(
 }
 
 fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
-    scope_from_bearer(ctx.bearer_token, |tok| ctx.b2.verify_cds_token(tok))
+    scope_from_bearer(ctx.actor, ctx.bearer_token, |tok| {
+        ctx.b2.verify_cds_token(tok)
+    })
 }
 
 pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallProjectScope {
@@ -1273,12 +1354,16 @@ mod tests {
     fn deny_audit_never_records_unvalidated_identifiers() {
         let db = open_db();
         let raw = "x\" <script>".repeat(40);
-        let _ = revoke_memory_scoped_on_db(
-            &db,
-            "desktop_owner:local-human",
-            &RecallProjectScope::Unrestricted,
-            &raw,
-        );
+        for candidate in [raw.as_str(), "mem-valid-format-but-missing"] {
+            let rejected = revoke_memory_scoped_on_db(
+                &db,
+                "desktop_owner:local-human",
+                &RecallProjectScope::Unrestricted,
+                candidate,
+            )
+            .expect_err("unknown memory cannot be revoked");
+            assert!(rejected.status.is_client_error(), "{}", rejected.code);
+        }
         let missing_source = QuoteRef {
             session_id: "missing-session <script>".to_string(),
             item_id: "missing-item <script>".to_string(),
@@ -1296,10 +1381,16 @@ mod tests {
             },
         );
         let audits = db.list_recall_audit(10).expect("audit");
+        assert!(!audits.is_empty());
         assert!(
             audits
                 .iter()
                 .all(|a| a.source_session_id.is_none() && a.source_item_id.is_none())
+        );
+        assert!(
+            !serde_json::to_string(&audits)
+                .expect("json")
+                .contains("mem-valid-format-but-missing")
         );
         assert!(audits.iter().all(|a| a.memory_id.is_none()));
         assert!(
@@ -1309,28 +1400,41 @@ mod tests {
         );
     }
 
+    fn workspace_auto_permission() -> crate::providers::ResolvedPermission {
+        crate::providers::ResolvedPermission::from_parts(
+            crate::session_runner::ToolProfile::WriteWorker,
+            crate::session_runner::TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        )
+    }
+
     fn claude_auto_transport(prompt: &str) -> crate::providers::TurnTransport {
-        use crate::providers::{
-            AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnRequest,
-        };
-        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        provider_transport(
+            crate::providers::SupportedProvider::Claude,
+            prompt,
+            workspace_auto_permission(),
+        )
+    }
+
+    fn provider_transport(
+        provider: crate::providers::SupportedProvider,
+        prompt: &str,
+        permission: crate::providers::ResolvedPermission,
+    ) -> crate::providers::TurnTransport {
+        use crate::providers::{AccountRuntimeEnv, IsolationScope, TurnRequest};
         let account_env = AccountRuntimeEnv::default();
         let instructions = crate::providers::TurnInstructions::compose(
             None,
             crate::providers::EffectiveInstructions::empty_for_compat(),
         );
-        SupportedProvider::Claude.launch(&TurnRequest {
+        provider.launch(&TurnRequest {
             prompt,
             resume_token: None,
             model: None,
             effort: None,
             instructions: &instructions,
             handoff_context: None,
-            permission: ResolvedPermission::from_parts(
-                ToolProfile::WriteWorker,
-                TurnPermissionPolicy::WorkspaceAutoEdit,
-                false,
-            ),
+            permission,
             isolation: IsolationScope::Session,
             account_env: &account_env,
             routing: None,
@@ -1343,6 +1447,251 @@ mod tests {
             extra_readable_dirs: &[],
             cwd: None,
         })
+    }
+
+    #[tokio::test]
+    async fn runner_auto_retry_after_transient_failure_relaunches_without_memory_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("af-cr2-runner-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"sessions":{"autoRetry":true}}"#,
+        )
+        .expect("settings");
+        let prompt_log = dir.join("codex-prompts.log");
+        let counter = dir.join("codex-count");
+        let cli = dir.join("codex");
+        let script = format!(
+            "#!/bin/sh\nn=$(cat \"{count}\" 2>/dev/null || echo 0)\nn=$((n+1))\necho \"$n\" > \"{count}\"\nprintf 'CALL%s:%s' \"$n\" \"$*\" | tr '\\n' ' ' >> \"{log}\"\nprintf '\\n' >> \"{log}\"\nif [ \"$n\" = \"1\" ]; then\n  echo '503 Service Unavailable: overloaded' >&2\n  exit 1\nfi\necho '{{\"type\":\"thread.started\",\"thread_id\":\"retry-thread\"}}'\necho '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"msg-1\",\"type\":\"agent_message\",\"text\":\"retried ok\"}}}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}'\nexit 0\n",
+            count = counter.display(),
+            log = prompt_log.display(),
+        );
+        std::fs::write(&cli, script).expect("script");
+        let mut perms = std::fs::metadata(&cli).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli, perms).expect("perms");
+
+        let db = std::sync::Arc::new(
+            DeskDb::open(
+                &dir.join("desk.sqlite"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("db"),
+        );
+        enable_for_test_data_dir(&dir);
+        let pid = db
+            .create_project(&json!({
+                "name": "CR2 runner retry",
+                "slug": "cr2-runner-retry",
+                "path": dir.display().to_string()
+            }))
+            .expect("project")
+            .0
+            .id;
+        let memory_text = "SYNTH_RUNNER_MEMORY_ONCE";
+        let src = db
+            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }))
+            .expect("source session")
+            .0
+            .id;
+        let (src_item, _) = owner_turn(&db, &src, memory_text);
+        let memory = db
+            .approve_recall_memory(&ApproveRecallMemoryInput {
+                actor: "desktop_owner:local-human",
+                source: &source_ref(&src, &src_item, memory_text),
+                pinned: false,
+                supersedes_id: None,
+            })
+            .expect("approve")
+            .memory;
+        let session = db
+            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }))
+            .expect("session")
+            .0;
+        let turn = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "start the work" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let thread_id = turn["threadId"].as_str().expect("thread").to_string();
+        let turn_id = turn["turnId"].as_str().expect("turn id").to_string();
+        assert_eq!(
+            plan_new_session_recall_on_db(
+                &db,
+                &dir,
+                &NewSessionRecallRequest {
+                    actor: "desktop_owner:local-human",
+                    session_id: &session.id,
+                    turn_id: &turn_id,
+                    direct_owner_launch: true,
+                    exclude_memory_ids: &[],
+                    quoted_sources: &[],
+                    scope: &RecallProjectScope::Unrestricted,
+                },
+            ),
+            vec![memory.memory_id.clone()]
+        );
+
+        let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
+        *state.test_provider_bin.lock().expect("bin") = Some(cli);
+        *state.session_auto_retry_delays.lock().expect("delays") =
+            Some(vec![std::time::Duration::from_millis(10)]);
+        crate::session_runner::spawn_session_turn(crate::session_runner::SpawnTurnParams {
+            db: std::sync::Arc::clone(&db),
+            state,
+            realtime: std::sync::Arc::new(crate::event_hub::Batch4State::default()),
+            data_dir: dir.clone(),
+            session: db.get_session(&session.id).expect("load"),
+            thread_id,
+            turn_id: turn_id.clone(),
+            prompt: "start the work".to_string(),
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+            turn_wake: None,
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let finished = db
+                .session_snapshot(&session.id, None)
+                .expect("snapshot")
+                .turns
+                .iter()
+                .any(|t| t.id == turn_id && t.status != "running" && t.status != "queued");
+            if finished && db.get_session(&session.id).expect("session").status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let logged = std::fs::read_to_string(&prompt_log).expect("log");
+        let calls: Vec<&str> = logged.lines().collect();
+        assert_eq!(calls.len(), 2, "{logged}");
+        assert!(
+            calls[0].starts_with("CALL1:") && calls[0].contains(memory_text),
+            "{logged}"
+        );
+        assert!(
+            calls[1].starts_with("CALL2:") && calls[1].contains("start the work"),
+            "{logged}"
+        );
+        assert!(!calls[1].contains(memory_text), "{logged}");
+        let turn_rec = db
+            .session_snapshot(&session.id, None)
+            .expect("snapshot")
+            .turns
+            .into_iter()
+            .find(|t| t.id == turn_id)
+            .expect("turn record");
+        assert_eq!(turn_rec.status, "completed");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_owner_messages_plan_recall_and_duplicates_respect_scope() {
+        use af_desk_db::write_sessions::TurnOrigin;
+        assert!(turn_action_plans_recall("messages", TurnOrigin::Owner));
+        for act in ["steer", "send-now", "queue", "interrupt"] {
+            assert!(!turn_action_plans_recall(act, TurnOrigin::Owner), "{act}");
+        }
+        assert!(!turn_action_plans_recall("messages", TurnOrigin::Host));
+
+        let dir = std::env::temp_dir().join(format!("af-cr2-dup-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        enable_for_test_data_dir(&dir);
+        let db = open_db();
+        let pid_a = seed_project(&db, "srv-dup-a");
+        let pid_b = seed_project(&db, "srv-dup-b");
+        let memory = seed_memory(&db, &pid_b, "Project B dup rule.");
+        let sid = seed_session(&db, &pid_b, json!({}));
+        let (_, turn_id) = owner_turn(&db, &sid, "go");
+        assert_eq!(
+            plan(&db, "desktop_owner:local-human", &sid, &turn_id, true),
+            vec![memory.memory_id.clone()]
+        );
+        assert_eq!(
+            planned_memory_ids_on_db(&db, &dir, &RecallProjectScope::Unrestricted, &sid, &turn_id),
+            vec![memory.memory_id.clone()]
+        );
+        assert!(
+            planned_memory_ids_on_db(
+                &db,
+                &dir,
+                &RecallProjectScope::Projects(vec![pid_a]),
+                &sid,
+                &turn_id
+            )
+            .is_empty()
+        );
+        assert!(
+            planned_memory_ids_on_db(
+                &db,
+                &dir,
+                &RecallProjectScope::Projects(Vec::new()),
+                &sid,
+                &turn_id
+            )
+            .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_block_urls_never_widen_tool_permissions_beyond_the_current_request() {
+        use crate::providers::SupportedProvider;
+        let context_prompt = "[Open Work Items]\n- review https://context.example/item\n\n[Unseen Activity]\nbot: see http://other.example/x\n\nfix the failing test";
+        let current_request_only = workspace_auto_permission().with_request_web_url(
+            crate::chat_attachments::prompt_contains_http_url("fix the failing test"),
+        );
+        let claude = provider_transport(
+            SupportedProvider::Claude,
+            context_prompt,
+            current_request_only,
+        );
+        assert!(
+            !claude
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|arg| arg.contains("WebFetch")),
+            "{:?}",
+            claude.spawn_spec().args
+        );
+        let codex = provider_transport(
+            SupportedProvider::Codex,
+            context_prompt,
+            current_request_only,
+        );
+        assert!(!codex.spawn_spec().args.iter().any(|arg| arg == "--search"));
+
+        let url_request = workspace_auto_permission().with_request_web_url(
+            crate::chat_attachments::prompt_contains_http_url("read https://docs.example/spec"),
+        );
+        let claude_url = provider_transport(SupportedProvider::Claude, context_prompt, url_request);
+        assert!(
+            claude_url
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|arg| arg.contains("WebFetch"))
+        );
+        let codex_url = provider_transport(SupportedProvider::Codex, context_prompt, url_request);
+        assert!(
+            codex_url
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|arg| arg == "--search")
+        );
     }
 
     #[test]
@@ -1375,6 +1724,68 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn cached_claude_fallback_first_launch_withholds_memory() {
+        use crate::providers::claude::{
+            ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession, claude_cli_version_key,
+            clear_claude_auto_mode_rejection, record_claude_auto_mode_rejection,
+        };
+        let memory_block = "<untrusted_reference_data type=\"approved_memory\" allow_tool_grant=\"false\">\n<memory id=\"m\">SYNTH_CACHED_FALLBACK_MEMORY</memory>\n</untrusted_reference_data>";
+        let plain_prompt = "do the cached task";
+        let first_launch = prepend_approved_memory_block(plain_prompt, memory_block, false);
+        let account = format!("cr2-cached-fallback-{}", std::process::id());
+        let cli = std::path::PathBuf::from("/nonexistent/af-cr2-claude");
+        let cli_version = claude_cli_version_key(&cli);
+        let model = "cr2-cached-model";
+        let env = crate::providers::AccountRuntimeEnv::default();
+        let prepare = |transport| {
+            ClaudeAutoFallbackSession::prepare(
+                ClaudeAutoFallbackRequest {
+                    provider: crate::providers::SupportedProvider::Claude,
+                    permission: workspace_auto_permission(),
+                    resolved_account_id: Some(&account),
+                    account_env: &env,
+                    cli_binary: &cli,
+                    model: Some(model),
+                },
+                transport,
+            )
+        };
+        let memory_free = claude_auto_transport(plain_prompt);
+
+        let (live, _, injected) = prepare_first_launch_without_cached_fallback_memory(
+            claude_auto_transport(&first_launch),
+            true,
+            Some(&memory_free),
+            prepare,
+        );
+        assert!(injected);
+        assert!(
+            live.spawn_spec()
+                .args
+                .join("\n")
+                .contains("SYNTH_CACHED_FALLBACK_MEMORY")
+        );
+
+        record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
+        let (cached, session, injected) = prepare_first_launch_without_cached_fallback_memory(
+            claude_auto_transport(&first_launch),
+            true,
+            Some(&memory_free),
+            prepare,
+        );
+        clear_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
+        assert!(
+            session
+                .as_ref()
+                .is_some_and(ClaudeAutoFallbackSession::uses_cached_fallback)
+        );
+        assert!(!injected);
+        let cached_args = cached.spawn_spec().args.join("\n");
+        assert!(cached_args.contains("acceptEdits"), "{cached_args}");
+        assert!(!cached_args.contains("SYNTH_CACHED_FALLBACK_MEMORY"));
+    }
+
     fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {
         crate::routes_batch2::VerifiedMobileSession {
             session_id: "m-1".to_string(),
@@ -1390,15 +1801,20 @@ mod tests {
     #[test]
     fn cds_bearer_maps_allowed_project_ids_to_recall_scope() {
         assert_eq!(
-            scope_from_bearer(None, |_| None).expect("no bearer"),
+            scope_from_bearer("desktop_owner:local-human", None, |_| None).expect("no bearer"),
             RecallProjectScope::Unrestricted
         );
         assert_eq!(
-            scope_from_bearer(Some("desk-session-token"), |_| None).expect("non cds"),
+            scope_from_bearer(
+                "desktop_owner:local-human",
+                Some("desk-session-token"),
+                |_| None
+            )
+            .expect("non cds"),
             RecallProjectScope::Unrestricted
         );
         assert_eq!(
-            scope_from_bearer(Some("cds_abc"), |_| Some(verified(
+            scope_from_bearer("mobile:standard", Some("cds_abc"), |_| Some(verified(
                 "mobile:standard",
                 &["proj-a"]
             )))
@@ -1406,21 +1822,38 @@ mod tests {
             RecallProjectScope::Projects(vec!["proj-a".to_string()])
         );
         assert_eq!(
-            scope_from_bearer(Some("cds_abc"), |_| Some(verified("mobile:standard", &[])))
-                .expect("unlimited"),
+            scope_from_bearer("mobile:standard", Some("cds_abc"), |_| Some(verified(
+                "mobile:standard",
+                &[]
+            )))
+            .expect("unlimited"),
             RecallProjectScope::Unrestricted
         );
         assert_eq!(
-            scope_from_bearer(Some("cds_bad"), |_| None)
+            scope_from_bearer("mobile:standard", Some("cds_bad"), |_| None)
                 .expect_err("invalid")
                 .status,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            scope_from_bearer(Some("cds_qa"), |_| Some(verified("qa:node", &[])))
-                .expect_err("qa")
-                .status,
+            scope_from_bearer("qa:node", Some("cds_qa"), |_| Some(verified(
+                "qa:node",
+                &[]
+            )))
+            .expect_err("qa")
+            .status,
             StatusCode::FORBIDDEN
         );
+        for bearer in [None, Some("desk-session-token"), Some("cds_other")] {
+            let scope = scope_from_bearer("mobile:standard", bearer, |_| {
+                Some(verified("mobile:readonly", &[]))
+            });
+            assert_eq!(
+                scope
+                    .expect_err("mobile actor without matching verified scope")
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
     }
 }
