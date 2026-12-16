@@ -2395,7 +2395,7 @@ impl DeskDb {
                 expected_gen,
             ));
         }
-        let refreshed = self.get_bot(&bid)?;
+        let refreshed = current;
         let display_name = patch
             .get("displayName")
             .and_then(Value::as_str)

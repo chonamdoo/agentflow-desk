@@ -711,3 +711,186 @@ async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn owner_only_rejections_leave_bindings_untouched_over_http() {
+    let root = unique_temp_dir("owner-only-atomic");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-p5".to_string(),
+        instance_id: "inst-p5-atomic".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "conn-slack", "kind": "slack", "label": "Slack" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-api-key",
+            "providerKind": "codex",
+            "label": "OpenAI API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:openai_api_key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "api account: {body}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    db.create_provider_account(&json!({
+        "id": "acc-direct",
+        "providerKind": "openai-responses",
+        "label": "Direct",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.acc-direct.apiKey"
+    }))
+    .expect("direct api account");
+    drop(db);
+
+    let api_binding = json!({
+        "harness": "codex",
+        "model": "gpt-6.2",
+        "authMode": "vault_ref",
+        "vaultRef": "vault:openai_api_key",
+        "accountId": "acc-api-key"
+    });
+    let direct_binding = json!({
+        "harness": "codex",
+        "model": "gpt-6.2",
+        "authMode": "vault_ref",
+        "vaultRef": "vault:provider.acc-direct.apiKey",
+        "accountId": "acc-direct"
+    });
+    for (binding_id, payload) in [
+        ("bind-api-key", api_binding),
+        ("bind-direct", direct_binding.clone()),
+    ] {
+        let (st, body) = http_req(
+            port,
+            Method::PUT,
+            &format!("/api/bots/provider-bindings/{binding_id}"),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "binding {binding_id}: {body}");
+    }
+
+    for (bot_id, binding_id) in [("bot-open", "bind-api-key"), ("bot-direct", "bind-direct")] {
+        let (st, body) = http_req(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "bindingId": binding_id,
+                "agentHarness": "codex",
+                "accountId": "acc-api-key",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bot {bot_id}: {body}");
+    }
+
+    let (st, body) = http_req(
+        port,
+        Method::PUT,
+        "/api/connectors/bots/bot-open/bindings/conn-slack",
+        Some(json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "open channel binding: {body}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_channel_bindings \
+             (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES ('bot-direct', 'conn-slack', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed open channel binding on a direct api bot");
+    drop(db);
+
+    let (st, err_body) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/provider-bindings/bind-direct",
+        Some(direct_binding),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "same value resave: {err_body}");
+    assert_eq!(
+        err_body["error"]["code"],
+        "direct_api_owner_only_chat_required"
+    );
+
+    let (st, before) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
+    assert_eq!(st, StatusCode::OK, "bot before: {before}");
+    let generation = before["bot"]["bindingGeneration"]
+        .as_i64()
+        .expect("binding generation");
+
+    let (st, err_body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/bots/bot-open",
+        Some(json!({
+            "bindingId": "bind-direct",
+            "expectedBindingGeneration": generation,
+            "displayName": "Renamed"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "mixed patch: {err_body}");
+    assert_eq!(
+        err_body["error"]["code"],
+        "direct_api_owner_only_chat_required"
+    );
+
+    let (st, after) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
+    assert_eq!(st, StatusCode::OK, "bot after: {after}");
+    assert_eq!(after["bot"]["bindingId"], "bind-api-key");
+    assert_eq!(after["bot"]["bindingGeneration"], json!(generation));
+    assert_eq!(after["bot"]["displayName"], "bot-open");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

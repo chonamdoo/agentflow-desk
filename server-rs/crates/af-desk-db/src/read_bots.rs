@@ -559,8 +559,14 @@ pub(crate) fn bot_uses_auto_or_failover_pool_on_conn(
     conn: &Connection,
     canonical_id: &str,
 ) -> Result<bool, DbError> {
-    let cfg = bot_subagent_config_on_conn(conn, canonical_id)?.unwrap_or_default();
-    Ok(cfg.mode != SUBAGENT_MODE_OFF && (cfg.mode == SUBAGENT_MODE_AUTO || cfg.failover_on_limit))
+    Ok(match stored_subagent_config_on_conn(conn, canonical_id)? {
+        StoredSubagentConfig::Corrupt => true,
+        StoredSubagentConfig::Missing => false,
+        StoredSubagentConfig::Valid(cfg) => {
+            cfg.mode != SUBAGENT_MODE_OFF
+                && (cfg.mode == SUBAGENT_MODE_AUTO || cfg.failover_on_limit)
+        }
+    })
 }
 
 pub(crate) fn bot_references_account_on_conn(
@@ -574,14 +580,18 @@ pub(crate) fn bot_references_account_on_conn(
     {
         return Ok(true);
     }
-    if let Some(cfg) = bot_subagent_config_on_conn(conn, canonical_id)?
-        && cfg.mode != SUBAGENT_MODE_OFF
-        && cfg
-            .sub_agents
-            .iter()
-            .any(|spec| spec.account_id.as_deref().map(str::trim) == Some(account_id))
-    {
-        return Ok(true);
+    match stored_subagent_config_on_conn(conn, canonical_id)? {
+        StoredSubagentConfig::Corrupt => return Ok(true),
+        StoredSubagentConfig::Valid(cfg)
+            if cfg.mode != SUBAGENT_MODE_OFF
+                && cfg
+                    .sub_agents
+                    .iter()
+                    .any(|spec| spec.account_id.as_deref().map(str::trim) == Some(account_id)) =>
+        {
+            return Ok(true);
+        }
+        _ => {}
     }
     if let Some(bid) = binding_id.map(str::trim).filter(|s| !s.is_empty()) {
         let hit: Option<i64> = conn
@@ -612,12 +622,11 @@ fn subagent_runtime_uses_subscription_on_conn(
     conn: &Connection,
     canonical_id: &str,
 ) -> Result<bool, DbError> {
-    let raw = bot_flag_on_conn(conn, "bot_subagent_config", canonical_id)?;
-    let parsed = parse_bot_subagent_config_str(raw.as_deref());
-    if raw.is_some() && parsed.is_none() {
-        return Ok(true);
-    }
-    let cfg = parsed.unwrap_or_default();
+    let cfg = match stored_subagent_config_on_conn(conn, canonical_id)? {
+        StoredSubagentConfig::Corrupt => return Ok(true),
+        StoredSubagentConfig::Missing => BotSubagentConfig::default(),
+        StoredSubagentConfig::Valid(cfg) => cfg,
+    };
     if cfg.mode == SUBAGENT_MODE_OFF {
         return Ok(false);
     }
@@ -710,7 +719,7 @@ fn bot_references_direct_api_on_conn(
     {
         return Ok(true);
     }
-    if let Some(cfg) = bot_subagent_config_on_conn(conn, canonical_id)?
+    if let StoredSubagentConfig::Valid(cfg) = stored_subagent_config_on_conn(conn, canonical_id)?
         && cfg.mode != SUBAGENT_MODE_OFF
     {
         for spec in &cfg.sub_agents {
@@ -872,6 +881,25 @@ pub(crate) fn bot_provider_preference_on_conn(
         return Ok(Some(serde_json::from_str(&raw)?));
     }
     Ok(bot_flag_on_conn(conn, "bot_pref", bot_id)?.and_then(|raw| serde_json::from_str(&raw).ok()))
+}
+
+pub(crate) enum StoredSubagentConfig {
+    Missing,
+    Valid(BotSubagentConfig),
+    Corrupt,
+}
+
+pub(crate) fn stored_subagent_config_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+) -> Result<StoredSubagentConfig, DbError> {
+    let Some(raw) = bot_flag_on_conn(conn, "bot_subagent_config", bot_id)? else {
+        return Ok(StoredSubagentConfig::Missing);
+    };
+    Ok(match parse_bot_subagent_config_str(Some(&raw)) {
+        Some(cfg) => StoredSubagentConfig::Valid(cfg),
+        None => StoredSubagentConfig::Corrupt,
+    })
 }
 
 pub(crate) fn bot_subagent_config_on_conn(
