@@ -9,9 +9,21 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+} from "node:http";
+import { type AddressInfo, createServer, connect as netConnect, type Socket } from "node:net";
 import { delimiter, join } from "node:path";
-import { type Browser, expect, type Locator, type Page, test } from "@playwright/test";
+import {
+  type Browser,
+  type BrowserContext,
+  expect,
+  type Locator,
+  type Page,
+  test,
+} from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const MAIN_RS = [
@@ -128,12 +140,22 @@ async function enableLsp(server: E2eServer) {
   await expect.poll(() => lspCapability(server), { timeout: 10_000 }).toBe("available");
 }
 
-async function openFile(browser: Browser, server: E2eServer, sessionId: string, path: string) {
+async function openFile(
+  browser: Browser,
+  server: E2eServer,
+  sessionId: string,
+  path: string,
+  origin: string = server.url,
+  onPage: (page: Page) => void = () => undefined,
+  onContext: (ctx: BrowserContext) => void = () => undefined,
+) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  onContext(ctx);
   const page = await ctx.newPage();
-  await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+  onPage(page);
+  await page.goto(server.launchUrl.replace(server.url, origin), { waitUntil: "domcontentloaded" });
   await page.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), { timeout: 15_000 });
-  await page.goto(`${server.url}/sessions/${encodeURIComponent(sessionId)}`, {
+  await page.goto(`${origin}/sessions/${encodeURIComponent(sessionId)}`, {
     waitUntil: "domcontentloaded",
   });
   await page.keyboard.press("Alt+2");
@@ -210,6 +232,223 @@ async function attachCookie(server: E2eServer, attachUrl: string) {
   const eq = pair.indexOf("=");
   expect(eq).toBeGreaterThan(0);
   return { name: pair.slice(0, eq), value: pair.slice(eq + 1) };
+}
+
+type LegacyMode = "no_capabilities" | "no_lsp_manager" | "not_built" | "current";
+
+interface LegacyProxy {
+  url: string;
+  lspHits: string[];
+  rewrittenSnapshots: () => number;
+  stop: () => Promise<void>;
+}
+
+function legacySnapshot(raw: string, mode: LegacyMode): string {
+  const snap = JSON.parse(raw) as {
+    capabilities?: { items?: Record<string, unknown> };
+  };
+  if (mode === "no_capabilities") delete snap.capabilities;
+  if (mode === "no_lsp_manager" && snap.capabilities?.items) {
+    delete snap.capabilities.items["lsp.manager"];
+    delete snap.capabilities.items["lsp.bridge"];
+  }
+  if (mode === "not_built" && snap.capabilities?.items) {
+    snap.capabilities.items["lsp.manager"] = { state: "unavailable", reason: "not_built" };
+  }
+  return JSON.stringify(snap);
+}
+
+async function startLegacyProxy(target: string, mode: LegacyMode): Promise<LegacyProxy> {
+  const upstream = new URL(target);
+  const lspHits: string[] = [];
+  const sockets = new Set<Socket>();
+  let rewritten = 0;
+  let proxyHost = "";
+  const forwardHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw, host: upstream.host };
+    if (typeof next.origin === "string" && proxyHost) {
+      next.origin = next.origin.replaceAll(proxyHost, upstream.host);
+    }
+    if (typeof next.referer === "string" && proxyHost) {
+      next.referer = next.referer.replaceAll(proxyHost, upstream.host);
+    }
+    return next;
+  };
+  const backHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw };
+    if (typeof next.location === "string" && proxyHost) {
+      next.location = next.location.replaceAll(upstream.host, proxyHost);
+    }
+    return next;
+  };
+  const server = createHttpServer((clientReq, clientRes) => {
+    const reqUrl = clientReq.url ?? "/";
+    const pathname = new URL(reqUrl, upstream.origin).pathname;
+    if (pathname.startsWith("/api/lsp")) {
+      lspHits.push(`${clientReq.method ?? "GET"} ${pathname}`);
+      if (mode !== "current") {
+        clientReq.resume();
+        clientRes.writeHead(404, { "content-type": "application/json" });
+        clientRes.end(JSON.stringify({ error: { code: "not_found", message: "not found" } }));
+        return;
+      }
+    }
+    const rewrite =
+      mode !== "current" && clientReq.method === "GET" && pathname === "/api/snapshot";
+    const headers = forwardHeaders(clientReq.headers);
+    if (rewrite) {
+      headers["accept-encoding"] = "identity";
+      delete headers["if-none-match"];
+      delete headers["if-modified-since"];
+      delete headers.range;
+    }
+    const upReq = httpRequest(
+      {
+        hostname: upstream.hostname,
+        port: Number(upstream.port),
+        method: clientReq.method,
+        path: reqUrl,
+        headers,
+      },
+      (upRes) => {
+        const status = upRes.statusCode ?? 502;
+        if (!rewrite || status !== 200) {
+          clientRes.writeHead(status, backHeaders(upRes.headers));
+          upRes.pipe(clientRes);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        upRes.on("data", (chunk: Buffer) => chunks.push(chunk));
+        upRes.on("end", () => {
+          let rewrittenBody: string;
+          try {
+            rewrittenBody = legacySnapshot(Buffer.concat(chunks).toString("utf8"), mode);
+          } catch {
+            clientRes.writeHead(502, { "content-type": "application/json" });
+            clientRes.end(
+              JSON.stringify({ error: { code: "bad_gateway", message: "bad snapshot" } }),
+            );
+            return;
+          }
+          const body = Buffer.from(rewrittenBody, "utf8");
+          rewritten += 1;
+          const out = backHeaders(upRes.headers);
+          delete out["transfer-encoding"];
+          delete out["content-encoding"];
+          delete out.etag;
+          out["content-length"] = String(body.length);
+          clientRes.writeHead(status, out);
+          clientRes.end(body);
+        });
+      },
+    );
+    upReq.on("error", () => {
+      if (!clientRes.headersSent) clientRes.writeHead(502);
+      clientRes.end();
+    });
+    clientReq.pipe(upReq);
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+  server.on("upgrade", (req, clientSocket, head) => {
+    const upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (upgradePath.startsWith("/api/lsp")) {
+      lspHits.push(`UPGRADE ${upgradePath}`);
+      if (mode !== "current") {
+        clientSocket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        clientSocket.destroy();
+        return;
+      }
+    }
+    const upSocket = netConnect(Number(upstream.port), upstream.hostname, () => {
+      let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+      for (const [key, value] of Object.entries(forwardHeaders(req.headers))) {
+        if (value === undefined) continue;
+        for (const item of Array.isArray(value) ? value : [value]) raw += `${key}: ${item}\r\n`;
+      }
+      upSocket.write(`${raw}\r\n`);
+      if (head.length > 0) upSocket.write(head);
+      upSocket.pipe(clientSocket);
+      clientSocket.pipe(upSocket);
+    });
+    sockets.add(upSocket);
+    upSocket.on("close", () => sockets.delete(upSocket));
+    upSocket.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upSocket.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  proxyHost = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    url: `http://${proxyHost}`,
+    lspHits,
+    rewrittenSnapshots: () => rewritten,
+    stop: () =>
+      new Promise<void>((resolve) => {
+        for (const sock of sockets) sock.destroy();
+        sockets.clear();
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+async function withLegacyProxy(
+  browser: Browser,
+  mode: LegacyMode,
+  body: (ctx: { page: Page; proxy: LegacyProxy; browserLspCalls: string[] }) => Promise<void>,
+) {
+  test.setTimeout(120_000);
+  const server = await startE2eServer({ useAfStub: true });
+  let proxy: LegacyProxy | null = null;
+  const held: { ctx?: BrowserContext } = {};
+  try {
+    proxy = await startLegacyProxy(server.url, mode);
+    const activeProxy = proxy;
+    const sessionId = await setupProject(server, {
+      "Cargo.toml": CARGO_TOML,
+      "src/main.rs": MAIN_RS,
+      "src/util.rs": UTIL_RS,
+    });
+    await enableLsp(server);
+    const browserLspCalls: string[] = [];
+    const opened = await openFile(
+      browser,
+      server,
+      sessionId,
+      "src/main.rs",
+      activeProxy.url,
+      (p) => {
+        p.on("request", (req) => {
+          if (new URL(req.url()).pathname.startsWith("/api/lsp")) browserLspCalls.push(req.url());
+        });
+        p.on("websocket", (ws) => {
+          if (new URL(ws.url()).pathname.startsWith("/api/lsp")) browserLspCalls.push(ws.url());
+        });
+      },
+      (c) => {
+        held.ctx = c;
+      },
+    );
+    await body({ page: opened.page, proxy: activeProxy, browserLspCalls });
+  } finally {
+    await held.ctx?.close();
+    await proxy?.stop();
+    await server.stop();
+  }
+}
+
+const UNSUPPORTED_NOTICE =
+  "이 Desk 서버 버전은 코드 분석을 지원하지 않습니다. 서버를 업데이트하면 쓸 수 있습니다.";
+
+async function openCodeIntel(page: Page) {
+  const toggle = page.getByRole("button", { name: "코드 분석", exact: true });
+  await expect(toggle).toBeVisible({ timeout: 15_000 });
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  return page.getByRole("region", { name: "코드 분석" });
 }
 
 async function withRustSession(
@@ -511,5 +750,59 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
     } finally {
       await server.stop();
     }
+  });
+});
+
+test.describe("LS6 web code analysis against a legacy Desk server through a real loopback proxy", () => {
+  const legacyModes: { mode: LegacyMode; label: string }[] = [
+    { mode: "no_capabilities", label: "snapshot without capabilities and no /api/lsp routes" },
+    { mode: "no_lsp_manager", label: "capabilities without lsp.manager and no /api/lsp routes" },
+    { mode: "not_built", label: "lsp.manager reported as not_built and no /api/lsp routes" },
+  ];
+
+  for (const { mode, label } of legacyModes) {
+    test(`legacy server: ${label} shows the update notice and makes zero /api/lsp calls`, async ({
+      browser,
+    }) => {
+      await withLegacyProxy(browser, mode, async ({ page, proxy, browserLspCalls }) => {
+        const region = await openCodeIntel(page);
+        await expect(region.getByText(UNSUPPORTED_NOTICE)).toBeVisible({ timeout: 15_000 });
+        await expect(region.getByRole("button", { name: "진단 실행" })).toHaveCount(0);
+        await expect(region.getByRole("button", { name: "다시 확인" })).toHaveCount(0);
+        await expect(region.getByRole("group", { name: "rust-analyzer 설치 안내" })).toHaveCount(0);
+        await expect(
+          page.getByText("pub fn helper").or(page.getByText("mod util;")).first(),
+        ).toBeVisible();
+        await page.waitForTimeout(1_500);
+        await expect(region.getByText(UNSUPPORTED_NOTICE)).toBeVisible();
+        await expect(region.getByRole("button", { name: "진단 실행" })).toHaveCount(0);
+        await expect(region.getByRole("button", { name: "다시 확인" })).toHaveCount(0);
+        await expect(region.getByRole("group", { name: "rust-analyzer 설치 안내" })).toHaveCount(0);
+        expect(proxy.rewrittenSnapshots()).toBeGreaterThan(0);
+        expect(browserLspCalls).toEqual([]);
+        expect(proxy.lspHits).toEqual([]);
+        await shot(page, `ls6-legacy-${mode}.png`);
+      });
+    });
+  }
+
+  test("control: the same proxy without the legacy rewrite calls /api/lsp and hides the update notice", async ({
+    browser,
+  }) => {
+    await withLegacyProxy(browser, "current", async ({ page, proxy, browserLspCalls }) => {
+      const region = await openCodeIntel(page);
+      await expect.poll(() => proxy.lspHits.length, { timeout: 15_000 }).toBeGreaterThan(0);
+      expect(proxy.lspHits).toContain("GET /api/lsp/status");
+      expect(browserLspCalls.length).toBeGreaterThan(0);
+      expect(proxy.rewrittenSnapshots()).toBe(0);
+      await expect(
+        region
+          .getByRole("button", { name: "진단 실행" })
+          .or(region.getByRole("group", { name: "rust-analyzer 설치 안내" }))
+          .first(),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(region.getByText(UNSUPPORTED_NOTICE)).toHaveCount(0);
+      await shot(page, "ls6-legacy-control.png");
+    });
   });
 });
