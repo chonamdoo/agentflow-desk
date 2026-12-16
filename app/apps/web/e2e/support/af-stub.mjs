@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   renameSync,
   watch,
@@ -87,6 +89,33 @@ function start(board) {
     process.exit(2);
   }
   const origin = flag("--origin") ?? null;
+  const swarmConfigFile = join(stateRoot, "swarm-stub-config.json");
+  const swarmConfig = existsSync(swarmConfigFile)
+    ? JSON.parse(readFileSync(swarmConfigFile, "utf8"))
+    : null;
+  if (swarmConfig && Array.isArray(swarmConfig.failStartCalls)) {
+    const callsFile = join(stateRoot, "af-calls.jsonl");
+    const startCount = existsSync(callsFile)
+      ? readFileSync(callsFile, "utf8")
+          .split("\n")
+          .filter((line) => line && JSON.parse(line).cmd === "start").length
+      : 1;
+    if (swarmConfig.failStartCalls.includes(startCount)) {
+      if (swarmConfig.recordQueuedOnFail) {
+        project.board.requests ??= [];
+        project.board.requests.push({
+          request_id: requestId,
+          origin,
+          state: "queued",
+          run: null,
+          refused: null,
+        });
+        writeBoard(board);
+      }
+      process.stderr.write("simulated_disconnect_on_start\n");
+      process.exit(1);
+    }
+  }
   const previous = requestId && project.board.runs.find((row) => row.request_id === requestId);
   if (previous) {
     output({ requested: requestId, origin, run: previous.run });
@@ -114,6 +143,17 @@ function start(board) {
   };
   project.board.cards = project.board.cards.filter((row) => row.key !== card.key);
   project.board.cards.push(card);
+  let worktree = join(project.path, "wt", run);
+  if (swarmConfig?.realWorktrees) {
+    const wtRoot = join(stateRoot, "wt");
+    mkdirSync(wtRoot, { recursive: true });
+    worktree = join(wtRoot, run);
+    if (!existsSync(worktree)) {
+      execFileSync("git", ["-C", project.path, "worktree", "add", "--detach", worktree, "HEAD"], {
+        stdio: "ignore",
+      });
+    }
+  }
   project.board.runs.push({
     ...card,
     desired: "live",
@@ -126,7 +166,7 @@ function start(board) {
     },
     cleanup: { pending: origin ? [] : ["stale-dir"], recovery: [] },
     lock: { held: true, pid: origin ? 1234 : 9999, verb: origin ? "start" : "terminal" },
-    worktree: join(project.path, "wt", run),
+    worktree,
   });
   writeBoard(board);
   output(requestId ? { requested: requestId, origin, run } : { run });

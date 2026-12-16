@@ -31,6 +31,7 @@ import type {
   HomeProjectRequestResult,
   OrchestrationApi,
   OrchestrationRole,
+  SwarmBatchRetrySliceOutcome,
 } from "./feature-apis";
 import type { Fetcher } from "./http";
 import { qs } from "./http-features";
@@ -45,6 +46,121 @@ export type {
 } from "./feature-apis";
 
 const enc = encodeURIComponent;
+
+const SwarmBatchSliceStatusSchema = z.enum([
+  "proposed",
+  "running",
+  "done",
+  "merged",
+  "failed",
+  "withdrawn",
+  "cancelled",
+  "unknown",
+]);
+
+const SwarmBatchStateSchema = z.enum([
+  "proposed",
+  "active",
+  "partial_failure",
+  "conflict",
+  "completed",
+  "rejected",
+]);
+
+const SwarmBatchSliceDetailSchema = z.object({
+  ref: z.string(),
+  sliceId: z.string(),
+  attemptCount: z.number().int().nonnegative(),
+  state: z.string(),
+  status: SwarmBatchSliceStatusSchema,
+  task: z.string().min(1).optional(),
+  ownedPaths: z.array(z.string()),
+  acceptanceCommand: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  observedModel: z.string().nullable().optional(),
+  modelObservationStatus: z.string().optional(),
+  effort: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((v) => v ?? null),
+  afRunId: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((v) => v ?? null),
+  boardProvider: z.string().nullable().optional(),
+  boardCardState: z.string().nullable().optional(),
+  boardDesired: z.string().nullable().optional(),
+  completedAt: z.string().nullable().optional(),
+  declaredOwnedPaths: z.array(z.string()).optional(),
+  actualChangedPaths: z.array(z.string()).optional(),
+  scopeMatchesApproved: z.boolean().optional(),
+  scopeDrift: z.array(z.unknown()).optional(),
+  includedInIntegration: z.boolean().optional(),
+  retryable: z.boolean(),
+});
+
+const SwarmBatchDetailSchema = z.object({
+  batchId: z.string(),
+  planSha: z.string(),
+  state: SwarmBatchStateSchema,
+  baseOid: z.string(),
+  boardAvailable: z.boolean().optional(),
+  approvedAt: z.string().nullable().optional(),
+  consumedAt: z.string().nullable().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+  slices: z.array(SwarmBatchSliceDetailSchema),
+  scope: z
+    .object({
+      conflicts: z.array(z.unknown()),
+      scopeDrift: z.array(z.unknown()),
+      completionWithheld: z.boolean(),
+      degraded: z.string().nullable(),
+    })
+    .optional(),
+  integration: z
+    .object({
+      ready: z.boolean(),
+      completionWithheld: z.boolean(),
+      includedSliceIds: z.array(z.string()),
+      excludedCancelledSliceIds: z.array(z.string()),
+      runningSliceIds: z.array(z.string()),
+      failedSliceIds: z.array(z.string()),
+      unknownSliceIds: z.array(z.string()),
+    })
+    .optional(),
+});
+
+const SwarmBatchListResponseSchema = z.object({
+  batches: z.array(SwarmBatchDetailSchema),
+});
+
+const SwarmBatchRetrySliceOutcomeSchema = z.object({
+  sliceId: z.string(),
+  state: z.string(),
+  afRunId: z
+    .string()
+    .nullable()
+    .optional()
+    .transform((v) => v ?? null),
+  requestId: z.string().optional(),
+});
+
+const SwarmBatchRetryResponseSchema = z.object({
+  slices: z
+    .array(SwarmBatchRetrySliceOutcomeSchema.nullable())
+    .transform((items) =>
+      items.filter((item): item is SwarmBatchRetrySliceOutcome => item !== null),
+    ),
+  retried: z.array(SwarmBatchRetrySliceOutcomeSchema),
+  preserved: z.array(SwarmBatchRetrySliceOutcomeSchema),
+  unknown: z.array(SwarmBatchRetrySliceOutcomeSchema),
+  excludedCancelled: z.array(SwarmBatchRetrySliceOutcomeSchema),
+  dispatchError: z.object({ code: z.string(), message: z.string() }).optional(),
+});
 
 const rolePath = (role: OrchestrationRole, projectId: string | null) =>
   role === "orchestrator"
@@ -176,12 +292,29 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
   return {
     proposedBatches: (projectId) =>
       get(`/projects/${enc(projectId)}/swarm/batches`, (v) => ProposedSwarmBatches.parse(v)),
+    listBatches: (projectId, opts = {}) =>
+      get(
+        `/projects/${enc(projectId)}/swarm/batches${qs({ state: opts.state ?? "all", limit: opts.limit })}`,
+        (v) => SwarmBatchListResponseSchema.parse(v),
+      ),
+    inspectBatch: (projectId, batchId) =>
+      get(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`, (v) =>
+        SwarmBatchDetailSchema.parse(v),
+      ),
     decideBatch: (projectId, batchId, planSha, decision) =>
       post(
         `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
         { planSha },
         (v) => SwarmBatchDecision.parse(v),
       ),
+    retryBatch: (projectId, batchId, planSha, sliceRefs) => {
+      const cleanedRefs = sliceRefs?.map((ref) => ref.trim()).filter((ref) => ref.length > 0);
+      const body =
+        cleanedRefs && cleanedRefs.length > 0 ? { planSha, sliceRefs: cleanedRefs } : { planSha };
+      return post(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/retry`, body, (v) =>
+        SwarmBatchRetryResponseSchema.parse(v),
+      );
+    },
     ensure: (role, projectId) =>
       post(rolePath(role, projectId), {}, (v) => RoleSessionResponse.parse(v).session),
     send: (role, projectId, input, whenBusy = "queue") =>

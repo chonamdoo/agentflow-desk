@@ -237,15 +237,131 @@ export interface HomeProjectAmbiguousResult {
 
 export type HomeProjectRequestResult = HomeProjectDeliveredResult | HomeProjectAmbiguousResult;
 
+export type SwarmBatchState =
+  | "proposed"
+  | "active"
+  | "partial_failure"
+  | "conflict"
+  | "completed"
+  | "rejected";
+
+export type SwarmBatchListFilter =
+  | "all"
+  | "active"
+  | "partial_failure"
+  | "conflict"
+  | "completed"
+  | "rejected";
+
+export type SwarmBatchSliceStatus =
+  | "proposed"
+  | "running"
+  | "done"
+  | "merged"
+  | "failed"
+  | "withdrawn"
+  | "cancelled"
+  | "unknown";
+
+export interface SwarmBatchSliceDetail {
+  ref: string;
+  sliceId: string;
+  attemptCount: number;
+  state: string;
+  status: SwarmBatchSliceStatus;
+  task?: string;
+  ownedPaths: string[];
+  acceptanceCommand: string;
+  provider: string;
+  model: string;
+  observedModel?: string | null;
+  modelObservationStatus?: string;
+  effort: string | null;
+  afRunId: string | null;
+  boardProvider?: string | null;
+  boardCardState?: string | null;
+  boardDesired?: string | null;
+  completedAt?: string | null;
+  declaredOwnedPaths?: string[];
+  actualChangedPaths?: string[];
+  scopeMatchesApproved?: boolean;
+  scopeDrift?: unknown[];
+  includedInIntegration?: boolean;
+  retryable: boolean;
+}
+
+export interface SwarmBatchScopeStatus {
+  conflicts: unknown[];
+  scopeDrift: unknown[];
+  completionWithheld: boolean;
+  degraded: string | null;
+}
+
+export interface SwarmBatchIntegrationSummary {
+  ready: boolean;
+  completionWithheld: boolean;
+  includedSliceIds: string[];
+  excludedCancelledSliceIds: string[];
+  runningSliceIds: string[];
+  failedSliceIds: string[];
+  unknownSliceIds: string[];
+}
+
+export interface SwarmBatchDetail {
+  batchId: string;
+  planSha: string;
+  state: SwarmBatchState;
+  baseOid: string;
+  boardAvailable?: boolean;
+  approvedAt?: string | null;
+  consumedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  slices: SwarmBatchSliceDetail[];
+  scope?: SwarmBatchScopeStatus;
+  integration?: SwarmBatchIntegrationSummary;
+}
+
+export interface SwarmBatchListResponse {
+  batches: SwarmBatchDetail[];
+}
+
+export interface SwarmBatchRetrySliceOutcome {
+  sliceId: string;
+  state: string;
+  afRunId: string | null;
+  requestId?: string;
+}
+
+export interface SwarmBatchRetryResponse {
+  slices: SwarmBatchRetrySliceOutcome[];
+  retried: SwarmBatchRetrySliceOutcome[];
+  preserved: SwarmBatchRetrySliceOutcome[];
+  unknown: SwarmBatchRetrySliceOutcome[];
+  excludedCancelled: SwarmBatchRetrySliceOutcome[];
+  dispatchError?: { code: string; message: string };
+}
+
 /** `/api/orchestration/*`: the orchestrator and PM chats, digests and notices. */
 export interface OrchestrationApi {
   proposedBatches(projectId: string): Promise<ProposedSwarmBatches>;
+  listBatches(
+    projectId: string,
+    opts?: { state?: SwarmBatchListFilter; limit?: number },
+  ): Promise<SwarmBatchListResponse>;
+  inspectBatch(projectId: string, batchId: string): Promise<SwarmBatchDetail>;
   decideBatch(
     projectId: string,
     batchId: string,
     planSha: string,
     decision: "approve" | "reject",
   ): Promise<SwarmBatchDecision>;
+  retryBatch(
+    projectId: string,
+    batchId: string,
+    planSha: string,
+    sliceRefs?: string[],
+  ): Promise<SwarmBatchRetryResponse>;
   /** Create the role session if it does not exist yet (the PM needs `projectId`). */
   ensure(role: OrchestrationRole, projectId: string | null): Promise<Session | null>;
   /** Send to the orchestrator or a project's PM; creates the session on first use. */

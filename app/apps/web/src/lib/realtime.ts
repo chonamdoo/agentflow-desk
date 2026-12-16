@@ -52,6 +52,7 @@ import {
   snapshotReadGuard,
 } from "./snapshot-inbox";
 import { applyDomainEvent } from "./snapshot-reducer";
+import { onSwarmBatchFrame } from "./swarm-batch-events";
 import { updatesKey } from "./updates";
 
 type EnvelopeListener = (env: EventEnvelope) => void;
@@ -283,6 +284,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
   });
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
+  const offSwarmBatch = onSwarmBatchFrame((frame) => {
+    if (stopped) return;
+    void queryClient.invalidateQueries({ queryKey: ["swarm-batches", frame.projectId] });
+  });
 
   const apply = (raw: RawEventEnvelope) => {
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
@@ -592,6 +597,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     clearTimeout(retryTimer);
     resetProjectionRetry();
     stopHeartbeat();
+    offSwarmBatch();
     offState();
     unsubscribe?.();
     resetBotChatProgressStore();

@@ -4,42 +4,51 @@ import { expect, test } from "@playwright/test";
 import { withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
-function planningProvider(base: string, env: NodeJS.ProcessEnv) {
-  const directory = join(base, "providers");
-  mkdirSync(directory);
-  const path = join(directory, "claude");
-  const repo = JSON.stringify(join(base, "demo-repo"));
-  writeFileSync(
-    path,
-    [
-      `#!${process.execPath}`,
-      "(async () => {",
-      'const {readFileSync} = await import("node:fs");',
-      'const {execFileSync} = await import("node:child_process");',
-      "const args = process.argv.slice(2);",
-      "for (const [index, arg] of args.entries()) {",
-      '  if (arg !== "--mcp-config") continue;',
-      "  const server = JSON.parse(readFileSync(args[index+1])).mcpServers.afdesk_pm;",
-      "  if (!server) continue;",
-      `  const baseOid = execFileSync("git", ["-C",${repo},"rev-parse","HEAD"],{encoding:"utf8"}).trim();`,
-      '  const slices = ["alpha","beta"].map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));',
-      '  const response = await fetch(server.url,{method:"POST",headers:{...server.headers,"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"plan_slices",arguments:{baseOid,slices}}})});',
-      '  if (!(await response.json()).result.structuredContent.ok) throw Error("plan_slices failed");',
-      "}",
-      'console.log(JSON.stringify({type:"result",subtype:"success",session_id:"swarm-ui",result:"Plan ready"}));',
-      "})().catch(e => {console.error(e); process.exitCode = 1});",
-    ].join("\n"),
-    { mode: 0o755 },
-  );
-  return {
-    ...withClaudeDiscovery(base, env),
-    PATH: `${directory}:${env.PATH}`,
-    AFDESK_TEST_PROVIDER_BIN: path,
+function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
+  return (base: string, env: NodeJS.ProcessEnv) => {
+    const directory = join(base, "providers");
+    mkdirSync(directory);
+    const path = join(directory, "claude");
+    const repo = JSON.stringify(join(base, "demo-repo"));
+    const refsJson = JSON.stringify(sliceRefs);
+    writeFileSync(
+      path,
+      [
+        `#!${process.execPath}`,
+        "(async () => {",
+        'const {readFileSync} = await import("node:fs");',
+        'const {execFileSync} = await import("node:child_process");',
+        "const args = process.argv.slice(2);",
+        "for (const [index, arg] of args.entries()) {",
+        '  if (arg !== "--mcp-config") continue;',
+        "  const server = JSON.parse(readFileSync(args[index+1])).mcpServers.afdesk_pm;",
+        "  if (!server) continue;",
+        `  const baseOid = execFileSync("git", ["-C",${repo},"rev-parse","HEAD"],{encoding:"utf8"}).trim();`,
+        `  const slices = ${refsJson}.map(ref => ({ref,task:"Update "+ref+" reporting",ownedPaths:[ref+".ts"],acceptanceCommand:"pnpm test",provider:"claude",model:"claude-sonnet-4-5"}));`,
+        '  const response = await fetch(server.url,{method:"POST",headers:{...server.headers,"Content-Type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"plan_slices",arguments:{baseOid,slices}}})});',
+        '  if (!(await response.json()).result.structuredContent.ok) throw Error("plan_slices failed");',
+        "}",
+        'console.log(JSON.stringify({type:"result",subtype:"success",session_id:"swarm-ui",result:"Plan ready"}));',
+        "})().catch(e => {console.error(e); process.exitCode = 1});",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    return {
+      ...withClaudeDiscovery(base, env),
+      PATH: `${directory}:${env.PATH}`,
+      AFDESK_TEST_PROVIDER_BIN: path,
+    };
   };
 }
 
+function readAfStartCalls(afStateDir: string): string[] {
+  return readFileSync(join(afStateDir, "af-calls.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line && JSON.parse(line).cmd === "start");
+}
+
 test("owner approves the displayed swarm plan and starts both workers", async ({ page }) => {
-  const server = await startE2eServer({ useAfStub: true, env: planningProvider });
+  const server = await startE2eServer({ useAfStub: true, env: planningProvider() });
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
@@ -81,26 +90,216 @@ test("owner approves the displayed swarm plan and starts both workers", async ({
     await expect(page.getByText("beta.ts", { exact: true })).toBeVisible();
     await expect(page.getByText("Update alpha reporting", { exact: true })).toBeVisible();
     await expect(page.getByText("Update beta reporting", { exact: true })).toBeVisible();
-    const starts = () =>
-      readFileSync(join(server.afStateDir, "af-calls.jsonl"), "utf8")
-        .split("\n")
-        .filter((line) => line && JSON.parse(line).cmd === "start");
-    expect(starts()).toHaveLength(0);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
     const batches = await page.request.get(`${server.url}/api/projects/${id}/swarm/batches`, {
       headers,
     });
     const {
       batches: [batch],
     } = await batches.json();
+    if (!batch) throw new Error("Expected proposed swarm batch");
     const decision = page.waitForResponse((r) =>
       r.url().endsWith(`/batches/${batch.batchId}/approve`),
     );
     await approve.click();
     const response = await decision;
     expect(response.request().postDataJSON()).toEqual({ planSha: batch.planSha });
-    expect(response.ok(), await response.text()).toBeTruthy();
+    expect(response.ok(), `HTTP ${response.status()}`).toBeTruthy();
     await expect(approve).toHaveCount(0);
-    expect(starts()).toHaveLength(2);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("partial failure displays unknown status, requires explicit retry, and preserves existing run IDs", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: planningProvider(["alpha", "beta", "gamma"]),
+  });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const project = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm partial retry", path: server.repo },
+    });
+    expect(project.ok()).toBeTruthy();
+    const {
+      project: { id },
+    } = await project.json();
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(server.afStateDir, "swarm-stub-config.json"),
+      JSON.stringify({
+        realWorktrees: true,
+        failStartCalls: [2],
+        recordQueuedOnFail: true,
+      }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Plan three independent changes");
+    await composer.press("Enter");
+
+    const approve = page.getByTestId("swarm-batch-approve");
+    await expect(approve).toBeVisible();
+    await expect(page.getByText("alpha.ts", { exact: true })).toBeVisible();
+    await expect(page.getByText("beta.ts", { exact: true })).toBeVisible();
+    await expect(page.getByText("gamma.ts", { exact: true })).toBeVisible();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(0);
+
+    const listedBefore = await page.request.get(
+      `${server.url}/api/projects/${id}/swarm/batches?state=all`,
+      { headers },
+    );
+    expect(listedBefore.ok()).toBeTruthy();
+    const {
+      batches: [batch],
+    } = await listedBefore.json();
+    if (!batch) throw new Error("Expected proposed swarm batch");
+
+    const approveResponsePromise = page.waitForResponse((r) =>
+      r.url().endsWith(`/batches/${batch.batchId}/approve`),
+    );
+    await approve.click();
+    const approveResponse = await approveResponsePromise;
+    expect(approveResponse.request().postDataJSON()).toEqual({ planSha: batch.planSha });
+    expect(approveResponse.ok(), `HTTP ${approveResponse.status()}`).toBeTruthy();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+
+    const batchCard = page.getByTestId(`swarm-batch-${batch.batchId}`);
+    await expect(batchCard).toHaveAttribute("data-batch-state", "partial_failure");
+    await expect(approve).toHaveCount(0);
+    await expect(page.getByTestId("swarm-unknown-notice")).toBeVisible();
+    await expect(page.getByTestId("swarm-slice-beta")).toHaveAttribute(
+      "data-slice-status",
+      "unknown",
+    );
+    await expect(page.getByTestId("swarm-slice-retry-beta")).toHaveCount(0);
+    await expect(page.getByTestId("swarm-slice-retry-gamma")).toBeVisible();
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toBeVisible();
+
+    const alphaRunIdLocator = page.getByTestId("swarm-slice-run-id-alpha");
+    await expect(alphaRunIdLocator).toBeVisible();
+    const initialAlphaRunText = (await alphaRunIdLocator.textContent()) ?? "";
+    expect(initialAlphaRunText).toContain("0190a1b2-c3d4-7e5f-8a9b-000000000001");
+
+    await page.reload();
+    await expect(page.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
+      "data-batch-state",
+      "partial_failure",
+    );
+    await expect(page.getByTestId("swarm-slice-beta")).toHaveAttribute(
+      "data-slice-status",
+      "unknown",
+    );
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+
+    const retryFailedPromise = page.waitForResponse((r) =>
+      r.url().endsWith(`/batches/${batch.batchId}/retry`),
+    );
+    await page.getByTestId("swarm-batch-retry-failed").click();
+    const retryFailedResponse = await retryFailedPromise;
+    expect(retryFailedResponse.request().postDataJSON()).toEqual({ planSha: batch.planSha });
+    expect(retryFailedResponse.ok(), `HTTP ${retryFailedResponse.status()}`).toBeTruthy();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(3);
+
+    await expect(page.getByTestId("swarm-slice-gamma")).toHaveAttribute(
+      "data-slice-status",
+      "running",
+    );
+    await expect(page.getByTestId("swarm-slice-run-id-alpha")).toContainText(
+      "0190a1b2-c3d4-7e5f-8a9b-000000000001",
+    );
+    await expect(page.getByTestId("swarm-slice-run-id-gamma")).toContainText(
+      "0190a1b2-c3d4-7e5f-8a9b-000000000002",
+    );
+    await expect(page.getByTestId("swarm-slice-beta")).toHaveAttribute(
+      "data-slice-status",
+      "unknown",
+    );
+    await expect(page.getByTestId("swarm-batch-retry-failed")).toHaveCount(0);
+
+    const boardPath = join(server.afStateDir, "board.json");
+    const board = JSON.parse(readFileSync(boardPath, "utf8")) as {
+      projects: Array<{ id: string; board: { requests?: unknown[] } }>;
+    };
+    const projectBoard = board.projects.find((entry) => entry.id === id);
+    if (!projectBoard) throw new Error("Expected project on stub board");
+    projectBoard.board.requests = [];
+    writeFileSync(boardPath, JSON.stringify(board));
+
+    await page.getByTestId("swarm-batch-refresh").click();
+    await expect(page.getByTestId("swarm-slice-retry-beta")).toBeVisible();
+    await expect(page.getByTestId("swarm-slice-beta")).toHaveAttribute(
+      "data-slice-status",
+      "unknown",
+    );
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(3);
+
+    const retryBetaPromise = page.waitForResponse((r) =>
+      r.url().endsWith(`/batches/${batch.batchId}/retry`),
+    );
+    await page.getByTestId("swarm-slice-retry-beta").click();
+    const retryBetaResponse = await retryBetaPromise;
+    expect(retryBetaResponse.request().postDataJSON()).toEqual({
+      planSha: batch.planSha,
+      sliceRefs: ["beta"],
+    });
+    expect(retryBetaResponse.ok(), `HTTP ${retryBetaResponse.status()}`).toBeTruthy();
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(4);
+
+    await expect(page.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
+      "data-batch-state",
+      "active",
+    );
+    await expect(page.getByTestId("swarm-slice-run-id-alpha")).toContainText(
+      "0190a1b2-c3d4-7e5f-8a9b-000000000001",
+    );
+    await expect(page.getByTestId("swarm-slice-run-id-gamma")).toContainText(
+      "0190a1b2-c3d4-7e5f-8a9b-000000000002",
+    );
+    await expect(page.getByTestId("swarm-slice-run-id-beta")).toContainText(
+      "0190a1b2-c3d4-7e5f-8a9b-000000000003",
+    );
+
+    const finalDetail = await page.request.get(
+      `${server.url}/api/projects/${id}/swarm/batches/${batch.batchId}`,
+      { headers },
+    );
+    expect(finalDetail.ok()).toBeTruthy();
+    const detailJson = (await finalDetail.json()) as {
+      state: string;
+      slices: Array<{ ref: string; afRunId: string | null }>;
+    };
+    expect(detailJson.state).toBe("active");
+    const runByRef = new Map(detailJson.slices.map((s) => [s.ref, s.afRunId]));
+    expect(runByRef.get("alpha")).toBe("0190a1b2-c3d4-7e5f-8a9b-000000000001");
+    expect(runByRef.get("gamma")).toBe("0190a1b2-c3d4-7e5f-8a9b-000000000002");
+    expect(runByRef.get("beta")).toBe("0190a1b2-c3d4-7e5f-8a9b-000000000003");
   } finally {
     await server.stop();
   }
