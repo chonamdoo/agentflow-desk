@@ -1475,6 +1475,39 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
     let (picked, cursor) = apply_at_mention("@", range, choices[0].mention_name());
     assert_eq!(picked, format!("@{} ", bot.name));
     assert_eq!(cursor, picked.len());
+
+    let utf8_draft = "검토 @한글";
+    let at_pos = utf8_draft.find('@').expect("mention trigger");
+    let mid_char_cursor = at_pos + 2;
+    assert!(!utf8_draft.is_char_boundary(mid_char_cursor));
+    let (clamped_range, clamped_query) =
+        extract_at_mention_query(utf8_draft, mid_char_cursor).expect("clamped utf8 query");
+    assert_eq!(clamped_range, at_pos..(at_pos + 1));
+    assert_eq!(clamped_query, "");
+    let (oob_range, oob_query) =
+        extract_at_mention_query(utf8_draft, utf8_draft.len() + 64).expect("oob utf8 query");
+    assert_eq!(oob_range, at_pos..utf8_draft.len());
+    assert_eq!(oob_query, "한글");
+    let (applied_mid, applied_mid_cursor) = apply_at_mention(
+        utf8_draft,
+        at_pos..mid_char_cursor,
+        choices[0].mention_name(),
+    );
+    assert_eq!(applied_mid, format!("검토 @{} 한글", bot.name));
+    assert_eq!(applied_mid_cursor, at_pos + format!("@{} ", bot.name).len());
+    let (applied_oob, applied_oob_cursor) = apply_at_mention(
+        utf8_draft,
+        at_pos..(utf8_draft.len() + 64),
+        choices[0].mention_name(),
+    );
+    assert_eq!(applied_oob, format!("검토 @{} ", bot.name));
+    assert_eq!(applied_oob_cursor, applied_oob.len());
+    if let Some(usage) = fixture.bot_usage.context_usage.as_ref() {
+        let display: crate::composer::SessionContextDisplayModel =
+            crate::thread_pane::build_session_context_display(usage);
+        assert_eq!(display.with_freshness(true).meter_mark(), Some("!"));
+    }
+
     assert!(
         runtime
             .block_on(client.list_bot_runs(&bot.bot_id))

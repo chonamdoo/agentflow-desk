@@ -7697,8 +7697,7 @@ impl Render for ThreadPane {
                                     !self.pending_attachments.is_empty(),
                                 ) {
                                     render_composer_stop_button(
-                                        layout,
-                                        "thread-send-btn",
+                                        layout.submit().id("thread-send-btn"),
                                         palette,
                                         cx.listener(|this, _, _, cx| {
                                             this.stop_active_working_turn(cx);
@@ -7706,7 +7705,9 @@ impl Render for ThreadPane {
                                     )
                                     .flex_shrink_0()
                                 } else {
-                                    layout.submit("thread-send-btn")
+                                    layout
+                                        .submit()
+                                        .id("thread-send-btn")
                                         .bg(send_bg)
                                         .hover(|s| s.shadow(palette.lift_2()))
                                         .active(|s| s.shadow(palette.lift_1()))
@@ -9309,8 +9310,7 @@ fn update_thread_list<'a>(
 }
 
 pub(crate) fn render_composer_stop_button<F>(
-    layout: crate::composer::ComposerLayout,
-    id: &'static str,
+    button: gpui::Stateful<Div>,
     palette: &'static ThemePalette,
     on_click: F,
 ) -> gpui::Stateful<Div>
@@ -9321,8 +9321,7 @@ where
         ThemeMode::Dark => (rgb(palette.s3), rgba(palette.line2), rgb(palette.fg)),
         ThemeMode::Light => (rgb(palette.fg), rgb(palette.fg), rgb(palette.action_fg)),
     };
-    layout
-        .submit(id)
+    button
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -10484,40 +10483,7 @@ pub fn should_show_compact_suggestion_for_context(
     should_show_compact_suggestion(is_turn_active, fallback_tokens, dismissed)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionContextDisplayModel {
-    pub model_label: Option<String>,
-    pub is_observed: bool,
-    pub stale: bool,
-    pub usage_summary: String,
-    pub used_percent_clamped: Option<f32>,
-    pub owner_label: &'static str,
-    pub source_label: &'static str,
-    pub policy_summary: String,
-    pub counts_summary: String,
-    pub can_release_override: bool,
-    pub is_provider_delegated: bool,
-}
-
-impl SessionContextDisplayModel {
-    pub(crate) fn meter_mark(&self) -> Option<&'static str> {
-        if self.stale {
-            Some("!")
-        } else if !self.is_observed {
-            Some("–")
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
-        self.stale = stale;
-        if stale {
-            self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
-        }
-        self
-    }
-}
+pub use crate::composer::SessionContextDisplayModel;
 
 pub fn format_compact_token_count(tokens: i64) -> String {
     let clamped = tokens.max(0);
