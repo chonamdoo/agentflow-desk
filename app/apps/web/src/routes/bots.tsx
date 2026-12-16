@@ -1443,17 +1443,29 @@ function ScopedBotsPage({
     [frameBlobLru],
   );
 
-  const restoreStopFocus = useRef(false);
+  const restoreStatusFocus = useRef<"toggle" | "menu" | null>(null);
+  useLayoutEffect(() => {
+    restoreStatusFocus.current = null;
+  });
   const stopButtonRef = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return;
-    if (restoreStopFocus.current && document.activeElement === document.body) {
+    if (restoreStatusFocus.current === "toggle" && document.activeElement === document.body) {
       const menu = button.closest("details");
       const target = menu && !menu.open ? menu.querySelector("summary") : button;
       target?.focus();
     }
-    restoreStopFocus.current = false;
     return () => {
-      restoreStopFocus.current = button === document.activeElement;
+      if (button === document.activeElement) restoreStatusFocus.current = "toggle";
+    };
+  }, []);
+  const statusMenuRef = useCallback((menu: HTMLDetailsElement | null) => {
+    if (!menu) return;
+    const summary = menu.querySelector("summary");
+    if (restoreStatusFocus.current === "menu" && document.activeElement === document.body) {
+      summary?.focus();
+    }
+    return () => {
+      if (summary && summary === document.activeElement) restoreStatusFocus.current = "menu";
     };
   }, []);
 
@@ -1754,6 +1766,7 @@ function ScopedBotsPage({
             <>
               <span>모든 봇 실행이 멈췄습니다.</span>
               <details
+                ref={statusMenuRef}
                 data-diagnostics-drawer="true"
                 className="text-[length:var(--t-2xs)] text-muted-foreground"
               >
@@ -1768,7 +1781,7 @@ function ScopedBotsPage({
               {estopButton}
             </>
           ) : (
-            <details className="group ml-auto text-right">
+            <details ref={statusMenuRef} className="group ml-auto text-right">
               <Button asChild variant="ghost" size="sm" className="max-md:h-[var(--sz-control-lg)]">
                 <summary
                   className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"
@@ -1791,6 +1804,7 @@ function ScopedBotsPage({
           <div
             ref={dispatchErrorRef}
             role="alert"
+            tabIndex={-1}
             data-testid="bots-dispatch-error"
             className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
           >
@@ -2278,6 +2292,7 @@ function ScopedBotsPage({
           onOpenChange={setDispatchErrorOpen}
           testId="bots-dispatch-error-dialog"
           title="운영 오류"
+          returnFocusTo={dispatchErrorOverflow ? undefined : dispatchErrorRef}
         >
           <Textarea
             readOnly

@@ -237,12 +237,21 @@ async function countOutboxEntries(page: Page): Promise<number> {
   );
 }
 
+function controlTabKeys(browserName: string) {
+  const modifier = browserName === "webkit" && process.platform === "darwin" ? "Alt+" : "";
+  return { next: `${modifier}Tab`, previous: `${modifier}Shift+Tab` };
+}
+
 for (const [width, height] of [
   [320, 320],
   [390, 844],
   [1440, 900],
 ] as const) {
-  test(`bot stop retries in place after gateway 503 at ${width}x${height}`, async ({ page }) => {
+  test(`bot stop retries in place after gateway 503 at ${width}x${height}`, async ({
+    page,
+    browserName,
+  }) => {
+    const tabKeys = controlTabKeys(browserName);
     const server = await startE2eServer({ legacyFixture: true });
     try {
       const headers = { authorization: `Bearer ${server.token}` };
@@ -263,8 +272,16 @@ for (const [width, height] of [
       const proxy = await startAckDropProxy(server.url);
       try {
         await page.setViewportSize({ width, height });
-        await page.goto(server.launchUrl.replace(server.url, proxy.url));
-        await page.goto(`${proxy.url}/bots/retry-focus`);
+        const token = new URL(server.launchUrl).searchParams.get("token") ?? "";
+        const landing = await page.goto(
+          `${proxy.url}/bots/retry-focus?token=${encodeURIComponent(token)}`,
+        );
+        expect(landing?.status()).toBe(200);
+        expect(landing?.request().redirectedFrom()?.url()).toBe(
+          `${proxy.url}/bots/retry-focus?token=${encodeURIComponent(token)}`,
+        );
+        expect(landing?.request().redirectedFrom()?.redirectedFrom()).toBeNull();
+        await expect(page).toHaveURL(`${proxy.url}/bots/retry-focus`);
         const input = page.getByTestId("bot-run-prompt-input");
         const more = page.getByLabel("운영 상태 더보기");
         const stop = page.getByTestId("estop-toggle-btn");
@@ -293,7 +310,9 @@ for (const [width, height] of [
         expect(pointer.y).toBeGreaterThan(pressed.y);
         expect(pointer.y).toBeLessThan(pressed.y + pressed.height);
         const longError =
-          height === 320 ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40) : undefined;
+          browserName === "webkit" || height === 320
+            ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(height === 320 ? 40 : 120)
+            : undefined;
         const outage = proxy.holdUnavailable(longError);
         await page.mouse.up();
         await expect.poll(() => outage.firstPost, { timeout: 3_000 }).toBe("/api/bots/estop");
@@ -308,16 +327,23 @@ for (const [width, height] of [
         expect((await failure).status()).toBe(503);
         const alert = page.getByTestId("bots-dispatch-error");
         await expect(alert).toBeInViewport({ ratio: 1 });
+        const showAll = page.getByTestId("bots-dispatch-error-more");
         if (longError) {
           await expect(alert).toContainText(longError.trim());
-          const content = page.getByTestId("bots-content-scroll");
-          const contentBox = await content.boundingBox();
-          if (!contentBox) throw new Error("Missing content scroll");
-          const visibleContent =
-            Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
-          expect(visibleContent).toBeGreaterThanOrEqual(64);
-          const showAll = page.getByTestId("bots-dispatch-error-more");
-          await page.keyboard.press("Tab");
+          const preview = await alert.evaluate((el) => ({
+            height: el.getBoundingClientRect().height,
+            twoLines: Number.parseFloat(getComputedStyle(el).lineHeight) * 2,
+          }));
+          expect(Math.abs(preview.height - preview.twoLines)).toBeLessThanOrEqual(1);
+          if (height === 320) {
+            const content = page.getByTestId("bots-content-scroll");
+            const contentBox = await content.boundingBox();
+            if (!contentBox) throw new Error("Missing content scroll");
+            const visibleContent =
+              Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
+            expect(visibleContent).toBeGreaterThanOrEqual(64);
+          }
+          await page.keyboard.press(tabKeys.next);
           await expect(showAll).toBeFocused();
           await page.keyboard.press("Enter");
           const alertText = page.getByTestId("bots-dispatch-error-text");
@@ -336,9 +362,10 @@ for (const [width, height] of [
             .toBeLessThanOrEqual(1);
           await page.keyboard.press("Escape");
           await expect(showAll).toBeFocused();
-          await page.keyboard.press("Shift+Tab");
+          await page.keyboard.press(tabKeys.previous);
         } else {
-          await expect(page.getByTestId("bots-dispatch-error-more")).toHaveCount(0);
+          await expect(alert).toBeVisible();
+          await expect(showAll).toHaveCount(0);
         }
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();
@@ -359,7 +386,7 @@ for (const [width, height] of [
         await expect(input).toBeEnabled();
 
         await more.press("Enter");
-        await page.keyboard.press("Tab");
+        await page.keyboard.press(tabKeys.next);
         await expect(stop).toBeFocused();
         expect((await post("bots/estop", { active: true })).ok()).toBe(true);
         await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
