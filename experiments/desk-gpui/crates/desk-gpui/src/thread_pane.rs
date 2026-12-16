@@ -3572,6 +3572,17 @@ impl ThreadPane {
         cx.notify();
     }
 
+    pub fn has_unsent_draft(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    pub fn merge_composer_prefill(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(merged) = crate::composer::merge_prefill_text(self.composer.text(), text) else {
+            return;
+        };
+        self.set_composer_prefill(&merged, cx);
+    }
+
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
         if self.is_turn_active() || !self.can_send() || text.trim().is_empty() {
             return;

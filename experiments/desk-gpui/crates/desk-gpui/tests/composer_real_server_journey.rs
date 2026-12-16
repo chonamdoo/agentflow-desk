@@ -1403,8 +1403,13 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let mut refreshed = false;
                 loop {
-                    match rx.recv().await.expect("desktop update") {
-                        BackendMsg::BotsLoaded { estop, bots, .. } => {
+                    match rx
+                        .recv()
+                        .await
+                        .expect("desktop update")
+                        .for_connection(backend.connection_generation())
+                    {
+                        Some(BackendMsg::BotsLoaded { estop, bots, .. }) => {
                             assert_eq!(estop, expected_stop);
                             let bot = bots
                                 .iter()
@@ -1413,7 +1418,7 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
                             assert_eq!(bot.state, expected_state);
                             refreshed = true;
                         }
-                        BackendMsg::BotsActionResult(result) => {
+                        Some(BackendMsg::BotsActionResult(result)) => {
                             result.expect("settings stop toggle");
                             assert!(refreshed);
                             break;

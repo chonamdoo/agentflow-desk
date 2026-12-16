@@ -57,7 +57,7 @@ use crate::composer::{
     add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
     clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
     compose_prompt_with_attachments, compute_wrapped_caret, hit_test_wrapped_lines,
-    paint_wrapped_selection, remove_composer_attachment, render_attach_button,
+    merge_prefill_text, paint_wrapped_selection, remove_composer_attachment, render_attach_button,
     render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
@@ -4131,21 +4131,16 @@ impl BotsPane {
     }
 
     pub fn prefill_bot_composer(&mut self, bot_id: &str, prompt: &str, cx: &mut Context<Self>) {
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
+        let existing = if self.auto_fill.is_untouched_auto_fill(self.composer.text()) {
+            ""
+        } else {
+            self.composer.text()
+        };
+        let Some(next_text) = merge_prefill_text(existing, prompt) else {
             return;
-        }
+        };
         self.search_focused = false;
         self.composer_drag.end_drag();
-        let existing = self.composer.text().trim().to_string();
-        let next_text =
-            if existing.is_empty() || self.auto_fill.is_untouched_auto_fill(self.composer.text()) {
-                trimmed.to_string()
-            } else if existing.contains(trimmed) {
-                existing
-            } else {
-                format!("{existing}\n\n{trimmed}")
-            };
         set_composer_text(&mut self.composer, &next_text);
         self.auto_fill.mark_manual_edit(Some(bot_id));
         self.composer_scroll_y = px(0.0);
@@ -5918,6 +5913,19 @@ impl BotsPane {
                 cx.notify();
             }
         }
+    }
+
+    pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.committing_room_card_ids.clear();
+        for paging in self
+            .bot_paging_by_bot
+            .values_mut()
+            .chain(self.room_paging_by_room.values_mut())
+        {
+            paging.loading_older = false;
+        }
+        cx.notify();
     }
 
     pub fn mark_room_card_commit_finished(&mut self, card_id: &str, cx: &mut Context<Self>) {

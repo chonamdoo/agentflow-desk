@@ -1657,6 +1657,21 @@ pub fn add_composer_attachments(
     (added, errors)
 }
 
+pub(crate) fn merge_prefill_text(existing: &str, incoming: &str) -> Option<String> {
+    let incoming = incoming.trim();
+    if incoming.is_empty() {
+        return None;
+    }
+    let existing = existing.trim();
+    Some(if existing.is_empty() {
+        incoming.to_string()
+    } else if existing.contains(incoming) {
+        existing.to_string()
+    } else {
+        format!("{existing}\n\n{incoming}")
+    })
+}
+
 pub fn remove_composer_attachment(existing: &mut Vec<ComposerAttachment>, path: &Path) -> bool {
     let before = existing.len();
     existing.retain(|item| item.path != path);
@@ -2394,6 +2409,15 @@ pub(crate) fn render_attach_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_merge_keeps_the_typed_draft_and_appends_new_text_once() {
+        let merged = "draft\n\ntask";
+        assert_eq!(merge_prefill_text("", "  task  "), Some("task".to_string()));
+        assert_eq!(merge_prefill_text("draft", "task"), Some(merged.to_string()));
+        assert_eq!(merge_prefill_text(merged, "task"), Some(merged.to_string()));
+        assert_eq!(merge_prefill_text("draft", "   "), None);
+    }
 
     #[test]
     fn composer_layout_reserves_actions_at_compact_widths() {
