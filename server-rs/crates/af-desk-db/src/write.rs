@@ -905,6 +905,32 @@ impl DeskDb {
     }
 
     pub fn create_provider_account(&self, input: &Value) -> Result<Value, DbError> {
+        self.create_provider_account_inner(input, false)
+    }
+
+    pub fn create_provider_account_with_key(&self, input: &Value) -> Result<Value, DbError> {
+        self.create_provider_account_inner(input, true)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn provider_account_key_generation(&self, id: &str) -> Result<i64, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT generation FROM provider_account_key_generations WHERE account_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        })
+    }
+
+    fn create_provider_account_inner(
+        &self,
+        input: &Value,
+        register_key: bool,
+    ) -> Result<Value, DbError> {
         let provider_kind = input
             .get("providerKind")
             .and_then(Value::as_str)
@@ -1033,6 +1059,9 @@ impl DeskDb {
                         now,
                     ],
                 )?;
+                if register_key {
+                    bump_provider_account_key_generation_on_conn(tx, &aid)?;
+                }
                 let _ = append_providers_updated_on_conn(
                     tx,
                     &ProvidersUpdatedDbEvent {
@@ -1066,6 +1095,25 @@ impl DeskDb {
         patch: &Value,
         owner_data_dir: Option<&Path>,
     ) -> Result<Value, DbError> {
+        self.update_provider_account_inner(id, patch, owner_data_dir, false)
+    }
+
+    pub fn update_provider_account_with_key_rotation(
+        &self,
+        id: &str,
+        patch: &Value,
+        owner_data_dir: Option<&Path>,
+    ) -> Result<Value, DbError> {
+        self.update_provider_account_inner(id, patch, owner_data_dir, true)
+    }
+
+    fn update_provider_account_inner(
+        &self,
+        id: &str,
+        patch: &Value,
+        owner_data_dir: Option<&Path>,
+        rotate_key: bool,
+    ) -> Result<Value, DbError> {
         let now = now_iso();
         let aid = id.to_string();
         let patch_clone = patch.clone();
@@ -1090,6 +1138,13 @@ impl DeskDb {
                     tx.execute(
                         "UPDATE provider_accounts SET label = ?1, updated_at = ?2 WHERE id = ?3",
                         params![label.trim(), now, aid],
+                    )?;
+                }
+                if rotate_key {
+                    bump_provider_account_key_generation_on_conn(tx, &aid)?;
+                    tx.execute(
+                        "UPDATE provider_accounts SET updated_at = ?1 WHERE id = ?2",
+                        params![now, aid],
                     )?;
                 }
                 let next_enabled = patch_clone.get("enabled").and_then(Value::as_bool);
@@ -1214,6 +1269,14 @@ impl DeskDb {
     }
 
     pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
+        self.delete_provider_account_inner(id, false)
+    }
+
+    pub fn delete_provider_account_revoking_key(&self, id: &str) -> Result<(), DbError> {
+        self.delete_provider_account_inner(id, true)
+    }
+
+    fn delete_provider_account_inner(&self, id: &str, revoke_key: bool) -> Result<(), DbError> {
         let existing = self.get_provider_account(id)?;
         let provider_kind = existing
             .get("providerKind")
@@ -1229,6 +1292,9 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
+                if revoke_key {
+                    bump_provider_account_key_generation_on_conn(tx, &aid)?;
+                }
                 let _ = append_providers_updated_on_conn(
                     tx,
                     &ProvidersUpdatedDbEvent {
@@ -4469,6 +4535,26 @@ fn ensure_initial_provider_policy_seeded_on_conn(
         settings: base,
         truncated,
     })
+}
+
+fn bump_provider_account_key_generation_on_conn(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<(), DbError> {
+    let previous: i64 = conn
+        .query_row(
+            "SELECT generation FROM provider_account_key_generations WHERE account_id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO provider_account_key_generations (account_id, generation) VALUES (?1, ?2)
+         ON CONFLICT(account_id) DO UPDATE SET generation = excluded.generation",
+        params![account_id, previous + 1],
+    )?;
+    Ok(())
 }
 
 fn get_provider_account_on_conn(conn: &Connection, id: &str) -> Result<Value, DbError> {
