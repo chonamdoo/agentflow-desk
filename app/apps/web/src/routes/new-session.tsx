@@ -1,4 +1,5 @@
 import type { AutonomyLevel, UserInputInit } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
 import { FolderX, MessageSquareDashed } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
@@ -13,6 +14,7 @@ import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
 import { getStarterCopy, resolveStarterBlockKind } from "@/lib/new-session-starters";
@@ -30,6 +32,7 @@ import {
   useQuoteChecks,
   useRecallGate,
   useRecallMemories,
+  verifyRecallForSend,
 } from "@/lib/recall";
 import {
   draftActionAllowed,
@@ -86,13 +89,28 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const quoteRefs = draft.quoteRefs ?? [];
   const quoteChecks = useQuoteChecks(quoteRefs, quoteGate);
   const quotesReady = quoteChecks.every((check) => check.state === "ok");
-  const memoryPlan = useRecallMemories(projectId, memoryGate.ok).data?.nextSession;
+  const memories = useRecallMemories(projectId, memoryGate.ok);
+  const memoryPlan = memories.data?.nextSession;
+  const memoryState = memories.isError ? "error" : memories.isSuccess ? "ready" : "loading";
+  const wantedExcludes = draft.excludedMemoryIds ?? [];
   const excludeMemoryIds = memoryGate.ok
-    ? sendableExcludes(draft.excludedMemoryIds, memoryPlan?.memoryIds)
+    ? sendableExcludes(wantedExcludes, memoryPlan?.memoryIds)
     : [];
+  const excludesReady = !memoryGate.ok || wantedExcludes.length === 0 || memoryState === "ready";
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const verifyRecall = () =>
+    verifyRecallForSend(client, queryClient, {
+      refs: quoteRefs,
+      quoteGate,
+      excludes: wantedExcludes,
+      memoryGate,
+      memoryState,
+    });
   const start = useStartDraft(projectId, resolved, draft.workKey, policy, {
     quoteRefs,
     excludeMemoryIds,
+    verify: verifyRecall,
   });
   const checks = useProjectChecks(projectId);
   const [composingProjectId, setComposingProjectId] = useState<string | null>(null);
@@ -168,7 +186,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     if (blockKindRef.current !== null) return;
     if (!draftActionAllowed(draftEpoch)) return;
     if (!project || project.archivedAt !== null || project.killSwitch) return;
-    if (!quotesReady) return;
+    if (!quotesReady || !excludesReady) return;
     const liveDraft = getDraft(useComposerStore.getState(), draftKey);
     if (!canSendDraft(liveDraft)) return;
     start.send(input);
@@ -331,7 +349,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           start.materialBlocked ||
           draft.materialRef ||
           quoteChecks.length > 0 ||
-          draft.recallBlocked ? (
+          start.recallBlocked ? (
             <div className="flex flex-col divide-y divide-[var(--line)]">
               {policy.message && (
                 <div
@@ -421,7 +439,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               <QuoteDraftBanner
                 projectId={projectId}
                 checks={quoteChecks}
-                blocked={draft.recallBlocked ?? null}
+                blocked={start.recallBlocked}
                 busy={start.sending}
               />
               <MaterialDraftBanner

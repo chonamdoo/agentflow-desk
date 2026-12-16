@@ -84,7 +84,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
-import { ApiRequestError, createFetcher, type Fetcher } from "./http";
+import { ApiRequestError, capabilityDetails, createFetcher, type Fetcher } from "./http";
 import {
   httpAfCompositionsApi,
   httpAgentConfigApi,
@@ -629,5 +629,6 @@ async function fetchStart(http: Fetcher, input: unknown): Promise<StartSessionRe
     res.status,
     errCode ?? (res.status === 404 ? "not_found" : "invalid_start_response"),
     message,
+    capabilityDetails(json),
   );
 }

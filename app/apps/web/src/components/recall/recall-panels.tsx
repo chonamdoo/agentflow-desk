@@ -30,6 +30,7 @@ import {
   type RecallCopy,
   type RecallGate,
   recallErrorReason,
+  sameMemoryRevision,
   useOwnerSearchPages,
   useOwnerSource,
   useRecallGate,
@@ -404,7 +405,9 @@ export function QuoteDraftBanner({
 function MemoryText({ memory, copy }: { memory: RecallMemory; copy: RecallCopy }) {
   const quoteGate = useRecallGate(QUOTE_CAPABILITY);
   const source = useOwnerSource(memory.sourceSessionId, memory.sourceItemId, quoteGate.ok);
-  if (!quoteGate.ok) return null;
+  if (!quoteGate.ok) {
+    return <Reason reason={quoteGate.reason} testId="recall-memory-source-reason" copy={copy} />;
+  }
   if (source.isError) {
     return (
       <Reason
@@ -416,6 +419,9 @@ function MemoryText({ memory, copy }: { memory: RecallMemory; copy: RecallCopy }
   }
   if (!source.data)
     return <span className="text-3xs text-muted-foreground">{copy.sourceLoading}</span>;
+  if (!sameMemoryRevision(memory, source.data)) {
+    return <Reason reason="revision_changed" testId="recall-memory-source-reason" copy={copy} />;
+  }
   return <SourceText text={source.data.text} testId="recall-memory-text" />;
 }
 

@@ -214,7 +214,7 @@ test("persistent memory routes fail closed on this server and the screens say wh
   await page.close();
 });
 
-test("after a restart the same original is found byte for byte, and quoting off blocks the send", async ({
+test("after a restart the same original is found byte for byte, and turning quoting off while a new chat is open blocks its send", async ({
   browser,
 }) => {
   test.setTimeout(120_000);
@@ -249,14 +249,33 @@ test("after a restart the same original is found byte for byte, and quoting off 
   await page.getByRole("button", { name: /^(Quote this time only|이번만 인용)$/ }).click();
   await expect(page.getByTestId("recall-quote-text")).toHaveText(INSTRUCTION);
 
+  const sessionsBefore = await ok<{ sessions: { id: string }[] }>(server, page, "GET", "/snapshot");
   setFlags(server, false);
-  await server.restart();
+  const sourceOff = await call(
+    server,
+    page,
+    "GET",
+    `/sessions/${again.hits[0]?.sessionId}/items/${again.hits[0]?.itemId}/source`,
+  );
+  expect(sourceOff.status).toBe(503);
+  const box = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+  await box.fill("꺼진 뒤 인용 전송 시도");
+  await box.press("Enter");
+  await page.waitForTimeout(2_000);
+  await expect(page).toHaveURL(new RegExp(`/projects/${projectId}/new`));
+  await expect(page.getByTestId("recall-send-blocked")).toContainText(
+    /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,
+  );
+  await capture(page, "wide-6-new-chat-quote-off");
+  const sessionsAfter = await ok<{ sessions: { id: string }[] }>(server, page, "GET", "/snapshot");
+  expect(sessionsAfter.sessions.length).toBe(sessionsBefore.sessions.length);
+
   await page.goto(server.launchUrl);
   await page.goto(`${server.url}/search?q=CR3-원문&speaker=owner`);
   await expect(page.getByTestId("recall-owner-unavailable")).toContainText(
     /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,
   );
-  await capture(page, "wide-6-search-quote-off");
+  await capture(page, "wide-7-search-quote-off");
   const off = await call(server, page, "GET", `/search/transcripts?q=CR3-원문&speaker=owner`);
   expect(off.status).toBe(503);
   expect(JSON.stringify(off.json)).not.toContain("CR3-원문");

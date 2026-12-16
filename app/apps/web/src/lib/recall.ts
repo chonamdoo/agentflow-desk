@@ -1,17 +1,25 @@
 import {
   type Capabilities,
   type CapabilityId,
+  CapabilityUnavailableReason,
   capabilityState,
   type OwnerItemSource,
   type QuoteRef,
   RecallErrorCode,
+  type RecallMemory,
   type RecallMemoryStatus,
   type UiLanguage,
 } from "@codeden/contracts";
-import { onlineManager, useInfiniteQuery, useQueries, useQuery } from "@tanstack/react-query";
+import {
+  onlineManager,
+  type QueryClient,
+  useInfiniteQuery,
+  useQueries,
+  useQuery,
+} from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import { useConnectionStore } from "@/stores/connection";
-import { useClient } from "./api";
+import { type CodeDenClient, useClient } from "./api";
 import { ApiRequestError } from "./api/http";
 import { useOptionalSnapshotData } from "./queries";
 
@@ -58,21 +66,86 @@ export function recallErrorReason(error: unknown): RecallBlockReason {
   if (!(error instanceof ApiRequestError)) return "request_failed";
   if (error.status === 0) return "offline";
   if (error.status === 401 || error.code === "unauthorized") return "unauthorized";
-  if (error.code === "capability_unavailable") return "disabled";
+  if (error.code === "capability_unavailable") {
+    const reason = CapabilityUnavailableReason.safeParse(error.capabilityReason);
+    return reason.success ? reason.data : "disabled";
+  }
   if (error.code === "forbidden") return "readonly";
-  const parsed = RecallErrorCode.safeParse(error.code);
-  if (!parsed.success) return "request_failed";
-  if (parsed.data === "capability_unavailable") return "disabled";
-  if (parsed.data === "forbidden") return "readonly";
-  if (parsed.data === "unauthorized") return "unauthorized";
-  return parsed.data;
+  const parsed = RecallSendErrorCode.safeParse(error.code);
+  return parsed.success ? parsed.data : "request_failed";
 }
 
-export function isRecallSendError(error: unknown): boolean {
+const RecallSendErrorCode = RecallErrorCode.exclude([
+  "capability_unavailable",
+  "forbidden",
+  "unauthorized",
+]);
+
+export interface SentRecall {
+  quotes: boolean;
+  excludes: boolean;
+}
+
+export function isRecallSendError(error: unknown, sent: SentRecall): boolean {
+  if (!(error instanceof ApiRequestError) || error.status === 0) return false;
+  if (!sent.quotes && !sent.excludes) return false;
+  if (error.code === "capability_unavailable") {
+    return (
+      (sent.quotes && error.capability === QUOTE_CAPABILITY) ||
+      (sent.excludes && error.capability === MEMORY_CAPABILITY)
+    );
+  }
+  return RecallSendErrorCode.safeParse(error.code).success;
+}
+
+export interface RecallSendCheck {
+  refs: readonly QuoteRef[];
+  quoteGate: RecallGate;
+  excludes: readonly string[];
+  memoryGate: RecallGate;
+  memoryState: "ready" | "loading" | "error";
+}
+
+export async function verifyRecallForSend(
+  client: CodeDenClient,
+  queryClient: QueryClient,
+  check: RecallSendCheck,
+): Promise<RecallBlockReason | null> {
+  if (check.excludes.length > 0 && check.memoryGate.ok) {
+    if (check.memoryState === "loading") return "checking";
+    if (check.memoryState === "error") return "request_failed";
+  }
+  if (check.refs.length === 0) return null;
+  if (!check.quoteGate.ok) return check.quoteGate.reason;
+  const recall = client.recall;
+  if (!recall) return "old_server";
+  for (const ref of check.refs) {
+    try {
+      const source = await queryClient.fetchQuery({
+        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
+        queryFn: () => recall.source(ref.sessionId, ref.itemId),
+        staleTime: 0,
+        retry: false,
+      });
+      if (!sameRevision(ref, source)) return "revision_changed";
+    } catch (error) {
+      return recallErrorReason(error);
+    }
+  }
+  return null;
+}
+
+export function invalidateRecallQueries(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({ queryKey: ["recall", "source"] });
+  void queryClient.invalidateQueries({ queryKey: ["recall", "memories"] });
+}
+
+export function sameMemoryRevision(memory: RecallMemory, source: OwnerItemSource): boolean {
   return (
-    error instanceof ApiRequestError &&
-    error.status !== 0 &&
-    RecallErrorCode.safeParse(error.code).success
+    memory.sourceSessionId === source.sessionId &&
+    memory.sourceItemId === source.itemId &&
+    memory.contentRevision === source.contentRevision &&
+    memory.contentSha256 === source.contentSha256
   );
 }
 

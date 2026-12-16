@@ -11,6 +11,7 @@ import {
   type StartWorkResult,
   type UserInputInit,
 } from "@codeden/contracts";
+import type { RecallBlockReason } from "@/lib/recall";
 
 /**
  * The New session draft (§13): a session view whose first send starts the session. These are
@@ -153,6 +154,7 @@ export function pickModel(
 export interface StartRecall {
   quoteRefs?: readonly QuoteRef[];
   excludeMemoryIds?: readonly string[];
+  verify?: () => Promise<RecallBlockReason | null>;
 }
 
 export function buildStartRequest(
