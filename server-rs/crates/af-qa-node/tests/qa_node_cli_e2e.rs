@@ -105,6 +105,7 @@ struct MockDeskState {
     artifact_mode: ArtifactMode,
     observed_pgid_alive_on_report: Option<(u32, bool)>,
     watch_pgid_on_report: Option<u32>,
+    report_unavailable: u32,
 }
 
 impl MockDeskState {
@@ -125,6 +126,7 @@ impl MockDeskState {
             artifact_mode: ArtifactMode::Ok,
             observed_pgid_alive_on_report: None,
             watch_pgid_on_report: None,
+            report_unavailable: 0,
         }
     }
 }
@@ -408,14 +410,27 @@ async fn handle_mock_request(
                 st.observed_pgid_alive_on_report = Some((pgid, is_process_group_alive(pgid)));
             }
             let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            (
-                StatusCode::OK,
-                json!({
-                    "ok": true,
-                    "verdict": parsed["verdict"],
-                    "state": "reported"
-                }),
-            )
+            if st.report_unavailable > 0 {
+                st.report_unavailable -= 1;
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "error": {
+                            "code": "unavailable",
+                            "message": "Server busy"
+                        }
+                    }),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "verdict": parsed["verdict"],
+                        "state": "reported"
+                    }),
+                )
+            }
         } else {
             (
                 StatusCode::NOT_FOUND,
@@ -811,7 +826,7 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
     state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"{}\"\nsleep 30 &\nwait\n",
         pid_file.display()
     );
     write_executable_script(&slow_script, &script);
@@ -879,7 +894,7 @@ async fn cancel_ack_is_retried_after_transient_server_errors() {
     state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"{}\"\nsleep 30 &\nwait\n",
         pid_file.display()
     );
     write_executable_script(&slow_script, &script);
@@ -954,7 +969,7 @@ async fn cancel_ack_left_pending_is_sent_again_by_journal_recovery() {
     state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"{}\"\nsleep 30 &\nwait\n",
         pid_file.display()
     );
     write_executable_script(&slow_script, &script);
@@ -1059,7 +1074,7 @@ async fn cancel_ack_rejected_by_auth_stays_pending_until_recovery_succeeds() {
     state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"{}\"\nsleep 30 &\nwait\n",
         pid_file.display()
     );
     write_executable_script(&slow_script, &script);
@@ -1155,7 +1170,7 @@ async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_wi
     state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        "#!/bin/sh\nps -o pgid= -p $$ | tr -d ' ' > \"{}\"\nsleep 30 &\nwait\n",
         pid_file.display()
     );
     write_executable_script(&slow_script, &script);
@@ -1939,6 +1954,202 @@ async fn journal_reporting_replays_pass_verdict_and_reserved_recovery_releases_l
     let _ = fs::remove_dir_all(&root);
 }
 
+fn blocked_output() -> ExecutionOutput {
+    ExecutionOutput {
+        verdict: QaVerdict::Blocked,
+        code: None,
+        built_commit_sha: None,
+        checkout_sha: None,
+        artifact_sha256: None,
+        installed_sha256: None,
+        app_qa_run_id: None,
+        device_id: None,
+        device_name: None,
+        os_version: None,
+        devices: Vec::new(),
+        required_test_ids: Vec::new(),
+        tests: Vec::new(),
+        failed_step: None,
+        artifacts: Vec::new(),
+    }
+}
+
+fn journal_state_of(journal: &JobJournal, request_id: &str) -> JournalState {
+    journal
+        .list_entries()
+        .expect("list journal entries")
+        .into_iter()
+        .find(|e| e.request_id == request_id)
+        .expect("journal entry must exist")
+        .state
+}
+
+#[tokio::test]
+async fn interrupted_recovery_report_stays_in_journal_until_the_server_takes_it() {
+    let root = temp_dir("recovery-retry");
+    let secret_token = "cds_recovery_retry_token_5566";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    state.lock().expect("lock").report_unavailable = 2;
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let cfg_path = root.join("config.json");
+    let opts = RunOptions::from_config_path(&cfg_path);
+    let journal = JobJournal::new(opts.journal_dir.clone());
+    let starting = JournalEntry {
+        request_id: "req-rec-starting".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-rec-starting-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Starting {
+            lease_id: "lease-rec-starting".to_string(),
+        },
+    };
+    let started = JournalEntry {
+        request_id: "req-rec-started".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        app_qa_run_id: "dq-req-rec-started-android-1".to_string(),
+        reserved_at: "2026-12-03T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-03T00:00:01.000Z".to_string(),
+        state: JournalState::Started {
+            lease_id: "lease-rec-started".to_string(),
+            process: None,
+        },
+    };
+    journal.reserve_exclusive(&starting).expect("seed starting");
+    journal.reserve_exclusive(&started).expect("seed started");
+
+    let fake_exec = Arc::new(CountingExecutor {
+        calls: Arc::new(AtomicUsize::new(0)),
+        output: blocked_output(),
+    });
+    let runner = QaNodeRunner::new(
+        make_config(&base_url, secret_token),
+        Arc::new(make_android_probe()),
+        fake_exec,
+        opts,
+    )
+    .expect("create runner");
+
+    let first = runner
+        .recover_stale_journals()
+        .await
+        .expect("first recovery pass");
+    assert_eq!(first, 0, "undelivered recovery reports must not close");
+    for (request_id, lease_id) in [
+        ("req-rec-starting", "lease-rec-starting"),
+        ("req-rec-started", "lease-rec-started"),
+    ] {
+        match journal_state_of(&journal, request_id) {
+            JournalState::Reporting {
+                lease_id: lid,
+                body,
+                ..
+            } => {
+                assert_eq!(lid, lease_id);
+                assert_eq!(body.verdict, "BLOCKED");
+                assert_eq!(body.code.as_deref(), Some("interrupted"));
+            }
+            other => panic!("{request_id} must stay Reporting after 503, got {other:?}"),
+        }
+    }
+
+    let second = runner
+        .recover_stale_journals()
+        .await
+        .expect("second recovery pass");
+    assert_eq!(second, 2);
+    for request_id in ["req-rec-starting", "req-rec-started"] {
+        assert!(
+            matches!(
+                journal_state_of(&journal, request_id),
+                JournalState::Completed { .. }
+            ),
+            "{request_id} must close once the server takes the report"
+        );
+        let sent = state
+            .lock()
+            .expect("lock")
+            .requests
+            .iter()
+            .filter(|r| r.path == format!("/api/qa-node/jobs/{request_id}/android/1/report"))
+            .count();
+        assert_eq!(sent, 2, "{request_id} report must be sent again");
+    }
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn gate_job_context(root: &Path, request_id: &str) -> QaJobContext {
+    QaJobContext {
+        request_id: request_id.to_string(),
+        project_id: "proj-1".to_string(),
+        af_run: "run-1".to_string(),
+        platform: "android".to_string(),
+        attempt: 1,
+        lease_id: format!("lease-{request_id}"),
+        commit_sha: "abc123456789".to_string(),
+        suite_id: "smoke".to_string(),
+        suite_version: "v1".to_string(),
+        app_qa_run_id: format!("dq-{request_id}-android-1"),
+        device_id: "emulator-5554".to_string(),
+        device_name: "Pixel_8".to_string(),
+        os_version: Some("14".to_string()),
+        required_test_ids: vec!["smoke.login".to_string()],
+        result_json_path: root.join(request_id).join("summary.json"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_death_before_started_journal_never_lets_app_qa_touch_the_device() {
+    let root = temp_dir("spawn-gate");
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+
+    let handle = AppQaCliExecutor::new(&script).start(gate_job_context(&root, "req-gate-crash"));
+    let pgid = handle.pgid;
+    drop(handle);
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !touched.exists(),
+        "app-qa must not run before the node journals Started"
+    );
+    if let Some(group) = pgid {
+        assert!(
+            !is_process_group_alive(group),
+            "gated child must exit once the node is gone"
+        );
+    }
+
+    let mut released =
+        AppQaCliExecutor::new(&script).start(gate_job_context(&root, "req-gate-released"));
+    let identity = released
+        .wait_ready()
+        .await
+        .expect("gated child identity is known before release");
+    assert_eq!(Some(identity.pgid), released.pgid);
+    assert!(
+        !touched.exists(),
+        "app-qa must wait for the gate after the child is ready"
+    );
+    released.release().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), released.result)
+        .await
+        .expect("released child finishes");
+    assert!(touched.exists(), "released gate must run app-qa");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn curl_config_rejects_crlf_nul_and_invalid_content_type() {
     let tmp = temp_dir("curlcfg");
@@ -2077,7 +2288,10 @@ async fn executor_allowlist_env_and_suite_id_validation() {
         required_test_ids: vec!["t1".to_string()],
         result_json_path: root.join("summary.json"),
     };
-    let _ = exec.start(good_job).result.await;
+    let mut good_handle = exec.start(good_job);
+    let _ = good_handle.wait_ready().await;
+    good_handle.release().await;
+    let _ = good_handle.result.await;
     let dumped = fs::read_to_string(&env_dump).expect("read child env");
     for line in dumped.lines() {
         let Some((k, _)) = line.split_once('=') else {
