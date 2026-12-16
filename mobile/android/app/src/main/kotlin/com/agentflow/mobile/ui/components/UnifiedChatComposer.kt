@@ -521,7 +521,7 @@ internal fun UnifiedChatComposer(
 @Composable
 private fun PlusActionButton(onClick: () -> Unit) {
     TooltipBox(
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text("추가") } },
         state = rememberTooltipState(),
     ) {

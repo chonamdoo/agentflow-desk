@@ -10,6 +10,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GeneralSettings } from "@/components/settings/sections-core";
+import { createHttpUsageApi } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { DetailsPanel } from "@/components/workbench/details-panel";
@@ -609,3 +610,19 @@ describe("manual compaction", () => {
     expect(compact).not.toHaveBeenCalled();
   });
 });
+
+it.each(["room:demo", "bot:demo"])(
+  "keeps the usage key and rejects unrelated data for %s",
+  async (id) => {
+    ledger({});
+    const data = await mockUsageApi.session(ID);
+    const fetcher = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(Response.json({ ...data, sessionId: id }));
+    const api = createHttpUsageApi("http://localhost");
+    await expect(api.session(id)).rejects.toThrow("session_usage_id_mismatch");
+    expect(fetcher.mock.calls[0]?.[0]).toBe(`http://localhost/api/usage/sessions/${id}`);
+    await expect(api.session(id)).resolves.toMatchObject({ sessionId: id });
+  },
+);

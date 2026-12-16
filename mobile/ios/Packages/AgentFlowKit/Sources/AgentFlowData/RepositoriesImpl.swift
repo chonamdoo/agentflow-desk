@@ -1089,7 +1089,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             path: "/api/usage/sessions/\(key)",
             bearerToken: token
         )
-        return response.sessionId == sessionID ? response.contextUsage : nil
+        guard response.sessionId == sessionID else {
+            throw DomainError.invalidInput("다른 대화의 사용량이 도착했어요.")
+        }
+        return response.contextUsage
     }
 
     public func fetchComposerModels(for target: ComposerModelTarget) async throws -> [ComposerModel] {

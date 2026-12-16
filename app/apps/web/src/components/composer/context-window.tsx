@@ -374,7 +374,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
         </span>
         <SessionCostText sessionId={sessionId} />
       </div>
-      {!session && sessionUsage?.contextUsage?.remainingTokens != null && (
+      {!session && hasObservedUsage && sessionUsage?.contextUsage?.remainingTokens != null && (
         <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
           <span>{isKo ? "남은 토큰" : "Remaining tokens"}</span>
           <span>{compact(sessionUsage.contextUsage.remainingTokens)}</span>

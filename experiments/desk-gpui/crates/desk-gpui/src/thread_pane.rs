@@ -1943,6 +1943,7 @@ pub struct ThreadPane {
     pub workspace_root: Option<PathBuf>,
     pub session_context_tokens: Option<u64>,
     pub session_context_usage: Option<SessionContextUsageSummary>,
+    session_usage_stale: bool,
     pub context_panel_expanded: bool,
     context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub compaction_policy_pending: bool,
@@ -2126,6 +2127,7 @@ impl ThreadPane {
             workspace_root: None,
             session_context_tokens: None,
             session_context_usage: None,
+            session_usage_stale: false,
             context_panel_expanded: false,
             context_toggle_bounds: Arc::new(Mutex::new(None)),
             compaction_policy_pending: false,
@@ -2687,9 +2689,11 @@ impl ThreadPane {
         &mut self,
         tokens: Option<u64>,
         context_usage: Option<SessionContextUsageSummary>,
+        stale: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
+        let mut changed = self.session_usage_stale != stale;
+        self.session_usage_stale = stale;
         if self.session_context_tokens != tokens {
             self.session_context_tokens = tokens;
             changed = true;
@@ -2825,7 +2829,7 @@ impl ThreadPane {
             return None;
         }
         let usage = self.session_context_usage.as_ref()?;
-        let display = build_session_context_display(usage);
+        let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
         let is_archived = self.is_session_archived();
         let is_pending = self.compaction_policy_pending;
         let draft_pct = self
@@ -10370,6 +10374,15 @@ pub struct SessionContextDisplayModel {
     pub counts_summary: String,
     pub can_release_override: bool,
     pub is_provider_delegated: bool,
+}
+
+impl SessionContextDisplayModel {
+    pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
+        if stale {
+            self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
+        }
+        self
+    }
 }
 
 pub fn format_compact_token_count(tokens: i64) -> String {

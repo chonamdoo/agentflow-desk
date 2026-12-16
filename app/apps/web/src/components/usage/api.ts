@@ -86,7 +86,11 @@ export function createHttpUsageApi(origin: string): UsageApi {
         UsageBreakdownResponse.parse(v),
       ),
     session: (id) =>
-      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => SessionUsage.parse(v)),
+      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => {
+        const usage = SessionUsage.parse(v);
+        if (usage.sessionId !== id) throw new Error("session_usage_id_mismatch");
+        return usage;
+      }),
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),

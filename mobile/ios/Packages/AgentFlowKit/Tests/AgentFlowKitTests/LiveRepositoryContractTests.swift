@@ -1,7 +1,7 @@
 import AgentFlowAGUI
 import AgentFlowData
 import AgentFlowDomain
-import AgentFlowFeatures
+@testable import AgentFlowFeatures
 import Foundation
 import CryptoKit
 import XCTest
@@ -98,6 +98,45 @@ final class LiveRepositoryContractTests: XCTestCase {
             }
         }
         return data
+    }
+
+    func testContextUsageRejectsWrongSessionAndRecoversAfterFailedRefresh() async throws {
+        let (repo, _) = try await makeRepository()
+        func respond(_ body: String, status: Int = 200) {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.path(percentEncoded: true), "/api/usage/sessions/room:42")
+                return (try self.response(url, status), Data(body.utf8))
+            }
+        }
+        respond(#"{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":32}}"#)
+        var reading = await ComposerUsageReading().refreshed(using: repo, sessionID: "room:42")
+        XCTAssertEqual(reading.usage?.percent, 32)
+        XCTAssertFalse(reading.stale)
+
+        let wrongSession = #"{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedPercent":99}}"#
+        respond(wrongSession)
+        do {
+            _ = try await repo.fetchContextUsage(sessionID: "room:42")
+            XCTFail("Mismatched context session must fail")
+        } catch let error as DomainError {
+            guard case .invalidInput = error else { throw error }
+        }
+        for (status, body) in [
+            (200, wrongSession),
+            (200, #"{"sessionId":"room:42","contextUsage":null}"#),
+            (503, "{}"),
+        ] {
+            respond(body, status: status)
+            reading = await reading.refreshed(using: repo, sessionID: "room:42")
+            XCTAssertTrue(reading.stale)
+            XCTAssertEqual(reading.usage?.percent, 32)
+        }
+
+        respond(#"{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":41}}"#)
+        reading = await reading.refreshed(using: repo, sessionID: "room:42")
+        XCTAssertEqual(reading.usage?.percent, 41)
+        XCTAssertFalse(reading.stale)
     }
 
     func testOpeningBotWithNoConversationDecodesInitialHistoryAndSnapshot() async throws {

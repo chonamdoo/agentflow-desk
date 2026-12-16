@@ -694,6 +694,7 @@ fn estimate_latest_turn_context_tokens(current: &UsageSessionSummary) -> Option<
 
 #[derive(Debug, Default)]
 struct BoundedSessionUsageCache {
+    stale: HashSet<String>,
     entries: HashMap<String, UsageSessionSummary>,
     latest_turn_context: HashMap<String, u64>,
     order: VecDeque<String>,
@@ -703,6 +704,7 @@ struct BoundedSessionUsageCache {
 impl BoundedSessionUsageCache {
     fn new(max_entries: usize) -> Self {
         Self {
+            stale: HashSet::new(),
             entries: HashMap::new(),
             latest_turn_context: HashMap::new(),
             order: VecDeque::new(),
@@ -712,6 +714,7 @@ impl BoundedSessionUsageCache {
 
     fn clear(&mut self) {
         self.entries.clear();
+        self.stale.clear();
         self.latest_turn_context.clear();
         self.order.clear();
     }
@@ -725,6 +728,7 @@ impl BoundedSessionUsageCache {
     }
 
     fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
+        self.stale.remove(&session_id);
         let estimated = estimate_latest_turn_context_tokens(&summary);
         self.order.retain(|id| id != &session_id);
         self.order.push_back(session_id.clone());
@@ -737,6 +741,7 @@ impl BoundedSessionUsageCache {
         while self.entries.len() > self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
+                self.stale.remove(&oldest);
                 self.latest_turn_context.remove(&oldest);
             } else {
                 break;
@@ -745,6 +750,7 @@ impl BoundedSessionUsageCache {
     }
 
     fn prune_missing(&mut self, valid_ids: &HashSet<String>) {
+        self.stale.retain(|id| valid_ids.contains(id));
         self.entries.retain(|id, _| valid_ids.contains(id));
         self.latest_turn_context
             .retain(|id, _| valid_ids.contains(id));
@@ -6764,7 +6770,7 @@ impl DeskApp {
             self.thread_pane.update(cx, |pane, cx| {
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
-                pane.set_session_context_usage(None, None, cx);
+                pane.set_session_context_usage(None, None, false, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
             });
@@ -12276,16 +12282,18 @@ impl DeskApp {
             BackendMsg::StatusBarSessionUsageLoaded {
                 session_id, result, ..
             } => {
-                if let Ok(summary) = result
-                    && summary.session_id == session_id
-                {
-                    if session_id.starts_with("bot:") || session_id.starts_with("room:") {
-                        self.bots_pane
-                            .update(cx, |pane, cx| pane.apply_usage(summary, cx));
-                        return;
+                let verified = result.ok().filter(|s| s.session_id == session_id);
+                if session_id.starts_with("bot:") || session_id.starts_with("room:") {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.apply_usage_result(&session_id, verified, cx);
+                    });
+                } else {
+                    let cache = &mut self.status_bar_session_usage_cache;
+                    if let Some(summary) = verified {
+                        cache.insert(session_id, summary);
+                    } else if cache.get(&session_id).is_some() {
+                        cache.stale.insert(session_id);
                     }
-                    self.status_bar_session_usage_cache
-                        .insert(session_id, summary);
                     self.sync_thread_context_tokens(cx);
                     cx.notify();
                 }
@@ -13595,7 +13603,11 @@ impl DeskApp {
             })
             .unwrap_or((None, None));
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_session_context_usage(tokens, context_usage, cx);
+            let stale = self
+                .active_session_id
+                .as_ref()
+                .is_some_and(|id| self.status_bar_session_usage_cache.stale.contains(id));
+            pane.set_session_context_usage(tokens, context_usage, stale, cx);
         });
     }
 

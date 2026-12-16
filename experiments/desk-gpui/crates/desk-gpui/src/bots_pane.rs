@@ -2545,6 +2545,7 @@ pub struct BotsPane {
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
     usage: Option<desk_protocol::UsageSessionSummary>,
+    usage_stale: bool,
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
     context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
@@ -2733,6 +2734,7 @@ impl BotsPane {
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
             usage: None,
+            usage_stale: false,
             context_toggle_bounds: Default::default(),
             context_panel_for: None,
             model_picker_tab_provider: None,
@@ -2806,6 +2808,7 @@ impl BotsPane {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
             self.usage = None;
+            self.usage_stale = false;
             self.context_panel_for = None;
             self.connected = connected;
             cx.notify();
@@ -4848,26 +4851,44 @@ impl BotsPane {
             .or_else(|| self.selected_bot_id.as_ref().map(|id| format!("bot:{id}")))
     }
 
-    pub(crate) fn apply_usage(
+    pub(crate) fn apply_usage_result(
         &mut self,
-        summary: desk_protocol::UsageSessionSummary,
+        id: &str,
+        result: Option<desk_protocol::UsageSessionSummary>,
         cx: &mut Context<Self>,
     ) {
-        if self.usage_id().as_deref() == Some(summary.session_id.as_str())
-            && self.usage.as_ref() != Some(&summary)
-        {
-            self.usage = Some(summary);
-            cx.notify();
+        if self.usage_id().as_deref() != Some(id) {
+            return;
+        }
+        match result.filter(|summary| summary.session_id == id && summary.context_usage.is_some()) {
+            Some(summary) => {
+                if self.usage_stale || self.usage.as_ref() != Some(&summary) {
+                    self.usage_stale = false;
+                    self.usage = Some(summary);
+                    cx.notify();
+                }
+            }
+            None if !self.usage_stale
+                && self
+                    .usage
+                    .as_ref()
+                    .is_some_and(|prev| prev.session_id == id) =>
+            {
+                self.usage_stale = true;
+                cx.notify();
+            }
+            None => {}
         }
     }
 
-    fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
+    pub(crate) fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
         let id = self.usage_id()?;
         let summary = self.usage.as_ref().filter(|v| v.session_id == id)?;
-        summary
-            .context_usage
-            .as_ref()
-            .map(crate::thread_pane::build_session_context_display)
+        let usage = summary.context_usage.as_ref()?;
+        Some(
+            crate::thread_pane::build_session_context_display(usage)
+                .with_freshness(self.usage_stale),
+        )
     }
 
     fn usage_button(
@@ -5996,6 +6017,7 @@ impl BotsPane {
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
         self.usage = None;
+        self.usage_stale = false;
         self.context_panel_for = None;
         if self.active_room_id.is_some() {
             self.park_composer();

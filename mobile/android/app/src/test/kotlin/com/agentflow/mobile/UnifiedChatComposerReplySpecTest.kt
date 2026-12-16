@@ -116,8 +116,11 @@ class UnifiedChatComposerReplySpecTest {
         var scope by mutableStateOf("bot:42")
         val source = ComposerUsageSource("host", "local", 1L) { id ->
             calls.add(id)
-            if (calls.size == 1) Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
-            else Result.failure(IllegalStateException("offline"))
+            when (calls.size) {
+                1 -> Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+                3 -> Result.success(ComposerUsage(82000, 118000, 200000, 41.0))
+                else -> Result.failure(IllegalStateException("offline"))
+            }
         }
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
@@ -142,10 +145,14 @@ class UnifiedChatComposerReplySpecTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
         composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42"), calls) }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithText("82,000", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertDoesNotExist()
         scope = "room:42"
         composeRule.waitForIdle()
         composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
-        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42", "room:42"), calls) }
+        composeRule.onNodeWithText("82,000", substring = true).assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42", "bot:42", "room:42"), calls) }
     }
 
     @Test
