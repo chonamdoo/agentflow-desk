@@ -8913,44 +8913,37 @@ pub fn spawn_session_turn_with_provenance(
                 },
             )
         };
-        let prepare_claude_auto_fallback = |transport| {
-            crate::providers::claude::ClaudeAutoFallbackSession::prepare(
-                crate::providers::claude::ClaudeAutoFallbackRequest {
-                    provider,
-                    permission,
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    account_env: &runtime_account_env,
-                    cli_binary: &cli.binary,
-                    model: effective_session_model.as_deref(),
-                },
-                transport,
-            )
-        };
-        let recall_first_delivery =
-            !is_queued_recovery && crate::approved_recall::approved_recall_enabled(&data_dir);
-        let memory_free_transport = recall_first_delivery
+        let auto_fallback_decision = crate::providers::claude::ClaudeAutoFallbackSession::decide(
+            crate::providers::claude::ClaudeAutoFallbackRequest {
+                provider,
+                permission,
+                resolved_account_id: resolved_account_id.as_deref(),
+                account_env: &runtime_account_env,
+                cli_binary: &cli.binary,
+                model: effective_session_model.as_deref(),
+            },
+        );
+        let recall_enabled = crate::approved_recall::approved_recall_enabled(&data_dir);
+        let memory_free_transport = (recall_enabled && !is_queued_recovery)
             .then(|| {
                 launch_session_turn(&effective_prompt)
                     .ok()
                     .map(|transport| transport.with_trace(&trace))
             })
             .flatten();
-        let withhold_memory = recall_first_delivery
-            && memory_free_transport.as_ref().is_none_or(|free| {
-                prepare_claude_auto_fallback(free.clone())
-                    .1
-                    .as_ref()
-                    .is_some_and(
-                        crate::providers::claude::ClaudeAutoFallbackSession::uses_cached_fallback,
-                    )
-            });
-        let first_launch_prompt = crate::approved_recall::take_first_delivery_memory_block(
+        let recall_plan = crate::approved_recall::RecallLaunchPlan::freeze(
+            recall_enabled,
+            !is_queued_recovery,
+            memory_free_transport.is_some(),
+            auto_fallback_decision.as_ref().is_some_and(
+                crate::providers::claude::ClaudeAutoFallbackDecision::starts_in_accept_edits,
+            ),
+        );
+        let first_launch_prompt = crate::approved_recall::deliver_memory_for_launch(
             &db,
-            &data_dir,
+            recall_plan,
             &session.id,
             &turn_id,
-            !is_queued_recovery,
-            withhold_memory,
         )
         .await
         .map(|memory_block| {
@@ -8986,18 +8979,10 @@ pub fn spawn_session_turn_with_provenance(
                 return;
             }
         };
-        let (mut active_transport, active_claude_auto_fallback, memory_still_injected) =
-            crate::approved_recall::prepare_first_launch_without_cached_fallback_memory(
-                launched_transport,
-                first_launch_prompt.is_some(),
-                memory_free_transport.as_ref(),
-                prepare_claude_auto_fallback,
-            );
-        let memory_withheld_after_launch = first_launch_prompt.is_some() && !memory_still_injected;
-        let first_launch_prompt = first_launch_prompt.filter(|_| memory_still_injected);
-        if memory_withheld_after_launch {
-            crate::approved_recall::record_memory_withheld(&db, &session.id).await;
-        }
+        let (mut active_transport, active_claude_auto_fallback) = match &auto_fallback_decision {
+            Some(decision) => decision.apply(launched_transport),
+            None => (launched_transport, None),
+        };
 
         if cancel_rx.try_recv().is_ok() {
             if let Some(active_mcp) = session_work_items_mcp {

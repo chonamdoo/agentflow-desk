@@ -301,7 +301,7 @@ struct TurnDispatchEnv<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
-    recall_scope: crate::approved_recall::RecallProjectScope,
+    recall_scope: crate::approved_recall::RecallScope,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
@@ -356,7 +356,7 @@ pub(crate) async fn deliver_user_message_to_session(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
-        recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
+        recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -424,6 +424,10 @@ async fn dispatch_session_turn_action_locked(
     mut pending: PendingUploads,
     (grant, mint_user_grant, origin): (Option<&WakeGrant>, bool, TurnOrigin),
 ) -> Result<Value, SessionTurnDispatchError> {
+    let recall_scope_for_db = env
+        .recall_scope
+        .clone()
+        .map_err(SessionTurnDispatchError::Recall)?;
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
 
@@ -436,7 +440,6 @@ async fn dispatch_session_turn_action_locked(
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
     let actor_for_db = env.actor.to_string();
-    let recall_scope_for_db = env.recall_scope.clone();
     let mut body = body;
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
@@ -996,7 +999,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
-                recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
+                recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -1691,6 +1694,10 @@ pub async fn handle(
         });
     }
     if path == "/sessions" && *method == Method::POST {
+        let create_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
+            Ok(scope) => scope,
+            Err(err) => return Some(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        };
         let body = match ctx.parse_json_or_empty() {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -1952,7 +1959,6 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let create_quoted_sources = crate::approved_recall::quoted_sources_from_body(&body);
-        let create_recall_scope = crate::approved_recall::recall_scope_for_request(ctx);
         let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
@@ -5085,7 +5091,7 @@ mod tests {
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
-            recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
+            recall_scope: Ok(crate::approved_recall::RecallProjectScope::Unrestricted),
         };
         super::dispatch_session_turn_action_locked(
             &env,

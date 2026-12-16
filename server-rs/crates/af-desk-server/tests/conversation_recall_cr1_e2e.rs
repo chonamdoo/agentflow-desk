@@ -147,6 +147,45 @@ async fn http_req_with_token(
     (status, parsed, raw_text)
 }
 
+async fn http_get_with_raw_authorization(
+    port: u16,
+    authorization: Vec<u8>,
+    path: &str,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header(
+            "authorization",
+            http::HeaderValue::from_bytes(&authorization).expect("header value"),
+        )
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 async fn http_req(
     port: u16,
     method: Method,
@@ -1257,6 +1296,34 @@ async fn cr1_repeat_retry_key_conflict_cross_scope_room_budget_and_delete_permis
         http_req(port, Method::GET, "/api/recall/audit?limit=200", None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(owner_audit_raw.contains("mem-e2e-hidden-from-readonly"));
+    let mut mismatched_authorization = format!("Bearer {mobile_ro_token}").into_bytes();
+    mismatched_authorization.push(0xA0);
+    let (st, listed) =
+        http_get_with_raw_authorization(port, mismatched_authorization.clone(), "/api/sessions")
+            .await;
+    assert_eq!(st, StatusCode::OK, "{listed}");
+    let audit_rows_before_unverified = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.list_recall_audit(1000).expect("audits").len()
+    };
+    let (st, unverified_audit) = http_get_with_raw_authorization(
+        port,
+        mismatched_authorization,
+        "/api/recall/audit?limit=200",
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{unverified_audit}");
+    assert_eq!(unverified_audit["error"]["code"], "unauthorized");
+    assert!(unverified_audit.get("items").is_none());
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        assert_eq!(
+            db.list_recall_audit(1000).expect("audits").len(),
+            audit_rows_before_unverified
+        );
+    }
     {
         let db =
             DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");

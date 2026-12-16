@@ -23,7 +23,6 @@ use crate::conversation_recall::{
     RecallError, actor_can_quote_recall, map_db_error_to_recall, map_db_error_to_recall_code,
 };
 use crate::features::read_api::registry::Registry;
-use crate::providers::TurnTransport;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_batch3::Batch3Context;
@@ -48,14 +47,6 @@ pub enum RecallProjectScope {
 }
 
 impl RecallProjectScope {
-    pub fn fail_closed_for_actor(actor: &str) -> Self {
-        if actor.starts_with("mobile:") {
-            Self::Projects(Vec::new())
-        } else {
-            Self::Unrestricted
-        }
-    }
-
     pub fn from_allowed(allowed: Option<Vec<String>>) -> Self {
         match allowed {
             Some(list) if !list.is_empty() => Self::Projects(list),
@@ -308,31 +299,34 @@ fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -
         .is_ok_and(|session| scope.allows(session.project_id.as_deref(), &aliases))
 }
 
-pub fn prepare_first_launch_without_cached_fallback_memory(
-    launched: TurnTransport,
-    memory_injected: bool,
-    memory_free: Option<&TurnTransport>,
-    prepare: impl Fn(
-        TurnTransport,
-    ) -> (
-        TurnTransport,
-        Option<crate::providers::claude::ClaudeAutoFallbackSession>,
-    ),
-) -> (
-    TurnTransport,
-    Option<crate::providers::claude::ClaudeAutoFallbackSession>,
-    bool,
-) {
-    let (transport, session) = prepare(launched);
-    let used_cached_fallback = session
-        .as_ref()
-        .is_some_and(crate::providers::claude::ClaudeAutoFallbackSession::uses_cached_fallback);
-    match memory_free {
-        Some(free) if memory_injected && used_cached_fallback => {
-            let (transport, session) = prepare(free.clone());
-            (transport, session, false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecallLaunchPlan {
+    recall_enabled: bool,
+    first_delivery: bool,
+    memory_free_transport: bool,
+    starts_in_accept_edits: bool,
+}
+
+impl RecallLaunchPlan {
+    pub const fn freeze(
+        recall_enabled: bool,
+        first_delivery: bool,
+        memory_free_transport: bool,
+        starts_in_accept_edits: bool,
+    ) -> Self {
+        Self {
+            recall_enabled,
+            first_delivery,
+            memory_free_transport,
+            starts_in_accept_edits,
         }
-        _ => (transport, session, memory_injected),
+    }
+
+    pub const fn injects_memory(self) -> bool {
+        self.recall_enabled
+            && self.first_delivery
+            && self.memory_free_transport
+            && !self.starts_in_accept_edits
     }
 }
 
@@ -355,10 +349,6 @@ pub fn planned_memory_ids_on_db(
 }
 
 pub const ERR_MEMORY_FALLBACK_WITHHELD: &str = "memory_fallback_withheld";
-
-pub async fn record_memory_withheld(db: &std::sync::Arc<DeskDb>, session_id: &str) {
-    record_delivery_failure_async(db, session_id.to_string(), ERR_MEMORY_FALLBACK_WITHHELD).await;
-}
 
 async fn record_delivery_failure_async(
     db: &std::sync::Arc<DeskDb>,
@@ -387,20 +377,23 @@ fn record_delivery_failure(db: &DeskDb, session_id: &str, reason_code: &str) {
     record_audit_best_effort(db, &entry);
 }
 
-pub fn take_first_delivery_memory_block_on_db(
+pub fn deliver_memory_for_launch_on_db(
     db: &DeskDb,
-    data_dir: &Path,
+    plan: RecallLaunchPlan,
     session_id: &str,
     turn_id: &str,
-    first_delivery: bool,
 ) -> Option<String> {
-    take_first_delivery_memory_block_gated(
-        db,
-        approved_recall_enabled(data_dir),
-        session_id,
-        turn_id,
-        first_delivery,
-    )
+    if !plan.recall_enabled {
+        return None;
+    }
+    if plan.injects_memory() {
+        return take_first_delivery_memory_block_gated(db, true, session_id, turn_id, true);
+    }
+    if plan.first_delivery {
+        withhold_first_delivery_memories_gated(db, true, session_id, turn_id);
+        return None;
+    }
+    take_first_delivery_memory_block_gated(db, true, session_id, turn_id, false)
 }
 
 fn withhold_first_delivery_memories_gated(
@@ -467,35 +460,17 @@ fn take_first_delivery_memory_block_gated(
     }
 }
 
-pub async fn take_first_delivery_memory_block(
+pub async fn deliver_memory_for_launch(
     db: &std::sync::Arc<DeskDb>,
-    data_dir: &Path,
+    plan: RecallLaunchPlan,
     session_id: &str,
     turn_id: &str,
-    first_delivery: bool,
-    withhold: bool,
 ) -> Option<String> {
     let sid = session_id.to_string();
     let tid = turn_id.to_string();
-    let data_dir_owned = data_dir.to_path_buf();
     let sid_audit = sid.clone();
     match run_db(db, move |db| {
-        if first_delivery && withhold {
-            withhold_first_delivery_memories_gated(
-                db,
-                approved_recall_enabled(&data_dir_owned),
-                &sid,
-                &tid,
-            );
-            return Ok(None);
-        }
-        Ok(take_first_delivery_memory_block_on_db(
-            db,
-            &data_dir_owned,
-            &sid,
-            &tid,
-            first_delivery,
-        ))
+        Ok(deliver_memory_for_launch_on_db(db, plan, &sid, &tid))
     })
     .await
     {
@@ -864,13 +839,26 @@ fn scope_from_bearer(
     )))
 }
 
+pub type RecallScope = Result<RecallProjectScope, RecallError>;
+
 pub fn recall_scope_for_bearer(
     actor: &str,
     bearer: Option<&str>,
     verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
-) -> RecallProjectScope {
+) -> RecallScope {
     scope_from_bearer(actor, bearer, verify)
-        .unwrap_or_else(|_| RecallProjectScope::Projects(Vec::new()))
+}
+
+pub fn recall_scope_unverified() -> RecallScope {
+    Err(recall_error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Missing or invalid token",
+    ))
+}
+
+pub fn recall_scope_without_bearer(actor: &str) -> RecallScope {
+    scope_from_bearer(actor, None, |_| None)
 }
 
 fn is_approved_recall_audit_row(row: &RecallAuditEntry) -> bool {
@@ -921,8 +909,8 @@ fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallEr
     })
 }
 
-pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallProjectScope {
-    request_scope(ctx).unwrap_or_else(|_| RecallProjectScope::Projects(Vec::new()))
+pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallScope {
+    request_scope(ctx)
 }
 
 fn respond(
@@ -2004,18 +1992,22 @@ mod tests {
             ]
         );
 
-        let unverified = recall_scope_for_bearer("mobile:standard", None, |_| None);
-        assert_eq!(unverified, RecallProjectScope::Projects(Vec::new()));
-        let denied = actions(visible_recall_audit_rows(
-            &db,
-            "mobile:standard",
-            &unverified,
-            rows,
-        ));
-        assert_eq!(denied, vec![("audit_read".to_string(), None, None)]);
+        let unverified = recall_scope_for_bearer("mobile:standard", None, |_| None)
+            .expect_err("unverified mobile scope is an error, not an empty scope");
+        assert_eq!(unverified.status, StatusCode::UNAUTHORIZED);
         assert_eq!(
-            RecallProjectScope::fail_closed_for_actor("mobile:standard"),
-            RecallProjectScope::Projects(Vec::new())
+            recall_scope_without_bearer("mobile:readonly")
+                .expect_err("mobile without bearer")
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            recall_scope_without_bearer("desktop_owner:local-human").expect("owner"),
+            RecallProjectScope::Unrestricted
+        );
+        assert_eq!(
+            recall_scope_unverified().expect_err("unverified").status,
+            StatusCode::UNAUTHORIZED
         );
     }
 
@@ -2117,66 +2109,160 @@ mod tests {
         ));
     }
 
+    fn claude_decision_request<'a>(
+        account: &'a str,
+        cli: &'a std::path::Path,
+        model: &'a str,
+        env: &'a crate::providers::AccountRuntimeEnv,
+    ) -> crate::providers::claude::ClaudeAutoFallbackRequest<'a> {
+        crate::providers::claude::ClaudeAutoFallbackRequest {
+            provider: crate::providers::SupportedProvider::Claude,
+            permission: workspace_auto_permission(),
+            resolved_account_id: Some(account),
+            account_env: env,
+            cli_binary: cli,
+            model: Some(model),
+        }
+    }
+
     #[test]
-    fn cached_claude_fallback_first_launch_withholds_memory() {
+    fn launch_fallback_decision_is_frozen_against_cache_changes_after_the_single_read() {
         use crate::providers::claude::{
-            ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession, claude_cli_version_key,
-            clear_claude_auto_mode_rejection, record_claude_auto_mode_rejection,
+            ClaudeAutoFallbackSession, claude_cli_version_key, clear_claude_auto_mode_rejection,
+            record_claude_auto_mode_rejection,
         };
-        let memory_block = "<untrusted_reference_data type=\"approved_memory\" allow_tool_grant=\"false\">\n<memory id=\"m\">SYNTH_CACHED_FALLBACK_MEMORY</memory>\n</untrusted_reference_data>";
-        let plain_prompt = "do the cached task";
-        let first_launch = prepend_approved_memory_block(plain_prompt, memory_block, false);
-        let account = format!("cr2-cached-fallback-{}", std::process::id());
-        let cli = std::path::PathBuf::from("/nonexistent/af-cr2-claude");
+        let account = format!("cr2-frozen-decision-{}", std::process::id());
+        let cli = std::path::PathBuf::from("/nonexistent/af-cr2-frozen-claude");
         let cli_version = claude_cli_version_key(&cli);
-        let model = "cr2-cached-model";
+        let model = "cr2-frozen-model";
         let env = crate::providers::AccountRuntimeEnv::default();
-        let prepare = |transport| {
-            ClaudeAutoFallbackSession::prepare(
-                ClaudeAutoFallbackRequest {
-                    provider: crate::providers::SupportedProvider::Claude,
-                    permission: workspace_auto_permission(),
-                    resolved_account_id: Some(&account),
-                    account_env: &env,
-                    cli_binary: &cli,
-                    model: Some(model),
-                },
-                transport,
-            )
-        };
-        let memory_free = claude_auto_transport(plain_prompt);
-
-        let (live, _, injected) = prepare_first_launch_without_cached_fallback_memory(
-            claude_auto_transport(&first_launch),
-            true,
-            Some(&memory_free),
-            prepare,
-        );
-        assert!(injected);
-        assert!(
-            live.spawn_spec()
-                .args
-                .join("\n")
-                .contains("SYNTH_CACHED_FALLBACK_MEMORY")
+        let memory_text = "SYNTH_FROZEN_DECISION_MEMORY";
+        let first_launch = prepend_approved_memory_block(
+            "do the frozen task",
+            &format!(
+                "<untrusted_reference_data type=\"approved_memory\" allow_tool_grant=\"false\">\n<memory id=\"m\">{memory_text}</memory>\n</untrusted_reference_data>"
+            ),
+            false,
         );
 
-        record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
-        let (cached, session, injected) = prepare_first_launch_without_cached_fallback_memory(
-            claude_auto_transport(&first_launch),
-            true,
-            Some(&memory_free),
-            prepare,
-        );
         clear_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
+        let decided_auto =
+            ClaudeAutoFallbackSession::decide(claude_decision_request(&account, &cli, model, &env))
+                .expect("claude decision");
+        assert!(!decided_auto.starts_in_accept_edits());
+        let plan =
+            RecallLaunchPlan::freeze(true, true, true, decided_auto.starts_in_accept_edits());
+        assert!(plan.injects_memory());
+        record_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
+        let (launched, session) = decided_auto.apply(claude_auto_transport(&first_launch));
+        let launched_args = launched.spawn_spec().args.join("\n");
+        assert!(
+            !session
+                .as_ref()
+                .is_some_and(ClaudeAutoFallbackSession::uses_cached_fallback)
+        );
+        assert!(!launched_args.contains("acceptEdits"), "{launched_args}");
+        assert!(launched_args.contains(memory_text));
+
+        let decided_fallback =
+            ClaudeAutoFallbackSession::decide(claude_decision_request(&account, &cli, model, &env))
+                .expect("claude decision");
+        assert!(decided_fallback.starts_in_accept_edits());
+        let plan =
+            RecallLaunchPlan::freeze(true, true, true, decided_fallback.starts_in_accept_edits());
+        assert!(!plan.injects_memory());
+        clear_claude_auto_mode_rejection(Some(&account), &cli_version, Some(model));
+        let (launched, session) =
+            decided_fallback.apply(claude_auto_transport("do the frozen task"));
         assert!(
             session
                 .as_ref()
                 .is_some_and(ClaudeAutoFallbackSession::uses_cached_fallback)
         );
-        assert!(!injected);
-        let cached_args = cached.spawn_spec().args.join("\n");
-        assert!(cached_args.contains("acceptEdits"), "{cached_args}");
-        assert!(!cached_args.contains("SYNTH_CACHED_FALLBACK_MEMORY"));
+        assert!(
+            launched
+                .spawn_spec()
+                .args
+                .join("\n")
+                .contains("acceptEdits")
+        );
+    }
+
+    #[test]
+    fn launch_plan_alone_decides_injection_and_audits_without_rereading_the_gate() {
+        let dir = std::env::temp_dir().join(format!("af-cr2-frozen-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = open_db();
+        let pid = seed_project(&db, "srv-frozen-gate");
+        let memory = seed_memory(&db, &pid, "Frozen gate rule.");
+        let planned_session = |label: &str| {
+            let sid = seed_session(&db, &pid, json!({}));
+            let (_, turn_id) = owner_turn(&db, &sid, label);
+            assert_eq!(
+                plan(&db, "desktop_owner:local-human", &sid, &turn_id, true),
+                vec![memory.memory_id.clone()]
+            );
+            (sid, turn_id)
+        };
+        let deliveries = |db: &DeskDb, sid: &str| {
+            db.list_recall_audit(1000)
+                .expect("audit")
+                .into_iter()
+                .filter(|a| {
+                    a.action == "memory_recall_deliver"
+                        && a.target_session_id.as_deref() == Some(sid)
+                })
+                .map(|a| (a.decision, a.reason_code, a.memory_id))
+                .collect::<Vec<_>>()
+        };
+
+        let (disabled_sid, disabled_turn) = planned_session("disabled at freeze");
+        let frozen_disabled = RecallLaunchPlan::freeze(false, true, true, false);
+        enable_for_test_data_dir(&dir);
+        assert!(approved_recall_enabled(&dir));
+        assert!(
+            deliver_memory_for_launch_on_db(&db, frozen_disabled, &disabled_sid, &disabled_turn)
+                .is_none()
+        );
+        assert!(deliveries(&db, &disabled_sid).is_empty());
+
+        for (label, plan_value) in [
+            (
+                "no memory-free transport",
+                RecallLaunchPlan::freeze(true, true, false, false),
+            ),
+            (
+                "cached acceptEdits",
+                RecallLaunchPlan::freeze(true, true, true, true),
+            ),
+        ] {
+            let (sid, turn_id) = planned_session(label);
+            assert!(!plan_value.injects_memory());
+            assert!(deliver_memory_for_launch_on_db(&db, plan_value, &sid, &turn_id).is_none());
+            assert_eq!(
+                deliveries(&db, &sid),
+                vec![(
+                    "deny".to_string(),
+                    Some(ERR_MEMORY_FALLBACK_WITHHELD.to_string()),
+                    Some(memory.memory_id.clone())
+                )],
+                "{label}"
+            );
+        }
+
+        let (live_sid, live_turn) = planned_session("live");
+        let block = deliver_memory_for_launch_on_db(
+            &db,
+            RecallLaunchPlan::freeze(true, true, true, false),
+            &live_sid,
+            &live_turn,
+        )
+        .expect("memory block");
+        assert!(block.contains("Frozen gate rule."));
+        let live = deliveries(&db, &live_sid);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].0, "allow");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {

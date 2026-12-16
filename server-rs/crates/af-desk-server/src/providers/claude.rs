@@ -661,6 +661,43 @@ mod auto_mode_fallback {
         used_cached_fallback: bool,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ClaudeAutoFallbackDecision {
+        account_id: Option<String>,
+        cli_version: String,
+        model: Option<String>,
+        cached_rejection: bool,
+    }
+
+    impl ClaudeAutoFallbackDecision {
+        pub fn starts_in_accept_edits(&self) -> bool {
+            self.cached_rejection
+        }
+
+        pub fn apply(
+            &self,
+            transport: TurnTransport,
+        ) -> (TurnTransport, Option<ClaudeAutoFallbackSession>) {
+            let (transport, used_cached_fallback) = if self.cached_rejection {
+                match transport_with_claude_accept_edits_fallback(&transport) {
+                    Some(fallback) => (fallback, true),
+                    None => (transport, false),
+                }
+            } else {
+                (transport, false)
+            };
+            (
+                transport,
+                Some(ClaudeAutoFallbackSession {
+                    account_id: self.account_id.clone(),
+                    cli_version: self.cli_version.clone(),
+                    model: self.model.clone(),
+                    used_cached_fallback,
+                }),
+            )
+        }
+    }
+
     impl ClaudeAutoFallbackSession {
         /// Applies any cached `acceptEdits` fallback before spawning a Claude turn and returns a session handle for post-attempt cache updates.
         pub fn prepare(
@@ -675,11 +712,25 @@ mod auto_mode_fallback {
             transport: TurnTransport,
             class_b_off: bool,
         ) -> (TurnTransport, Option<Self>) {
+            match Self::decide_with_class_b_off(req, class_b_off) {
+                Some(decision) => decision.apply(transport),
+                None => (transport, None),
+            }
+        }
+
+        pub fn decide(req: ClaudeAutoFallbackRequest<'_>) -> Option<ClaudeAutoFallbackDecision> {
+            Self::decide_with_class_b_off(req, class_b_is_off())
+        }
+
+        pub(super) fn decide_with_class_b_off(
+            req: ClaudeAutoFallbackRequest<'_>,
+            class_b_off: bool,
+        ) -> Option<ClaudeAutoFallbackDecision> {
             if class_b_off
                 || req.provider != SupportedProvider::Claude
                 || req.permission.policy() != TurnPermissionPolicy::WorkspaceAutoEdit
             {
-                return (transport, None);
+                return None;
             }
             let account_id = req
                 .resolved_account_id
@@ -691,28 +742,23 @@ mod auto_mode_fallback {
                 })
                 .map(ToOwned::to_owned);
             let cli_version = claude_cli_version_key(req.cli_binary);
-            let model_owned = req
+            let model = req
                 .model
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let (transport, used_cached_fallback) =
-                apply_cached_claude_auto_fallback_with_class_b_off(
-                    transport,
-                    account_id.as_deref(),
-                    &cli_version,
-                    model_owned.as_deref(),
-                    false,
-                );
-            (
-                transport,
-                Some(Self {
-                    account_id,
-                    cli_version,
-                    model: model_owned,
-                    used_cached_fallback,
-                }),
-            )
+            let cached_rejection = is_claude_auto_mode_rejected_with_class_b_off(
+                account_id.as_deref(),
+                &cli_version,
+                model.as_deref(),
+                false,
+            );
+            Some(ClaudeAutoFallbackDecision {
+                account_id,
+                cli_version,
+                model,
+                cached_rejection,
+            })
         }
 
         pub fn uses_cached_fallback(&self) -> bool {
@@ -758,9 +804,9 @@ mod auto_mode_fallback {
 }
 
 pub use auto_mode_fallback::{
-    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession,
-    ClaudeAutoModeRejectionCache, apply_cached_claude_auto_fallback, claude_cli_version_key,
-    claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
+    CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoFallbackDecision, ClaudeAutoFallbackRequest,
+    ClaudeAutoFallbackSession, ClaudeAutoModeRejectionCache, apply_cached_claude_auto_fallback,
+    claude_cli_version_key, claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
     is_claude_auto_mode_rejected, maybe_fallback_after_claude_auto_rejection,
     record_claude_auto_mode_rejection, record_claude_cli_version,
     transport_with_claude_accept_edits_fallback,

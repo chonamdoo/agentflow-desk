@@ -207,6 +207,10 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             ctx.skip_csp,
         );
     }
+    let scope = match ctx.recall_scope.clone() {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+    };
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
         let _ = run_db(ctx.db, move |db| {
@@ -245,7 +249,6 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
         },
     };
     let actor = ctx.actor.to_string();
-    let scope = ctx.recall_scope.clone();
     let res = run_db(ctx.db, move |db| {
         db.list_recall_audit(limit)
             .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
@@ -274,6 +277,9 @@ pub async fn handle_get_item_source(
             ctx.csp_host,
             ctx.skip_csp,
         );
+    }
+    if let Err(err) = ctx.recall_scope.clone() {
+        return err.into_response(ctx.csp_host, ctx.skip_csp);
     }
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
