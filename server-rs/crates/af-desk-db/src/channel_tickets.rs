@@ -261,7 +261,7 @@ fn void_pending_outbound_sends_for_bot_connector_on_tx(
 
 fn normalize_channel_binding_allowlist_atomic(
     owner_only: bool,
-    requires_owner_only: bool,
+    requires_owner_only: Option<crate::read_bots::OwnerOnlyReason>,
     allowlist: &Value,
 ) -> Result<Value, DbError> {
     let mut obj = allowlist
@@ -281,10 +281,12 @@ fn normalize_channel_binding_allowlist_atomic(
             });
         }
     };
-    if requires_owner_only && (!owner_only || allowlist_owner_only == Some(false)) {
+    if let Some(reason) = requires_owner_only
+        && (!owner_only || allowlist_owner_only == Some(false))
+    {
         return Err(DbError::Forbidden {
-            code: "subscription_owner_only_required",
-            message: "Subscription login bots require ownerOnlyChat=true".to_string(),
+            code: reason.code(),
+            message: reason.message().to_string(),
         });
     }
     if let Some(explicit) = allowlist_owner_only
@@ -1147,11 +1149,8 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let bot = crate::read_bots::get_bot_on_conn(tx, bot_id)?;
                 let canonical = bot["botId"].as_str().unwrap_or(bot_id).to_string();
-                let requires_owner_only = crate::read_bots::bot_requires_owner_only_chat_on_conn(
-                    tx,
-                    self.data_dir(),
-                    &canonical,
-                )?;
+                let requires_owner_only =
+                    crate::read_bots::bot_owner_only_reason_on_conn(tx, self.data_dir(), &canonical)?;
                 let normalized_allowlist = normalize_channel_binding_allowlist_atomic(
                     owner_only,
                     requires_owner_only,

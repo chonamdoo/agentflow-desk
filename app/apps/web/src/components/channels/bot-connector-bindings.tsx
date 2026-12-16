@@ -59,7 +59,12 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
       });
       await reload();
     } catch (err) {
-      if (err instanceof ConnectorApiError && err.code === "subscription_owner_only_required") {
+      if (err instanceof ConnectorApiError && err.code === "direct_api_owner_only_chat_required") {
+        setError("직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
+      } else if (
+        err instanceof ConnectorApiError &&
+        err.code === "subscription_owner_only_required"
+      ) {
         setError("구독 로그인을 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
       } else {
         setError(err instanceof Error ? err.message : "바인딩 저장에 실패했습니다.");
