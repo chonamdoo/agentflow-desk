@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -36,6 +37,7 @@ import com.agentflow.mobile.ui.screens.SettingsArea
 import com.agentflow.mobile.ui.screens.SettingsIndex
 import com.agentflow.mobile.ui.screens.SettingsPage
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -43,6 +45,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -81,21 +84,27 @@ class CodeReviewSettingsScreenTest {
     )
 
     private val claude = ReviewUnit("claude", usable = true, loggedIn = true, accountCount = 2, accountIds = listOf("acc-c1", "acc-c2"), accountLabels = listOf("Claude 개인", "Claude 팀"))
-    private val codex = ReviewUnit("codex", usable = true, loggedIn = true, accountCount = 1, accountLabels = listOf("default"))
+    private val codex = ReviewUnit("codex", usable = true, loggedIn = true, accountCount = 1, accountIds = listOf("default"))
+    private val seeded = ReviewPolicyDraft("rev-1", false, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("claude", "acc-c1", "opus", "high"))))
 
     private fun status(
         units: List<ReviewUnit> = listOf(claude, codex),
         revision: String? = "rev-1",
-        policy: ReviewPolicyDraft? = null,
+        policy: ReviewPolicyDraft? = seeded,
         supportsPolicyConfig: Boolean = true,
         effective: Int = 1,
+        projectId: String = "p1",
     ) = ReviewConfigStatus(
-        projectId = "p1",
+        projectId = projectId,
         supportsReviewConfig = true,
         supportsPolicyConfig = supportsPolicyConfig,
+        floor = "cross_provider",
+        required = 2,
         usableCount = units.count { it.usable },
         runnerMaxParallelCap = 3,
         effectiveMaxParallel = effective,
+        minRoundsCap = 1,
+        maxRoundsCap = 3,
         independentProviderCount = policy?.slots?.map { it.primary.provider }?.distinct()?.size ?: 0,
         revision = revision,
         policy = policy,
@@ -105,20 +114,28 @@ class CodeReviewSettingsScreenTest {
     )
 
     private class FakeRepo(
-        var capability: Boolean = true,
+        var capability: Boolean? = true,
         var statuses: ArrayDeque<ReviewConfigStatus>,
         var outcomes: ArrayDeque<ReviewSaveOutcome> = ArrayDeque(),
         val attempts: List<ReviewAttemptSignal> = emptyList(),
+        val projects: List<ReviewProjectOption> = listOf(ReviewProjectOption("p1", "Alpha")),
     ) : ReviewConfigRepository {
         val loads = mutableListOf<Pair<String, Boolean>>()
         val saves = mutableListOf<ReviewPolicyDraft>()
-        override suspend fun overview(host: HostProfile) = Result.success(
-            ReviewConfigOverview(capability, if (capability) null else "disabled", listOf(ReviewProjectOption("p1", "Alpha")), mapOf("p1" to attempts)),
-        )
+        var overviews = 0
+        var loadGate: CompletableDeferred<Unit>? = null
+        override suspend fun overview(host: HostProfile): Result<ReviewConfigOverview> {
+            overviews += 1
+            val available = capability ?: return Result.failure(IllegalStateException("snapshot 확인 실패"))
+            return Result.success(
+                ReviewConfigOverview(available, if (available) null else "disabled", projects, projects.associate { it.id to attempts }),
+            )
+        }
         override suspend fun load(host: HostProfile, projectId: String, refresh: Boolean): Result<ReviewConfigContext> {
             loads += projectId to refresh
+            loadGate?.await()
             val next = if (statuses.size > 1) statuses.removeFirst() else statuses.first()
-            return Result.success(ReviewConfigContext(next))
+            return Result.success(ReviewConfigContext(next.copy(projectId = projectId)))
         }
         override suspend fun save(host: HostProfile, projectId: String, draft: ReviewPolicyDraft): Result<ReviewSaveOutcome> {
             saves += draft
@@ -168,10 +185,11 @@ class CodeReviewSettingsScreenTest {
 
     @Test
     fun singleSubscriptionShowsSingleSlotConcurrencyOneAndQuorumFromServer() {
-        render(FakeRepo(statuses = ArrayDeque(listOf(status(units = listOf(codex))))))
+        val single = ReviewPolicyDraft("rev-1", false, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("codex", "default"))))
+        render(FakeRepo(statuses = ArrayDeque(listOf(status(units = listOf(codex), policy = single)))))
         composeRule.onNodeWithTag("code-review-subscription-single", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithText("1 (실행기 상한 3)").assertIsDisplayed()
-        composeRule.onNodeWithText("독립 제공자 0 / 정족수 2 (교차 제공자 하한)").assertIsDisplayed()
+        composeRule.onNodeWithText("독립 제공자 1 / 정족수 2 (교차 제공자 하한)").assertIsDisplayed()
         scrollTo("code-review-concurrency-note")
         composeRule.onNodeWithText("실제 동시성 1로 실행됩니다", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("code-review-parallel").assertIsOff()
@@ -180,7 +198,7 @@ class CodeReviewSettingsScreenTest {
     @Test
     fun oldKitAndZeroSubscriptionsLockEditingAndNeverReportSaved() {
         val unusable = ReviewUnit("agy", usable = false, reason = "not_pinned")
-        val repo = FakeRepo(statuses = ArrayDeque(listOf(status(units = listOf(unusable), supportsPolicyConfig = false))))
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status(units = listOf(unusable), supportsPolicyConfig = false, policy = null))))
         val vm = render(repo)
         composeRule.onNodeWithTag("code-review-subscription-zero", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("code-review-lock-reasons").assertIsDisplayed()
@@ -301,5 +319,175 @@ class CodeReviewSettingsScreenTest {
         assertTrue(repo.saves.isEmpty())
         composeRule.onNodeWithTag("code-review-settings").performScrollToNode(hasText("리뷰어 상태"))
         composeRule.onNodeWithTag("code-review-save").assertDoesNotExist()
+    }
+
+    @Test
+    fun reloadInFlightLocksEditingAndLateResultNeverOverwritesSavedRevision() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status(), status(revision = "rev-stale"))),
+            outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Saved(status(revision = "rev-2", policy = seeded.copy(parallel = true, revision = "rev-2"))))),
+        )
+        val vm = render(repo)
+        val gate = CompletableDeferred<Unit>()
+        repo.loadGate = gate
+        vm.reload()
+        composeRule.waitForIdle()
+        assertTrue(vm.state.value.loading)
+        assertFalse(vm.state.value.editable)
+        vm.setParallel(true)
+        vm.save()
+        assertFalse(vm.state.value.draft!!.parallel)
+        assertTrue(repo.saves.isEmpty())
+        scrollTo("code-review-parallel")
+        composeRule.onNodeWithTag("code-review-parallel").assertIsNotEnabled()
+        gate.complete(Unit)
+        composeRule.waitForIdle()
+        repo.loadGate = null
+        assertEquals("rev-stale", vm.state.value.context?.status?.revision)
+        vm.setParallel(true)
+        vm.save()
+        composeRule.waitForIdle()
+        assertEquals(1, repo.saves.size)
+        assertEquals("rev-2", vm.state.value.savedRevision)
+        assertEquals("rev-2", vm.state.value.context?.status?.revision)
+    }
+
+    @Test
+    fun projectSwitchDiscardsResponsesForThePreviousProject() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status(), status(revision = "rev-p2"))),
+            projects = listOf(ReviewProjectOption("p1", "Alpha"), ReviewProjectOption("p2", "Beta")),
+        )
+        val vm = render(repo)
+        val gate = CompletableDeferred<Unit>()
+        repo.loadGate = gate
+        vm.reload()
+        repo.loadGate = null
+        vm.selectProject("p2")
+        composeRule.waitForIdle()
+        gate.complete(Unit)
+        composeRule.waitForIdle()
+        assertEquals("p2", vm.state.value.selectedProjectId)
+        assertEquals("p2", vm.state.value.context?.status?.projectId)
+        assertEquals("rev-p2", vm.state.value.context?.status?.revision)
+        assertEquals(listOf("p1" to false, "p1" to true, "p2" to false), repo.loads)
+    }
+
+    @Test
+    fun capabilityIsRecheckedBeforeSaveAndReloadAndFailsClosed() {
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status())), outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Saved(status()))))
+        val vm = render(repo)
+        vm.setParallel(true)
+        repo.capability = false
+        vm.save()
+        composeRule.waitForIdle()
+        assertTrue(repo.saves.isEmpty())
+        assertEquals(false, vm.state.value.capabilityAvailable)
+        composeRule.onNodeWithTag("code-review-capability-locked").assertIsDisplayed()
+
+        repo.capability = null
+        val loadsBefore = repo.loads.size
+        vm.reload()
+        composeRule.waitForIdle()
+        assertNull(vm.state.value.capabilityAvailable)
+        assertEquals(loadsBefore, repo.loads.size)
+        assertFalse(vm.state.value.editable)
+        composeRule.onNodeWithTag("code-review-capability-unknown").assertIsDisplayed()
+        composeRule.onNodeWithTag("code-review-load-error").assertIsDisplayed()
+        composeRule.onNodeWithTag("code-review-save").assertDoesNotExist()
+    }
+
+    @Test
+    fun stackConflictAllowsResavingTheUnchangedWholePolicy() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status().copy(stackConflict = true))),
+            outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Rejected(ReviewPolicyDrafts.describeError("stack_conflict", "x")), ReviewSaveOutcome.Saved(status(revision = "rev-2", policy = seeded.copy(revision = "rev-2"))))),
+        )
+        val vm = render(repo)
+        assertFalse(vm.state.value.dirty)
+        scrollTo("code-review-save")
+        composeRule.onNodeWithTag("code-review-save").assertIsEnabled().performClick()
+        composeRule.waitForIdle()
+        assertEquals("stack_conflict", vm.state.value.saveError?.code)
+        assertTrue(vm.state.value.canSave)
+        vm.save()
+        composeRule.waitForIdle()
+        assertEquals(2, repo.saves.size)
+        assertEquals(seeded, repo.saves.last())
+        assertEquals("rev-2", vm.state.value.savedRevision)
+    }
+
+    @Test
+    fun parallelCannotBeTurnedOnWithoutUsableSubscription() {
+        val unusable = ReviewUnit("agy", usable = false, reason = "not_pinned", accountIds = emptyList())
+        val vm = render(FakeRepo(statuses = ArrayDeque(listOf(status(units = listOf(unusable))))))
+        assertTrue(vm.state.value.editable)
+        assertFalse(vm.state.value.parallelSelectable)
+        scrollTo("code-review-parallel")
+        composeRule.onNodeWithTag("code-review-parallel").assertIsNotEnabled()
+        vm.setParallel(true)
+        assertFalse(vm.state.value.draft!!.parallel)
+    }
+
+    @Test
+    fun reenteringSettingsRefreshesInsteadOfReusingStaleState() {
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status(), status(revision = "rev-remote"))))
+        val vm = render(repo)
+        vm.setParallel(true)
+        vm.bind(host.copy(isActive = false, pairedAtEpochMs = 99), writable = true)
+        composeRule.waitForIdle()
+        assertEquals(listOf("p1" to false, "p1" to true), repo.loads)
+        assertEquals(2, repo.overviews)
+        assertEquals("rev-remote", vm.state.value.context?.status?.revision)
+        assertFalse(vm.state.value.dirty)
+        vm.bind(host.copy(id = "h2"), writable = true)
+        composeRule.waitForIdle()
+        assertEquals("h2", vm.state.value.hostId)
+        assertEquals(listOf("p1" to false, "p1" to true, "p1" to false), repo.loads)
+    }
+
+    @Test
+    fun missingPolicyAndServerValuesAreShownUnknownAndNeverFabricated() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status(policy = null).copy(effectiveMaxParallel = null, required = null, parseIssues = listOf("required 값이 없습니다")))),
+        )
+        val vm = render(repo)
+        assertEquals(emptyList<ReviewPolicySlot>(), vm.state.value.draft?.slots)
+        assertFalse(vm.state.value.editable)
+        composeRule.onNodeWithText("미확인 (실행기 상한 3)").assertIsDisplayed()
+        composeRule.onNodeWithText("독립 제공자 0 / 정족수 미확인 (교차 제공자 하한)").assertIsDisplayed()
+        composeRule.onNodeWithText("required 값이 없습니다", substring = true).assertIsDisplayed()
+        scrollTo("code-review-no-policy")
+        composeRule.onNodeWithTag("code-review-no-policy").assertIsDisplayed()
+    }
+
+    @Test
+    fun saveResponseWithoutPolicyIsNotReportedAsSaved() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status())),
+            outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Saved(status(revision = "rev-2", policy = null)))),
+        )
+        val vm = render(repo)
+        vm.setParallel(true)
+        vm.save()
+        composeRule.waitForIdle()
+        assertNull(vm.state.value.savedRevision)
+        assertEquals("saved_policy_unconfirmed", vm.state.value.saveError?.code)
+        assertTrue(vm.state.value.draft!!.parallel)
+        assertFalse(vm.state.value.canSave)
+        composeRule.onNodeWithTag("code-review-saved").assertDoesNotExist()
+        scrollTo("code-review-reload-latest")
+        composeRule.onNodeWithTag("code-review-reload-latest").assertIsDisplayed()
+    }
+
+    @Test
+    fun backupControlsAnnounceWhichCandidateTheyMove() {
+        val policy = ReviewPolicyDraft("rev-1", true, 3, listOf(ReviewPolicySlot("slot-1", ReviewCandidate("claude", "acc-c1"), listOf(ReviewCandidate("codex", "default"), ReviewCandidate("claude", "acc-c2")))))
+        render(FakeRepo(statuses = ArrayDeque(listOf(status(policy = policy)))))
+        scrollTo("code-review-slot-0-backup-1-up")
+        composeRule.onNodeWithContentDescription("slot-1 대체 #2 위로").assertIsEnabled()
+        composeRule.onNodeWithContentDescription("slot-1 대체 #1 아래로").assertIsEnabled()
+        composeRule.onNodeWithContentDescription("slot-1 대체 #2 제거").assertIsEnabled()
+        composeRule.onNodeWithContentDescription("slot-1 대체 #1 위로").assertIsNotEnabled()
     }
 }

@@ -212,6 +212,7 @@ print("{}")
                 val loaded = a.review.load(hostA, projectId, refresh = true).getOrThrow()
                 require(loaded.status.supportsPolicyConfig) { "expected afdesk/9 kit support: ${loaded.status}" }
                 require(loaded.status.revision == "rev-1")
+                require(loaded.status.parseIssues.isEmpty()) { "real server status must carry every judgment: ${loaded.status.parseIssues}" }
                 val base = ReviewPolicyDrafts.fromStatus(loaded.status)
                 val draft = base.copy(
                     parallel = true,
@@ -224,7 +225,8 @@ print("{}")
                 val saved = a.review.save(hostA, projectId, draft).getOrThrow()
                 require(saved is ReviewSaveOutcome.Saved && saved.status.revision == "rev-2") { "save failed: $saved" }
                 require(saved.status.effectiveMaxParallel == 2 && saved.status.independentProviderCount == 2) { "server judgments: ${saved.status}" }
-                println("STEP_2_SAVED revision=${saved.status.revision} effectiveMaxParallel=${saved.status.effectiveMaxParallel} independentProviders=${saved.status.independentProviderCount} required=${saved.status.required}")
+                require(saved.status.parseIssues.isEmpty()) { "saved status must carry every judgment: ${saved.status.parseIssues}" }
+                println("STEP_2_SAVED revision=${saved.status.revision} effectiveMaxParallel=${saved.status.effectiveMaxParallel} independentProviders=${saved.status.independentProviderCount} required=${saved.status.required} loadParseIssues=${loaded.status.parseIssues.size} saveParseIssues=${saved.status.parseIssues.size}")
 
                 val stale = a.review.save(hostA, projectId, draft).getOrThrow()
                 require(stale is ReviewSaveOutcome.Rejected && stale.error.code == "review_revision_conflict") { "expected conflict: $stale" }

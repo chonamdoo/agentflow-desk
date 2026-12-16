@@ -19,6 +19,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -110,6 +112,18 @@ internal fun CodeReviewSettingsScreen(
             }
             return@ScreenList
         }
+        if (state.capabilityAvailable == null && !state.loading) {
+            item {
+                NoticeBox(
+                    title = "병렬 리뷰 설정 가능 여부를 확인하지 못했습니다",
+                    body = "서버 기능 표지 af.parallel_review를 확인할 때까지 조회와 저장을 하지 않습니다.",
+                    modifier = Modifier.testTag("code-review-capability-unknown"),
+                    icon = DsIcons.Lock,
+                    tone = NoticeTone.WARN,
+                )
+            }
+            return@ScreenList
+        }
         if (state.loading && status == null) item { Text("리뷰 설정을 불러오는 중입니다.", color = tokens.fg3) }
         if (state.capabilityAvailable == true && state.projects.isEmpty() && !state.loading) {
             item { NoticeBox("등록된 프로젝트가 없습니다", "프로젝트를 등록하면 프로젝트별 리뷰 정책을 설정할 수 있습니다.", emphasized = false) }
@@ -142,7 +156,7 @@ internal fun CodeReviewSettingsScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     NoticeBox(error.title, error.detail, Modifier.testTag("code-review-save-error"), tone = if (error.isConflict) NoticeTone.WARN else NoticeTone.DANGER)
-                    if (error.isConflict) {
+                    if (error.isConflict || state.requiresReload) {
                         SecondaryActionButton("최신 정책 불러오기 (입력 중인 초안은 버립니다)", viewModel::reload, Modifier.fillMaxWidth().testTag("code-review-reload-latest"))
                     }
                 }
@@ -160,18 +174,25 @@ internal fun CodeReviewSettingsScreen(
                     "병렬 리뷰",
                     subtitle = if (draft.parallel) "켜짐 · 같은 커밋을 슬롯별로 독립 검토" else "꺼짐 · 순차 검토",
                     trailing = {
-                        DsSwitch(draft.parallel, viewModel::setParallel, Modifier.testTag("code-review-parallel"), enabled = state.editable)
+                        DsSwitch(
+                            draft.parallel,
+                            viewModel::setParallel,
+                            Modifier.testTag("code-review-parallel").semantics {
+                                contentDescription = if (state.parallelSelectable || draft.parallel) "병렬 리뷰" else "병렬 리뷰 (사용 가능한 구독이 없어 선택할 수 없음)"
+                            },
+                            enabled = state.editable && (state.parallelSelectable || draft.parallel),
+                        )
                     },
                 )
                 Text(ReviewPolicyDrafts.concurrencyNote(draft), style = MaterialTheme.typography.bodySmall, color = tokens.fg3, modifier = Modifier.testTag("code-review-concurrency-note"))
                 SettingsRow(
                     "최대 라운드",
                     modifier = Modifier.testTag("code-review-max-rounds"),
-                    subtitle = "${draft.maxRounds}회 · 리뷰어 수와 별도 (${status.minRoundsCap}~${status.maxRoundsCap})",
-                    onClick = if (state.editable) ({
+                    subtitle = "${draft.maxRounds.takeIf { it > 0 }?.let { "${it}회" } ?: "미확인"} · 리뷰어 수와 별도 (${status.minRoundsCap ?: "?"}~${status.maxRoundsCap ?: "?"})",
+                    onClick = if (state.editable && ReviewPolicyDrafts.roundOptions(status).isNotEmpty()) ({
                         picker = ReviewPicker(
                             "최대 라운드",
-                            (status.minRoundsCap..status.maxRoundsCap).map { it.toString() to "${it}회" },
+                            ReviewPolicyDrafts.roundOptions(status).map { it.toString() to "${it}회" },
                             draft.maxRounds.toString(),
                         ) { viewModel.setMaxRounds(it.toInt()) }
                     }) else null,
@@ -179,6 +200,11 @@ internal fun CodeReviewSettingsScreen(
             }
         }
         item { SectionLabel("리뷰어 슬롯 (${draft.slots.size})") }
+        if (draft.slots.isEmpty()) {
+            item {
+                NoticeBox("저장된 리뷰 정책이 없습니다", "서버가 확인한 슬롯이 없습니다. 리뷰어를 직접 추가한 뒤 저장하세요.", Modifier.testTag("code-review-no-policy"), emphasized = false)
+            }
+        }
         draft.slots.forEachIndexed { slotIndex, slot ->
             item(key = "slot-${slot.id}-$slotIndex") {
                 DsCard(Modifier.testTag("code-review-slot-$slotIndex")) {
@@ -193,15 +219,36 @@ internal fun CodeReviewSettingsScreen(
                             { title, options, selected, apply -> picker = ReviewPicker(title, options, selected, apply) },
                         ) { provider, account, model, effort -> viewModel.editCandidate(slotIndex, backupIndex, provider, account, model, effort) }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                            TextButton({ viewModel.moveBackup(slotIndex, backupIndex, ReviewDirection.UP) }, enabled = state.editable && backupIndex > 0) { Text("위로") }
-                            TextButton({ viewModel.moveBackup(slotIndex, backupIndex, ReviewDirection.DOWN) }, enabled = state.editable && backupIndex < slot.backups.lastIndex) { Text("아래로") }
-                            TextButton({ viewModel.removeBackup(slotIndex, backupIndex) }, Modifier.testTag("code-review-slot-$slotIndex-backup-$backupIndex-remove"), enabled = state.editable) { Text("대체 제거") }
+                            val target = "${slot.id} 대체 #${backupIndex + 1}"
+                            TextButton(
+                                { viewModel.moveBackup(slotIndex, backupIndex, ReviewDirection.UP) },
+                                Modifier.testTag("code-review-slot-$slotIndex-backup-$backupIndex-up").semantics { contentDescription = "$target 위로" },
+                                enabled = state.editable && backupIndex > 0,
+                            ) { Text("위로") }
+                            TextButton(
+                                { viewModel.moveBackup(slotIndex, backupIndex, ReviewDirection.DOWN) },
+                                Modifier.testTag("code-review-slot-$slotIndex-backup-$backupIndex-down").semantics { contentDescription = "$target 아래로" },
+                                enabled = state.editable && backupIndex < slot.backups.lastIndex,
+                            ) { Text("아래로") }
+                            TextButton(
+                                { viewModel.removeBackup(slotIndex, backupIndex) },
+                                Modifier.testTag("code-review-slot-$slotIndex-backup-$backupIndex-remove").semantics { contentDescription = "$target 제거" },
+                                enabled = state.editable,
+                            ) { Text("대체 제거") }
                         }
                     }
                     if (slot.backups.isEmpty()) Text("대체 후보 없음 · 한도 소진 시 보류합니다.", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        TextButton({ viewModel.addBackup(slotIndex) }, Modifier.testTag("code-review-slot-$slotIndex-add-backup"), enabled = state.editable) { Text("대체 후보 추가") }
-                        TextButton({ viewModel.removeSlot(slotIndex) }, Modifier.testTag("code-review-slot-$slotIndex-remove"), enabled = state.editable && draft.slots.size > 1) { Text("슬롯 제거") }
+                        TextButton(
+                            { viewModel.addBackup(slotIndex) },
+                            Modifier.testTag("code-review-slot-$slotIndex-add-backup").semantics { contentDescription = "${slot.id} 대체 후보 추가" },
+                            enabled = state.editable,
+                        ) { Text("대체 후보 추가") }
+                        TextButton(
+                            { viewModel.removeSlot(slotIndex) },
+                            Modifier.testTag("code-review-slot-$slotIndex-remove").semantics { contentDescription = "${slot.id} 슬롯 제거" },
+                            enabled = state.editable && draft.slots.size > 1,
+                        ) { Text("슬롯 제거") }
                     }
                 }
             }
@@ -274,7 +321,7 @@ private fun SummaryCard(status: ReviewConfigStatus) {
             Modifier.testTag("code-review-subscription-${subscription.tier.name.lowercase()}"),
         )
         Text(subscription.summary, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
-        KeyValueRow("실제 동시성", "${status.effectiveMaxParallel} (실행기 상한 ${status.runnerMaxParallelCap})", Modifier.testTag("code-review-effective-parallel"))
+        KeyValueRow("실제 동시성", "${status.effectiveMaxParallel ?: "미확인"} (실행기 상한 ${status.runnerMaxParallelCap ?: "미확인"})", Modifier.testTag("code-review-effective-parallel"))
         KeyValueRow("정족수", ReviewPolicyDrafts.quorumLabel(status), Modifier.testTag("code-review-quorum"))
         KeyValueRow("저장된 판", status.revision ?: "없음")
     }
@@ -303,8 +350,10 @@ private fun CandidateRows(
         SettingsRow(
             "계정",
             modifier = Modifier.testTag("$tag-account"),
-            subtitle = accounts.firstOrNull { it.id == candidate.accountId }?.label ?: candidate.accountId.ifBlank { "선택 필요" },
-            onClick = if (editable) ({ open("계정", accounts.map { it.id to it.label }, candidate.accountId) { edit.apply(null, it, null, null) } }) else null,
+            subtitle = accounts.firstOrNull { it.id == candidate.accountId }?.label
+                ?: candidate.accountId.takeIf { it.isNotBlank() }?.let { "$it · 허용 목록에 없음" }
+                ?: if (accounts.isEmpty()) "허용된 계정 없음" else "선택 필요",
+            onClick = if (editable && accounts.isNotEmpty()) ({ open("계정", accounts.map { it.id to it.label }, candidate.accountId) { edit.apply(null, it, null, null) } }) else null,
         )
         SettingsRow(
             "에이전트",

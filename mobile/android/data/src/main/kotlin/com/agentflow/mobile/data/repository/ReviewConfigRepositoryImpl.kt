@@ -64,15 +64,21 @@ class ReviewConfigRepositoryImpl @Inject constructor(
         if (isSuccessful) return body() ?: throw Rejected("서버에서 결과를 받지 못했습니다.")
         if (code() == 401) throw UnauthorizedSessionException()
         val error = ReviewConfigMapper.parseError(code(), errorBody()?.string(), json)
-        throw Rejected("${error.title} (${error.code})")
+        throw Rejected("리뷰 설정을 불러오지 못했습니다: ${error.detail.ifBlank { error.code }} (${error.code})")
     }
 
     override suspend fun overview(host: HostProfile) = request(host) { binding ->
         val snapshot = api.snapshot(binding).value()
-        val entry = snapshot.capabilities?.takeIf { it.schema == 1 }?.items?.get(ParallelReviewMapper.PARALLEL_REVIEW_CAPABILITY_ID)
+        val capabilities = snapshot.capabilities
+        val entry = capabilities?.takeIf { it.schema == 1 }?.items?.get(ParallelReviewMapper.PARALLEL_REVIEW_CAPABILITY_ID)
         ReviewConfigOverview(
-            capabilityAvailable = ParallelReviewMapper.isParallelReviewAvailable(snapshot.capabilities),
-            capabilityReason = entry?.reason?.trim()?.takeIf { it.isNotEmpty() } ?: if (entry == null) "absent" else null,
+            capabilityAvailable = ParallelReviewMapper.isParallelReviewAvailable(capabilities),
+            capabilityReason = when {
+                capabilities == null -> "absent"
+                capabilities.schema != 1 -> "schema_unsupported"
+                entry == null -> "absent"
+                else -> entry.reason?.trim()?.takeIf { it.isNotEmpty() }
+            },
             projects = snapshot.projects.filter { it.archivedAt.isNullOrBlank() }
                 .map { ReviewProjectOption(it.id, it.name?.trim()?.takeIf { name -> name.isNotEmpty() } ?: it.path.ifBlank { it.id }) },
             attempts = ReviewConfigMapper.attemptsByProject(snapshot),

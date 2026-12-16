@@ -38,7 +38,9 @@ object ReviewConfigMapper {
     private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
     private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
     private fun JsonElement.strings(): List<String> =
-        (this as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+        (this as? JsonArray)?.mapNotNull { element ->
+            (element as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }?.distinct() ?: emptyList()
 
     private fun candidate(raw: JsonElement?): ReviewCandidate? {
         val o = raw as? JsonObject ?: return null
@@ -51,20 +53,32 @@ object ReviewConfigMapper {
         )
     }
 
-    private fun policy(raw: JsonObject?): ReviewPolicyDraft? {
-        raw ?: return null
-        val slots = raw.arr("slots")?.mapNotNull { element ->
-            val o = element as? JsonObject ?: return@mapNotNull null
-            val id = o.str("id") ?: return@mapNotNull null
-            val primary = candidate(o["primary"]) ?: return@mapNotNull null
-            ReviewPolicySlot(id, primary, o.arr("backups")?.mapNotNull(::candidate) ?: emptyList())
-        } ?: return null
-        return ReviewPolicyDraft(
-            revision = raw.str("revision"),
-            parallel = raw.bool("parallel") ?: false,
-            maxRounds = raw.int("max_rounds") ?: raw.int("maxRounds") ?: 3,
-            slots = slots,
-        )
+    private fun policy(raw: JsonElement?, issues: MutableList<String>): ReviewPolicyDraft? {
+        if (raw == null || raw is JsonNull) return null
+        val o = raw as? JsonObject
+        val rawSlots = o?.arr("slots")
+        val parallel = o?.bool("parallel")
+        val rounds = o?.int("max_rounds") ?: o?.int("maxRounds")
+        if (o == null || rawSlots == null || parallel == null || rounds == null) {
+            issues += "정책 형식을 해석할 수 없습니다"
+            return null
+        }
+        val slots = rawSlots.mapIndexedNotNull { idx, element ->
+            val slot = element as? JsonObject
+            val id = slot?.str("id")
+            val primary = slot?.let { candidate(it["primary"]) }
+            val rawBackups = slot?.get("backups")
+            val backupArray = rawBackups as? JsonArray
+            val backups = backupArray?.mapNotNull(::candidate)
+            val backupsValid = rawBackups == null || rawBackups is JsonNull || (backups != null && backups.size == backupArray.size)
+            if (id == null || primary == null || !backupsValid) {
+                issues += "슬롯 #${idx + 1}을 해석할 수 없습니다"
+                null
+            } else {
+                ReviewPolicySlot(id, primary, backups.orEmpty())
+            }
+        }
+        return ReviewPolicyDraft(revision = o.str("revision"), parallel = parallel, maxRounds = rounds, slots = slots)
     }
 
     private fun unit(o: JsonObject): ReviewUnit? {
@@ -94,21 +108,24 @@ object ReviewConfigMapper {
 
     fun parseStatus(raw: JsonObject, fallbackProjectId: String): ReviewConfigStatus {
         val declared = raw.obj("declared")
+        val issues = mutableListOf<String>()
+        fun <T> need(name: String, value: T?): T? = value.also { if (it == null) issues += "$name 값이 없습니다" }
+        val parsedPolicy = policy(raw["policy"], issues)
         return ReviewConfigStatus(
             projectId = raw.str("projectId") ?: fallbackProjectId,
             supportsReviewConfig = raw.bool("supportsReviewConfig") ?: false,
             supportsPolicyConfig = raw.bool("supportsPolicyConfig") ?: false,
             degradedReason = raw.str("degradedReason"),
-            floor = raw.str("floor") ?: "cross_provider",
-            required = raw.int("required") ?: 2,
-            usableCount = raw.int("usableCount") ?: 0,
-            runnerMaxParallelCap = raw.int("runnerMaxParallelCap") ?: raw.int("maxParallelCap") ?: 1,
-            effectiveMaxParallel = raw.int("effectiveMaxParallel") ?: 1,
-            independentProviderCount = raw.int("independentProviderCount") ?: 0,
-            minRoundsCap = raw.int("minRoundsCap") ?: 1,
-            maxRoundsCap = raw.int("maxRoundsCap") ?: 3,
+            floor = need("floor", raw.str("floor")),
+            required = need("required", raw.int("required")),
+            usableCount = need("usableCount", raw.int("usableCount")),
+            runnerMaxParallelCap = need("runnerMaxParallelCap", raw.int("runnerMaxParallelCap") ?: raw.int("maxParallelCap")),
+            effectiveMaxParallel = need("effectiveMaxParallel", raw.int("effectiveMaxParallel")),
+            independentProviderCount = need("independentProviderCount", raw.int("independentProviderCount")),
+            minRoundsCap = need("minRoundsCap", raw.int("minRoundsCap")),
+            maxRoundsCap = need("maxRoundsCap", raw.int("maxRoundsCap")),
             revision = raw.str("revision"),
-            policy = policy(raw.obj("policy")),
+            policy = parsedPolicy,
             hasExtendedPolicy = raw.bool("hasExtendedPolicy") ?: false,
             policyParseError = raw.str("policyParseError"),
             stackConflict = raw.bool("stackConflict") ?: false,
@@ -121,6 +138,7 @@ object ReviewConfigMapper {
             units = raw.arr("units")?.mapNotNull { (it as? JsonObject)?.let(::unit) } ?: emptyList(),
             availableModels = models(raw.obj("availableModels")),
             supportsEffort = raw.obj("supportsEffort")?.mapValues { (_, v) -> (v as? JsonPrimitive)?.booleanOrNull ?: false } ?: emptyMap(),
+            parseIssues = issues.toList(),
         )
     }
 

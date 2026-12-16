@@ -84,6 +84,51 @@ class ReviewConfigRepositoryImplTest {
         assertEquals("not_pinned", status.units[2].reason)
         assertEquals(listOf("low", "high"), ReviewPolicyDrafts.effortsFor(status, "claude", "opus"))
         assertEquals(emptyList<String>(), ReviewPolicyDrafts.effortsFor(status, "codex", null))
+        assertEquals(emptyList<String>(), status.parseIssues)
+    }
+
+    @Test
+    fun missingServerJudgmentsStayUnknownAndLockInsteadOfDefaulting() {
+        val raw = json.parseToJsonElement(statusBody).jsonObject
+        val stripped = JsonObject(raw - setOf("required", "effectiveMaxParallel", "runnerMaxParallelCap", "maxParallelCap", "floor", "maxRoundsCap"))
+        val status = ReviewConfigMapper.parseStatus(stripped, "p1")
+        assertNull(status.required)
+        assertNull(status.effectiveMaxParallel)
+        assertNull(status.runnerMaxParallelCap)
+        assertNull(status.floor)
+        assertNull(status.maxRoundsCap)
+        assertEquals(
+            listOf("floor 값이 없습니다", "required 값이 없습니다", "runnerMaxParallelCap 값이 없습니다", "effectiveMaxParallel 값이 없습니다", "maxRoundsCap 값이 없습니다"),
+            status.parseIssues,
+        )
+    }
+
+    @Test
+    fun unparsableSlotsBackupsOrPolicyShapeAreReportedNotSilentlyDropped() {
+        fun withPolicy(policy: String) = ReviewConfigMapper.parseStatus(
+            json.parseToJsonElement(statusBody.replace(Regex("\"policy\":\\{\"revision\".*?\"backups\":\\[\\]\\}\\]\\}", RegexOption.DOT_MATCHES_ALL), "\"policy\":$policy")).jsonObject,
+            "p1",
+        )
+        val droppedSlot = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"}},{"id":"bad","primary":{"account_id":"x"}}]}""")
+        assertEquals(listOf("ok"), droppedSlot.policy?.slots?.map { it.id })
+        assertEquals(listOf("슬롯 #2을 해석할 수 없습니다"), droppedSlot.parseIssues)
+        val droppedBackup = withPolicy("""{"parallel":true,"max_rounds":2,"slots":[{"id":"ok","primary":{"provider":"claude","account_id":"acc-c1"},"backups":[{"provider":""}]}]}""")
+        assertEquals(listOf("슬롯 #1을 해석할 수 없습니다"), droppedBackup.parseIssues)
+        val badShape = withPolicy("""{"parallel":"yes","slots":[]}""")
+        assertNull(badShape.policy)
+        assertEquals(listOf("정책 형식을 해석할 수 없습니다"), badShape.parseIssues)
+        val none = withPolicy("null")
+        assertNull(none.policy)
+        assertEquals(emptyList<String>(), none.parseIssues)
+    }
+
+    @Test
+    fun accountListsDropBlankNonStringAndDuplicateEntries() {
+        val status = ReviewConfigMapper.parseStatus(
+            json.parseToJsonElement(statusBody.replace("\"accountIds\":[\"acc-c1\",\"acc-c2\"]", "\"accountIds\":[\"acc-c1\",\" \",7,null,\"acc-c1\",\"acc-c2\"]")).jsonObject,
+            "p1",
+        )
+        assertEquals(listOf("acc-c1", "acc-c2"), status.units[0].accountIds)
     }
 
     @Test
@@ -143,6 +188,15 @@ class ReviewConfigRepositoryImplTest {
             val absent = h.repo.overview(h.host).getOrThrow()
             assertFalse(absent.capabilityAvailable)
             assertEquals("absent", absent.capabilityReason)
+            server.enqueue(MockResponse().setBody("""{"projects":[],"capabilities":{"schema":2,"items":{"af.parallel_review":{"state":"available"}}}}"""))
+            val future = h.repo.overview(h.host).getOrThrow()
+            assertFalse(future.capabilityAvailable)
+            assertEquals("schema_unsupported", future.capabilityReason)
+            server.enqueue(MockResponse().setResponseCode(500).setBody("""{"error":{"code":"snapshot_failed","message":"db busy"}}"""))
+            val failed = h.repo.overview(h.host).exceptionOrNull()?.message.orEmpty()
+            assertTrue(failed, failed.startsWith("리뷰 설정을 불러오지 못했습니다"))
+            assertTrue(failed, failed.contains("snapshot_failed"))
+            assertFalse(failed, failed.contains("저장"))
             assertEquals("/api/snapshot", server.takeRequest().path)
         }
     }

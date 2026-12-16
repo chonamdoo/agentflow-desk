@@ -58,14 +58,14 @@ data class ReviewConfigStatus(
     val supportsReviewConfig: Boolean = false,
     val supportsPolicyConfig: Boolean = false,
     val degradedReason: String? = null,
-    val floor: String = "cross_provider",
-    val required: Int = 2,
-    val usableCount: Int = 0,
-    val runnerMaxParallelCap: Int = 1,
-    val effectiveMaxParallel: Int = 1,
-    val independentProviderCount: Int = 0,
-    val minRoundsCap: Int = 1,
-    val maxRoundsCap: Int = 3,
+    val floor: String? = null,
+    val required: Int? = null,
+    val usableCount: Int? = null,
+    val runnerMaxParallelCap: Int? = null,
+    val effectiveMaxParallel: Int? = null,
+    val independentProviderCount: Int? = null,
+    val minRoundsCap: Int? = null,
+    val maxRoundsCap: Int? = null,
     val revision: String? = null,
     val policy: ReviewPolicyDraft? = null,
     val hasExtendedPolicy: Boolean = false,
@@ -76,6 +76,7 @@ data class ReviewConfigStatus(
     val units: List<ReviewUnit> = emptyList(),
     val availableModels: Map<String, List<ReviewModelOption>> = emptyMap(),
     val supportsEffort: Map<String, Boolean> = emptyMap(),
+    val parseIssues: List<String> = emptyList(),
 )
 
 @Immutable
@@ -135,11 +136,9 @@ object ReviewPolicyDrafts {
         status.units.firstOrNull { normalizeProvider(it.provider) == normalizeProvider(provider) }
 
     fun accountOptions(unit: ReviewUnit?): List<ReviewAccountOption> {
-        if (unit == null) return listOf(ReviewAccountOption("default", "default"))
-        unit.accountIds?.let { ids ->
-            return ids.mapIndexed { idx, id -> ReviewAccountOption(id, unit.accountLabels.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: id) }
-        }
-        return listOf(ReviewAccountOption("default", unit.accountLabels.firstOrNull()?.takeIf { it.isNotBlank() } ?: "default"))
+        val ids = unit?.accountIds ?: return emptyList()
+        val aligned = unit.accountLabels.size == ids.size
+        return ids.mapIndexed { idx, id -> ReviewAccountOption(id, unit.accountLabels.getOrNull(idx)?.takeIf { aligned && it.isNotBlank() } ?: id) }
     }
 
     fun modelsFor(status: ReviewConfigStatus, provider: String): List<ReviewModelOption> =
@@ -151,16 +150,15 @@ object ReviewPolicyDrafts {
         if (!supports) return emptyList()
         val models = modelsFor(status, key)
         val found = if (modelId != null) models.firstOrNull { it.id == modelId } else models.firstOrNull()
-        return found?.efforts ?: listOf("low", "medium", "high")
+        return found?.efforts.orEmpty()
     }
 
     private fun defaultCandidate(status: ReviewConfigStatus, provider: String, preferredAccountId: String? = null): ReviewCandidate {
         val unit = unitFor(status, provider)
         val accounts = accountOptions(unit)
-        val explicitEmpty = unit?.accountIds?.isEmpty() == true
         val accountId = preferredAccountId?.takeIf { pref -> accounts.any { it.id == pref } }
             ?: accounts.firstOrNull()?.id
-            ?: if (explicitEmpty) "" else "default"
+            ?: ""
         val firstModel = modelsFor(status, provider).firstOrNull()
         val efforts = effortsFor(status, provider, firstModel?.id)
         val effort = firstModel?.defaultEffort?.takeIf { it in efforts }
@@ -173,7 +171,7 @@ object ReviewPolicyDrafts {
     private fun defaultProviderForNewSlot(status: ReviewConfigStatus, existing: List<ReviewPolicySlot>): String {
         val pool = candidatePool(status)
         val used = existing.map { normalizeProvider(it.primary.provider) }.toSet()
-        return pool.firstOrNull { normalizeProvider(it.provider) !in used }?.provider ?: pool.firstOrNull()?.provider ?: "claude"
+        return pool.firstOrNull { normalizeProvider(it.provider) !in used }?.provider ?: pool.firstOrNull()?.provider.orEmpty()
     }
 
     private fun nextSlotId(existing: List<ReviewPolicySlot>): String {
@@ -181,24 +179,35 @@ object ReviewPolicyDrafts {
         return (1..existing.size + 1).map { "slot-$it" }.first { it !in used }
     }
 
-    private fun clampRounds(status: ReviewConfigStatus, value: Int): Int =
-        value.coerceIn(status.minRoundsCap, maxOf(status.minRoundsCap, status.maxRoundsCap))
+    private fun clampRounds(status: ReviewConfigStatus, value: Int): Int {
+        val min = status.minRoundsCap ?: return value
+        val max = status.maxRoundsCap ?: return value
+        return value.coerceIn(min, maxOf(min, max))
+    }
+
+    fun roundOptions(status: ReviewConfigStatus): List<Int> {
+        val min = status.minRoundsCap ?: return emptyList()
+        val max = status.maxRoundsCap ?: return emptyList()
+        return (min..maxOf(min, max)).toList()
+    }
 
     fun fromStatus(status: ReviewConfigStatus): ReviewPolicyDraft {
         val policy = status.policy
         if (policy != null && policy.slots.isNotEmpty()) {
             return policy.copy(revision = status.revision ?: policy.revision, maxRounds = clampRounds(status, policy.maxRounds))
         }
+        val rounds = status.maxRoundsCap ?: status.minRoundsCap ?: 0
         if (status.declaredSlots.isNotEmpty()) {
             val slots = status.declaredSlots.mapIndexed { idx, declared ->
-                val account = accountOptions(unitFor(status, declared.provider)).firstOrNull()?.id ?: "default"
+                val account = accountOptions(unitFor(status, declared.provider)).singleOrNull()?.id.orEmpty()
                 ReviewPolicySlot("slot-${idx + 1}", ReviewCandidate(declared.provider, account, declared.model, declared.effort))
             }
-            return ReviewPolicyDraft(status.revision, status.declaredMaxParallel > 1, clampRounds(status, 3), slots)
+            return ReviewPolicyDraft(status.revision, status.declaredMaxParallel > 1, rounds, slots)
         }
-        val provider = defaultProviderForNewSlot(status, emptyList())
-        return ReviewPolicyDraft(status.revision, false, clampRounds(status, 3), listOf(ReviewPolicySlot("slot-1", defaultCandidate(status, provider))))
+        return ReviewPolicyDraft(status.revision, false, rounds, emptyList())
     }
+
+    fun parallelSelectable(status: ReviewConfigStatus): Boolean = usableSubscriptionCount(status) >= 1
 
     fun setParallel(draft: ReviewPolicyDraft, parallel: Boolean): ReviewPolicyDraft = draft.copy(parallel = parallel)
 
@@ -207,6 +216,7 @@ object ReviewPolicyDrafts {
 
     fun addSlot(draft: ReviewPolicyDraft, status: ReviewConfigStatus): ReviewPolicyDraft {
         val provider = defaultProviderForNewSlot(status, draft.slots)
+        if (provider.isEmpty()) return draft
         val usedKeys = draft.slots.map { candidateKey(it.primary) }.toSet()
         val unused = accountOptions(unitFor(status, provider)).firstOrNull { "${normalizeProvider(provider)}:${it.id}" !in usedKeys }
         val slot = ReviewPolicySlot(nextSlotId(draft.slots), defaultCandidate(status, provider, unused?.id))
@@ -267,8 +277,8 @@ object ReviewPolicyDrafts {
 
     fun accountBlockers(draft: ReviewPolicyDraft, status: ReviewConfigStatus): List<String> = buildList {
         fun check(label: String, candidate: ReviewCandidate) {
-            val explicitEmpty = unitFor(status, candidate.provider)?.accountIds?.isEmpty() == true
-            if (explicitEmpty || candidate.accountId.isBlank()) add("$label (${candidate.provider})")
+            val allowed = accountOptions(unitFor(status, candidate.provider)).any { it.id == candidate.accountId }
+            if (candidate.accountId.isBlank() || !allowed) add("$label (${candidate.provider})")
         }
         draft.slots.forEach { slot ->
             check(slot.id, slot.primary)
@@ -277,7 +287,7 @@ object ReviewPolicyDrafts {
     }
 
     fun usableSubscriptionCount(status: ReviewConfigStatus): Int =
-        status.units.filter { it.usable }.sumOf { unit -> unit.accountIds?.size ?: maxOf(unit.accountCount, 1) }
+        status.units.filter { it.usable }.sumOf { unit -> unit.accountIds?.size ?: 0 }
 
     fun subscriptionSummary(usableCount: Int): ReviewSubscriptionSummary = when {
         usableCount <= 0 -> ReviewSubscriptionSummary(
@@ -296,7 +306,8 @@ object ReviewPolicyDrafts {
 
     fun lockReasons(status: ReviewConfigStatus): List<String> = buildList {
         if (!status.supportsPolicyConfig) add("프로젝트 kit가 afdesk/9 확장 정책을 지원하지 않아 저장이 잠겨 있습니다.")
-        if (status.usableCount == 0) add("사용 가능한 리뷰어 구독이 0개이므로 병렬 전환과 실행이 제한됩니다.")
+        status.parseIssues.forEach { add("서버 응답 확인 필요: $it") }
+        if (usableSubscriptionCount(status) == 0) add("사용 가능한 리뷰어 구독이 0개이므로 병렬 전환과 실행이 제한됩니다.")
         if (status.stackConflict) add("스택별 리뷰 정책이 서로 달라 통합 저장 전까지 af start가 거부됩니다.")
         status.policyParseError?.let { add("정책 해석 오류: $it") }
         status.degradedReason?.let { add("축소 상태 사유: $it") }
@@ -309,30 +320,41 @@ object ReviewPolicyDrafts {
     }
 
     fun quorumLabel(status: ReviewConfigStatus): String {
-        val floor = if (status.floor == "single") "단일 하한" else "교차 제공자 하한"
-        return "독립 제공자 ${status.independentProviderCount} / 정족수 ${status.required} ($floor)"
+        val floor = when (status.floor) {
+            null -> "하한 미확인"
+            "single" -> "단일 하한"
+            "cross_provider" -> "교차 제공자 하한"
+            else -> "하한 ${status.floor}"
+        }
+        val independent = status.independentProviderCount?.toString() ?: "미확인"
+        val required = status.required?.toString() ?: "미확인"
+        return "독립 제공자 $independent / 정족수 $required ($floor)"
     }
 
     private fun candidateKey(candidate: ReviewCandidate) = "${normalizeProvider(candidate.provider)}:${candidate.accountId}"
 
-    private fun windowBadge(window: ReviewLimitWindow): ReviewLifecycleBadge? {
-        if (window.status == "ok" || window.stale) return null
+    fun windowBadge(window: ReviewLimitWindow): ReviewLifecycleBadge? {
         val id = window.windowId.lowercase()
         val fiveHour = "5h" in id || "five" in id || "session" in id
         val weekly = "week" in id || "7d" in id
         if (!fiveHour && !weekly) return null
-        val limited = window.status == "limited"
-        val reset = window.resetsAt?.let { "다음 조회 기준 $it" } ?: "초기화 시각 미확인"
-        val pct = window.usedPercent?.let { "사용 ${Math.round(it)}%" } ?: "한도 상태 보고됨"
-        val label = when {
-            fiveHour && limited -> "5시간 한도 소진"
-            fiveHour -> "5시간 한도 임박"
-            limited -> "주간 한도 소진"
-            else -> "주간 한도 임박"
+        val status = window.status.trim().lowercase()
+        if (status == "ok" && !window.stale) return null
+        val scope = if (fiveHour) "5시간" else "주간"
+        val (state, tone) = when {
+            window.stale -> "정보 오래됨" to StatusTone.IDLE
+            status == "limited" -> "한도 소진" to StatusTone.FAILED
+            status == "restricted" -> "한도 제한" to StatusTone.FAILED
+            status == "warning" -> "한도 임박" to StatusTone.NEEDS
+            status == "expired" -> "정보 만료" to StatusTone.IDLE
+            else -> "한도 상태 미확인" to StatusTone.IDLE
         }
+        val reset = window.resetsAt?.let { "다음 조회 기준 $it" } ?: "초기화 시각 미확인"
+        val pct = window.usedPercent?.let { "사용 ${Math.round(it)}%" } ?: "사용량 미확인"
+        val detail = if (window.stale || status == "expired") "마지막 조회 값은 현재 한도를 보장하지 않습니다 · $pct" else "$pct · $reset"
         return ReviewLifecycleBadge(
             if (fiveHour) ReviewLifecycleKind.QUOTA_5H else ReviewLifecycleKind.QUOTA_WEEKLY,
-            label, "$pct · $reset", if (limited) StatusTone.FAILED else StatusTone.NEEDS,
+            "$scope $state", detail, tone,
         )
     }
 
@@ -392,6 +414,7 @@ object ReviewPolicyDrafts {
         "kit_too_old" -> ReviewConfigError(code, "구버전 kit에서는 확장 리뷰 정책을 저장할 수 없습니다", "프로젝트 kit에 afdesk/9 지원이 필요합니다. ($message)", isConflict = false, isKitTooOld = true)
         "review_revision_conflict" -> ReviewConfigError(code, "다른 기기나 세션에서 리뷰 정책이 먼저 변경되었습니다", "입력 중인 초안은 덮어쓰지 않고 유지했습니다. 최신 정책을 다시 불러온 뒤 반영하세요.", isConflict = true, isKitTooOld = false)
         "stack_conflict" -> ReviewConfigError(code, "스택별 리뷰 정책이 서로 다릅니다", "모든 스택이 같은 정책을 가리키도록 최신 정책을 확인한 뒤 전체 정책을 다시 저장하세요.", isConflict = true, isKitTooOld = false)
+        "saved_policy_unconfirmed" -> ReviewConfigError(code, "저장 응답에서 정책을 확인할 수 없습니다", "저장 성공으로 표시하지 않았습니다. 최신 정책을 다시 불러와 확인하세요.", isConflict = true, isKitTooOld = false)
         "review_policy_required" -> ReviewConfigError(code, "확장 정책을 지원하는 실행기가 필요합니다", message, isConflict = false, isKitTooOld = true)
         "unauthorized_account" -> ReviewConfigError(code, "허용되지 않은 계정입니다", "소유자에게 허용된 실행기 계정만 선택할 수 있습니다. ($message)", isConflict = false, isKitTooOld = false)
         "duplicate_primary_candidate", "duplicate_slot_candidate", "duplicate_slot_id" ->

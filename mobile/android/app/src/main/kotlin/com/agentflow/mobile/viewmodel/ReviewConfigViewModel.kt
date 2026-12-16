@@ -43,9 +43,19 @@ data class ReviewConfigUiState(
     val accountBlockers: List<String>
         get() = draft?.let { d -> context?.status?.let { ReviewPolicyDrafts.accountBlockers(d, it) } }.orEmpty()
     val editable: Boolean
-        get() = writable && capabilityAvailable == true && context?.status?.supportsPolicyConfig == true && !saving
+        get() = writable && capabilityAvailable == true && !loading && !saving &&
+            context?.status?.let { it.supportsPolicyConfig && it.parseIssues.isEmpty() } == true
+    val parallelSelectable: Boolean
+        get() = editable && context?.status?.let(ReviewPolicyDrafts::parallelSelectable) == true
+    val requiresReload: Boolean
+        get() = saveError?.code in RELOAD_REQUIRED_CODES
     val canSave: Boolean
-        get() = editable && dirty && accountBlockers.isEmpty() && saveError?.isConflict != true
+        get() = editable && !requiresReload && accountBlockers.isEmpty() && draft?.slots?.isNotEmpty() == true &&
+            (dirty || context?.status?.stackConflict == true)
+
+    private companion object {
+        val RELOAD_REQUIRED_CODES = setOf("review_revision_conflict", "saved_policy_unconfirmed")
+    }
 }
 
 @HiltViewModel
@@ -57,22 +67,27 @@ class ReviewConfigViewModel @Inject constructor(
     private var host: HostProfile? = null
     private var job: Job? = null
 
+    private fun sameHost(a: HostProfile?, b: HostProfile?): Boolean =
+        a != null && b != null && a.id == b.id && a.baseUrl == b.baseUrl && a.scope == b.scope
+
     fun bind(host: HostProfile?, writable: Boolean) {
-        if (host == this.host && _state.value.hostId != null) {
+        if (sameHost(host, this.host) && _state.value.hostId != null) {
+            this.host = host
             _state.update { it.copy(writable = writable) }
+            if (!_state.value.saving) reload()
             return
         }
         this.host = host
         job?.cancel()
         _state.value = ReviewConfigUiState(hostId = host?.id, writable = writable)
-        if (host != null) loadOverview(host)
+        if (host != null) loadOverview(host, refresh = false)
     }
 
-    private fun loadOverview(host: HostProfile) {
+    private fun loadOverview(host: HostProfile, refresh: Boolean) {
         _state.update { it.copy(loading = true, loadError = null) }
         job = viewModelScope.launch {
             repository.overview(host).onSuccess { overview ->
-                if (this@ReviewConfigViewModel.host != host) return@onSuccess
+                if (this@ReviewConfigViewModel.host !== host) return@onSuccess
                 val selected = _state.value.selectedProjectId?.takeIf { id -> overview.projects.any { it.id == id } }
                     ?: overview.projects.firstOrNull()?.id
                 _state.update {
@@ -85,9 +100,14 @@ class ReviewConfigViewModel @Inject constructor(
                         attempts = selected?.let { id -> overview.attempts[id] }.orEmpty(),
                     )
                 }
-                if (overview.capabilityAvailable && selected != null) loadProject(host, selected, refresh = false)
+                if (overview.capabilityAvailable && selected != null) loadProject(host, selected, refresh)
+                else _state.update { it.copy(context = null, baseline = null, draft = null) }
             }.onFailure { error ->
-                if (this@ReviewConfigViewModel.host == host) _state.update { it.copy(loading = false, loadError = error.message ?: "불러오지 못했습니다.") }
+                if (this@ReviewConfigViewModel.host === host) {
+                    _state.update {
+                        it.copy(loading = false, capabilityAvailable = null, capabilityReason = null, loadError = error.message ?: "불러오지 못했습니다.")
+                    }
+                }
             }
         }
     }
@@ -95,11 +115,11 @@ class ReviewConfigViewModel @Inject constructor(
     private suspend fun loadProject(host: HostProfile, projectId: String, refresh: Boolean) {
         _state.update { it.copy(loading = true, loadError = null) }
         repository.load(host, projectId, refresh).onSuccess { context ->
-            if (this.host != host || _state.value.selectedProjectId != projectId) return@onSuccess
+            if (this.host !== host || _state.value.selectedProjectId != projectId) return@onSuccess
             val draft = ReviewPolicyDrafts.fromStatus(context.status)
             _state.update { it.copy(loading = false, context = context, baseline = draft, draft = draft, saveError = null) }
         }.onFailure { error ->
-            if (this.host == host && _state.value.selectedProjectId == projectId) {
+            if (this.host === host && _state.value.selectedProjectId == projectId) {
                 _state.update { it.copy(loading = false, loadError = error.message ?: "불러오지 못했습니다.") }
             }
         }
@@ -110,7 +130,7 @@ class ReviewConfigViewModel @Inject constructor(
         if (_state.value.saving || projectId == _state.value.selectedProjectId) return
         job?.cancel()
         _state.update { it.copy(selectedProjectId = projectId, context = null, baseline = null, draft = null, saveError = null, savedRevision = null) }
-        loadOverview(host)
+        loadOverview(host, refresh = false)
     }
 
     fun reload() {
@@ -118,12 +138,7 @@ class ReviewConfigViewModel @Inject constructor(
         if (_state.value.saving) return
         job?.cancel()
         _state.update { it.copy(saveError = null, savedRevision = null) }
-        val projectId = _state.value.selectedProjectId
-        if (_state.value.capabilityAvailable == true && projectId != null) {
-            job = viewModelScope.launch { loadProject(host, projectId, refresh = true) }
-        } else {
-            loadOverview(host)
-        }
+        loadOverview(host, refresh = true)
     }
 
     private fun edit(transform: (ReviewPolicyDraft) -> ReviewPolicyDraft) {
@@ -131,7 +146,10 @@ class ReviewConfigViewModel @Inject constructor(
         _state.update { s -> s.draft?.let { s.copy(draft = transform(it), savedRevision = null) } ?: s }
     }
 
-    fun setParallel(parallel: Boolean) = edit { ReviewPolicyDrafts.setParallel(it, parallel) }
+    fun setParallel(parallel: Boolean) {
+        if (parallel && !_state.value.parallelSelectable) return
+        edit { ReviewPolicyDrafts.setParallel(it, parallel) }
+    }
 
     fun setMaxRounds(rounds: Int) {
         val status = _state.value.context?.status ?: return
@@ -177,13 +195,32 @@ class ReviewConfigViewModel @Inject constructor(
         val projectId = snapshot.selectedProjectId ?: return
         val draft = snapshot.draft ?: return
         if (!snapshot.canSave) return
+        job?.cancel()
         _state.update { it.copy(saving = true, saveError = null, savedRevision = null) }
         job = viewModelScope.launch {
+            val gate = repository.overview(host)
+            if (this@ReviewConfigViewModel.host !== host || _state.value.selectedProjectId != projectId) return@launch
+            val overview = gate.getOrNull()
+            if (overview == null || !overview.capabilityAvailable) {
+                _state.update {
+                    it.copy(
+                        saving = false,
+                        capabilityAvailable = overview?.let { false },
+                        capabilityReason = overview?.capabilityReason,
+                        loadError = gate.exceptionOrNull()?.let { error -> error.message ?: "불러오지 못했습니다." },
+                    )
+                }
+                return@launch
+            }
             val result = repository.save(host, projectId, draft)
-            if (this@ReviewConfigViewModel.host != host || _state.value.selectedProjectId != projectId) return@launch
+            if (this@ReviewConfigViewModel.host !== host || _state.value.selectedProjectId != projectId) return@launch
             result.onSuccess { outcome ->
                 when (outcome) {
-                    is ReviewSaveOutcome.Saved -> {
+                    is ReviewSaveOutcome.Saved -> if (outcome.status.policy?.slots.isNullOrEmpty() || outcome.status.parseIssues.isNotEmpty()) {
+                        _state.update {
+                            it.copy(saving = false, saveError = ReviewPolicyDrafts.describeError("saved_policy_unconfirmed", outcome.status.revision.orEmpty()))
+                        }
+                    } else {
                         val baseline = ReviewPolicyDrafts.fromStatus(outcome.status)
                         _state.update {
                             it.copy(
