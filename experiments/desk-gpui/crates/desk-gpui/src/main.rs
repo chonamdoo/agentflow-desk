@@ -14643,7 +14643,14 @@ impl DeskApp {
 
     fn is_auth_locked_reason(raw: &str) -> bool {
         let lower = raw.to_ascii_lowercase();
-        lower.contains("401")
+        let has_401_status = lower.match_indices("401").any(|(idx, _)| {
+            let prev = lower[..idx].chars().next_back();
+            let next = lower[idx + 3..].chars().next();
+            let prev_ok = prev.is_none_or(|c| !c.is_ascii_digit() && c != ':' && c != '.');
+            let next_ok = next.is_none_or(|c| !c.is_ascii_digit() && c != '.');
+            prev_ok && next_ok
+        });
+        has_401_status
             || lower.contains("unauthorized")
             || lower.contains("revoked")
             || lower.contains("sign_in_required")

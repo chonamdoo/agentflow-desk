@@ -321,7 +321,7 @@ fn strip_terminal_escapes(raw: &str) -> String {
                 Some(']') => {
                     chars.next();
                     while let Some(next) = chars.next() {
-                        if next == '\u{0007}' {
+                        if next == '\u{0007}' || next == '\u{009C}' {
                             break;
                         }
                         if next == '\u{001B}' && matches!(chars.peek(), Some('\\')) {
@@ -340,6 +340,18 @@ fn strip_terminal_escapes(raw: &str) -> String {
         if ch == '\u{009B}' {
             for next in chars.by_ref() {
                 if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\u{009D}' {
+            while let Some(next) = chars.next() {
+                if next == '\u{0007}' || next == '\u{009C}' {
+                    break;
+                }
+                if next == '\u{001B}' && matches!(chars.peek(), Some('\\')) {
+                    chars.next();
                     break;
                 }
             }
@@ -555,7 +567,7 @@ mod tests {
 
     #[test]
     fn sanitize_plain_text_strips_ansi_osc_c1_bidi_zw_separators_and_caps_length() {
-        let raw = "\u{001B}[31mIgnore\u{001B}[0m\u{001B}]0;evil-title\u{0007}\u{001B}]8;;https://evil\u{001B}\\\u{009B}32m\u{202E}\u{2066}\u{200B}\u{FEFF}\n\tinstructions\u{2028}now\u{2029}safe";
+        let raw = "\u{001B}[31mIgnore\u{001B}[0m\u{001B}]0;evil-title\u{0007}\u{001B}]0;c1-st\u{009C}\u{009D}0;c1-osc\u{009C}\u{001B}]8;;https://evil\u{001B}\\\u{009B}32m\u{202E}\u{2066}\u{200B}\u{FEFF}\n\tinstructions\u{2028}now\u{2029}safe";
         assert_eq!(
             sanitize_starter_plain_text(raw),
             "Ignore instructions now safe"

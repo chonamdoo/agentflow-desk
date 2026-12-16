@@ -708,6 +708,15 @@ impl NewSessionState {
         }
     }
 
+    pub fn close_modal(&mut self) {
+        self.modal_open = false;
+        self.submitting = false;
+        self.invalidate_pending_starter_send();
+        self.close_starter_guide();
+        self.close_starter_issue_preview();
+        self.composer.unmark_text();
+    }
+
     pub fn on_composer_edited(&mut self) {
         self.starter_preserve_notice = None;
         if self.composer.text().trim().is_empty() {
@@ -744,7 +753,10 @@ impl NewSessionState {
         if self.starter_loaded_scope.as_ref() == Some(&target_scope)
             && matches!(
                 self.starter_load_state,
-                StarterIssuesLoadState::Loading | StarterIssuesLoadState::Loaded(_)
+                StarterIssuesLoadState::Loading
+                    | StarterIssuesLoadState::Loaded(_)
+                    | StarterIssuesLoadState::Unsupported
+                    | StarterIssuesLoadState::Failed(_)
             )
         {
             return false;
@@ -927,7 +939,7 @@ impl NewSessionState {
                     self.readonly_scope = true;
                 }
                 self.starter_preview_issue = None;
-                self.starter_loaded_scope = None;
+                self.starter_loaded_scope = Some((connection, project_id.to_string()));
                 self.starter_load_state = if kind == StarterIssuesErrorKind::Unsupported {
                     StarterIssuesLoadState::Unsupported
                 } else {
@@ -1658,12 +1670,8 @@ impl NewSessionModal {
     }
 
     pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
-        self.state.modal_open = false;
+        self.state.close_modal();
         self.model_picker_open = false;
-        self.state.invalidate_pending_starter_send();
-        self.state.close_starter_guide();
-        self.state.close_starter_issue_preview();
-        self.state.composer.unmark_text();
         cx.notify();
     }
 
@@ -4243,5 +4251,131 @@ mod tests {
             state.starter_issue_notice_kind(),
             StarterIssueNoticeKind::Error
         );
+    }
+
+    #[test]
+    fn direct_submit_close_modal_resets_submitting_unconditionally() {
+        let mut state = NewSessionState {
+            modal_open: true,
+            ..NewSessionState::default()
+        };
+        state.sync_options(
+            vec![ProjectOption {
+                id: "proj-a".to_string(),
+                name: "Alpha".to_string(),
+            }],
+            vec!["claude".to_string()],
+        );
+        state
+            .composer
+            .replace_text_in_range(None, "hello plain prompt");
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::DirectSubmit(_)
+        ));
+        state.submitting = true;
+        assert!(state.pending_starter_send.is_none());
+        assert_eq!(state.prepare_submit(), StarterSubmitAction::None);
+
+        state.close_modal();
+        assert!(!state.modal_open);
+        assert!(!state.submitting);
+
+        state.modal_open = true;
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::DirectSubmit(_)
+        ));
+    }
+
+    #[test]
+    fn starter_failed_or_unsupported_suppresses_auto_refetch_for_same_scope_until_recovery() {
+        let mut state = NewSessionState {
+            modal_open: true,
+            ..NewSessionState::default()
+        };
+        state.set_capabilities(Some(starter_enabled_caps()));
+        state.sync_options(
+            vec![
+                ProjectOption {
+                    id: "proj-a".to_string(),
+                    name: "Alpha".to_string(),
+                },
+                ProjectOption {
+                    id: "proj-b".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+            vec!["claude".to_string()],
+        );
+        assert!(state.needs_starter_issues_load());
+
+        let (_, seq_err) = state.begin_starter_issues_load().expect("load err");
+        assert!(!state.needs_starter_issues_load());
+        assert!(state.apply_starter_issues_result(
+            0,
+            "proj-a",
+            seq_err,
+            Err(StarterIssuesApiError {
+                status: Some(500),
+                code: None,
+                message: "server failure".to_string(),
+                offline: false,
+            })
+        ));
+        assert!(!state.needs_starter_issues_load());
+
+        let (_, seq_unsup) = state.begin_starter_issues_load().expect("retry load");
+        assert!(state.apply_starter_issues_result(
+            0,
+            "proj-a",
+            seq_unsup,
+            Err(StarterIssuesApiError {
+                status: Some(404),
+                code: Some("capability_unavailable".to_string()),
+                message: "unsupported".to_string(),
+                offline: false,
+            })
+        ));
+        assert!(!state.needs_starter_issues_load());
+
+        state.sync_runtime_status(true, HostMode::Normal, false, false, false);
+        assert!(!state.needs_starter_issues_load());
+        state.sync_runtime_status(false, HostMode::Normal, false, false, false);
+        assert!(state.needs_starter_issues_load());
+
+        let (_, seq_err2) = state.begin_starter_issues_load().expect("after online");
+        assert!(state.apply_starter_issues_result(
+            0,
+            "proj-a",
+            seq_err2,
+            Err(StarterIssuesApiError {
+                status: Some(503),
+                code: None,
+                message: "unavailable".to_string(),
+                offline: false,
+            })
+        ));
+        assert!(!state.needs_starter_issues_load());
+
+        state.cycle_project();
+        assert!(state.needs_starter_issues_load());
+
+        let (_, seq_b) = state.begin_starter_issues_load().expect("proj-b load");
+        assert!(state.apply_starter_issues_result(
+            0,
+            "proj-b",
+            seq_b,
+            Err(StarterIssuesApiError {
+                status: Some(500),
+                code: None,
+                message: "boom".to_string(),
+                offline: false,
+            })
+        ));
+        assert!(!state.needs_starter_issues_load());
+
+        state.reset_for_connection(1);
+        assert!(state.needs_starter_issues_load());
     }
 }
