@@ -548,6 +548,7 @@ async fn dispatch_session_turn_action_locked(
                 db,
                 &data_dir_for_db,
                 &actor_for_db,
+                &recall_scope_for_db,
                 &sid_c,
                 &mut body,
             ) {
@@ -1945,12 +1946,14 @@ pub async fn handle(
         let create_data_dir = ctx.data_dir.to_path_buf();
         let create_direct_owner_launch = crate::approved_recall::body_is_direct_owner_launch(&body);
         let create_exclude_memory_ids = crate::approved_recall::exclude_memory_ids_from_body(&body);
+        let create_quote_scope = create_recall_scope.clone();
         let create_quote_check = run_db(ctx.db, move |db| {
             let mut body_for_quotes = body;
             match crate::conversation_recall::validate_and_prepare_session_create_quotes_on_db(
                 db,
                 &create_data_dir,
                 &create_actor,
+                &create_quote_scope,
                 create_project_id.as_deref(),
                 has_initial_turn,
                 &mut body_for_quotes,
