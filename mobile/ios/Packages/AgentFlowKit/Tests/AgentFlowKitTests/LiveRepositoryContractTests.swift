@@ -161,6 +161,32 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(state.current(for: room)?.stale, false)
     }
 
+    func testContextUsageDiscardsPriorReadingWarningAndLateReplyWhileToolsAreClosed() throws {
+        let host = RemoteHostProfile(id: "desk", label: "Desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1")))
+        let first = ComposerUsageScope(profile: host, sessionID: "one")
+        let second = ComposerUsageScope(profile: host, sessionID: "two")
+        var state = ComposerUsageState()
+        let snapshot = ComposerUsage(usageStatus: "observed", usedTokens: 900, usedPercent: 90)
+        let initial = state.begin(first)
+        state.finish(initial, usage: snapshot)
+        let unavailable = state.begin(first)
+        state.finish(unavailable, usage: nil)
+        state.transition(to: first)
+        XCTAssertEqual(state.current(for: first)?.usage, snapshot)
+        XCTAssertEqual(state.current(for: first)?.stale, true)
+        let pending = state.begin(first)
+        state.transition(to: second)
+        XCTAssertNil(state.current(for: first))
+        XCTAssertNil(state.current(for: second))
+        state.transition(to: first)
+        state.finish(pending, usage: snapshot)
+        XCTAssertNil(state.current(for: first))
+        let refreshed = state.begin(first)
+        state.finish(refreshed, usage: snapshot)
+        state.transition(to: nil)
+        XCTAssertNil(state.current(for: first))
+    }
+
     func testContextUsageNeverReusesOtherHostOrSessionAndRejectsLateReplies() async throws {
         let (repo, _) = try await makeRepository()
         let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))

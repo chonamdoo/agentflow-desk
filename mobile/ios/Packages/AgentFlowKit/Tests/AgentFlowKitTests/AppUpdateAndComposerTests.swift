@@ -595,9 +595,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(plusRect.width, 44)
         XCTAssertGreaterThanOrEqual(plusRect.height, 44)
 
-        let voiceRect = try XCTUnwrap(composerFrames["composer-voice-mic"])
-        XCTAssertGreaterThanOrEqual(voiceRect.width, 44)
-        XCTAssertGreaterThanOrEqual(voiceRect.height, 44)
+        XCTAssertNil(composerFrames["composer-voice-mic"])
 
         let sendRect = try XCTUnwrap(composerFrames["composer-send"])
         XCTAssertGreaterThanOrEqual(sendRect.width, 44)
@@ -624,8 +622,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(target.width, 44)
         }
         XCTAssertLessThanOrEqual(plusRect.maxX, modelChipRect.minX)
-        XCTAssertLessThanOrEqual(modelChipRect.maxX, voiceRect.minX)
-        XCTAssertLessThanOrEqual(voiceRect.maxX, sendRect.minX)
+        XCTAssertLessThanOrEqual(modelChipRect.maxX, sendRect.minX)
 
         let oneLineFrames = Self.measureComposerFrames(
             text: "첫 번째 줄",
@@ -727,7 +724,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
-    func testRoomComposerAlignsToolsInputSendAndPreservesVoiceWhenEmpty() throws {
+    func testRoomComposerAlignsToolsReplyTargetAndSendWithVoiceInMenu() throws {
         let attachment = ChatAttachmentDraft(
             id: "att-1",
             name: "note.txt",
@@ -743,6 +740,10 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let plusRect = try XCTUnwrap(draftFrames["composer-plus"])
         let fieldRect = try XCTUnwrap(draftFrames["room-composer-field"])
         let sendRect = try XCTUnwrap(draftFrames["room-composer-send"])
+        let targetRect = try XCTUnwrap(draftFrames["composer-reply-target-chip"])
+        XCTAssertLessThanOrEqual(plusRect.maxX, targetRect.minX)
+        XCTAssertLessThanOrEqual(targetRect.maxX, sendRect.minX)
+        XCTAssertLessThanOrEqual(abs(plusRect.midY - targetRect.midY), 1.0)
         XCTAssertGreaterThanOrEqual(plusRect.width, 44)
         XCTAssertGreaterThanOrEqual(sendRect.width, 44)
         XCTAssertLessThanOrEqual(abs(plusRect.midY - sendRect.midY), 1.0)
@@ -755,9 +756,10 @@ final class AppUpdateAndComposerTests: XCTestCase {
             attachments: [],
             scheme: .dark
         )
-        let voiceRect = try XCTUnwrap(emptyFrames["room-composer-voice-mic"])
-        XCTAssertGreaterThanOrEqual(voiceRect.width, 44)
-        XCTAssertGreaterThanOrEqual(voiceRect.height, 44)
+        XCTAssertNil(emptyFrames["room-composer-voice-mic"])
+        let tools = try XCTUnwrap(emptyFrames["composer-plus"])
+        XCTAssertGreaterThanOrEqual(tools.width, 44)
+        XCTAssertGreaterThanOrEqual(tools.height, 44)
 
         let chipRect = try XCTUnwrap(draftFrames["composer-attachment-chip-att-1"])
         let nameRect = try XCTUnwrap(draftFrames["composer-attachment-name-att-1"])

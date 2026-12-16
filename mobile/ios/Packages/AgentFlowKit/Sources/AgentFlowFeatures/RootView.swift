@@ -57,6 +57,16 @@ public struct RootView: View {
                             onOpenNotifications: { router.push(.notifications) },
                             onOpenHalt: { router.push(.halt) },
                             onOpenSettings: { router.push(.settings) },
+                            onNewSession: { project in
+                                router.selectedTab = .projects
+                                router.projectsPath = [.newProjectSession(projectId: project.id, projectName: project.name)]
+                            },
+                            onOpenBots: {
+                                router.botsPath = []
+                                router.selectedTab = .bots
+                            },
+                            onOpenSchedules: { router.push(.schedules) },
+                            onOpenUsage: { router.push(.usage) },
                             onOpenAppUpdates: { router.push(.appUpdates) },
                             onPair: { router.isPairingPresented = true }
                         )

@@ -11,6 +11,9 @@ struct HomeTopChrome: View {
     let estopActive: Bool
     let onOpenDrawer: () -> Void
     let onTapPill: () -> Void
+    var onChooseProject: (() -> Void)?
+    var projectFocus: AccessibilityFocusState<Bool>.Binding?
+    var targetDisabled = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -20,88 +23,102 @@ struct HomeTopChrome: View {
             ? palette.fg2
             : palette.badgeTextColor(for: pillState.tone, isDark: isDark)
 
-        ZStack {
-            Text(title)
-                .font(AgentFlowFont.title.weight(.bold))
-                .foregroundStyle(palette.fg)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, AgentFlowSpace.u9 + AgentFlowSpace.u8)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("home-header-title")
-
-            HStack(spacing: AgentFlowSpace.u2) {
-                Button(action: onOpenDrawer) {
-                    ZStack(alignment: .topTrailing) {
-                        Circle()
-                            .fill(palette.s1)
-                            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                            .frame(width: 44, height: 44)
-                            .overlay {
-                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                    Capsule(style: .continuous)
-                                        .fill(palette.fg)
-                                        .frame(width: 15, height: 1.8)
-                                    Capsule(style: .continuous)
-                                        .fill(palette.fg)
-                                        .frame(width: 11, height: 1.8)
-                                }
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button(action: onOpenDrawer) {
+                ZStack(alignment: .topTrailing) {
+                    Circle()
+                        .fill(palette.s1)
+                        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+                        .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                Capsule(style: .continuous)
+                                    .fill(palette.fg)
+                                    .frame(width: 15, height: 1.8)
+                                Capsule(style: .continuous)
+                                    .fill(palette.fg)
+                                    .frame(width: 11, height: 1.8)
                             }
-                        if hasAttentionDot || estopActive {
-                            Circle()
-                                .fill(estopActive ? palette.failed : palette.needs)
-                                .frame(width: 8, height: 8)
-                                .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
-                                .offset(x: -1, y: 1)
                         }
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Circle())
-                }
-                .buttonStyle(TactilePillButtonStyle())
-                .accessibilityLabel("빠른 메뉴 열기")
-                .accessibilityIdentifier("home-drawer-button")
-
-                Spacer(minLength: AgentFlowSpace.u2)
-
-                Button(action: onTapPill) {
-                    HStack(spacing: AgentFlowSpace.u1_5) {
+                    if hasAttentionDot || estopActive {
                         Circle()
-                            .fill(estopActive ? palette.failed : pillTint)
-                            .frame(width: 7, height: 7)
-                        Text(pillState.title)
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(pillTextColor)
+                            .fill(estopActive ? palette.failed : palette.needs)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
+                            .offset(x: -1, y: 1)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Circle())
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel("빠른 메뉴 열기")
+            .accessibilityIdentifier("home-drawer-button")
+
+            if let onChooseProject, let projectFocus {
+                Button(action: onChooseProject) {
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        Text(title)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        Image(systemName: "chevron.down")
+                            .font(AgentFlowFont.xxs)
                     }
-                    .padding(.horizontal, AgentFlowSpace.u3)
-                    .frame(minHeight: 36)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(
-                                pillState.tone == .needs
-                                    ? pillTint.opacity(0.14)
-                                    : palette.s2.opacity(isDark ? 0.92 : 0.96)
-                            )
-                    )
-                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
-                                lineWidth: AgentFlowBorder.hairline
-                            )
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Capsule(style: .continuous))
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(TactilePillButtonStyle())
-                .accessibilityLabel(pillState.accessibilityLabel)
-                .accessibilityIdentifier("home-status-pill")
+                .buttonStyle(.plain)
+                .disabled(targetDisabled)
+                .accessibilityFocused(projectFocus)
+                .accessibilityLabel("프로젝트 선택 · " + title)
+                .accessibilityIdentifier("home-project-target")
+            } else {
+                Text(title)
+                    .font(AgentFlowFont.title.weight(.bold))
+                    .foregroundStyle(palette.fg)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("home-header-title")
             }
+
+            Button(action: onTapPill) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
+                    Circle()
+                        .fill(estopActive ? palette.failed : pillTint)
+                        .frame(width: 7, height: 7)
+                    Text(pillState.title)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(pillTextColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(minHeight: 36)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(
+                            pillState.tone == .needs
+                                ? pillTint.opacity(0.14)
+                                : palette.s2.opacity(isDark ? 0.92 : 0.96)
+                        )
+                )
+                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
+                            lineWidth: AgentFlowBorder.hairline
+                        )
+                )
+                .frame(minHeight: 44)
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(TactilePillButtonStyle())
+            .accessibilityLabel(pillState.accessibilityLabel)
+            .accessibilityIdentifier("home-status-pill")
         }
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)
@@ -124,24 +141,26 @@ struct HomeStartSection: View {
     let idlePill: HomeConnectionPillState?
     let onTapPill: (HomeConnectionPillAction) -> Void
     let onSelectStarter: (HomeStarterItem) -> Void
+    var compactHeight = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
 
-        VStack(spacing: AgentFlowSpace.u4) {
-            VStack(spacing: AgentFlowSpace.u2) {
+        let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
+        VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
+            VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
                 RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                     .fill(palette.s2)
-                    .frame(width: 48, height: 48)
+                    .frame(width: emblem, height: emblem)
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
                     .overlay(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                             .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .overlay {
-                        BrandLogoView(size: 28, showTile: false)
+                        BrandLogoView(size: compactHeight ? AgentFlowComponentSize.iconLg : 28, showTile: false)
                     }
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
@@ -204,7 +223,7 @@ struct HomeStartSection: View {
             }
 
             if showStarters {
-                VStack(spacing: AgentFlowSpace.u3) {
+                VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
                     VStack(spacing: 0) {
                         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                             let iconTint = starterTintColor(for: item.iconTone, palette: palette)
@@ -233,7 +252,7 @@ struct HomeStartSection: View {
                                         .accessibilityHidden(true)
                                 }
                                 .padding(.horizontal, AgentFlowSpace.u4)
-                                .padding(.vertical, AgentFlowSpace.u3)
+                                .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
                                 .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
@@ -757,167 +776,180 @@ struct HomeQuickAccessSheet: View {
     var installedVersion: String = InstalledAppIdentity.current().version
     var availableUpdateVersion: String?
     var onOpenAppUpdates: (() -> Void)?
+    var selectedAccount: String?
+    var workspaceAvailable = false
     @State private var query = ""
+
+    private var matchingItems: [HomeQuickAccessItem] {
+        items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
+    }
+
+    private var showsUpdates: Bool {
+        onOpenAppUpdates != nil && (query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query))
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
-
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        BrandLogoView(size: 28, showTile: true)
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("AgentFlow")
-                                .font(AgentFlowFont.title)
-                                .foregroundStyle(palette.fg)
-                            Text(activeHostLabel ?? "연결된 Desk 없음")
-                                .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg3)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.bottom, AgentFlowSpace.u1)
-
-                    let filtered = items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
-                    let matches = ProjectDirectory.matches(projects, query: query)
-                    WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
-                        if matches.count == 1, let match = matches.first { onTarget?(match) }
-                    }
-                    VStack(spacing: 0) {
-                        ForEach(Array(filtered.enumerated()), id: \.element.id) { index, item in
-                            Button {
-                                onSelect(item.id)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                        .fill(palette.s2)
-                                        .frame(width: 34, height: 34)
-                                        .overlay {
-                                            Image(systemName: item.systemImage)
-                                                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                                                .foregroundStyle(item.badgeTone == .failed ? palette.failed : palette.fg2)
-                                        }
-                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                        Text(item.title)
-                                            .font(AgentFlowFont.ui.weight(.semibold))
-                                            .foregroundStyle(palette.fg)
-                                        Text(item.subtitle)
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg3)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer(minLength: 0)
-                                    if let badgeText = item.badgeText {
-                                        let tone = item.badgeTone ?? .idle
-                                        let tint = palette.color(for: tone)
-                                        Text(badgeText)
-                                            .font(AgentFlowFont.xxs.weight(.bold))
-                                            .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
-                                            .padding(.horizontal, AgentFlowSpace.u2)
-                                            .padding(.vertical, AgentFlowLegacySpace.v3)
-                                            .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                                    }
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        .foregroundStyle(palette.fg4)
-                                }
-                                .padding(.horizontal, AgentFlowSpace.u3)
-                                .padding(.vertical, AgentFlowSpace.u2_5)
-                                .frame(minHeight: 56)
+        let matches = ProjectDirectory.matches(projects, query: query)
+        GeometryReader { bounds in
+            ZStack(alignment: .leading) {
+                Color.black.opacity(AgentFlowOpacity.scrim)
+                    .ignoresSafeArea()
+                    .onTapGesture(perform: onClose)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        BrandLogoView(size: AgentFlowComponentSize.avatarSm, showTile: true)
+                        Text("AgentFlow")
+                            .font(AgentFlowFont.title)
+                        Spacer()
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                                 .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("메뉴 닫기")
+                        .accessibilityIdentifier("home-drawer-close")
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                            if workspaceAvailable {
+                                HStack(spacing: AgentFlowSpace.u2) {
+                                    Button { onSelect(.compose) } label: {
+                                        Label("새 대화", systemImage: "square.and.pencil")
+                                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
+                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                    }
+                                    Button { onSelect(.search) } label: {
+                                        Image(systemName: "magnifyingglass")
+                                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                    }
+                                    .accessibilityLabel("전체 검색")
+                                    .keyboardShortcut("k")
+                                }
                             }
-                            .buttonStyle(TactileCardButtonStyle())
-
-                            if index < filtered.count - 1 {
-                                Rectangle()
-                                    .fill(palette.line)
-                                    .frame(height: 1)
-                                    .padding(.leading, AgentFlowLegacySpace.v58)
+                            WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
+                                if matches.count == 1, let match = matches.first { onTarget?(match) }
+                            }
+                            ForEach(matchingItems.filter { $0.id != .settings && $0.id != .usage }) { item in
+                                if item.id == .schedules && query.isEmpty {
+                                    Divider()
+                                    SectionHeading(text: "작업 도구")
+                                }
+                                entry(item, palette: palette)
+                            }
+                            if let onOpenAppUpdates, showsUpdates {
+                                Button(action: onOpenAppUpdates) {
+                                    HStack {
+                                        Label("앱 업데이트", systemImage: "arrow.down.to.line")
+                                        Spacer()
+                                        if let availableUpdateVersion {
+                                            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                                                Text("새 버전 " + availableUpdateVersion)
+                                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                                    .foregroundStyle(palette.tileFg)
+                                                    .padding(.horizontal, AgentFlowSpace.u2)
+                                                    .padding(.vertical, AgentFlowSpace.u1)
+                                                    .background(palette.tileBg, in: Capsule())
+                                                Text("현재 v" + installedVersion)
+                                                    .font(AgentFlowFont.xxs)
+                                                    .foregroundStyle(palette.fg2)
+                                            }
+                                        } else {
+                                            Text("현재 v" + installedVersion)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg2)
+                                        }
+                                    }
+                                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                                    .contentShape(Rectangle())
+                                }
+                                .accessibilityIdentifier("quick-access-app-updates")
+                            }
+                            if let onTarget, !matches.isEmpty {
+                                SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
+                                ForEach(matches) { project in
+                                    Button { onTarget(project) } label: {
+                                        Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                    }
+                                }
+                            } else if !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
+                                Text("검색 결과가 없습니다.")
                             }
                         }
                     }
-                    .agentFlowCard(cornerRadius: AgentFlowRadius.xl)
-                    if let onOpenAppUpdates,
-                       query.isEmpty
-                        || "앱 업데이트".localizedStandardContains(query)
-                        || "버전".localizedStandardContains(query) {
-                        Button(action: onOpenAppUpdates) {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                    .fill(palette.tileBg)
-                                    .frame(width: 34, height: 34)
-                                    .overlay {
-                                        Image(systemName: "arrow.down.to.line")
-                                            .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
-                                            .foregroundStyle(palette.tileFg)
-                                    }
-                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                    Text("앱 업데이트")
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                    Text(
-                                        availableUpdateVersion.map { "새 버전 \($0) · 현재 v\(installedVersion)" }
-                                            ?? "이 휴대폰에 설치한 버전 확인 · v\(installedVersion)"
-                                    )
-                                    .font(AgentFlowFont.xxs)
-                                    .foregroundStyle(palette.fg3)
-                                    .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                                if let availableUpdateVersion {
-                                    Text(availableUpdateVersion)
-                                        .font(AgentFlowFont.xxs.weight(.bold))
-                                        .foregroundStyle(palette.tileFg)
-                                        .padding(.horizontal, AgentFlowSpace.u2)
-                                        .padding(.vertical, AgentFlowSpace.u1)
-                                        .background(Capsule(style: .continuous).fill(palette.tileBg))
-                                }
+                    .scrollDismissesKeyboard(.interactively)
+                    Divider()
+                    if let settings = items.first(where: { $0.id == .settings }) {
+                        entry(settings, palette: palette)
+                    }
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        MobileSubscriptionServices(selected: selectedAccount, compact: true)
+                        Spacer(minLength: 0)
+                        Button { onSelect(.usage) } label: {
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text("내 사용량")
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                    .foregroundStyle(palette.fg4)
                             }
-                            .padding(.horizontal, AgentFlowSpace.u3)
-                            .padding(.vertical, AgentFlowSpace.u3)
-                            .frame(minHeight: 56)
+                            .frame(minHeight: AgentFlowComponentSize.composerButton)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(TactileCardButtonStyle())
-                        .agentFlowCard(cornerRadius: AgentFlowRadius.xl)
-                        .accessibilityIdentifier("quick-access-app-updates")
-                    }
-                    if let onTarget, !matches.isEmpty {
-                        SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
-                        LazyVStack(alignment: .leading) {
-                            ForEach(matches) { project in
-                                Button { onTarget(project) } label: {
-                                    Label(project.name, systemImage: project.pinned == true ? "pin" : "folder")
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                        .contentShape(Rectangle())
-                                }
-                            }
-                        }
-                    } else if filtered.isEmpty {
-                        Text("검색 결과가 없습니다.")
+                        .layoutPriority(1)
                     }
                 }
+                .font(AgentFlowFont.ui)
+                .buttonStyle(.plain)
+                .foregroundStyle(palette.fg)
                 .padding(.horizontal, AgentFlowSpace.u4)
-                .padding(.top, AgentFlowSpace.u3)
-                .padding(.bottom, AgentFlowLayout.sheetBottomClearance)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .screenBackground(palette)
-            .navigationTitle("빠른 이동")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기", action: onClose)
-                }
+                .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
+                .frame(maxHeight: .infinity)
+                .background(
+                    palette.bg.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
+                        .ignoresSafeArea()
+                )
+                .accessibilityAction(.escape, onClose)
             }
         }
+    }
+
+    private func entry(_ item: HomeQuickAccessItem, palette: AgentFlowPalette) -> some View {
+        Button { onSelect(item.id) } label: {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: item.systemImage)
+                    .frame(width: AgentFlowComponentSize.iconLg)
+                Text(item.title)
+                Spacer(minLength: 0)
+                if let badge = item.badgeText {
+                    Text(badge)
+                        .font(AgentFlowFont.xxs.weight(.semibold))
+                        .foregroundStyle(palette.badgeTextColor(for: item.badgeTone ?? .idle, isDark: colorScheme == .dark))
+                } else if item.id == .pair, let activeHostLabel {
+                    Text(activeHostLabel).lineLimit(1).foregroundStyle(palette.fg2)
+                } else if item.id == .settings || item.id == .usage {
+                    Image(systemName: "chevron.right").foregroundStyle(palette.fg2)
+                }
+            }
+            .frame(minHeight: AgentFlowComponentSize.composerButton)
+            .contentShape(Rectangle())
+        }
+        .accessibilityHint(item.subtitle)
+    }
+}
+
+extension View {
+    func mobileDrawer<Content: View>(
+        isPresented: Binding<Bool>, onDismiss: @escaping () -> Void, @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        #if os(iOS)
+        fullScreenCover(isPresented: isPresented, onDismiss: onDismiss) {
+            content().presentationBackground(.clear)
+        }
+        #else
+        sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        #endif
     }
 }
