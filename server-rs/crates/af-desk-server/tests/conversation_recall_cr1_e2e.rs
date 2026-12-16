@@ -416,7 +416,6 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
         (Method::GET, "/api/recall/memories".to_string()),
         (Method::POST, "/api/recall/memories".to_string()),
         (Method::GET, "/api/recall/memories/mem-001".to_string()),
-        (Method::DELETE, "/api/recall/memories/mem-001".to_string()),
         (
             Method::POST,
             "/api/recall/memories/mem-001/revoke".to_string(),
@@ -444,14 +443,14 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
     assert_eq!(provider_call_count(&count_file), 1);
     let db_path = root.join("data").join("agentflow.db");
     let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open db");
-    let cr2_tables: i64 = conn
+    let cr2_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('approved_recall_memories', 'approved_recall_injections')",
+            "SELECT (SELECT COUNT(*) FROM approved_recall_memories) + (SELECT COUNT(*) FROM approved_recall_injections)",
             [],
             |r| r.get(0),
         )
-        .expect("count cr2 tables");
-    assert_eq!(cr2_tables, 0);
+        .expect("count cr2 rows");
+    assert_eq!(cr2_rows, 0);
     drop(conn);
 
     server.shutdown().await;

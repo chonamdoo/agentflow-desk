@@ -276,10 +276,17 @@ pub fn check_client_message_idempotency(
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => canonicalize_quote_refs(parse_and_validate_quote_refs(raw)?),
     };
-    if existing_text != incoming_text || existing_quotes != incoming_quotes {
+    let existing_excludes =
+        crate::approved_recall::parse_exclude_memory_ids(existing.get("excludeMemoryIds"))?;
+    let incoming_excludes =
+        crate::approved_recall::parse_exclude_memory_ids(incoming_payload.get("excludeMemoryIds"))?;
+    if existing_text != incoming_text
+        || existing_quotes != incoming_quotes
+        || existing_excludes != incoming_excludes
+    {
         return Err(DbError::Conflict {
             code: ERR_IDEMPOTENCY_KEY_CONFLICT,
-            message: "clientMessageId was already used with different text or quote references."
+            message: "clientMessageId was already used with different text, quote references, or memory exclusions."
                 .to_string(),
         });
     }

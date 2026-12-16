@@ -1950,7 +1950,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - **지속 승인 기억 (`POST /api/recall/memories`, CR2):** 동일 `<home>/agentflow.db`에 승인자(`approvedBy`), 원본 참조(`sessionId`, `itemId`, `contentRevision`, `contentSha256`), 범위(`projectId`, `targetKind`, `visibilityScope`), 승인 시각(`approvedAt`), 상태(`active` | `revoked` | `superseded` | `invalidated`), 대체 관계(`supersedesId`)를 저장한다.
 4. **`clientMessageId` 멱등 키 충돌 검사.**
    - 기존 `clientMessageId`를 재사용한다.
-   - 같은 `(session_id, clientMessageId)`에 본문·인용 참조(`quoteRefs`)·승인 범위가 완전 일치하면 `200 duplicate: true`로 기존 결과를 반환한다.
+   - 같은 `(session_id, clientMessageId)`에 본문·인용 참조(`quoteRefs`)·이번 요청 기억 제외(`excludeMemoryIds`, 정렬·중복 제거 후 비교)·승인 범위가 완전 일치하면 `200 duplicate: true`로 기존 결과를 반환한다.
    - 하나라도 다르면 `409 idempotency_key_conflict`로 거절하고 기존 행을 변경하지 않는다.
 5. **격리 입력 · 예산 · 자동 자르기 금지 · 결정적 주입 순서.**
    - 인용·승인 기억 원문은 역할이 분리된 비신뢰 참고 데이터 구역(`untrusted_reference_data`)으로만 주입한다. 최신 명시 지시가 항상 우선하며, 과거 문구로 도구 권한·실행·승인을 부여하지 않는다.
@@ -1967,7 +1967,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - **`#816`(`#968`)과 `#817`(`#993`, §26.4 오프라인 복원 잠금·`bot_memory_tombstones` 철회 우선 보존 포함)이 모두 해결·`main` 병합·재검증되기 전까지 `sessions.approved_recall`(CR2)을 켜지 않는다.**
 9. **모바일 구버전·원격 호환.**
    - `POST /api/sessions/:id/messages`의 `quoteRefs`·`excludeMemoryIds`는 선택 필드로 유지해 구버전 모바일의 일반 전송을 깨지 않는다.
-   - `mobile:readonly`는 검색과 단건 원문 조회만 허용하고, 인용 전송·지속 승인·철회는 모두 `403 forbidden`으로 거절한다(§7.6). 구버전 서버(`capabilities` 부재)나 오프라인에서는 클라이언트가 인용·기억 변경 전송을 막고 원인을 표시한다.
+   - `mobile:readonly`는 검색과 단건 원문 조회만 허용하고, 인용 전송·지속 기억 목록·단건 조회·승인·철회는 모두 `403 forbidden`으로 거절한다(§7.6). 구버전 서버(`capabilities` 부재)나 오프라인에서는 클라이언트가 인용·기억 변경 전송을 막고 원인을 표시한다.
+10. **지속 승인 기억 와이어 형식 (CR2, `#999`).** `sessions.approved_recall`이 꺼져 있으면 아래 경로는 모두 `503 capability_unavailable`이고 행·제공자 호출을 만들지 않는다.
+   - `GET /api/recall/memories?projectId=&excludeMemoryIds=a,b` → `200 { items: Memory[], nextSession: { memoryIds, skipped: [{ memoryId, reasonCode }], totalBytes } | null }`. `nextSession`은 `projectId`가 있을 때만 채운다. 미리보기 재검증에서 생긴 상태 정정(`invalidated` 등)은 저장해 `items`와 일치시킨다. `excludeMemoryIds`는 64개·항목당 200자 상한을 메시지 본문과 같은 규칙으로 검사한다.
+   - `POST /api/recall/memories` 본문 `{ sessionId, itemId, contentRevision, contentSha256, pinned?, supersedesId?, targetKind?: "new_session" }` → 신규 `201`, 동일 원문 재승인 `200` `{ memory: Memory, duplicate, supersededId }`. 렌더링한 단일 항목이 회상 예산(16KiB)을 넘으면 승인 시점에 `422 recall_budget_exceeded`로 거절한다.
+   - `GET /api/recall/memories/:memoryId` → `200 { memory: Memory }` · 없으면 `404 recall_memory_not_found`.
+   - `POST /api/recall/memories/:memoryId/revoke` → `200 { memory: Memory, alreadyRevoked }`. 철회 경로는 이 하나뿐이며 `DELETE` 별칭을 두지 않는다.
+   - `Memory` = `{ memoryId, approvedBy, sourceSessionId, sourceItemId, contentRevision, contentSha256, projectId, targetKind, visibilityScope, pinned, approvedAt, status, supersedesId, statusReason, updatedAt }`(원문 미포함).
+   - `POST /api/sessions`(첫 턴 포함)와 빈 세션의 첫 `POST /api/sessions/:id/messages` 응답은 회상 계획에 든 항목이 있을 때 `plannedMemoryIds: string[]`를 더한다. 이는 계획이며 실제 주입은 첫 턴의 첫 전달 시도에서 작업 폴더 쓰기 임대를 얻은 직후 재검증해 1회만 일어난다(재시드·자동 재시도·장애 조치·대기열 복구에서는 주입하지 않음).
+   - 회상 대상 세션은 소유자 직접 시작(`startedBy.kind = "user"`)이고 부모·분기·인계 출처가 없는 첫 턴이어야 한다. 이번 요청의 `quoteRefs`가 가리키는 원본과 같은 기억은 `quoted_this_request`로 건너뛴다.
+   - 모바일 토큰의 `allowed_project_ids`가 비어 있지 않으면 목록은 `projectId`가 필수이고, 목록·단건·승인·철회 모두 기억 또는 원본의 프로젝트가 그 안에 있어야 하며 아니면 `403 cross_scope_recall_forbidden`이다.
 
 ---
 
@@ -2378,6 +2387,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-16, 계약 보강 (§34 CR2 지속 승인 기억 와이어 형식, `#999`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §34.10을 신설해 `/api/recall/memories` 목록·승인·단건·철회(`POST …/revoke` 단일 경로) 응답 형식, `plannedMemoryIds`, 첫 전달 1회 주입 시점, `startedBy.kind = "user"` 조건, 모바일 `allowed_project_ids` 범위 검사를 고정하고, §34.4 멱등 비교에 `excludeMemoryIds`를, §34.9 `mobile:readonly` 거절 대상에 기억 목록·단건 조회를 더했다 | PR #1501 1라운드 리뷰에서 와이어 형식 미기재·재시도 재주입·범위 검사 누락이 지적됐고 소유자 위임 결정 D1·D2로 확정했다 | `af-desk-db`, `af-desk-server`, 4클라이언트(`#1000`–`#1003`) |
 
 ### 2026-12-16, 설계 변경 (제공자 계약을 실행 판정에 합성 — 정책 모델 `P23`–`P25`, §30.1·§30.2·§30.8, `#887`)
 

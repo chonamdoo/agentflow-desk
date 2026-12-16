@@ -3077,6 +3077,12 @@ impl DeskDb {
                     item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
                     item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
                 }
+                let exclude_memory_ids = crate::approved_recall::parse_exclude_memory_ids(
+                    payload.get("excludeMemoryIds"),
+                )?;
+                if !exclude_memory_ids.is_empty() {
+                    item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
+                }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {

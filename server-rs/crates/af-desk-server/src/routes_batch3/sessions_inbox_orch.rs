@@ -638,6 +638,28 @@ async fn dispatch_session_turn_action_locked(
                 user_turn_id: grant.user_turn_id(&turn_id).to_string(),
                 grant,
             });
+            let mut val = val;
+            if origin == TurnOrigin::Owner {
+                let planned_memory_ids = crate::approved_recall::plan_new_session_recall_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &crate::approved_recall::NewSessionRecallRequest {
+                        actor: &actor_for_db,
+                        session_id: &sid_c,
+                        turn_id: &turn_id,
+                        direct_owner_launch: crate::approved_recall::body_is_direct_owner_launch(
+                            &body,
+                        ),
+                        exclude_memory_ids: &crate::approved_recall::exclude_memory_ids_from_body(
+                            &body,
+                        ),
+                        quoted_sources: &crate::approved_recall::quoted_sources_from_body(&body),
+                    },
+                );
+                if !planned_memory_ids.is_empty() {
+                    val["plannedMemoryIds"] = json!(planned_memory_ids);
+                }
+            }
             Ok(Ok((
                 val,
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
@@ -1907,13 +1929,14 @@ pub async fn handle(
             }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
+        let create_quoted_sources = crate::approved_recall::quoted_sources_from_body(&body);
         let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let mut created_applied_quotes: Option<Value> = None;
-        let mut created_applied_memory_ids: Vec<String> = Vec::new();
+        let mut created_planned_memory_ids: Vec<String> = Vec::new();
         if has_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
@@ -1955,12 +1978,12 @@ pub async fn handle(
                     TurnOrigin::Owner,
                 )?;
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
-                let mut applied_memory_ids = Vec::new();
+                let mut planned_memory_ids = Vec::new();
                 if !is_dup {
                     if let Some(ref audit) = create_pending_recall_audit {
                         audit.record_allow(db, &sid_c);
                     }
-                    applied_memory_ids = crate::approved_recall::plan_new_session_recall_on_db(
+                    planned_memory_ids = crate::approved_recall::plan_new_session_recall_on_db(
                         db,
                         &data_dir_for_db,
                         &crate::approved_recall::NewSessionRecallRequest {
@@ -1972,6 +1995,7 @@ pub async fn handle(
                                 .unwrap_or_default(),
                             direct_owner_launch: create_direct_owner_launch,
                             exclude_memory_ids: &create_exclude_memory_ids,
+                            quoted_sources: &create_quoted_sources,
                         },
                     );
                     crate::policy_shadow::record_last_turn_provenance_db(
@@ -1999,12 +2023,12 @@ pub async fn handle(
                     saved_attachments
                 };
                 let refreshed = db.get_session(&sid_c)?;
-                Ok((refreshed, turn_val, attachments, applied_memory_ids))
+                Ok((refreshed, turn_val, attachments, planned_memory_ids))
             })
             .await;
             match turn_res {
-                Ok((refreshed, turn_val, attachments, applied_memory_ids)) => {
-                    created_applied_memory_ids = applied_memory_ids;
+                Ok((refreshed, turn_val, attachments, planned_memory_ids)) => {
+                    created_planned_memory_ids = planned_memory_ids;
                     session = refreshed;
                     seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
                     created_applied_quotes = turn_val.get("appliedQuotes").cloned();
@@ -2053,8 +2077,8 @@ pub async fn handle(
         if let Some(applied) = created_applied_quotes {
             resp_payload["appliedQuotes"] = applied;
         }
-        if !created_applied_memory_ids.is_empty() {
-            resp_payload["appliedMemoryIds"] = json!(created_applied_memory_ids);
+        if !created_planned_memory_ids.is_empty() {
+            resp_payload["plannedMemoryIds"] = json!(created_planned_memory_ids);
         }
         return Some(json_response_opts(
             StatusCode::CREATED,

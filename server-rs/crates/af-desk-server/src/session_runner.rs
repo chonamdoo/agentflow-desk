@@ -8496,7 +8496,7 @@ pub fn spawn_session_turn_with_provenance(
             release_active_turn_slot(&state, &session.id, &turn_id);
             return;
         }
-        let initial_quote_block = match crate::conversation_recall::build_turn_reference_block(
+        let initial_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
             &db, &data_dir, &session, &turn_id,
         )
         .await
@@ -8823,6 +8823,75 @@ pub fn spawn_session_turn_with_provenance(
             will_start: true,
             deny_reason: None,
         });
+        let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
+        let _write_lease = if permission.is_workspace_writable() {
+            let lease_outcome =
+                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                    &cli.cwd,
+                    Some(&mut cancel_rx),
+                    crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+                    || {
+                        emit_turn_progress(
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "작업 폴더 대기 중…",
+                            Some("waiting_workspace"),
+                            CliProgressSignal::PHASE_START,
+                            Some(&trace),
+                        );
+                    },
+                )
+                .await;
+            match lease_outcome {
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                    if let Some(active_mcp) = session_work_items_mcp {
+                        active_mcp.close().await;
+                    }
+                    return;
+                }
+                crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                    if let Some(active_mcp) = session_work_items_mcp {
+                        active_mcp.close().await;
+                    }
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        fail_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            "workspace_lease_timeout",
+                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                            None,
+                            None,
+                        )
+                        .await;
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(memory_block) = crate::approved_recall::take_first_delivery_memory_block(
+            &db,
+            &data_dir,
+            &session.id,
+            &turn_id,
+            !is_queued_recovery,
+        )
+        .await
+        {
+            effective_prompt = crate::approved_recall::prepend_approved_memory_block(
+                &effective_prompt,
+                &memory_block,
+                has_one_shot_quotes,
+            );
+        }
         let launched_transport = match provider.try_launch_in(
             Some(&data_dir),
             &TurnRequest {
@@ -8921,60 +8990,6 @@ pub fn spawn_session_turn_with_provenance(
         let public_project_id = if tool_approval_live {
             crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
                 .await
-        } else {
-            None
-        };
-        let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
-        let _write_lease = if permission.is_workspace_writable() {
-            let lease_outcome =
-                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-                    &cli.cwd,
-                    Some(&mut cancel_rx),
-                    crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                    || {
-                        emit_turn_progress(
-                            &realtime,
-                            &session.id,
-                            &turn_id,
-                            "작업 폴더 대기 중…",
-                            Some("waiting_workspace"),
-                            CliProgressSignal::PHASE_START,
-                            Some(&trace),
-                        );
-                    },
-                )
-                .await;
-            match lease_outcome {
-                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
-                crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-                    if let Some(active_mcp) = session_work_items_mcp {
-                        active_mcp.close().await;
-                    }
-                    return;
-                }
-                crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-                    if let Some(active_mcp) = session_work_items_mcp {
-                        active_mcp.close().await;
-                    }
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        fail_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            "workspace_lease_timeout",
-                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
-                            None,
-                            None,
-                        )
-                        .await;
-                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
-                            .await;
-                    }
-                    return;
-                }
-            }
         } else {
             None
         };
@@ -9192,7 +9207,7 @@ pub fn spawn_session_turn_with_provenance(
                 );
                 base_unquoted_effective_prompt = effective_prompt.clone();
                 let reseed_quote_ready =
-                    match crate::conversation_recall::build_turn_reference_block(
+                    match crate::conversation_recall::build_turn_one_shot_quote_block(
                         &db,
                         &data_dir,
                         &reseed_session,
@@ -9339,7 +9354,7 @@ pub fn spawn_session_turn_with_provenance(
                     break;
                 }
                 if has_one_shot_quotes {
-                    match crate::conversation_recall::build_turn_reference_block(
+                    match crate::conversation_recall::build_turn_one_shot_quote_block(
                         &db, &data_dir, &session, &turn_id,
                     )
                     .await
@@ -10851,7 +10866,7 @@ async fn execute_session_failover_attempt(
         backup_extra_readable_dirs.push(staged_dir.clone());
     }
     let backup_prefix_sha256 = compute_static_prefix_sha256(prepared.instructions.as_deref());
-    let failover_quote_block = match crate::conversation_recall::build_turn_reference_block(
+    let failover_quote_block = match crate::conversation_recall::build_turn_one_shot_quote_block(
         ctx.db,
         ctx.data_dir,
         &attempt_session,

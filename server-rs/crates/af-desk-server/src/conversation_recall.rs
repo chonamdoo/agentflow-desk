@@ -886,22 +886,6 @@ pub async fn build_turn_one_shot_quote_block(
     .map_err(map_db_error_to_recall)?
 }
 
-pub async fn build_turn_reference_block(
-    db: &std::sync::Arc<DeskDb>,
-    data_dir: &Path,
-    session: &SessionRecord,
-    turn_id: &str,
-) -> Result<Option<String>, RecallError> {
-    let quote_block = build_turn_one_shot_quote_block(db, data_dir, session, turn_id).await?;
-    let memory_block =
-        crate::approved_recall::build_turn_approved_memory_block(db, data_dir, session, turn_id)
-            .await;
-    Ok(match (quote_block, memory_block) {
-        (Some(quotes), Some(memories)) => Some(format!("{memories}\n\n{quotes}")),
-        (quotes, memories) => quotes.or(memories),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
