@@ -12,7 +12,6 @@ public struct ApprovalDetailView: View {
     private let hostMode: HostMode?
     @State private var confirmation: ApprovalRequest?
     @State private var requestedId: String?
-    @AccessibilityFocusState private var cancelFocused: Bool
     @State private var denial: ApprovalRequest?
     @FocusState private var reasonFocused: Bool
     @State private var reason = ""
@@ -295,83 +294,23 @@ public struct ApprovalDetailView: View {
     }
 
     private func confirmationSheet(_ original: ApprovalRequest) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let controls = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text(english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?")
-                    .font(AgentFlowFont.h2)
-                    .foregroundStyle(palette.fg)
-                    .accessibilityAddTraits(.isHeader)
-                Text(verbatim: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)")
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg3)
-                Text(verbatim: original.botExplanation)
-                    .font(AgentFlowFont.ui.monospaced())
-                    .foregroundStyle(palette.fg)
-                    .textSelection(.enabled)
-                Button {
-                    confirmation = nil
-                    guard canConfirm(original) else {
-                        inbox.send(.load)
-                        return
-                    }
-                    inbox.send(.decide(approvalId: original.id, decision: .approve))
-                } label: {
-                    confirmationLabel(english ? "Allow once" : "이번 한 번 승인")
-                        .foregroundStyle(palette.actionInk)
-                        .background(palette.action)
+        ToolApprovalConfirmationPanel(
+            palette: AgentFlowPalette.resolved(for: colorScheme),
+            english: english,
+            summary: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)",
+            input: original.botExplanation,
+            canConfirm: canConfirm(original),
+            onApprove: {
+                confirmation = nil
+                guard canConfirm(original) else {
+                    inbox.send(.load)
+                    return
                 }
-                .disabled(!canConfirm(original))
-                .padding(.top, AgentFlowSpace.u1_5)
-                Button {
-                    confirmation = nil
-                } label: {
-                    confirmationLabel(english ? "Cancel" : "취소")
-                        .foregroundStyle(palette.fg)
-                        .background(palette.s1)
-                        .overlay(Rectangle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                }
-                .keyboardShortcut(.cancelAction)
-                .accessibilityFocused($cancelFocused)
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, AgentFlowSpace.u5)
-        .padding(.top, AgentFlowSpace.u5)
-
-        return GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
-                Color.black.opacity(0.56)
-                    .ignoresSafeArea()
-                    .onTapGesture { confirmation = nil }
-                    .accessibilityHidden(true)
-                ViewThatFits(in: .vertical) {
-                    controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom))
-                        .fixedSize(horizontal: false, vertical: true)
-                    ScrollView { controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom)) }
-                }
-                .frame(maxWidth: 480)
-                .background(palette.s1)
-                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26))
-                .frame(maxHeight: geometry.size.height * 0.95, alignment: .bottom)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .overlay(alignment: .bottom) {
-                palette.s1.frame(maxWidth: 480).frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
-                    .allowsHitTesting(false)
-            }
-        }
-        .tint(palette.ring)
+                inbox.send(.decide(approvalId: original.id, decision: .approve))
+            },
+            onCancel: { confirmation = nil }
+        )
         .presentationBackground(.clear)
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape) { confirmation = nil }
-        .onAppear { cancelFocused = true }
-    }
-
-    private func confirmationLabel(_ title: String) -> some View {
-        Text(title)
-            .font(AgentFlowFont.ui.weight(.semibold))
-            .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, AgentFlowSpace.u2_5)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.confirmationHeight)
     }
 
     private func canDeny(_ original: ApprovalRequest) -> Bool {
