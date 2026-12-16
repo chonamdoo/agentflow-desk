@@ -1220,14 +1220,13 @@ fn render_resume_row(
         )))
 }
 
-pub fn home_surface_undo_snapshot(
-    snapshot: Option<&DraftUndoSnapshot>,
-) -> Option<&DraftUndoSnapshot> {
+pub fn home_surface_undo_snapshot<'a>(
+    snapshot: Option<&'a DraftUndoSnapshot>,
+    target: &DraftTargetKey,
+) -> Option<&'a DraftUndoSnapshot> {
     snapshot.filter(|snapshot| {
-        matches!(
-            snapshot.target,
-            DraftTargetKey::Home | DraftTargetKey::Session(_)
-        )
+        matches!(target, DraftTargetKey::Home | DraftTargetKey::Session(_))
+            && &snapshot.target == target
     })
 }
 
@@ -1285,6 +1284,7 @@ pub(crate) fn render_home_starter_surface(
     workspace_width: f32,
     resume_hint: Option<&ResumeSessionHint>,
     undo_snapshot: Option<&DraftUndoSnapshot>,
+    active_target: &DraftTargetKey,
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
@@ -1391,7 +1391,7 @@ pub(crate) fn render_home_starter_surface(
                 .child(STARTER_EDIT_HINT),
         );
 
-    if let Some(snapshot) = home_surface_undo_snapshot(undo_snapshot) {
+    if let Some(snapshot) = home_surface_undo_snapshot(undo_snapshot, active_target) {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -1399,14 +1399,27 @@ pub(crate) fn render_home_starter_surface(
         ));
     }
 
+    render_starter_surface_frame(top_pad, inner, None)
+}
+
+fn render_starter_surface_frame(
+    top_pad: f32,
+    inner: Div,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+) -> Div {
     div()
         .w_full()
+        .flex_grow()
+        .flex_shrink_0()
         .px(px(space::S6U))
-        .pt(px(top_pad))
-        .pb(px(space::S2U))
         .flex()
+        .flex_col()
+        .items_center()
         .justify_center()
-        .child(inner)
+        .when_some(layout_probe, |el, probe| {
+            el.on_children_prepainted(record_children(probe, &["project-starter-content"]))
+        })
+        .child(inner.pt(px(top_pad)).pb(px(space::S2U)))
 }
 
 pub(crate) fn record_children(
@@ -1557,16 +1570,7 @@ pub(crate) fn render_project_starter_surface(
         ));
     }
 
-    div()
-        .w_full()
-        .px(px(space::S6U))
-        .pt(px(top_pad))
-        .pb(px(space::S2U))
-        .flex()
-        .justify_center()
-        .min_h_full()
-        .items_center()
-        .child(inner)
+    render_starter_surface_frame(top_pad, inner, layout_probe)
 }
 
 pub fn draft_protection_tab_step(
@@ -2104,15 +2108,16 @@ mod tests {
         let snapshot = undo_slot.as_ref().expect("session undo snapshot");
         assert!(snapshot.matches_current_draft(&owner, composer.text(), &[]));
         assert_eq!(
-            home_surface_undo_snapshot(undo_slot.as_ref()).map(|s| &s.target),
+            home_surface_undo_snapshot(undo_slot.as_ref(), &owner).map(|s| &s.target),
             Some(&owner)
         );
 
         let home_owner = resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false);
+        assert_eq!(home_owner, DraftTargetKey::Home);
         let mut home_snapshot = snapshot.clone();
-        home_snapshot.target = home_owner;
+        home_snapshot.target = home_owner.clone();
         assert_eq!(
-            home_surface_undo_snapshot(Some(&home_snapshot)).map(|s| &s.target),
+            home_surface_undo_snapshot(Some(&home_snapshot), &home_owner).map(|s| &s.target),
             Some(&DraftTargetKey::Home)
         );
 
@@ -2122,10 +2127,17 @@ mod tests {
             DraftTargetKey::Room("room-a".into()),
         ] {
             let mut foreign_snapshot = snapshot.clone();
-            foreign_snapshot.target = foreign;
-            assert_eq!(home_surface_undo_snapshot(Some(&foreign_snapshot)), None);
+            foreign_snapshot.target = foreign.clone();
+            assert_eq!(
+                home_surface_undo_snapshot(Some(&foreign_snapshot), &foreign),
+                None
+            );
+            assert_eq!(
+                home_surface_undo_snapshot(Some(&foreign_snapshot), &owner),
+                None
+            );
         }
-        assert_eq!(home_surface_undo_snapshot(None), None);
+        assert_eq!(home_surface_undo_snapshot(None, &owner), None);
 
         assert!(undo_last_starter_apply(
             &owner,
@@ -2134,7 +2146,84 @@ mod tests {
             &mut undo_slot,
         ));
         assert_eq!(composer.text(), "");
-        assert_eq!(home_surface_undo_snapshot(undo_slot.as_ref()), None);
+        assert_eq!(home_surface_undo_snapshot(undo_slot.as_ref(), &owner), None);
+    }
+
+    #[test]
+    fn home_surface_undo_requires_exact_active_target_even_when_draft_matches() {
+        let session_a = DraftTargetKey::Session("sess-a".into());
+        let session_b = DraftTargetKey::Session("sess-b".into());
+        let attachments = vec![sample_attachment("att-1")];
+        let mut composer = ComposerBuffer::new();
+        let mut undo_slot = None;
+
+        let outcome = handle_starter_tap(
+            session_a.clone(),
+            &home_starter_cards()[0],
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm for attachment-only draft, got {other:?}"),
+        };
+        assert_eq!(pending.target, session_a);
+        assert!(pending.existing_text_empty);
+        assert_eq!(pending.attachment_count, 1);
+        assert!(undo_slot.is_none());
+
+        let mut pending_slot = Some(pending.clone());
+        assert_eq!(
+            resolve_pending_starter_slot(
+                &mut pending_slot,
+                &session_a,
+                Some(StarterResolutionMode::Overwrite),
+                &mut composer,
+                &attachments,
+                &mut undo_slot,
+            ),
+            StarterModalResolveOutcome::Applied
+        );
+        assert!(pending_slot.is_none());
+        assert_eq!(composer.text(), pending.prompt);
+        assert_eq!(attachments.len(), 1);
+        let snapshot = undo_slot.as_ref().expect("session a undo snapshot");
+        assert_eq!(snapshot.target, session_a);
+        assert_eq!(snapshot.previous_attachment_count, 1);
+        assert_eq!(
+            snapshot.applied_attachment_ids,
+            attachment_fingerprints(&attachments)
+        );
+        assert!(snapshot.matches_current_draft(&session_a, composer.text(), &attachments));
+        assert!(!snapshot.matches_current_draft(&session_b, composer.text(), &attachments));
+
+        assert_eq!(
+            home_surface_undo_snapshot(Some(snapshot), &session_a).map(|s| &s.target),
+            Some(&session_a)
+        );
+        assert_eq!(home_surface_undo_snapshot(Some(snapshot), &session_b), None);
+        assert_eq!(
+            home_surface_undo_snapshot(Some(snapshot), &DraftTargetKey::Home),
+            None
+        );
+
+        let mut home_snapshot = snapshot.clone();
+        home_snapshot.target = DraftTargetKey::Home;
+        assert!(home_snapshot.matches_current_draft(
+            &DraftTargetKey::Home,
+            composer.text(),
+            &attachments
+        ));
+        assert_eq!(
+            home_surface_undo_snapshot(Some(&home_snapshot), &DraftTargetKey::Home)
+                .map(|s| &s.target),
+            Some(&DraftTargetKey::Home)
+        );
+        assert_eq!(
+            home_surface_undo_snapshot(Some(&home_snapshot), &session_a),
+            None
+        );
     }
 
     #[test]

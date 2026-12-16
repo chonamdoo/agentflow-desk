@@ -515,6 +515,27 @@ async fn assert_empty_project_layout(
             starter.bottom() <= viewport.bottom() + px(1.),
             "first card must fit above composer: {starter:?} vs {viewport:?}"
         );
+        let content = geometry
+            .get("project-starter-content")
+            .copied()
+            .unwrap_or_else(|| panic!("{width}x{height}: missing project-starter-content"));
+        assert!(
+            content.top() >= viewport.top() - px(1.),
+            "{width}x{height}: starter content top must stay reachable: {content:?} vs {viewport:?}"
+        );
+        if scroll.max_offset().height <= px(0.5) {
+            let above = f32::from(content.top() - viewport.top());
+            let below = f32::from(viewport.bottom() - content.bottom());
+            assert!(
+                (above - below).abs() <= 1.,
+                "{width}x{height}: starter content must center in its viewport: above={above} below={below} {content:?} vs {viewport:?}"
+            );
+        } else {
+            assert!(
+                content.bottom() <= viewport.bottom() + scroll.max_offset().height + px(1.),
+                "{width}x{height}: overflowing starter content must stay scrollable: {content:?} vs {viewport:?}"
+            );
+        }
         let arrow = visible("project-starter-arrow");
         let icon = px(crate::theme::component_size::ICON_LG);
         assert_eq!(arrow.size, size(icon, icon));

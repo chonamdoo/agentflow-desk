@@ -16142,11 +16142,12 @@ impl DeskApp {
         });
         if show_home_starters {
             let resume_hint = self.home_resume_session_hint(cx);
+            let active_target = self.current_draft_target_key(cx);
             let active_undo = {
                 let thread = self.thread_pane.read(cx);
                 self.starter_undo_snapshot.as_ref().filter(|snapshot| {
                     snapshot.matches_current_draft(
-                        &self.current_draft_target_key(cx),
+                        &active_target,
                         thread.composer.text(),
                         &thread.pending_attachments,
                     )
@@ -16158,6 +16159,7 @@ impl DeskApp {
             let mut upper_scroll = div()
                 .w_full()
                 .min_h_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .justify_center();
@@ -16168,6 +16170,7 @@ impl DeskApp {
                 workspace_width,
                 resume_hint.as_ref(),
                 active_undo,
+                &active_target,
                 palette,
                 project_home_starters::StarterSurfaceCallbacks {
                     on_select_starter: Arc::new(move |starter, _, cx| {
@@ -16190,7 +16193,8 @@ impl DeskApp {
             col = col.child(
                 div()
                     .id("home-starter-scroll-viewport")
-                    .block()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -16831,7 +16835,8 @@ impl DeskApp {
                         chat_col = chat_col.child(
                             div()
                                 .id("project-starter-scroll-viewport")
-                                .block()
+                                .flex()
+                                .flex_col()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()

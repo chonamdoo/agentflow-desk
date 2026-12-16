@@ -79,6 +79,7 @@ fn home_view(
                 width,
                 resume.as_ref(),
                 None,
+                &DraftTargetKey::Home,
                 palette,
                 callbacks(),
             ))

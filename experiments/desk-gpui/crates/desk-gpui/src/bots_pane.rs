@@ -2412,29 +2412,62 @@ fn bot_in_scope(
     })
 }
 
+type BotFailureTickets = HashMap<ScopedDraftOwnerKey, u64>;
+
+fn record_bot_failure_ticket(
+    tickets: &mut BotFailureTickets,
+    bot: &ScopedDraftOwnerKey,
+    request: u64,
+) {
+    if matches!(bot.scope, DraftConnectionScope::Bound(_)) {
+        tickets.insert(bot.clone(), request);
+    } else {
+        tickets.remove(bot);
+    }
+}
+
+fn settle_bot_failure_ticket(
+    tickets: &mut BotFailureTickets,
+    bot: &ScopedDraftOwnerKey,
+    request: u64,
+) {
+    if tickets.get(bot) == Some(&request) {
+        tickets.remove(bot);
+    }
+}
+
+fn forget_bot_failure_tickets(
+    tickets: &mut BotFailureTickets,
+    scope: &DraftConnectionScope,
+    bot_id: &str,
+) {
+    tickets.retain(|key, _| {
+        !(key.scope == *scope && matches!(&key.target, DraftTargetKey::Bot(id) if id == bot_id))
+    });
+}
+
 fn failed_bot_prompt_owner(
     bot: &ScopedDraftOwnerKey,
     request: u64,
     scope: &DraftConnectionScope,
-    turn_requests: &HashMap<String, u64>,
+    tickets: &BotFailureTickets,
 ) -> Option<String> {
-    bot_in_scope(Some(bot.clone()), scope).filter(|bot_id| {
-        turn_requests
-            .get(bot_id)
-            .is_none_or(|latest| *latest == request)
-    })
+    if !matches!(scope, DraftConnectionScope::Bound(_)) {
+        return None;
+    }
+    bot_in_scope(Some(bot.clone()), scope).filter(|_| tickets.get(bot) == Some(&request))
 }
 
-fn activates_room_outbox_action(keystroke: &gpui::Keystroke) -> bool {
+fn activates_room_outbox_action(keystroke: &gpui::Keystroke, is_held: bool, retry: bool) -> bool {
     let modifiers = &keystroke.modifiers;
-    if modifiers.shift || modifiers.alt || modifiers.control {
-        return false;
-    }
-    match keystroke.key.as_str() {
-        "enter" => true,
-        "space" => !modifiers.platform,
-        _ => false,
-    }
+    retry
+        && !is_held
+        && keystroke.key == "enter"
+        && modifiers.platform
+        && !modifiers.shift
+        && !modifiers.alt
+        && !modifiers.control
+        && !modifiers.function
 }
 
 fn advance_bot_prompt_generation(
@@ -2711,6 +2744,7 @@ pub struct BotsPane {
     bot_prompt_generation: u64,
     failed_bot_drafts: HashMap<ScopedDraftOwnerKey, SubmittedDraft>,
     bot_turn_request: HashMap<String, u64>,
+    bot_failure_tickets: BotFailureTickets,
     last_working_attachments_by_bot: BotRetryAttachments,
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
@@ -2904,6 +2938,7 @@ impl BotsPane {
             bot_prompt_generation: 0,
             failed_bot_drafts: HashMap::new(),
             bot_turn_request: HashMap::new(),
+            bot_failure_tickets: HashMap::new(),
             last_working_attachments_by_bot: HashMap::new(),
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
@@ -3340,6 +3375,33 @@ impl BotsPane {
             .remove(&TranscriptCacheKey::Bot(bot_id.to_string()));
     }
 
+    fn drop_removed_bot_prompts(&mut self, bot_id: &str) {
+        let removed = self.bot_retry_key(bot_id);
+        forget_bot_failure_tickets(
+            &mut self.bot_failure_tickets,
+            self.composer_drafts.current_scope(),
+            bot_id,
+        );
+        let mut dropped: Vec<ComposerAttachment> = self
+            .failed_bot_drafts
+            .remove(&removed)
+            .map(|draft| draft.attachments)
+            .unwrap_or_default();
+        self.pending_bot_prompts.retain(|_, prompt| {
+            if prompt.bot == removed {
+                dropped.append(&mut prompt.attachments);
+                false
+            } else {
+                true
+            }
+        });
+        cleanup_unreferenced_clipboard_attachments(
+            &dropped,
+            &self.pending_attachments,
+            &self.last_working_attachments_by_bot,
+        );
+    }
+
     pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
         let was_active_owner = self.selection.active_room_id().is_none()
             && self.selection.selected_bot_id() == Some(bot_id);
@@ -3349,6 +3411,7 @@ impl BotsPane {
         let was_selected =
             self.update_selection(was_active_owner, |sel, bots| sel.remove_bot(bots, bot_id));
         self.prune_bot_caches(bot_id);
+        self.drop_removed_bot_prompts(bot_id);
         if was_selected {
             self.selected_run_id = None;
             self.context_menu = None;
@@ -6471,22 +6534,16 @@ impl BotsPane {
             self.next_bot_prompt += 1;
             let request = self.next_bot_prompt;
             self.bot_turn_request.insert(bot_id.clone(), request);
+            record_bot_failure_ticket(&mut self.bot_failure_tickets, &submission.bot, request);
             let bound = match &submission.bot.scope {
                 DraftConnectionScope::Bound(scope) => Some(scope.clone()),
                 _ => None,
             };
-            self.pending_bot_prompts.insert(request, submission);
             let Some(scope) = bound else {
-                self.finish_bot_prompt(
-                    request,
-                    Err(
-                        "연결을 확인하는 중이라 보내지 않았어요. 잠시 뒤 다시 보내 주세요."
-                            .to_string(),
-                    ),
-                    cx,
-                );
+                self.refuse_unverified_bot_prompt(bot_id, submission, cx);
                 return;
             };
+            self.pending_bot_prompts.insert(request, submission);
             handler(
                 bot_id,
                 prompt,
@@ -7110,6 +7167,14 @@ impl BotsPane {
         .filter(|bot_id| self.bot_turn_request.get(bot_id) == Some(&request));
         let owns_composer = self.composer_drafts.active_owner() == Some(&submitted.bot);
         let selected = current.is_some() && owns_composer;
+        let is_latest = self.bot_failure_tickets.get(&submitted.bot) == Some(&request);
+        let latest = failed_bot_prompt_owner(
+            &submitted.bot,
+            request,
+            self.composer_drafts.current_scope(),
+            &self.bot_failure_tickets,
+        );
+        settle_bot_failure_ticket(&mut self.bot_failure_tickets, &submitted.bot, request);
         let Err(err_text) = result else {
             cleanup_unreferenced_clipboard_attachments(
                 &submitted.attachments,
@@ -7126,12 +7191,33 @@ impl BotsPane {
             }
             return;
         };
-        let latest = failed_bot_prompt_owner(
-            &submitted.bot,
-            request,
-            self.composer_drafts.current_scope(),
-            &self.bot_turn_request,
+        self.settle_failed_bot_prompt(submitted, latest, is_latest, err_text, cx);
+    }
+
+    fn refuse_unverified_bot_prompt(
+        &mut self,
+        bot_id: String,
+        submitted: SubmittedDraft,
+        cx: &mut Context<Self>,
+    ) {
+        self.settle_failed_bot_prompt(
+            submitted,
+            Some(bot_id),
+            true,
+            "연결을 확인하는 중이라 보내지 않았어요. 잠시 뒤 다시 보내 주세요.".to_string(),
+            cx,
         );
+    }
+
+    fn settle_failed_bot_prompt(
+        &mut self,
+        submitted: SubmittedDraft,
+        latest: Option<String>,
+        is_latest: bool,
+        err_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let owns_composer = self.composer_drafts.active_owner() == Some(&submitted.bot);
         let now = self.now_ms();
         if let Some(bot_id) = &latest
             && let Some(turn) = self.working_turns_by_bot.get_mut(bot_id)
@@ -7152,8 +7238,14 @@ impl BotsPane {
                 &mut self.pending_attachments,
                 &mut self.failed_bot_drafts,
             );
-        } else {
+        } else if is_latest {
             self.park_submitted_draft(submitted);
+        } else {
+            cleanup_unreferenced_clipboard_attachments(
+                &submitted.attachments,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
         }
         cx.notify();
     }
@@ -13840,7 +13932,11 @@ impl BotsPane {
                                 .track_focus(focus)
                                 .on_key_down(cx.listener(
                                     move |this, event: &KeyDownEvent, _, cx| {
-                                        if activates_room_outbox_action(&event.keystroke) {
+                                        if activates_room_outbox_action(
+                                            &event.keystroke,
+                                            event.is_held,
+                                            index == 0,
+                                        ) {
                                             cx.stop_propagation();
                                             activate_key(this, cx);
                                         }
@@ -26101,14 +26197,21 @@ mod tests {
             attachments: vec![file("sent")],
         };
 
-        let mut turns = HashMap::new();
-        turns.insert("bot-1".to_string(), 3);
+        let mut tickets = BotFailureTickets::new();
+        record_bot_failure_ticket(&mut tickets, &bot, 3);
         assert_eq!(
-            failed_bot_prompt_owner(&bot, 3, &account_a, &turns),
+            failed_bot_prompt_owner(&bot, 3, &account_a, &tickets),
             Some("bot-1".to_string())
         );
-        turns.clear();
-        let reconnected = failed_bot_prompt_owner(&bot, 3, &account_a, &turns);
+        let mut generation = 1;
+        let mut turn_requests = HashMap::from([("bot-1".to_string(), 3)]);
+        assert!(advance_bot_prompt_generation(
+            &mut generation,
+            &mut turn_requests,
+            2
+        ));
+        assert!(turn_requests.is_empty());
+        let reconnected = failed_bot_prompt_owner(&bot, 3, &account_a, &tickets);
         assert_eq!(reconnected, Some("bot-1".to_string()));
         assert!(failed_bot_draft_returns_to_composer(
             &submitted(Some(bot.clone())),
@@ -26156,12 +26259,15 @@ mod tests {
         assert_eq!(retries[&bot].text, "보낸 글");
         assert_eq!(retries[&bot].attachments, vec![file("sent")]);
 
-        turns.insert("bot-1".to_string(), 4);
-        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account_a, &turns), None);
-        turns.clear();
-        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account_b, &turns), None);
+        record_bot_failure_ticket(&mut tickets, &bot, 4);
+        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account_a, &tickets), None);
+        assert_eq!(failed_bot_prompt_owner(&bot, 4, &account_b, &tickets), None);
         assert_eq!(
-            failed_bot_prompt_owner(&bot, 3, &DraftConnectionScope::Pending(9), &turns),
+            failed_bot_prompt_owner(&bot, 4, &DraftConnectionScope::Pending(9), &tickets),
+            None
+        );
+        assert_eq!(
+            failed_bot_prompt_owner(&bot, 4, &account_a, &BotFailureTickets::new()),
             None
         );
         assert!(!failed_bot_draft_returns_to_composer(
@@ -26181,23 +26287,217 @@ mod tests {
         ));
     }
 
+    struct FailedBotPromptHarness {
+        tickets: BotFailureTickets,
+        store: crate::project_home_starters::IsolatedDraftStore,
+        composer: ComposerBuffer,
+        pending: Vec<ComposerAttachment>,
+        retries: HashMap<ScopedDraftOwnerKey, SubmittedDraft>,
+    }
+
+    impl FailedBotPromptHarness {
+        fn bound(scope: &DraftConnectionScope, bot_id: &str) -> Self {
+            let mut harness = Self {
+                tickets: BotFailureTickets::new(),
+                store: crate::project_home_starters::IsolatedDraftStore::empty(),
+                composer: ComposerBuffer::default(),
+                pending: Vec::new(),
+                retries: HashMap::new(),
+            };
+            harness.enter(scope, bot_id);
+            harness
+        }
+
+        fn enter(&mut self, scope: &DraftConnectionScope, bot_id: &str) {
+            self.store.on_connection_scope_changed(
+                scope.clone(),
+                &mut self.composer,
+                &mut self.pending,
+            );
+            self.store.switch_target(
+                DraftTargetKey::Bot(bot_id.to_string()),
+                &mut self.composer,
+                &mut self.pending,
+            );
+        }
+
+        fn fail(&mut self, submitted: SubmittedDraft, request: u64) -> Option<String> {
+            let is_latest = self.tickets.get(&submitted.bot) == Some(&request);
+            let latest = failed_bot_prompt_owner(
+                &submitted.bot,
+                request,
+                self.store.current_scope(),
+                &self.tickets,
+            );
+            settle_bot_failure_ticket(&mut self.tickets, &submitted.bot, request);
+            let owns = self.store.active_owner() == Some(&submitted.bot);
+            if failed_bot_draft_returns_to_composer(&submitted, latest.as_deref(), owns) {
+                restore_failed_bot_draft(
+                    submitted,
+                    &mut self.composer,
+                    &mut self.pending,
+                    &mut self.retries,
+                );
+            } else if is_latest && let Some(owner) = submitted.owner {
+                self.store
+                    .restore_if_absent(owner, submitted.text, submitted.attachments);
+            }
+            latest
+        }
+    }
+
+    #[test]
+    fn superseded_bot_failure_never_restores_after_generation_or_account_switch() {
+        let account_a = DraftConnectionScope::Bound(Arc::from("server#acct:a"));
+        let account_b = DraftConnectionScope::Bound(Arc::from("server#acct:b"));
+        let bot_a = bot_retry_key(&account_a, "bot-1");
+        let bot_b = bot_retry_key(&account_b, "bot-1");
+        let file = |name: &str| ComposerAttachment {
+            path: PathBuf::from(name),
+            name: name.into(),
+            size_bytes: 1,
+            kind: crate::composer::ComposerAttachmentKind::File,
+            media_type: "text/plain".into(),
+        };
+        let sent = |bot: &ScopedDraftOwnerKey, text: &str| SubmittedDraft {
+            owner: Some(bot.clone()),
+            bot: bot.clone(),
+            text: text.into(),
+            attachments: vec![file(text)],
+        };
+
+        for latest_first in [true, false] {
+            let mut h = FailedBotPromptHarness::bound(&account_a, "bot-1");
+            record_bot_failure_ticket(&mut h.tickets, &bot_a, 3);
+            record_bot_failure_ticket(&mut h.tickets, &bot_a, 4);
+            let mut generation = 1;
+            let mut turn_requests = HashMap::from([("bot-1".to_string(), 4)]);
+            assert!(advance_bot_prompt_generation(
+                &mut generation,
+                &mut turn_requests,
+                2
+            ));
+            assert!(turn_requests.is_empty());
+            let order = if latest_first { [4, 3] } else { [3, 4] };
+            for request in order {
+                let text = if request == 4 { "넷째" } else { "셋째" };
+                let latest = h.fail(sent(&bot_a, text), request);
+                assert_eq!(latest.is_some(), request == 4, "{latest_first} {request}");
+            }
+            assert_eq!(h.composer.text(), "넷째", "{latest_first}");
+            assert_eq!(h.pending, vec![file("넷째")]);
+            assert!(h.retries.is_empty());
+            assert!(h.tickets.is_empty());
+        }
+
+        let mut h = FailedBotPromptHarness::bound(&account_a, "bot-1");
+        h.composer.replace_text_in_range(None, "새 글");
+        h.pending = vec![file("새 파일")];
+        record_bot_failure_ticket(&mut h.tickets, &bot_a, 3);
+        record_bot_failure_ticket(&mut h.tickets, &bot_a, 4);
+        assert!(h.fail(sent(&bot_a, "넷째"), 4).is_some());
+        assert!(h.fail(sent(&bot_a, "셋째"), 3).is_none());
+        assert_eq!(h.composer.text(), "새 글");
+        assert_eq!(h.pending, vec![file("새 파일")]);
+        assert_eq!(h.retries[&bot_a].text, "넷째");
+        assert_eq!(h.retries[&bot_a].attachments, vec![file("넷째")]);
+
+        let mut h = FailedBotPromptHarness::bound(&account_a, "bot-1");
+        record_bot_failure_ticket(&mut h.tickets, &bot_a, 3);
+        record_bot_failure_ticket(&mut h.tickets, &bot_a, 4);
+        h.enter(&account_b, "bot-1");
+        record_bot_failure_ticket(&mut h.tickets, &bot_b, 5);
+        assert!(h.fail(sent(&bot_a, "셋째"), 3).is_none());
+        assert!(h.composer.text().is_empty());
+        assert!(h.pending.is_empty());
+        h.enter(&account_a, "bot-1");
+        assert!(h.composer.text().is_empty());
+        assert!(h.pending.is_empty());
+        assert_eq!(h.fail(sent(&bot_a, "넷째"), 4), Some("bot-1".to_string()));
+        assert_eq!(h.composer.text(), "넷째");
+        assert_eq!(h.pending, vec![file("넷째")]);
+        assert_eq!(h.tickets.get(&bot_b), Some(&5));
+        assert!(h.fail(sent(&bot_b, "다섯째"), 5).is_none());
+        assert_eq!(h.composer.text(), "넷째");
+        assert_eq!(h.pending, vec![file("넷째")]);
+
+        let mut h = FailedBotPromptHarness::bound(&account_a, "bot-1");
+        record_bot_failure_ticket(&mut h.tickets, &bot_a, 4);
+        h.store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(9),
+            &mut h.composer,
+            &mut h.pending,
+        );
+        assert!(h.fail(sent(&bot_a, "넷째"), 4).is_none());
+        assert!(h.composer.text().is_empty());
+        assert!(h.pending.is_empty());
+        h.enter(&account_a, "bot-1");
+        assert_eq!(h.composer.text(), "넷째");
+        assert_eq!(h.pending, vec![file("넷째")]);
+        let pending_scope = DraftConnectionScope::Pending(9);
+        let pending_bot = bot_retry_key(&pending_scope, "bot-1");
+        record_bot_failure_ticket(&mut h.tickets, &pending_bot, 6);
+        assert!(!h.tickets.contains_key(&pending_bot));
+        assert_eq!(
+            failed_bot_prompt_owner(&pending_bot, 6, &pending_scope, &h.tickets),
+            None
+        );
+
+        let mut tickets = BotFailureTickets::from([(bot_a.clone(), 4), (bot_b.clone(), 5)]);
+        forget_bot_failure_tickets(&mut tickets, &account_a, "bot-1");
+        assert_eq!(
+            failed_bot_prompt_owner(&bot_a, 4, &account_a, &tickets),
+            None
+        );
+        assert_eq!(tickets.get(&bot_b), Some(&5));
+    }
+
     #[test]
     fn room_outbox_buttons_activate_with_enter_and_space_only() {
         let parse = |key: &str| gpui::Keystroke::parse(key).expect("keystroke");
-        for key in ["enter", "space", "cmd-enter"] {
-            assert!(activates_room_outbox_action(&parse(key)), "{key}");
-        }
+        assert!(activates_room_outbox_action(
+            &parse("cmd-enter"),
+            false,
+            true
+        ));
+        assert!(!activates_room_outbox_action(
+            &parse("cmd-enter"),
+            true,
+            true
+        ));
+        assert!(!activates_room_outbox_action(
+            &parse("cmd-enter"),
+            false,
+            false
+        ));
+        assert!(!activates_room_outbox_action(
+            &parse("cmd-enter"),
+            true,
+            false
+        ));
         for key in [
+            "enter",
+            "space",
             "shift-enter",
             "alt-enter",
             "ctrl-enter",
+            "cmd-shift-enter",
+            "cmd-alt-enter",
+            "cmd-ctrl-enter",
             "cmd-space",
             "shift-space",
             "tab",
             "escape",
             "a",
         ] {
-            assert!(!activates_room_outbox_action(&parse(key)), "{key}");
+            for retry in [true, false] {
+                for is_held in [false, true] {
+                    assert!(
+                        !activates_room_outbox_action(&parse(key), is_held, retry),
+                        "{key} retry={retry} held={is_held}"
+                    );
+                }
+            }
         }
     }
 
@@ -26230,11 +26530,12 @@ mod tests {
         ));
         assert_eq!(generation, 2);
         assert_eq!(turns.get("bot-1"), Some(&4));
+        let tickets = BotFailureTickets::from([(bot.clone(), 4)]);
         assert_eq!(
-            failed_bot_prompt_owner(&bot, 4, &account, &turns),
+            failed_bot_prompt_owner(&bot, 4, &account, &tickets),
             Some("bot-1".to_string())
         );
-        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account, &turns), None);
+        assert_eq!(failed_bot_prompt_owner(&bot, 3, &account, &tickets), None);
 
         assert!(advance_bot_prompt_generation(
             &mut generation,
