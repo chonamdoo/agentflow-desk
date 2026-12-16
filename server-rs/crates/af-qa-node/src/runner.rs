@@ -24,6 +24,7 @@ use crate::probe::{DeviceProbe, DeviceProbeResult, HygieneFinding, HygieneReport
 pub const DEFAULT_POLL_MS: u64 = 2_000;
 pub const DEFAULT_HEARTBEAT_MS: u64 = 5_000;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+pub const RECOVERY_REPORT_4XX_MAX_ATTEMPTS: u32 = 3;
 const STARTED_RETRY_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_BACKOFF: Duration = Duration::from_millis(200);
@@ -37,6 +38,7 @@ pub fn gate_lease_check_budget(lease_ttl_ms: u64) -> Duration {
 enum ReportDelivery {
     Accepted,
     TerminalRejected,
+    ClientErrorExhausted,
     Pending,
 }
 
@@ -396,9 +398,20 @@ impl QaNodeRunner {
                         recovered += 1;
                     }
                 }
-                JournalState::Reporting { lease_id, body, .. } => {
+                JournalState::Reporting {
+                    lease_id,
+                    body,
+                    result_sha256,
+                    client_error_retries,
+                } => {
                     if self
-                        .resend_journaled_report(&entry, lease_id, &body)
+                        .resend_journaled_report(
+                            &entry,
+                            lease_id,
+                            &body,
+                            &result_sha256,
+                            client_error_retries,
+                        )
                         .await?
                         .closes_journal()
                     {
@@ -423,9 +436,9 @@ impl QaNodeRunner {
     ) -> Result<ReportDelivery, RunnerError> {
         let report = build_interrupted_report(&lease_id, &self.config.node_id);
         let result_sha = report.result_sha256.clone().unwrap_or_default();
-        let reporting = entry.with_reporting(lease_id.clone(), report.clone(), result_sha);
+        let reporting = entry.with_reporting(lease_id.clone(), report.clone(), result_sha.clone());
         self.journal.update_atomic(&reporting)?;
-        self.resend_journaled_report(&reporting, lease_id, &report)
+        self.resend_journaled_report(&reporting, lease_id, &report, &result_sha, 0)
             .await
     }
 
@@ -434,19 +447,34 @@ impl QaNodeRunner {
         entry: &JournalEntry,
         lease_id: String,
         body: &ReportAttemptRequest,
+        result_sha256: &str,
+        client_error_retries: u32,
     ) -> Result<ReportDelivery, RunnerError> {
-        let delivery = match self
+        let (delivery, outcome) = match self
             .client
             .report(&entry.request_id, &entry.platform, entry.attempt, body)
             .await
         {
-            Ok(_) => ReportDelivery::Accepted,
-            Err(err) if is_terminal_report_conflict(&err) => ReportDelivery::TerminalRejected,
+            Ok(_) => (ReportDelivery::Accepted, "reported"),
+            Err(err) if is_terminal_report_conflict(&err) => {
+                (ReportDelivery::TerminalRejected, "report_terminal")
+            }
+            Err(err) if is_bounded_report_client_error(&err) => {
+                let next_retries = client_error_retries.saturating_add(1);
+                if next_retries >= RECOVERY_REPORT_4XX_MAX_ATTEMPTS {
+                    (ReportDelivery::ClientErrorExhausted, "report_rejected_4xx")
+                } else {
+                    let updated = entry.with_reporting_retry(
+                        lease_id,
+                        body.clone(),
+                        result_sha256.to_string(),
+                        next_retries,
+                    );
+                    self.journal.update_atomic(&updated)?;
+                    return Ok(ReportDelivery::Pending);
+                }
+            }
             Err(_) => return Ok(ReportDelivery::Pending),
-        };
-        let outcome = match delivery {
-            ReportDelivery::Accepted => "reported",
-            _ => "report_terminal",
         };
         let completed = entry.with_completed(lease_id, outcome);
         self.journal.update_atomic(&completed)?;
@@ -900,19 +928,38 @@ impl QaNodeRunner {
                     let reporting_entry = active_entry.with_reporting(
                         job.lease_id.clone(),
                         blocked_report.clone(),
-                        result_sha,
+                        result_sha.clone(),
                     );
                     self.journal.update_atomic(&reporting_entry)?;
-                    let reported_blocked = self
+                    let reported_blocked = match self
                         .client
                         .report(&job.request_id, &job.platform, job.attempt, &blocked_report)
                         .await
-                        .is_ok();
-                    if reported_blocked {
-                        let completed = reporting_entry
-                            .with_completed(job.lease_id.clone(), "artifact_upload_failed");
-                        self.journal.update_atomic(&completed)?;
-                    }
+                    {
+                        Ok(_) => {
+                            let completed = reporting_entry
+                                .with_completed(job.lease_id.clone(), "artifact_upload_failed");
+                            self.journal.update_atomic(&completed)?;
+                            true
+                        }
+                        Err(err) if is_terminal_report_conflict(&err) => {
+                            let completed = reporting_entry
+                                .with_completed(job.lease_id.clone(), "report_terminal");
+                            self.journal.update_atomic(&completed)?;
+                            false
+                        }
+                        Err(err) if is_bounded_report_client_error(&err) => {
+                            let updated = reporting_entry.with_reporting_retry(
+                                job.lease_id.clone(),
+                                blocked_report,
+                                result_sha,
+                                1,
+                            );
+                            let _ = self.journal.update_atomic(&updated);
+                            false
+                        }
+                        Err(_) => false,
+                    };
                     return Ok(RunOnceOutcome::ArtifactUploadFailed {
                         request_id: job.request_id,
                         platform: job.platform,
@@ -948,8 +995,11 @@ impl QaNodeRunner {
         };
         let result_sha = compute_report_sha256(&report_req);
         report_req.result_sha256 = Some(result_sha.clone());
-        let reporting_entry =
-            active_entry.with_reporting(job.lease_id.clone(), report_req.clone(), result_sha);
+        let reporting_entry = active_entry.with_reporting(
+            job.lease_id.clone(),
+            report_req.clone(),
+            result_sha.clone(),
+        );
         self.journal.update_atomic(&reporting_entry)?;
 
         match self
@@ -985,7 +1035,18 @@ impl QaNodeRunner {
                     lease_id: job.lease_id,
                 })
             }
-            Err(err) => Err(RunnerError::Client(err)),
+            Err(err) => {
+                if is_bounded_report_client_error(&err) {
+                    let updated = reporting_entry.with_reporting_retry(
+                        job.lease_id.clone(),
+                        report_req,
+                        result_sha,
+                        1,
+                    );
+                    let _ = self.journal.update_atomic(&updated);
+                }
+                Err(RunnerError::Client(err))
+            }
         }
     }
 }
@@ -1045,9 +1106,27 @@ fn is_terminal_report_conflict(err: &ClientError) -> bool {
         ClientError::HttpStatus { status: 409, code, .. }
             if matches!(
                 code.as_str(),
-                "attempt_cancelled" | "stale_lease" | "result_conflict"
+                "attempt_cancelled"
+                    | "stale_lease"
+                    | "result_conflict"
+                    | "qa_request_not_active"
             )
     )
+}
+
+fn is_bounded_report_client_error(err: &ClientError) -> bool {
+    if is_terminal_report_conflict(err) {
+        return false;
+    }
+    match err {
+        ClientError::HttpStatus { status, .. } => {
+            (400..500).contains(status) && !matches!(*status, 408 | 429)
+        }
+        ClientError::Unauthorized { .. }
+        | ClientError::Forbidden { .. }
+        | ClientError::InvalidParameter(_) => true,
+        _ => false,
+    }
 }
 
 fn is_transient_error(err: &ClientError) -> bool {

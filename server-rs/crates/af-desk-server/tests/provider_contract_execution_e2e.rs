@@ -164,7 +164,25 @@ impl ProviderPolicyFx {
                     Some("completed" | "failed" | "interrupted")
                 )
             {
-                return body;
+                let state = self.srv.as_ref().expect("running server").batch3_state();
+                let session_lock = state.session_lock(sid);
+                let has_live_runner = {
+                    let _guard = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        session_lock.lock(),
+                    )
+                    .await
+                    .expect("session lock did not release after terminal turn");
+                    state
+                        .active_turns
+                        .lock()
+                        .expect("active_turns lock")
+                        .contains_key(sid)
+                };
+                if !has_live_runner && !self.db().has_active_session_turn(sid).expect("active turn")
+                {
+                    return body;
+                }
             }
             assert!(Instant::now() < deadline, "session {sid} did not settle");
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -656,16 +674,29 @@ async fn n02_send_now_reports_order_2a_before_model_allowlist() {
     fx.shutdown().await;
 }
 
-fn turn_status(fx: &ProviderPolicyFx, turn_id: &str) -> String {
-    fx.db()
+fn turn_status(db: &DeskDb, turn_id: &str) -> String {
+    db.with_conn(|conn| {
+        Ok(
+            conn.query_row("SELECT status FROM turns WHERE id = ?1", [turn_id], |row| {
+                row.get::<_, String>(0)
+            })?,
+        )
+    })
+    .expect("turn status")
+}
+
+fn turn_error(db: &DeskDb, turn_id: &str) -> Value {
+    let raw = db
         .with_conn(|conn| {
             Ok(
-                conn.query_row("SELECT status FROM turns WHERE id = ?1", [turn_id], |row| {
-                    row.get::<_, String>(0)
+                conn.query_row("SELECT error FROM turns WHERE id = ?1", [turn_id], |row| {
+                    row.get::<_, Option<String>>(0)
                 })?,
             )
         })
-        .expect("turn status")
+        .expect("turn error")
+        .expect("turn error json");
+    serde_json::from_str(&raw).expect("parse turn error json")
 }
 
 #[tokio::test]
@@ -689,8 +720,8 @@ async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
     assert_eq!(patched["error"]["code"], "model_not_allowed", "{patched}");
     force_stale_provider(&fx, &sid, "codex");
 
-    let queued = fx
-        .db()
+    let db = fx.db();
+    let queued = db
         .append_session_turn_message(
             &sid,
             "messages",
@@ -699,19 +730,21 @@ async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
         )
         .expect("append queued turn");
     let q_tid = queued["turnId"].as_str().expect("turn id").to_string();
-    fx.db()
-        .with_write_tx(|tx| {
-            tx.execute(
-                "UPDATE turns SET status = 'queued' WHERE session_id = ?1 AND id = ?2",
-                af_desk_db::rusqlite::params![&sid, &q_tid],
-            )?;
-            tx.execute(
-                "UPDATE sessions SET status = 'interrupted' WHERE id = ?1",
-                af_desk_db::rusqlite::params![&sid],
-            )?;
-            Ok(())
-        })
-        .expect("orphan queued turn");
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE turns SET status = 'queued' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&sid, &q_tid],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET status = 'interrupted' WHERE id = ?1",
+            af_desk_db::rusqlite::params![&sid],
+        )?;
+        Ok(())
+    })
+    .expect("orphan queued turn");
+    let prov = af_desk_server::policy_shadow::TurnProvenance::for_actor("owner");
+    af_desk_server::policy_shadow::park_queued_turn_provenance_db(&db, &sid, &q_tid, prov)
+        .expect("park provenance");
 
     let (st, body) = fx
         .req(
@@ -725,8 +758,111 @@ async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
         body["error"]["code"], "credential_forwarding_forbidden",
         "{body}"
     );
-    assert_eq!(turn_status(&fx, &q_tid), "failed");
-    assert!(!fx.db().has_active_session_turn(&sid).expect("active turn"));
+    assert_eq!(turn_status(&db, &q_tid), "failed");
+    let err = turn_error(&db, &q_tid);
+    assert_eq!(err["code"], "credential_forwarding_forbidden", "{err}");
+    assert_eq!(err["retryable"], false, "{err}");
+    assert_eq!(
+        af_desk_server::policy_shadow::peek_queued_turn_provenance_db(&db, &sid, &q_tid),
+        None
+    );
+    assert!(!db.has_active_session_turn(&sid).expect("active turn"));
+    assert_eq!(fx.invocation_lines().len(), 1);
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn n02_resume_recovery_contract_denial_keeps_provenance_when_fail_write_errors() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    create_claude_account(&fx, "acc-n02-recover-err").await;
+    let (st, created) = start_session(
+        &fx,
+        "claude",
+        Some("acc-n02-recover-err"),
+        "N02_RECOVER_ERR",
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_session_terminal(&sid).await;
+    force_stale_provider(&fx, &sid, "codex");
+
+    let db = fx.db();
+    let queued = db
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({ "input": { "text": "N02_RECOVER_ERR_QUEUED" } }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("append queued turn");
+    let q_tid = queued["turnId"].as_str().expect("turn id").to_string();
+    db.with_write_tx(|tx| {
+        tx.execute(
+            "UPDATE turns SET status = 'queued' WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![&sid, &q_tid],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET status = 'interrupted' WHERE id = ?1",
+            af_desk_db::rusqlite::params![&sid],
+        )?;
+        tx.execute_batch(
+            "CREATE TRIGGER n02_block_turn_fail \
+             BEFORE UPDATE ON turns \
+             WHEN NEW.status = 'failed' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'simulated fail_session_turn write failure'); \
+             END;",
+        )?;
+        Ok(())
+    })
+    .expect("orphan queued turn with trigger");
+    let prov = af_desk_server::policy_shadow::TurnProvenance::for_actor("owner");
+    af_desk_server::policy_shadow::park_queued_turn_provenance_db(&db, &sid, &q_tid, prov)
+        .expect("park provenance");
+
+    let (st, body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/resume-recovery"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(turn_status(&db, &q_tid), "queued");
+    assert_eq!(
+        af_desk_server::policy_shadow::peek_queued_turn_provenance_db(&db, &sid, &q_tid),
+        Some(prov)
+    );
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    db.with_write_tx(|tx| {
+        tx.execute_batch("DROP TRIGGER n02_block_turn_fail;")?;
+        Ok(())
+    })
+    .expect("drop fail trigger");
+
+    let (st, body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/resume-recovery"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"]["code"], "credential_forwarding_forbidden",
+        "{body}"
+    );
+    assert_eq!(turn_status(&db, &q_tid), "failed");
+    let err = turn_error(&db, &q_tid);
+    assert_eq!(err["code"], "credential_forwarding_forbidden", "{err}");
+    assert_eq!(err["retryable"], false, "{err}");
+    assert_eq!(
+        af_desk_server::policy_shadow::peek_queued_turn_provenance_db(&db, &sid, &q_tid),
+        None
+    );
+    assert!(!db.has_active_session_turn(&sid).expect("active turn"));
     assert_eq!(fx.invocation_lines().len(), 1);
     fx.shutdown().await;
 }

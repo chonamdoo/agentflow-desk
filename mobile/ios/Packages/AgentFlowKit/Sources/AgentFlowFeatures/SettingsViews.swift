@@ -201,6 +201,7 @@ public struct SettingsView: View {
     let connection: ConnectionStore
     private let bots: BotsStore?
     private let accountFailover: AccountFailoverStore?
+    private let reviewConfigClient: (any ReviewConfigClientProtocol)?
     private let mcpInstalls: [McpInstallSummary]
     private let connectors: [ConnectorHealthSummary]
     private let connectorsError: String?
@@ -215,9 +216,21 @@ public struct SettingsView: View {
     @State private var actionRelay: SettingsActionRelay
     private var controls: PreferenceControls?
 
-    func focused(on page: DeskPreference, router: AppRouter, images: ImagePreferences) -> Self {
+    func focused(
+        on page: DeskPreference,
+        router: AppRouter,
+        images: ImagePreferences,
+        onSelectPage: ((DeskPreference) -> Void)? = nil
+    ) -> Self {
         var detail = self
-        detail.controls = PreferenceControls(page: page, connection: connection, failover: accountFailover, router: router, images: images)
+        detail.controls = PreferenceControls(
+            page: page,
+            connection: connection,
+            failover: accountFailover,
+            router: router,
+            images: images,
+            onSelectPage: onSelectPage
+        )
         return detail
     }
 
@@ -225,6 +238,7 @@ public struct SettingsView: View {
         connection: ConnectionStore,
         bots: BotsStore? = nil,
         accountFailover: AccountFailoverStore? = nil,
+        reviewConfigClient: (any ReviewConfigClientProtocol)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
         connectors: [ConnectorHealthSummary] = [],
         connectorsError: String? = nil,
@@ -240,6 +254,7 @@ public struct SettingsView: View {
         self.connection = connection
         self.bots = bots
         self.accountFailover = accountFailover
+        self.reviewConfigClient = reviewConfigClient
         self.mcpInstalls = mcpInstalls
         self.connectors = connectors
         self.connectorsError = connectorsError
@@ -305,6 +320,13 @@ public struct SettingsView: View {
                 }
                 if let accountFailover, page == nil || page == .accounts {
                     SettingsAccountFailoverGate(connection: connection, accountFailover: accountFailover)
+                }
+                if page == .codeReview {
+                    SettingsCodeReviewGate(
+                        connection: connection,
+                        clientOverride: reviewConfigClient,
+                        onOpenAccounts: controls?.onSelectPage.map { select in { select(.accounts) } }
+                    )
                 }
                 if page == nil || page == .flow {
                     SettingsBrowseSectionView(

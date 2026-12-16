@@ -90,7 +90,8 @@ final class WorkspaceNavigationTests: XCTestCase {
     func testSettingsSearchIncludesActionAliasesAndClears() {
         XCTAssertEqual(DeskPreference.matches(" 색상 "), [.bots])
         XCTAssertEqual(DeskPreference.matches("조용한 시간"), [.notifications])
-        XCTAssertEqual(DeskPreference.matches(""), DeskPreference.allCases)
+        XCTAssertEqual(DeskPreference.matches(""), DeskPreference.allCases.filter { $0 != .codeReview })
+        XCTAssertEqual(DeskPreference.matches("", parallelReviewAvailable: true), DeskPreference.allCases)
     }
 
     func testUtilityModelSearchAndTitleRequireExplicitSnapshotSupport() throws {

@@ -1,4 +1,4 @@
-import type { UserInputInit } from "@codeden/contracts";
+import { type QuoteRef, RECALL_MAX_QUOTE_REFS, type UserInputInit } from "@codeden/contracts";
 import { create } from "zustand";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
 import type { MaterialDraftRef } from "@/lib/project-materials";
@@ -16,6 +16,8 @@ export interface NewSessionDraft {
   workKey: string;
   starterIssue?: StarterIssueDraftRef | null;
   materialRef?: MaterialDraftRef | null;
+  quoteRefs?: readonly QuoteRef[];
+  excludedMemoryIds?: readonly string[];
 }
 
 export const emptyNewSessionDraft: NewSessionDraft = {
@@ -30,6 +32,9 @@ interface NewSessionState {
   setWorkKey: (projectId: string, workKey: string) => void;
   setStarterIssue: (projectId: string, starterIssue: StarterIssueDraftRef | null) => void;
   setMaterialRef: (projectId: string, materialRef: MaterialDraftRef | null) => void;
+  addQuoteRef: (projectId: string, ref: QuoteRef) => void;
+  removeQuoteRef: (projectId: string, ref: Pick<QuoteRef, "sessionId" | "itemId">) => void;
+  setExcludedMemoryIds: (projectId: string, ids: readonly string[]) => void;
   reset: (projectId: string) => void;
   setFirstMessage: (sessionId: string, input: UserInputInit) => void;
 }
@@ -76,6 +81,41 @@ export const useNewSessionStore = create<NewSessionState>()((set) => {
           drafts: {
             ...s.drafts,
             [projectId]: materialRef ? { ...rest, materialRef } : rest,
+          },
+        };
+      }),
+    addQuoteRef: (projectId, ref) =>
+      update((s) => {
+        const d = getNewSessionDraft(s, projectId);
+        const kept = (d.quoteRefs ?? []).filter(
+          (q) => q.sessionId !== ref.sessionId || q.itemId !== ref.itemId,
+        );
+        if (kept.length >= RECALL_MAX_QUOTE_REFS) return {};
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: { ...d, quoteRefs: [...kept, ref] },
+          },
+        };
+      }),
+    removeQuoteRef: (projectId, ref) =>
+      update((s) => {
+        const { quoteRefs, ...rest } = getNewSessionDraft(s, projectId);
+        const kept = (quoteRefs ?? []).filter(
+          (q) => q.sessionId !== ref.sessionId || q.itemId !== ref.itemId,
+        );
+        return {
+          drafts: { ...s.drafts, [projectId]: kept.length ? { ...rest, quoteRefs: kept } : rest },
+        };
+      }),
+    setExcludedMemoryIds: (projectId, ids) =>
+      update((s) => {
+        const { excludedMemoryIds: _prev, ...rest } = getNewSessionDraft(s, projectId);
+        const unique = [...new Set(ids)].sort();
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: unique.length ? { ...rest, excludedMemoryIds: unique } : rest,
           },
         };
       }),

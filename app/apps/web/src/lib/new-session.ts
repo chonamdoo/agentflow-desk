@@ -5,11 +5,13 @@ import {
   type GitHubIssueRef,
   type MaterialRef,
   type ProviderInfo,
+  type QuoteRef,
   type ReasoningEffort,
   type StartSessionRequestInit,
   type StartWorkResult,
   type UserInputInit,
 } from "@codeden/contracts";
+import type { RecallBlockReason } from "@/lib/recall";
 
 /**
  * The New session draft (§13): a session view whose first send starts the session. These are
@@ -149,6 +151,12 @@ export function pickModel(
 }
 
 /** `POST /api/sessions` for the draft's first message. */
+export interface StartRecall {
+  quoteRefs?: readonly QuoteRef[];
+  excludeMemoryIds?: readonly string[];
+  verify?: () => Promise<RecallBlockReason | null>;
+}
+
 export function buildStartRequest(
   projectId: string,
   input: UserInputInit,
@@ -156,6 +164,7 @@ export function buildStartRequest(
   workKey: string,
   issue?: GitHubIssueRef | null,
   materialRef?: MaterialRef | null,
+  recall?: StartRecall,
 ): StartSessionRequestInit {
   const key = workKey.trim();
   return {
@@ -174,6 +183,8 @@ export function buildStartRequest(
     ...(key ? { workKey: key } : {}),
     ...(issue ? { issue } : {}),
     ...(materialRef ? { materialRef } : {}),
+    ...(recall?.quoteRefs?.length ? { quoteRefs: [...recall.quoteRefs] } : {}),
+    ...(recall?.excludeMemoryIds?.length ? { excludeMemoryIds: [...recall.excludeMemoryIds] } : {}),
     ...(resolved.workspace === "repo_root" ? { workspace: { mode: "repo_root" as const } } : {}),
   };
 }

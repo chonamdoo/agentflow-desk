@@ -1880,4 +1880,166 @@ mod tests {
         assert!(!serialized.contains("RAW_OVERSIZE_SID_"));
         assert!(!serialized.contains("RAW_OVERSIZE_IID_"));
     }
+
+    #[tokio::test]
+    async fn owner_search_and_source_resolve_af_project_alias_bidirectionally_and_exclude_non_wire_role()
+     {
+        use http_body_util::BodyExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "af-cr1-alias-unit-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = root.join("data");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let canonical_repo = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+
+        let db = std::sync::Arc::new(
+            DeskDb::open(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "Unit Aliased Project",
+                "slug": "unit-aliased-project",
+                "path": repo.display().to_string()
+            }))
+            .expect("create project");
+        let af_public_id = "af-unit-alias-proj";
+        assert_ne!(proj.id, af_public_id);
+
+        let (agent_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": repo.display().to_string()
+            }))
+            .expect("agent session");
+        let agent_msg = db
+            .append_session_turn_message(
+                &agent_sess.id,
+                "messages",
+                &json!({ "text": "UNIT_ALIAS_TOKEN_1457 allowed owner message" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("agent owner message");
+        let agent_item_id = agent_msg["itemId"]
+            .as_str()
+            .expect("agent itemId")
+            .to_string();
+
+        let (bot_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": repo.display().to_string()
+            }))
+            .expect("bot session");
+        let bot_msg = db
+            .append_session_turn_message(
+                &bot_sess.id,
+                "messages",
+                &json!({ "text": "UNIT_ALIAS_TOKEN_1457 excluded bot message" }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("bot owner message");
+        let bot_item_id = bot_msg["itemId"].as_str().expect("bot itemId").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'bot' WHERE id = ?1",
+                af_desk_db::rusqlite::params![bot_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("set bot role");
+
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+            .apply_snapshot_value(&json!({
+                "schema": "af-board/1",
+                "projects": [{
+                    "id": af_public_id,
+                    "path": canonical_repo.display().to_string(),
+                    "board": { "runs": [] }
+                }]
+            }))
+            .expect("apply alias projection");
+        assert!(applied.is_complete());
+
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let settings = json!({ "sessions": { "conversationQuote": true } });
+        let ctx = Batch1Context {
+            grant: af_policy::ElevationGrant::Absent,
+            actor: "desktop_owner:local-human",
+            db: &db,
+            af_attach: None,
+            data_dir: &data_dir,
+            version: "test",
+            started_at: std::time::Instant::now(),
+            host_state: &host_state,
+            model_discovery: None,
+            csp_host: None,
+            skip_csp: true,
+            host_mode: crate::config::HostMode::Normal,
+            raw_query: None,
+            capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
+            recall_scope: Ok(RecallProjectScope::Unrestricted),
+        };
+
+        for query_project_id in [af_public_id, proj.id.as_str()] {
+            let resp = handle_owner_transcript_search(
+                &ctx,
+                OwnerTranscriptSearchRequest {
+                    query_text: "UNIT_ALIAS_TOKEN_1457".to_string(),
+                    project_id: Some(query_project_id.to_string()),
+                    session_id: None,
+                    role: None,
+                    exclude_archived: false,
+                    limit: 10,
+                    cursor: None,
+                },
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json");
+            let hits = parsed["hits"].as_array().expect("hits");
+            assert_eq!(hits.len(), 1, "{query_project_id}: {parsed}");
+            assert_eq!(hits[0]["sessionId"], json!(agent_sess.id));
+            assert_eq!(hits[0]["itemId"], json!(agent_item_id));
+            assert_eq!(hits[0]["projectId"], json!(af_public_id));
+        }
+
+        let source_resp = handle_get_item_source(&agent_sess.id, &agent_item_id, &ctx).await;
+        assert_eq!(source_resp.status(), StatusCode::OK);
+        let source_bytes = source_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("source body")
+            .to_bytes();
+        let source_json: Value = serde_json::from_slice(&source_bytes).expect("source json");
+        assert_eq!(source_json["projectId"], json!(af_public_id));
+
+        let bot_source_resp = handle_get_item_source(&bot_sess.id, &bot_item_id, &ctx).await;
+        assert_eq!(bot_source_resp.status(), StatusCode::NOT_FOUND);
+        let bot_bytes = bot_source_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("bot body")
+            .to_bytes();
+        let bot_json: Value = serde_json::from_slice(&bot_bytes).expect("bot json");
+        assert_eq!(bot_json["error"]["code"], json!("source_item_not_found"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

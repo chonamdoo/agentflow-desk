@@ -2500,10 +2500,7 @@ pub async fn handle(
                                 db.next_queued_session_turn_with_attachments(&sid_c)?
                             && db.turn_subscription_model(&sid_c, &q_turn)?.is_none()
                         {
-                            crate::policy_shadow::take_queued_turn_provenance_db(
-                                db, &sid_c, &q_turn,
-                            );
-                            db.fail_session_turn(
+                            let failed = db.fail_session_turn(
                                 &sid_c,
                                 &q_thread,
                                 &q_turn,
@@ -2511,6 +2508,11 @@ pub async fn handle(
                                 crate::policy_shadow::stop_deny_message(reason),
                                 None,
                             )?;
+                            if failed.get("ok").and_then(Value::as_bool) == Some(true) {
+                                crate::policy_shadow::take_queued_turn_provenance_db(
+                                    db, &sid_c, &q_turn,
+                                );
+                            }
                         }
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
                     }

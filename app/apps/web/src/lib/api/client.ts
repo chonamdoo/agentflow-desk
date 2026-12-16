@@ -8,6 +8,8 @@ import type {
   AfOperationResult,
   AfRecordUiRenderRequest,
   AfState,
+  ApproveRecallMemoryRequest,
+  ApproveRecallMemoryResponse,
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
@@ -43,6 +45,8 @@ import type {
   LoginCommandResponse,
   LoginToolId,
   MaterialRef,
+  OwnerItemSource,
+  OwnerTranscriptSearchResponse,
   PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
@@ -53,6 +57,7 @@ import type {
   ProviderCliUpdateStatus,
   ProviderCliUpdateTriggerResponse,
   ProviderHistoryResponse,
+  RecallMemoryListResponse,
   RefreshModelsResponse,
   RefreshProjectResponse,
   ResolveConflictRequestInit,
@@ -62,6 +67,7 @@ import type {
   RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
+  RevokeRecallMemoryResponse,
   RuntimeResponse,
   Session,
   SessionDetail,
@@ -282,6 +288,16 @@ export interface CodeDenClient extends AfCompositionsApi {
       materialId: string,
       opts?: { forSend?: boolean },
     ): Promise<ProjectMaterialPreviewResponse>;
+  };
+  recall?: {
+    searchOwner(req: TranscriptSearchRequest): Promise<OwnerTranscriptSearchResponse>;
+    source(sessionId: string, itemId: string): Promise<OwnerItemSource>;
+    listMemories(opts?: {
+      projectId?: string;
+      excludeMemoryIds?: readonly string[];
+    }): Promise<RecallMemoryListResponse>;
+    approveMemory(body: ApproveRecallMemoryRequest): Promise<ApproveRecallMemoryResponse>;
+    revokeMemory(memoryId: string): Promise<RevokeRecallMemoryResponse>;
   };
   botResultChecklists?: {
     get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;

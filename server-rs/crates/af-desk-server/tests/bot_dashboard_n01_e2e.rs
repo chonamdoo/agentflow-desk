@@ -1300,7 +1300,7 @@ async fn next_page_updated_event(
     }
 }
 
-fn assert_strict_page_updated_payload(payload: &Value) {
+fn assert_strict_page_updated_payload(payload: &Value) -> i64 {
     let obj = payload.as_object().expect("payload object");
     for key in obj.keys() {
         assert!(
@@ -1320,12 +1320,27 @@ fn assert_strict_page_updated_payload(payload: &Value) {
     assert!(obj.get("pageId").and_then(Value::as_str).is_some());
     assert!(obj.get("botId").and_then(Value::as_str).is_some());
     assert!(obj.get("action").and_then(Value::as_str).is_some());
-    assert!(obj.get("updatedAt").and_then(Value::as_i64).is_some());
+    assert!(
+        obj.get("updatedAt").and_then(Value::as_i64).is_none(),
+        "BotPageUpdatedPayload.updatedAt must be ISO-8601 string, not integer: {payload}"
+    );
+    let updated_at_iso = obj
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .expect("BotPageUpdatedPayload.updatedAt string");
+    assert!(
+        updated_at_iso.ends_with('Z'),
+        "BotPageUpdatedPayload.updatedAt must carry UTC Z offset: {updated_at_iso}"
+    );
+    let parsed_ts = chrono::DateTime::parse_from_rfc3339(updated_at_iso).unwrap_or_else(|err| {
+        panic!("BotPageUpdatedPayload.updatedAt must be valid RFC3339 ({updated_at_iso}): {err}")
+    });
     let sha = obj
         .get("bundleSha256")
         .and_then(Value::as_str)
         .expect("bundleSha256");
     assert_eq!(sha.len(), 64);
+    parsed_ts.timestamp_millis()
 }
 
 fn assert_strict_stored_bundle_keys(bundle: &Value) {
@@ -1428,7 +1443,11 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         .to_string();
 
     let ev_b1 = next_page_updated_event(&mut ws, "pg-c13-blocks", "created").await;
-    assert_strict_page_updated_payload(&ev_b1["payload"]);
+    let ev_b1_updated_ms = assert_strict_page_updated_payload(&ev_b1["payload"]);
+    assert_eq!(
+        ev_b1_updated_ms,
+        p_b1["updatedAt"].as_i64().expect("p_b1 updatedAt")
+    );
     assert_eq!(ev_b1["payload"]["bundleSha256"], blocks_sha_v1);
     assert_eq!(ev_b1["payload"]["botId"], bot_a);
 
@@ -1508,7 +1527,11 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
     );
 
     let ev_b2 = next_page_updated_event(&mut ws, "pg-c13-blocks", "updated").await;
-    assert_strict_page_updated_payload(&ev_b2["payload"]);
+    let ev_b2_updated_ms = assert_strict_page_updated_payload(&ev_b2["payload"]);
+    assert_eq!(
+        ev_b2_updated_ms,
+        p_b2["updatedAt"].as_i64().expect("p_b2 updatedAt")
+    );
     assert_eq!(ev_b2["payload"]["bundleSha256"], blocks_sha_v2);
 
     let html_v1_body = json!({
@@ -1538,7 +1561,12 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         .as_str()
         .expect("html sha v1")
         .to_string();
-    let _ = next_page_updated_event(&mut ws, "pg-c13-html", "created").await;
+    let ev_h1 = next_page_updated_event(&mut ws, "pg-c13-html", "created").await;
+    let ev_h1_updated_ms = assert_strict_page_updated_payload(&ev_h1["payload"]);
+    assert_eq!(
+        ev_h1_updated_ms,
+        p_h1["updatedAt"].as_i64().expect("p_h1 updatedAt")
+    );
 
     let html_v2_body = json!({
         "pageId": "pg-c13-html",
@@ -1568,7 +1596,12 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         .expect("html sha v2")
         .to_string();
     assert_ne!(html_sha_v2, html_sha_v1);
-    let _ = next_page_updated_event(&mut ws, "pg-c13-html", "updated").await;
+    let ev_h2 = next_page_updated_event(&mut ws, "pg-c13-html", "updated").await;
+    let ev_h2_updated_ms = assert_strict_page_updated_payload(&ev_h2["payload"]);
+    assert_eq!(
+        ev_h2_updated_ms,
+        p_h2["updatedAt"].as_i64().expect("p_h2 updatedAt")
+    );
 
     for (label, bad_body, expected_code) in [
         (
@@ -1926,7 +1959,13 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
     assert_eq!(st_rev, StatusCode::OK, "{rev_resp}");
     assert_eq!(rev_resp["revoked"], true);
     let ev_rev = next_page_updated_event(&mut ws2, "pg-c13-blocks", "revoked").await;
-    assert_strict_page_updated_payload(&ev_rev["payload"]);
+    let ev_rev_updated_ms = assert_strict_page_updated_payload(&ev_rev["payload"]);
+    assert_eq!(
+        ev_rev_updated_ms,
+        rev_resp["page"]["updatedAt"]
+            .as_i64()
+            .expect("revoked page updatedAt")
+    );
     assert_eq!(ev_rev["payload"]["bundleSha256"], blocks_sha_v2);
 
     let (st_rev_get, rev_get) = send_request(

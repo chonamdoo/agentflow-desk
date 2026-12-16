@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "common/af_board.rs"]
+mod af_board;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::DeskDb;
 use af_desk_db::conversation_recall::MAX_ONE_SHOT_QUOTE_BYTES;
 use af_desk_db::rusqlite::params;
 use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::{DeskDb, ProjectionReader};
 use af_desk_server::agent_instructions::RESPONSE_STYLE_SECTION_HEADER;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+#[cfg(unix)]
+use af_desk_server::server::spawn_server;
+use af_desk_server::server::{RunningServer, spawn_server_without_af_projector};
 use af_desk_server::work_items::OPEN_WORK_ITEMS_HEADER;
 use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -105,7 +111,9 @@ async fn spawn_test_server_on_port(
         web_dir: None,
         version: "0.1.0-cr1-test".to_string(),
     };
-    let server = spawn_server(cfg, None).await.expect("spawn server");
+    let server = spawn_server_without_af_projector(cfg, None)
+        .await
+        .expect("spawn server");
     server.set_test_provider_bin(fake_cli);
     server
 }
@@ -2956,6 +2964,10 @@ async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filte
 
     let af_public_id = "af-public-alias-proj";
     let canonical_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    let expected_registered = Some(vec![(
+        af_public_id.to_string(),
+        canonical_repo.display().to_string(),
+    )]);
     af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
         .apply_snapshot_value(&json!({
             "schema": "af-board/1",
@@ -2968,8 +2980,20 @@ async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filte
             ]
         }))
         .expect("register aliased project");
+    assert_eq!(
+        ProjectionReader::for_data_dir(&data_dir)
+            .registered_projects()
+            .expect("registered projects before server start"),
+        expected_registered
+    );
 
     let server = spawn_test_server(&root, None).await;
+    assert_eq!(
+        ProjectionReader::for_data_dir(&data_dir)
+            .registered_projects()
+            .expect("registered projects after server start"),
+        expected_registered
+    );
     let port = server.port();
     let db_path = data_dir.join("agentflow.db");
 
@@ -3072,6 +3096,28 @@ async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filte
     assert_eq!(hits[0]["sessionId"], json!(agent_sid));
     assert_eq!(hits[0]["itemId"], json!(agent_item_id));
     assert_eq!(hits[0]["projectId"], json!(af_public_id));
+
+    let (st, storage_search_resp, _) = http_req(
+        port,
+        Method::GET,
+        &format!(
+            "/api/search/transcripts?q=ALIAS_BIDIR_TOKEN_ALPHA&projectId={storage_proj_id}&speaker=owner&limit=10"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{storage_search_resp}");
+    let storage_hits = storage_search_resp["hits"]
+        .as_array()
+        .expect("storage hits array");
+    assert_eq!(
+        storage_hits.len(),
+        1,
+        "expected storage-id search parity: {storage_search_resp}"
+    );
+    assert_eq!(storage_hits[0]["sessionId"], json!(agent_sid));
+    assert_eq!(storage_hits[0]["itemId"], json!(agent_item_id));
+    assert_eq!(storage_hits[0]["projectId"], json!(af_public_id));
 
     let (st, source_resp, _) = http_req(
         port,
@@ -3490,6 +3536,205 @@ async fn cr1_issue_1506_mobile_allowed_project_ids_scope_and_pre_validation_audi
     let serialized = serde_json::to_string(&audits).expect("serialize audits");
     assert!(!serialized.contains("RAW_E2E_SID_"));
     assert!(!serialized.contains("RAW_E2E_IID_"));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cr1_r2_live_af_projector_preserves_registered_alias_mapping_across_startup() {
+    let root = temp_dir("r2-live-af-projector-alias");
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock");
+    let repo = root.join("repo-live-aliased");
+    let bin_dir = root.join("bin");
+    let af_state_root = root.join("af-state");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_home).expect("lock dir");
+    fs::create_dir_all(&repo).expect("repo dir");
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let af_public_id = "af-live-alias-proj";
+    let canonical_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+    let db_path = data_dir.join("agentflow.db");
+    let (storage_proj_id, agent_sid, agent_item_id, non_wire_sid, non_wire_item_id) = {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "Live Aliased Project",
+                "slug": "live-aliased-project",
+                "path": repo.display().to_string(),
+            }))
+            .expect("create stored project");
+        assert_ne!(proj.id, af_public_id);
+        let (agent_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Live Aliased Agent Session",
+                "cwd": repo.display().to_string(),
+            }))
+            .expect("create agent session");
+        let agent_msg = db
+            .append_session_turn_message(
+                &agent_sess.id,
+                "messages",
+                &json!({ "text": "LIVE_AF_ALIAS_TOKEN_1457 keep public alias" }),
+                TurnOrigin::Owner,
+            )
+            .expect("append agent owner item");
+        let agent_iid = agent_msg["itemId"]
+            .as_str()
+            .expect("agent itemId")
+            .to_string();
+
+        let (non_wire_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Live Bot Internal Session",
+                "cwd": repo.display().to_string(),
+            }))
+            .expect("create non-wire session");
+        let non_wire_msg = db
+            .append_session_turn_message(
+                &non_wire_sess.id,
+                "messages",
+                &json!({ "text": "LIVE_AF_ALIAS_TOKEN_1457 non wire role excluded" }),
+                TurnOrigin::Owner,
+            )
+            .expect("append non-wire owner item");
+        let non_wire_iid = non_wire_msg["itemId"]
+            .as_str()
+            .expect("non-wire itemId")
+            .to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'bot' WHERE id = ?1",
+                params![non_wire_sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("set non-wire role");
+        (
+            proj.id,
+            agent_sess.id,
+            agent_iid,
+            non_wire_sess.id,
+            non_wire_iid,
+        )
+    };
+
+    let board_file = root.join("af-board.json");
+    fs::write(
+        &board_file,
+        json!({
+            "schema": "af-board/1",
+            "projects": [
+                {
+                    "id": af_public_id,
+                    "path": canonical_repo.display().to_string(),
+                    "board": { "runs": [] }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write af board fixture");
+    af_board::install_fake_af(&bin_dir, &data_dir, &af_state_root, &board_file, None);
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        attach_port: None,
+        token: TEST_TOKEN.to_string(),
+        host_mode: HostMode::Normal,
+        headless_host: true,
+        instance_id: "inst-cr1-live-alias".to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        resume_cmd: None,
+        lock_home,
+        data_dir: Some(data_dir.clone()),
+        migrations_dir: Some(migrations_dir()),
+        web_dir: None,
+        version: "0.1.0-cr1-test".to_string(),
+    };
+    let server = spawn_server(cfg, None)
+        .await
+        .expect("spawn live projector server");
+    let port = server.port();
+
+    let expected_registered = Some(vec![(
+        af_public_id.to_string(),
+        canonical_repo.display().to_string(),
+    )]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(rows) = ProjectionReader::for_data_dir(&data_dir).registered_projects()
+            && rows == expected_registered
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for live AfProjector startup poll to project {af_public_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    {
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen db");
+        let stored_projects = db.list_projects(true).expect("list projects");
+        assert_eq!(stored_projects.len(), 1);
+        assert_eq!(stored_projects[0].id, storage_proj_id);
+    }
+
+    for query_project_id in [af_public_id, storage_proj_id.as_str()] {
+        let (st, search_resp, _) = http_req(
+            port,
+            Method::GET,
+            &format!(
+                "/api/search/transcripts?q=LIVE_AF_ALIAS_TOKEN_1457&projectId={query_project_id}&speaker=owner&limit=10"
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{query_project_id}: {search_resp}");
+        let hits = search_resp["hits"].as_array().expect("hits array");
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected single wire-role hit for {query_project_id}: {search_resp}"
+        );
+        assert_eq!(hits[0]["sessionId"], json!(agent_sid));
+        assert_eq!(hits[0]["itemId"], json!(agent_item_id));
+        assert_eq!(hits[0]["projectId"], json!(af_public_id));
+    }
+
+    let (st, source_resp, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{agent_sid}/items/{agent_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{source_resp}");
+    assert_eq!(source_resp["projectId"], json!(af_public_id));
+
+    let (st, denied_non_wire, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{non_wire_sid}/items/{non_wire_item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{denied_non_wire}");
+    assert_eq!(denied_non_wire["error"]["code"], "source_item_not_found");
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
