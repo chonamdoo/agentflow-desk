@@ -1304,7 +1304,7 @@ fn verify_attempt_evidence_files(
     if !(all_intact && summary_ok && report_ok) {
         return Err(DbError::Conflict {
             code: "evidence_missing",
-            message: "Repro FAIL needs an intact summary.json and report.* evidence file"
+            message: "QA PASS and FAIL need an intact summary.json and report.* evidence file"
                 .to_string(),
         });
     }
@@ -2547,7 +2547,27 @@ impl DeskDb {
             platform,
             attempt,
             input,
-            None,
+            (None, None),
+            Some(evidence_root),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn report_qa_attempt_with_evidence_files_at(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+        evidence_root: &Path,
+        (commit_mono_ms, pre_update_mono_ms): (i64, i64),
+    ) -> Result<Value, DbError> {
+        self.report_qa_attempt_with_evidence_impl(
+            request_id,
+            platform,
+            attempt,
+            input,
+            (Some(commit_mono_ms), Some(pre_update_mono_ms)),
             Some(evidence_root),
         )
     }
@@ -2566,7 +2586,7 @@ impl DeskDb {
             platform,
             attempt,
             input,
-            Some(commit_mono_ms),
+            (Some(commit_mono_ms), None),
             None,
         )
     }
@@ -2577,7 +2597,7 @@ impl DeskDb {
         platform: Option<&str>,
         attempt: Option<i64>,
         input: &Value,
-        override_mono_ms: Option<i64>,
+        (override_mono_ms, override_pre_update_mono_ms): (Option<i64>, Option<i64>),
         evidence_root: Option<&Path>,
     ) -> Result<Value, DbError> {
         let parsed = parse_report_input(input)?;
@@ -2778,15 +2798,6 @@ impl DeskDb {
                     },
                     &parsed,
                 );
-                if oncall_repro && final_verdict == "FAIL" {
-                    verify_attempt_evidence_files(
-                        tx,
-                        &row.request_id,
-                        &row.platform,
-                        row.attempt,
-                        evidence_root,
-                    )?;
-                }
 
                 let digest_payload = json!({
                     "requestId": row.request_id,
@@ -2831,6 +2842,37 @@ impl DeskDb {
                         message: "Pinned device is no longer registered on this QA node"
                             .to_string(),
                     });
+                }
+                if matches!(final_verdict.as_str(), "PASS" | "FAIL") {
+                    verify_attempt_evidence_files(
+                        tx,
+                        &row.request_id,
+                        &row.platform,
+                        row.attempt,
+                        evidence_root,
+                    )?;
+                }
+                if !is_reported_replay
+                    && !interrupted_recovery
+                    && let Some(active_lid) = row.lease_id.as_deref()
+                {
+                    let pre_update_mono = override_pre_update_mono_ms
+                        .or(override_mono_ms)
+                        .unwrap_or_else(now_mono_ms);
+                    if !verify_active_lease_unexpired_at_commit(
+                        tx,
+                        &row,
+                        active_lid,
+                        &owner_node,
+                        pre_update_mono,
+                    )? {
+                        expired_at_commit = true;
+                        expired_sweep_mono = pre_update_mono;
+                        return Err(DbError::Conflict {
+                            code: "stale_lease",
+                            message: "QA attempt lease has expired".to_string(),
+                        });
+                    }
                 }
 
                 let req_tests_json = parsed

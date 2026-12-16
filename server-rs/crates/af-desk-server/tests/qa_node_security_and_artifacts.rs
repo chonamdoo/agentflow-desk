@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -707,6 +710,7 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     assert_eq!(started_b["state"], "running");
 
     let sha_art = "a".repeat(64);
+    qa_evidence::upload_qa_evidence(port, &token_b, "req-sec-1", "android", 1).await;
     let (st, reported_b) = send_json_auth(
         port,
         "POST",
