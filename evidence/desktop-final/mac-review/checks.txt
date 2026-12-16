@@ -1,0 +1,19 @@
+REAL_METRICS 2 1
+PRODUCT_FRAME mac-outcomes-1280x800-dark 2560x1600
+PRODUCT_FRAME mac-outcomes-1280x800-light 2560x1600
+PRODUCT_FRAME mac-outcomes-1440x900-dark 2880x1800
+PRODUCT_FRAME mac-outcomes-1440x900-light 2880x1800
+PRODUCT_FRAME mac-outcomes-900x640-dark 1800x1280
+PRODUCT_FRAME mac-outcomes-900x640-light 1800x1280
+PRODUCT_FRAME mac-outcomes-640x640-dark 1280x1280
+PRODUCT_FRAME mac-outcomes-640x640-light 1280x1280
+PRODUCT_FRAME mac-detail-1280x800-dark 2560x1600
+PRODUCT_FRAME mac-detail-1280x800-light 2560x1600
+PRODUCT_FRAME mac-detail-1440x900-dark 2880x1800
+PRODUCT_FRAME mac-detail-1440x900-light 2880x1800
+PRODUCT_FRAME mac-detail-900x640-dark 1800x1280
+PRODUCT_FRAME mac-detail-900x640-light 1800x1280
+PRODUCT_FRAME mac-detail-640x640-dark 1280x1280
+PRODUCT_FRAME mac-detail-640x640-light 1280x1280
+REAL_PROJECT_EVALUATION_OK
+project_home_layout_real_server_journey: PASSED starter_protection_undo=true pre_send_readiness_block=true project_empty_layout=true project_panel=true
