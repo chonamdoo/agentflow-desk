@@ -104,8 +104,8 @@ describe("the Spot-checks card (#380)", () => {
 
   it("records Looks good, and a problem with its note and a follow-up issue", async () => {
     const client = createMockClient();
-    const spotCheck = vi.fn(async () => ({
-      item: await client.factory.item("p-storefront", "fw-8").then((r) => r.item),
+    const spotCheck = vi.fn<typeof client.factory.spotCheck>(async (_projectId, _itemId, req) => ({
+      item: { spotCheck: { ...entry().check, state: req.verdict, note: req.note ?? null, checkedAt: at } },
       issueError: null,
     }));
     client.factory.spotCheck = spotCheck;

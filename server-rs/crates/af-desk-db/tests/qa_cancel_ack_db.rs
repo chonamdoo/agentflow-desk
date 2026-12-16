@@ -5,6 +5,15 @@ use serde_json::{Value, json};
 const NODE: &str = "node-cancel-1";
 const DEVICE: &str = "cancel-android";
 
+fn no_evidence_root() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "af-qa-cancel-no-evidence-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 fn open_mem() -> DeskDb {
     DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
         .expect("open_in_memory")
@@ -188,7 +197,7 @@ fn result_reported_before_cancel_ack_wins_and_later_ack_is_rejected() {
     db.cancel_qa_attempt("req-cancel-race", "android", 1)
         .expect("user cancel");
     let reported = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-cancel-race"),
             Some("android"),
             Some(1),
@@ -199,6 +208,7 @@ fn result_reported_before_cancel_ack_wins_and_later_ack_is_rejected() {
                 "code": "device_unavailable",
                 "reasonCode": "device_unavailable"
             }),
+            &no_evidence_root(),
         )
         .expect("report before ack");
     assert_eq!(reported["state"], "reported");
@@ -235,11 +245,12 @@ fn returning_node_report_on_cancel_requested_unknown_attempt_is_stale_and_stays_
         "failedStep": "recovered_interrupted_attempt"
     });
     let report = |body: &Value| {
-        db.report_qa_attempt_with_evidence(
+        db.report_qa_attempt_with_evidence_files(
             Some("req-cancel-restart"),
             Some("android"),
             Some(1),
             body,
+            &no_evidence_root(),
         )
     };
     let mut foreign = recovery.clone();
@@ -330,7 +341,7 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
     );
 
     let lease_id = start_running(&db, "req-cancel-reported");
-    db.report_qa_attempt_with_evidence(
+    db.report_qa_attempt_with_evidence_files(
         Some("req-cancel-reported"),
         Some("android"),
         Some(1),
@@ -341,6 +352,7 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
             "code": "device_unavailable",
             "reasonCode": "device_unavailable"
         }),
+        &no_evidence_root(),
     )
     .expect("blocked report");
     assert!(matches!(

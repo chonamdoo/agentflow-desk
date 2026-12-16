@@ -1243,7 +1243,7 @@ impl FactorySupervisor {
                         viewer_login = Some(login);
                         worker = healthy_worker;
                     }
-                    Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                    Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                         return self
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
@@ -1345,7 +1345,7 @@ impl FactorySupervisor {
                         Ok(snap) => {
                             observed_prs.insert(pr.number, snap);
                         }
-                        Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                        Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                             return self
                                 .finish_gh_unauthenticated(
                                     GhUnauthContext {
@@ -1424,7 +1424,7 @@ impl FactorySupervisor {
                         listed_issues = Some(fetched);
                         last_issue_sync_at = Some(now);
                     }
-                    Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                    Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                         return self
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
@@ -1480,7 +1480,7 @@ impl FactorySupervisor {
                         }
                         last_issue_sync_at = Some(now);
                     }
-                    Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                    Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                         return self
                             .finish_gh_unauthenticated(
                                 GhUnauthContext {
@@ -3325,7 +3325,7 @@ impl FactorySupervisor {
         {
             Ok(snap) if snap.state == IssueState::Closed => Ok(IssueBodyResolution::Closed),
             Ok(snap) => Ok(IssueBodyResolution::Ready(Some(snap.body))),
-            Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+            Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                 self.clear_viewer_login_cache();
                 record_error(ctx.last_error, err.to_string());
                 Ok(IssueBodyResolution::StopStartingMore)
@@ -5908,6 +5908,7 @@ mod tests {
 
         h.gh.clear_calls();
         h.gh.set_list_issues_error(Some(PortError::GhUnauthenticated(
+            None,
             "token revoked".to_string(),
         )));
         h.clock.advance(30);
@@ -6623,6 +6624,7 @@ mod tests {
             )
             .expect("insert 403");
         h2.gh.set_issue_error(Some(PortError::GhUnauthenticated(
+            None,
             "token expired".to_string(),
         )));
         h2.gh.clear_calls();
