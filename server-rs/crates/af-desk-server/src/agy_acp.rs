@@ -4215,6 +4215,9 @@ where
         sandbox_session.as_ref(),
     );
     state.tool_approval = request.tool_approval.clone();
+    if let Some(context) = &mut state.tool_approval {
+        context.execution_cwd = Some(abs_cwd.clone());
+    }
     state.skill_mcp = request.plan.skill_mcp.as_deref().cloned();
     state.external_mcp = request.plan.external_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);

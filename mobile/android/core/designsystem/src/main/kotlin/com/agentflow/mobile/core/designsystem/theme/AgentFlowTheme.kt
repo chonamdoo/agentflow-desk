@@ -78,6 +78,7 @@ object AgentFlowDockMetrics {
     val horizontalInset = 14.dp
     val bottomInsetMin = 14.dp
     val capsulePadding = 6.dp
+    val tabMinHeight = 54.dp
 }
 
 object AgentFlowWorkingCardMetrics {
