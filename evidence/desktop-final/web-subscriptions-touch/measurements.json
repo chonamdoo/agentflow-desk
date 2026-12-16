@@ -1,0 +1,211 @@
+[
+  {
+    "accounts": [
+      [
+        "codex",
+        "편집팀",
+        "ready",
+        [
+          [
+            "5h",
+            100,
+            "limited"
+          ],
+          [
+            "weekly",
+            82,
+            "warning"
+          ]
+        ]
+      ],
+      [
+        "claude",
+        "검토팀",
+        "not_connected",
+        []
+      ],
+      [
+        "agy",
+        "실험실",
+        "ready",
+        []
+      ],
+      [
+        "codex",
+        "디자인팀",
+        "ready",
+        [
+          [
+            "5h",
+            93,
+            "warning"
+          ],
+          [
+            "weekly",
+            19,
+            "ok"
+          ]
+        ]
+      ]
+    ],
+    "before": 0
+  },
+  {
+    "theme": "light",
+    "labels": [
+      {
+        "title": "Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      },
+      {
+        "title": "Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      },
+      {
+        "title": "Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      }
+    ],
+    "meters": [
+      [
+        "편집팀 · 5시간",
+        "0"
+      ],
+      [
+        "편집팀 · 주간",
+        "18"
+      ],
+      [
+        "디자인팀 · 5시간",
+        "7"
+      ],
+      [
+        "디자인팀 · 주간",
+        "81"
+      ]
+    ],
+    "bounds": {
+      "width": 352,
+      "height": 351,
+      "overflow": 0
+    },
+    "footer": [
+      "Codex · 디자인팀 · 5시간7%",
+      "Codex · 편집팀 · 5시간0%"
+    ],
+    "targets": [
+      {
+        "element": "BUTTON",
+        "w": 44,
+        "h": 44
+      },
+      {
+        "element": "A",
+        "w": 336,
+        "h": 44
+      },
+      {
+        "element": "A",
+        "w": 336,
+        "h": 44
+      }
+    ],
+    "track": {
+      "warning": "rgb(149, 80, 11)",
+      "dashes": "4px, 3px",
+      "token": "var(--needs)"
+    },
+    "coarse": true
+  },
+  {
+    "theme": "dark",
+    "labels": [
+      {
+        "title": "Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      },
+      {
+        "title": "Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      },
+      {
+        "title": "Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개",
+        "size": [
+          44,
+          44
+        ],
+        "ring": 28
+      }
+    ],
+    "meters": [
+      [
+        "편집팀 · 5시간",
+        "0"
+      ],
+      [
+        "편집팀 · 주간",
+        "18"
+      ],
+      [
+        "디자인팀 · 5시간",
+        "7"
+      ],
+      [
+        "디자인팀 · 주간",
+        "81"
+      ]
+    ],
+    "bounds": {
+      "width": 352,
+      "height": 351,
+      "overflow": 0
+    },
+    "footer": [
+      "Codex · 디자인팀 · 5시간7%",
+      "Codex · 편집팀 · 5시간0%"
+    ],
+    "targets": [
+      {
+        "element": "BUTTON",
+        "w": 44,
+        "h": 44
+      },
+      {
+        "element": "A",
+        "w": 336,
+        "h": 44
+      },
+      {
+        "element": "A",
+        "w": 336,
+        "h": 44
+      }
+    ],
+    "track": {
+      "warning": "rgb(255, 197, 121)",
+      "dashes": "4px, 3px",
+      "token": "var(--needs)"
+    },
+    "coarse": true
+  }
+]
