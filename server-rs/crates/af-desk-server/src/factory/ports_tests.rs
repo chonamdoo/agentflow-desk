@@ -187,7 +187,7 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
     let unauth = FakeGithub::unauthenticated("not logged in");
     assert!(matches!(
         unauth.viewer_login().await,
-        Err(PortError::GhUnauthenticated(_))
+        Err(PortError::GhUnauthenticated(..))
     ));
 }
 
@@ -797,7 +797,7 @@ async fn gh_cli_maps_unauthenticated_narrow_not_found_and_rejects_flag_injection
     let gh = GhCli::with_bin(unauth_gh);
     assert!(matches!(
         gh.viewer_login().await,
-        Err(PortError::GhUnauthenticated(_))
+        Err(PortError::GhUnauthenticated(..))
     ));
 
     let not_found_gh = tmp.path().join("not-found-gh.sh");

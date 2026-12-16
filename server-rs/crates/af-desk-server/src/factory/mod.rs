@@ -14,7 +14,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use af_desk_db::DbError;
-use af_desk_db::factory::{FactoryPassOutcome, FactoryRevertScan, normalize_factory_autonomy_mode};
+use af_desk_db::factory::{
+    FactoryPassOutcome, FactoryRevertScan, SpotCheckFilingReservation,
+    normalize_factory_autonomy_mode,
+};
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
 use af_factory_core::{
@@ -24,6 +27,7 @@ use af_factory_core::{
     parse_reverted_shas_from_commit_message, parse_vision_protected_paths,
     validate_limits_for_mode,
 };
+use af_protocol::factory::FactorySpotCheckRequest;
 use bytes::Bytes;
 use chrono::DateTime;
 use http::header::{CACHE_CONTROL, ETAG, HeaderValue, IF_MATCH};
@@ -442,6 +446,31 @@ async fn handle_project_autonomy_put(
         );
     }
 
+    if body
+        .get("tuning")
+        .is_some_and(|t| !t.is_object() && !t.is_null())
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "tuning must be an object or null",
+        );
+    }
+    let spot_check_percent = match body.pointer("/tuning/spotCheckPercent") {
+        None if body.get("tuning") == Some(&Value::Null) => Some(None),
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => match value.as_u64().filter(|n| *n <= 100) {
+            Some(n) => Some(Some(n as u8)),
+            None => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "tuning.spotCheckPercent must be an integer from 0 to 100 or null",
+                );
+            }
+        },
+    };
     let requires_autonomous_gate = matches!(mode, "software_factory" | "dark_factory");
     if requires_autonomous_gate {
         let flags = match read_global_factory_flags(ctx.data_dir) {
@@ -511,7 +540,13 @@ async fn handle_project_autonomy_put(
         .map(|sup| sup.clock_now())
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let res = run_db(ctx.db, move |db| {
-        db.set_project_factory_mode_at(&project_id, mode, limits.as_ref(), enabled_at_ts)
+        db.set_project_factory_mode_and_sampling_at(
+            &project_id,
+            mode,
+            limits.as_ref(),
+            spot_check_percent,
+            enabled_at_ts,
+        )
     })
     .await;
     match res {
@@ -1321,6 +1356,27 @@ fn map_retry_rejected_to_db_error(item_id: &str, rejected: Rejected) -> DbError 
     DbError::Conflict { code, message }
 }
 
+fn spot_check_issue_lock(
+    ctx: &Batch3Context<'_>,
+    project_id: &str,
+    item_id: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    ctx.state
+        .card_commit_lock(&format!("factory_spot_check:{project_id}"), item_id)
+}
+
+enum SpotCheckSubmitOutcome {
+    Reserved {
+        project_id: String,
+        item_id: String,
+        repo: RepoRef,
+        reservation: SpotCheckFilingReservation,
+    },
+    RecordedWithoutRepo(Value),
+    RecordedWithIssueError(Value, String),
+    Recorded(Value),
+}
+
 async fn handle_factory_item_action(
     project_id: String,
     item_id: String,
@@ -1584,50 +1640,140 @@ async fn handle_factory_item_action(
             })
         }
         "spot-check" => {
-            let body = match ctx.parse_json() {
-                Ok(v) => v,
-                Err(r) => return Some(*r),
-            };
-            let outcome = body
-                .get("state")
-                .or_else(|| body.get("outcome"))
-                .and_then(Value::as_str)
-                .unwrap_or("looks_good")
-                .to_string();
-            if !matches!(outcome.as_str(), "looks_good" | "problem") {
+            let Ok(request) = serde_json::from_slice::<FactorySpotCheckRequest>(ctx.body) else {
                 return Some(ctx.err(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
-                    "spot-check state must be looks_good or problem",
+                    "Expected one spot-check verdict: looks_good or problem",
                 ));
-            }
-            let note = body
-                .get("note")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
+            };
+            let (verdict, note, file_issue) = match request.decision() {
+                Ok(decision) => decision,
+                Err(message) => {
+                    return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_request", message));
+                }
+            };
+            let _filing = if file_issue {
+                let lock = spot_check_issue_lock(ctx, &project_id, &item_id);
+                match lock.try_lock_owned() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => {
+                        let pid = project_id.clone();
+                        let iid = item_id.clone();
+                        let check = run_db(ctx.db, move |db| db.get_factory_item(&pid, &iid)).await;
+                        return Some(match check {
+                            Err(err) => db_error_response(err, &b1),
+                            Ok(_) => ctx.err(
+                                StatusCode::CONFLICT,
+                                "spot_check_not_pending",
+                                "This item has no pending spot-check sample",
+                            ),
+                        });
+                    }
+                }
+            } else {
+                None
+            };
+            let preflight = if file_issue {
+                let pid_repo = project_id.clone();
+                let iid_repo = item_id.clone();
+                let checked = run_db(ctx.db, move |db| {
+                    let project = db.get_project(&pid_repo)?;
+                    let repo = loop_task::resolve_project_repo(&project);
+                    let pending = db.factory_spot_check_is_pending(&pid_repo, &iid_repo)?;
+                    Ok(repo.filter(|_| pending))
+                })
+                .await;
+                match checked {
+                    Ok(Some(repo)) => {
+                        let label = follow_ups::preflight_spot_check_label(&repo).await;
+                        Some((repo, label))
+                    }
+                    Ok(None) => None,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                None
+            };
+            let note = note.map(str::to_owned);
             let res = run_db(ctx.db, move |db| {
-                let existing = db.get_factory_item(&project_id, &item_id)?;
-                let stage = existing
-                    .get("stage")
-                    .and_then(Value::as_str)
-                    .unwrap_or("merged")
-                    .to_string();
-                let spot = json!({
-                    "state": outcome,
-                    "note": note,
-                    "checkedAt": now_iso()
-                });
-                let updated = db.update_factory_item_stage(
-                    &project_id,
-                    &item_id,
-                    &stage,
-                    &json!({ "spotCheck": spot }),
-                )?;
-                Ok(json!({ "item": updated, "spotCheck": spot }))
+                if file_issue {
+                    let project = db.get_project(&project_id)?;
+                    if let Some(repo) = loop_task::resolve_project_repo(&project) {
+                        let issue_error = match preflight {
+                            Some((checked_repo, Ok(()))) if checked_repo == repo => None,
+                            Some((_, Err(err))) => Some(err),
+                            _ => Some(follow_ups::SPOT_CHECK_PREFLIGHT_SKIPPED.to_string()),
+                        };
+                        if let Some(issue_error) = issue_error {
+                            let item = db.record_factory_spot_check(
+                                &project_id,
+                                &item_id,
+                                verdict,
+                                note.as_deref(),
+                            )?;
+                            return Ok(SpotCheckSubmitOutcome::RecordedWithIssueError(
+                                item,
+                                issue_error,
+                            ));
+                        }
+                        let reservation = db.record_factory_spot_check_and_reserve_issue(
+                            &project_id,
+                            &item_id,
+                            note.as_deref(),
+                        )?;
+                        return Ok(SpotCheckSubmitOutcome::Reserved {
+                            project_id,
+                            item_id,
+                            repo,
+                            reservation,
+                        });
+                    }
+                    let item = db.record_factory_spot_check(
+                        &project_id,
+                        &item_id,
+                        verdict,
+                        note.as_deref(),
+                    )?;
+                    return Ok(SpotCheckSubmitOutcome::RecordedWithoutRepo(item));
+                }
+                let item =
+                    db.record_factory_spot_check(&project_id, &item_id, verdict, note.as_deref())?;
+                Ok(SpotCheckSubmitOutcome::Recorded(item))
             })
             .await;
             Some(match res {
-                Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
+                Ok(SpotCheckSubmitOutcome::Reserved {
+                    project_id,
+                    item_id,
+                    repo,
+                    reservation,
+                }) => {
+                    follow_ups::publish_reserved_spot_check_issue(
+                        project_id,
+                        item_id,
+                        repo,
+                        reservation,
+                        true,
+                        aliases,
+                        ctx,
+                    )
+                    .await
+                }
+                Ok(SpotCheckSubmitOutcome::RecordedWithIssueError(item, issue_error)) => {
+                    follow_ups::spot_check_response(&item, Some(&issue_error), aliases, ctx)
+                }
+                Ok(SpotCheckSubmitOutcome::RecordedWithoutRepo(item)) => {
+                    follow_ups::spot_check_response(
+                        &item,
+                        Some("Project has no GitHub repository configured"),
+                        aliases,
+                        ctx,
+                    )
+                }
+                Ok(SpotCheckSubmitOutcome::Recorded(item)) => {
+                    follow_ups::spot_check_response(&item, None, aliases, ctx)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }

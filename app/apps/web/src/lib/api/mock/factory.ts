@@ -5,6 +5,7 @@ import {
   type FactoryLesson,
   FactoryLimits,
   FactoryLoop,
+  FactorySpotCheckResponse,
   FactoryStatus,
   FactoryTuning,
   type FactoryWorkItem,
@@ -656,13 +657,14 @@ export function mockFactoryApi(world: MockWorld): FactoryApi {
       return delay(item(id, itemId));
     },
     async spotCheck(id, itemId, req) {
-      const next = decideMockSpotCheck(world, status(id), itemId, req, 600 + spotIssues++);
+      const next = decideMockSpotCheck(world, status(id), itemId, req, 600 + spotIssues);
+      spotIssues++;
       world.factory.set(id, next);
-      return delay({ item: item(id, itemId), issueError: null });
+      return delay(FactorySpotCheckResponse.parse({ item: item(id, itemId), issueError: null }));
     },
     async fileSpotCheckIssue(id, itemId) {
       world.factory.set(id, fileMockSpotCheckIssue(status(id), itemId, 600 + spotIssues++));
-      return delay({ item: item(id, itemId), issueError: null });
+      return delay(FactorySpotCheckResponse.parse({ item: item(id, itemId), issueError: null }));
     },
   };
 }

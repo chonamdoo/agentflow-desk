@@ -1,15 +1,18 @@
 use af_desk_db::DbError;
+use af_desk_db::factory::SpotCheckFilingReservation;
 use af_desk_db::write::now_iso;
 use af_factory_core::WorkType;
+use af_protocol::factory::is_spot_check_blank_char;
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{Registry, project_response};
 use crate::factory::github_gh::GhCli;
-use crate::factory::ports::PortError;
+use crate::factory::ports::{PortError, RepoRef};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 
@@ -69,7 +72,7 @@ fn map_port_error_status_and_code(err: PortError) -> (StatusCode, &'static str, 
             "gh_not_found",
             "GitHub CLI (gh) is not installed".to_string(),
         ),
-        PortError::GhUnauthenticated(m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
+        PortError::GhUnauthenticated(_, m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
         PortError::NotFound(m) => (StatusCode::NOT_FOUND, "github_not_found", m),
         PortError::Conflict(m) => (StatusCode::CONFLICT, "github_conflict", m),
         PortError::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_request", m),
@@ -87,7 +90,11 @@ fn map_port_error_response(err: PortError, ctx: &Batch3Context<'_>) -> Response<
 }
 
 fn compact_title(raw: &str, max_chars: usize) -> String {
-    let first_line = raw.lines().next().unwrap_or("").trim();
+    let first_line = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_matches(is_spot_check_blank_char);
     let mut out = String::new();
     for ch in first_line.chars().take(max_chars) {
         out.push(ch);
@@ -163,6 +170,7 @@ fn build_spot_check_issue_body(item_id: &str, item_obj: &Value, note: &str) -> S
     )];
     if let Some(pr_num) = item_obj
         .get("pr")
+        .or_else(|| item_obj.get("spotCheck").and_then(|spot| spot.get("pr")))
         .and_then(|p| p.get("number"))
         .and_then(Value::as_u64)
     {
@@ -474,57 +482,61 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     }
 
-    let pid_load = project_id.clone();
-    let iid_load = item_id.clone();
-    let loaded = run_db(ctx.db, move |db| {
-        let proj = db.get_project(&pid_load)?;
-        let item = db.get_factory_item(&pid_load, &iid_load)?;
-        Ok((proj, item))
-    })
-    .await;
-    let (project, item_row) = match loaded {
-        Ok(v) => v,
-        Err(err) => return db_error_response(err, &b1),
-    };
-
-    let item_obj = item_row.get("item").cloned().unwrap_or_else(|| json!({}));
-    let Some(spot) = item_obj.get("spotCheck").filter(|v| v.is_object()) else {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "spot_check_not_problem",
-            "No spot-check verdict recorded for this item",
-        );
-    };
-    let spot_state = spot.get("state").and_then(Value::as_str);
-    if spot_state != Some("problem") {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "spot_check_not_problem",
-            "Spot-check verdict must be 'problem' to file a follow-up issue",
-        );
-    }
-    if spot.get("issue").is_some_and(|v| !v.is_null()) {
+    let lock = super::spot_check_issue_lock(ctx, &project_id, &item_id);
+    let Ok(_filing) = lock.try_lock_owned() else {
         return ctx.err(
             StatusCode::CONFLICT,
             "spot_check_issue_filed",
-            "A follow-up issue has already been filed for this spot-check",
-        );
-    }
-    let Some(note) = spot
-        .get("note")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-    else {
-        return ctx.err(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Spot-check problem must include a non-empty note",
+            "A follow-up issue is already being filed for this spot-check",
         );
     };
 
-    let Some(repo) = crate::factory::loop_task::resolve_project_repo(&project) else {
+    let pid_repo = project_id.clone();
+    let repo = match run_db(ctx.db, move |db| {
+        let project = db.get_project(&pid_repo)?;
+        Ok(crate::factory::loop_task::resolve_project_repo(&project))
+    })
+    .await
+    {
+        Ok(repo) => repo,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let pid_check = project_id.clone();
+    let iid_check = item_id.clone();
+    let has_repo = repo.is_some();
+    let fresh = match run_db(ctx.db, move |db| {
+        db.factory_spot_check_issue_filing_is_fresh(&pid_check, &iid_check, has_repo)
+    })
+    .await
+    {
+        Ok(fresh) => fresh,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let mut label_checked = false;
+    if let (Some(repo), true) = (repo.as_ref(), fresh) {
+        if let Err(issue_error) = preflight_spot_check_label(repo).await {
+            let pid_item = project_id.clone();
+            let iid_item = item_id.clone();
+            return match run_db(ctx.db, move |db| db.get_factory_item(&pid_item, &iid_item)).await {
+                Ok(current) => {
+                    spot_check_response(&current["item"], Some(&issue_error), aliases, ctx)
+                }
+                Err(err) => db_error_response(err, &b1),
+            };
+        }
+        label_checked = true;
+    }
+    let pid_load = project_id.clone();
+    let iid_load = item_id.clone();
+    let reservation = match run_db(ctx.db, move |db| {
+        db.reserve_factory_spot_check_issue_filing(&pid_load, &iid_load, has_repo)
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let Some(repo) = repo else {
         return ctx.err(
             StatusCode::CONFLICT,
             "github_repo_not_configured",
@@ -532,65 +544,178 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     };
 
-    let title = build_spot_check_issue_title(&item_obj, &note);
-    let issue_body = build_spot_check_issue_body(&item_id, &item_obj, &note);
-    let labels = vec![FOLLOW_UP_LABEL.to_string()];
-    let created = match GhCli::new()
-        .create_issue(&repo, &title, Some(&issue_body), &labels)
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => {
-            return project_response(
-                aliases,
-                ctx,
-                StatusCode::OK,
-                json!({ "item": item_row, "issueError": err.to_string() }),
-            );
-        }
-    };
-    let issue_ref = json!({
-        "number": created["number"],
-        "url": created["url"],
-    });
+    publish_reserved_spot_check_issue(
+        project_id,
+        item_id,
+        repo,
+        reservation,
+        label_checked,
+        aliases,
+        ctx,
+    )
+    .await
+}
 
+pub(super) const SPOT_CHECK_PREFLIGHT_SKIPPED: &str =
+    "The spot-check changed while the label was being checked. Use File issue to try again.";
+
+pub(super) async fn preflight_spot_check_label(repo: &RepoRef) -> Result<(), String> {
+    GhCli::new()
+        .check_spot_check_label(repo, FOLLOW_UP_LABEL)
+        .await
+        .map_err(|err| {
+            format!("Check the {FOLLOW_UP_LABEL} label and repository access before filing: {err}")
+        })
+}
+
+fn is_definite_non_creation_error(err: &PortError) -> bool {
+    match err {
+        PortError::GhNotFound
+        | PortError::SpawnFailed(_)
+        | PortError::InvalidInput(_)
+        | PortError::GhUnauthenticated(Some(4), _) => true,
+        PortError::GhUnauthenticated(_, message)
+        | PortError::NotFound(message)
+        | PortError::CommandFailed {
+            code: Some(_),
+            message,
+        } => message
+            .trim_start()
+            .trim_start_matches("gh: ")
+            .strip_prefix("HTTP ")
+            .and_then(|s| s.split([':', ' ']).next())
+            .is_some_and(|status| matches!(status, "401" | "403" | "404" | "422" | "429")),
+        _ => false,
+    }
+}
+
+pub(super) fn spot_check_response(
+    item: &Value,
+    issue_error: Option<&str>,
+    aliases: &Registry,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    project_response(
+        aliases,
+        ctx,
+        StatusCode::OK,
+        json!({ "item": item, "spotCheck": item["spotCheck"], "issueError": issue_error }),
+    )
+}
+
+pub(super) async fn publish_reserved_spot_check_issue(
+    project_id: String,
+    item_id: String,
+    repo: RepoRef,
+    reservation: SpotCheckFilingReservation,
+    label_checked: bool,
+    aliases: &Registry,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let marker_id = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "afdesk:spot-check:v1:{}:{}",
+                repo.slug().to_ascii_lowercase(),
+                reservation.attempt_token
+            )
+            .as_bytes()
+        )
+    );
+    let gh = GhCli::new();
+    let issue_ref = if let Some(since) = reservation.reconcile_since.as_deref() {
+        match gh
+            .spot_check_issue_by_marker(&repo, &marker_id, since)
+            .await
+        {
+            Ok(Some(issue)) => issue,
+            other => {
+                let (code, reason) = match other {
+                    Ok(None) => (
+                        "spot_check_publication_missing",
+                        "No issue with the exact filing marker was found.",
+                    ),
+                    Err(PortError::Conflict(_)) => (
+                        "spot_check_publication_ambiguous",
+                        "Multiple candidates matched or the search was incomplete.",
+                    ),
+                    _ => (
+                        "spot_check_publication_unavailable",
+                        "GitHub could not confirm the filing.",
+                    ),
+                };
+                return ctx.err(StatusCode::CONFLICT, code, &format!("{reason} This check did not create a new issue. Check open and closed issues for the exact marker <!-- afdesk-spot-check:{marker_id} -->, then use File issue to check again. If it remains unresolved, contact the repository maintainer."));
+            }
+        }
+    } else {
+        let title = build_spot_check_issue_title(&reservation.item, &reservation.note);
+        let issue_body = format!(
+            "{}\n\n<!-- afdesk-spot-check:{marker_id} -->",
+            build_spot_check_issue_body(&item_id, &reservation.item, &reservation.note)
+        );
+        let publication = match label_checked {
+            false => Err((SPOT_CHECK_PREFLIGHT_SKIPPED.to_string(), true)),
+            true => gh
+                .create_issue(
+                    &repo,
+                    &title,
+                    Some(&issue_body),
+                    &[FOLLOW_UP_LABEL.to_owned()],
+                )
+                .await
+                .map_err(|err| (err.to_string(), is_definite_non_creation_error(&err))),
+        };
+        let created = match publication {
+            Ok(v) => v,
+            Err((err_text, definite_failure)) => {
+                let pid = project_id.clone();
+                let iid = item_id.clone();
+                let sample_key = reservation.sample_key.clone();
+                let attempt_token = reservation.attempt_token.clone();
+                let err_for_db = err_text.clone();
+                let released = run_db(ctx.db, move |db| {
+                    db.release_factory_spot_check_issue_filing(
+                        &pid,
+                        &iid,
+                        &sample_key,
+                        &attempt_token,
+                        definite_failure,
+                        &err_for_db,
+                    )
+                })
+                .await;
+                if let Err(err) = released {
+                    return db_error_response(err, &ctx.as_batch1());
+                }
+                let user_error = if definite_failure {
+                    err_text
+                } else {
+                    format!(
+                        "Issue creation was not confirmed. File issue checks the existing filing without creating another. {err_text}"
+                    )
+                };
+                return spot_check_response(&reservation.item, Some(&user_error), aliases, ctx);
+            }
+        };
+        json!({ "number": created["number"], "url": created["url"] })
+    };
+    let sample_key = reservation.sample_key;
+    let attempt_token = reservation.attempt_token;
     let res = run_db(ctx.db, move |db| {
-        let current = db.get_factory_item(&project_id, &item_id)?;
-        let stage = current
-            .get("stage")
-            .and_then(Value::as_str)
-            .unwrap_or("merged");
-        let cur_item = current.get("item").cloned().unwrap_or_else(|| json!({}));
-        let mut next_spot = cur_item
-            .get("spotCheck")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if next_spot.get("issue").is_some_and(|v| !v.is_null()) {
-            return Err(DbError::Conflict {
-                code: "spot_check_issue_filed",
-                message: "A follow-up issue has already been filed for this spot-check".to_string(),
-            });
-        }
-        if let Some(obj) = next_spot.as_object_mut() {
-            obj.insert("issue".to_string(), issue_ref);
-        }
-        db.update_factory_item_stage(
+        db.complete_factory_spot_check_issue_filing(
             &project_id,
             &item_id,
-            stage,
-            &json!({ "spotCheck": next_spot }),
+            &sample_key,
+            &attempt_token,
+            &issue_ref,
         )
     })
     .await;
 
     match res {
-        Ok(updated) => project_response(
-            aliases,
-            ctx,
-            StatusCode::OK,
-            json!({ "item": updated, "issueError": Value::Null }),
-        ),
-        Err(err) => db_error_response(err, &b1),
+        Ok(updated_item) => spot_check_response(&updated_item, None, aliases, ctx),
+        Err(err) => db_error_response(err, &ctx.as_batch1()),
     }
 }
 
@@ -605,7 +730,7 @@ mod tests {
             "gh_not_found"
         );
         assert_eq!(
-            map_port_error_status_and_code(PortError::GhUnauthenticated("auth".into())).1,
+            map_port_error_status_and_code(PortError::GhUnauthenticated(None, "auth".into())).1,
             "gh_unauthenticated"
         );
         assert_eq!(
@@ -627,9 +752,91 @@ mod tests {
     }
 
     #[test]
+    fn spot_check_issue_body_links_the_sampled_merge_pr() {
+        let body = build_spot_check_issue_body(
+            "item-1",
+            &json!({ "spotCheck": { "pr": { "number": 101, "url": "https://github.com/acme/demo/pull/101" } } }),
+            "retry fails",
+        );
+        assert!(body.contains("Source PR: #101"), "{body}");
+    }
+
+    #[test]
     fn compact_title_trims_multiline_and_caps_length() {
         assert_eq!(compact_title("", 10), "Factory follow-up");
         assert_eq!(compact_title("first line\nsecond", 10), "first line");
         assert_eq!(compact_title("abcdefghijkl", 5), "abcde...");
+    }
+
+    #[test]
+    fn definite_non_creation_error_classifies_ambiguous_and_client_failures() {
+        assert!(!is_definite_non_creation_error(&PortError::CommandFailed {
+            code: None,
+            message: "terminated by signal".to_string(),
+        }));
+        for ambiguous in [
+            "HTTP 500: Internal Server Error",
+            "HTTP 502: Bad Gateway",
+            "HTTP 503 Service Unavailable",
+            "HTTP 504 Gateway Timeout",
+            "HTTP 520 Web Server Returned an Unknown Error",
+            "HTTP 522 Connection Timed Out",
+            "HTTP 524 A Timeout Occurred",
+            "gh command failed",
+            "context canceled",
+            "net/http: request canceled",
+            "stream error: stream ID 1; INTERNAL_ERROR; received from peer",
+            "http2: server sent GOAWAY and closed the connection",
+            "stream error: connection lost",
+            "Post https://api.github.com/repos/a/b/issues: unexpected EOF",
+            "read tcp: connection reset by peer",
+            "write tcp: broken pipe",
+            "context deadline exceeded",
+            "request timed out",
+            "dial tcp: i/o timeout",
+            "net/http: TLS handshake timeout",
+        ] {
+            assert!(
+                !is_definite_non_creation_error(&PortError::CommandFailed {
+                    code: Some(1),
+                    message: ambiguous.to_string(),
+                }),
+                "expected fail-closed ambiguous classification for: {ambiguous}"
+            );
+        }
+        assert!(!is_definite_non_creation_error(&PortError::TimedOut(
+            "gh timed out".to_string()
+        )));
+        assert!(!is_definite_non_creation_error(&PortError::ParseError(
+            "missing url".to_string()
+        )));
+        assert!(is_definite_non_creation_error(&PortError::SpawnFailed(
+            "gh: permission denied".to_string()
+        )));
+        assert!(!is_definite_non_creation_error(&PortError::Io(
+            "broken pipe".to_string()
+        )));
+
+        for definite in [
+            "HTTP 422: Validation Failed",
+            "HTTP 403: Resource not accessible by integration",
+            "HTTP 404: Not Found",
+            "HTTP 429: API rate limit exceeded",
+        ] {
+            assert!(
+                is_definite_non_creation_error(&PortError::CommandFailed {
+                    code: Some(1),
+                    message: definite.to_string(),
+                }),
+                "expected definite client rejection for: {definite}"
+            );
+        }
+        assert!(is_definite_non_creation_error(&PortError::GhNotFound));
+        assert!(!is_definite_non_creation_error(
+            &PortError::GhUnauthenticated(
+                Some(1),
+                "unclassified authentication diagnostic".to_string()
+            )
+        ));
     }
 }

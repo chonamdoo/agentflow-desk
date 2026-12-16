@@ -103,6 +103,29 @@ describe("spot-checks (#380)", () => {
     expect(FactorySpotCheckRequest.safeParse({ verdict: "maybe" }).success).toBe(false);
   });
 
+  it("rejects the same blank notes and conflicting fields as the server", () => {
+    for (const blank of ["\uFEFF", "\u200B", "\u2060\u180E", " \u0085\u3000\u00A0 "]) {
+      expect(FactorySpotCheckRequest.safeParse({ verdict: "problem", note: blank }).success).toBe(
+        false,
+      );
+      expect(FactorySpotCheckRequest.parse({ verdict: "looks_good", note: blank })).toEqual({
+        verdict: "looks_good",
+        note: "",
+      });
+    }
+    expect(
+      FactorySpotCheckRequest.parse({ verdict: "problem", note: "\uFEFF retry fails \u200B" }),
+    ).toEqual({ verdict: "problem", note: "retry fails", fileIssue: true });
+    for (const body of [
+      { verdict: "problem", state: "looks_good", note: "x" },
+      { verdict: "looks_good", outcome: "problem" },
+      { verdict: 1, note: "x" },
+      { verdict: 0 },
+    ]) {
+      expect(FactorySpotCheckRequest.safeParse(body).success).toBe(false);
+    }
+  });
+
   it("round-trips the panel's figures and lists, and reads old statuses and digests as none", () => {
     const spotChecks: FactorySpotChecks = {
       percent: 10,
