@@ -682,6 +682,16 @@ public protocol ProjectRepository: Sendable {
         attachments: [ChatAttachmentDraft],
         materialRef: MaterialRef?
     ) async throws -> String
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        clientMessageId: String?
+    ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
 }
 
@@ -761,6 +771,25 @@ public extension ProjectRepository {
             text: text,
             model: model,
             attachments: attachments
+        )
+    }
+
+    func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        clientMessageId: String?
+    ) async throws -> String {
+        try await sendSessionMessage(
+            sessionId: sessionId,
+            text: text,
+            model: model,
+            attachments: attachments,
+            materialRef: materialRef
         )
     }
 

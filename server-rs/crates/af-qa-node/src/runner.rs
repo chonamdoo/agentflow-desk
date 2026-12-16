@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +30,12 @@ const STARTED_RETRY_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_BACKOFF: Duration = Duration::from_millis(200);
 const GATE_LEASE_CHECK_MAX_TOTAL: Duration = Duration::from_secs(15);
+const RECOVERY_REAP_GRACE: Duration = Duration::from_millis(400);
+
+struct RecoverySummary {
+    recovered: usize,
+    unreaped_platforms: BTreeSet<String>,
+}
 
 pub fn gate_lease_check_budget(lease_ttl_ms: u64) -> Duration {
     Duration::from_millis((lease_ttl_ms / 2).max(1)).min(GATE_LEASE_CHECK_MAX_TOTAL)
@@ -318,8 +325,13 @@ impl QaNodeRunner {
     }
 
     pub async fn recover_stale_journals(&self) -> Result<usize, RunnerError> {
+        Ok(self.recover_stale_journals_detailed().await?.recovered)
+    }
+
+    async fn recover_stale_journals_detailed(&self) -> Result<RecoverySummary, RunnerError> {
         let entries = self.journal.list_entries()?;
         let mut recovered = 0usize;
+        let mut unreaped_platforms = BTreeSet::new();
         for entry in entries {
             match entry.state.clone() {
                 JournalState::Reserved { lease_id } => {
@@ -347,10 +359,13 @@ impl QaNodeRunner {
                     }
                 }
                 JournalState::Gated { lease_id, process } => {
-                    if let Some(ref ident) = process {
-                        let _ =
-                            reap_verified_process_group_async(ident, Duration::from_millis(400))
-                                .await;
+                    if let Some(ref ident) = process
+                        && !reap_verified_process_group_async(ident, RECOVERY_REAP_GRACE)
+                            .await
+                            .is_gone()
+                    {
+                        unreaped_platforms.insert(entry.platform.clone());
+                        continue;
                     }
                     match self
                         .check_gate_lease_once(
@@ -385,10 +400,13 @@ impl QaNodeRunner {
                     }
                 }
                 JournalState::Started { lease_id, process } => {
-                    if let Some(ref ident) = process {
-                        let _ =
-                            reap_verified_process_group_async(ident, Duration::from_millis(400))
-                                .await;
+                    if let Some(ref ident) = process
+                        && !reap_verified_process_group_async(ident, RECOVERY_REAP_GRACE)
+                            .await
+                            .is_gone()
+                    {
+                        unreaped_platforms.insert(entry.platform.clone());
+                        continue;
                     }
                     if self
                         .journal_interrupted_report(&entry, lease_id)
@@ -426,7 +444,10 @@ impl QaNodeRunner {
                 JournalState::Completed { .. } => {}
             }
         }
-        Ok(recovered)
+        Ok(RecoverySummary {
+            recovered,
+            unreaped_platforms,
+        })
     }
 
     async fn journal_interrupted_report(
@@ -516,10 +537,14 @@ impl QaNodeRunner {
             }
         }
 
-        let _ = self.recover_stale_journals().await?;
+        let recovery = self.recover_stale_journals_detailed().await?;
 
         let probe_result = self.probe.probe_devices().await;
-        let effective_platforms = self.resolve_effective_platforms(&probe_result);
+        let effective_platforms: Vec<String> = self
+            .resolve_effective_platforms(&probe_result)
+            .into_iter()
+            .filter(|platform| !recovery.unreaped_platforms.contains(platform))
+            .collect();
 
         let reg_req = RegisterNodeRequest {
             node_id: self.config.node_id.clone(),

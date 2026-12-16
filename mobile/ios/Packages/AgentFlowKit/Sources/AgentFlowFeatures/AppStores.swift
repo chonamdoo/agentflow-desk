@@ -1651,6 +1651,51 @@ public final class AppStores {
                         )
                     }
                 }
+            case .postMessageWithRecall(
+                let sessionId,
+                let text,
+                let sendToken,
+                let model,
+                let attachments,
+                let materialRef,
+                let quoteRefs,
+                let clientMessageId
+            ):
+                Task {
+                    do {
+                        _ = try await projectRepo.sendSessionMessage(
+                            sessionId: sessionId,
+                            text: text,
+                            model: model,
+                            attachments: attachments,
+                            materialRef: materialRef,
+                            quoteRefs: quoteRefs,
+                            excludeMemoryIds: [],
+                            clientMessageId: clientMessageId
+                        )
+                        dispatch(.messageSent(sessionId: sessionId, sentText: text, sendToken: sendToken))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let recallRefusal: ConversationRecallBlockReason? =
+                            ConversationRecallPolicy.isRecallSendError(
+                                error,
+                                sentQuotes: !quoteRefs.isEmpty,
+                                sentExcludes: false
+                            )
+                            ? ConversationRecallPolicy.classifyError(error)
+                            : nil
+                        let displayMessage = recallRefusal?.userFacingMessageKo ?? Self.errorMessage(error)
+                        dispatch(
+                            .sendFailed(
+                                sessionId: sessionId,
+                                message: displayMessage,
+                                sendToken: sendToken,
+                                refusal: MaterialSendRefusalKind.parse(error: error),
+                                recallRefusal: recallRefusal
+                            )
+                        )
+                    }
+                }
             case .postInterruptSession(let sessionId):
                 Task {
                     do {

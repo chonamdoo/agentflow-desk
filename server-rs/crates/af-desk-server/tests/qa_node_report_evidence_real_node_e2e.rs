@@ -7,8 +7,9 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use bytes::Bytes;
@@ -20,6 +21,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, oneshot};
 
 const NODE_ID: &str = "node-evidence";
 const PROJECT_ID: &str = "proj-evidence";
@@ -31,36 +33,42 @@ const DEVICE: &str = "emulator-5554";
 const ARTIFACT_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const GATE_NODE_ID: &str = "node-gate";
 const GATE_PROJECT_ID: &str = "proj-gate";
+const RESTART_NODE_ID: &str = "node-restart";
+const RESTART_PROJECT_ID: &str = "proj-restart";
 
 fn qa_node_bin() -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-    let build = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--locked",
-            "--message-format=json",
-            "--manifest-path",
-        ])
-        .arg(manifest)
-        .args(["-p", "af-qa-node", "--bin", "qa-node"])
-        .output()
-        .expect("run cargo build");
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    String::from_utf8(build.stdout)
-        .expect("cargo json")
-        .lines()
-        .filter_map(|line| {
-            let message: Value = serde_json::from_str(line).ok()?;
-            (message["target"]["name"] == "qa-node")
-                .then(|| message["executable"].as_str().map(PathBuf::from))
-                .flatten()
-        })
-        .next()
-        .expect("qa-node executable")
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let build = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--message-format=json",
+                "--manifest-path",
+            ])
+            .arg(manifest)
+            .args(["-p", "af-qa-node", "--bin", "qa-node"])
+            .output()
+            .expect("run cargo build");
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        String::from_utf8(build.stdout)
+            .expect("cargo json")
+            .lines()
+            .filter_map(|line| {
+                let message: Value = serde_json::from_str(line).ok()?;
+                (message["target"]["name"] == "qa-node")
+                    .then(|| message["executable"].as_str().map(PathBuf::from))
+                    .flatten()
+            })
+            .next()
+            .expect("qa-node executable")
+    })
+    .clone()
 }
 
 fn write_executable(path: &Path, body: &str) {
@@ -129,6 +137,27 @@ impl NodeHost {
         .expect("write summary");
     }
 
+    fn write_fail_summary_with_report(&self, plan_id: &str, built_sha: &str) {
+        fs::write(
+            self.dir.join("summary.json"),
+            serde_json::json!({
+                "$schema": "app-qa/summary/v2",
+                "runId": format!("dq-oncall-{plan_id}-android-1"),
+                "qaStatus": "FAIL",
+                "deviceId": DEVICE,
+                "devices": [{ "platform": "android", "id": DEVICE }],
+                "builtCommitSha": built_sha,
+                "checkoutSha": built_sha,
+                "artifactSha256": ARTIFACT_SHA,
+                "installedSha256": ARTIFACT_SHA,
+                "reportPath": "report.html",
+                "tests": [{ "id": "repro", "qaStatus": "FAIL", "deviceId": DEVICE }]
+            })
+            .to_string(),
+        )
+        .expect("write summary with report");
+    }
+
     fn run(&self, args: &[&str]) -> std::process::Output {
         Command::new(&self.bin)
             .args(args)
@@ -156,6 +185,52 @@ impl NodeHost {
             &journal,
             "--json",
         ])
+    }
+
+    fn spawn_run_once(&self, tag: &str) -> ChildGuard {
+        let app_qa = self.dir.join("app-qa").display().to_string();
+        let journal = self.dir.join("journal").display().to_string();
+        let stdout = fs::File::create(self.dir.join(format!("qa-node-{tag}.stdout")))
+            .expect("create stdout log");
+        let stderr = fs::File::create(self.dir.join(format!("qa-node-{tag}.stderr")))
+            .expect("create stderr log");
+        let child = Command::new(&self.bin)
+            .args([
+                "run",
+                "--config",
+                &self.config(),
+                "--once",
+                "--app-qa-bin",
+                &app_qa,
+                "--journal-dir",
+                &journal,
+                "--json",
+            ])
+            .env("HOME", self.dir.join("home"))
+            .env("PATH", &self.path_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn qa-node");
+        ChildGuard(Some(child))
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
     }
 }
 
@@ -559,4 +634,947 @@ async fn real_node_closes_the_journal_without_a_result_when_the_real_server_expi
 async fn real_node_closes_the_journal_without_a_result_when_the_real_server_revokes_the_node_at_the_gate()
  {
     run_gate_fault(GateFault::RevokeNode).await;
+}
+
+enum RestartProxyFault {
+    PauseAfterStartedAndHoldGate {
+        started_forwarded: Option<oneshot::Sender<()>>,
+        release_started: Option<oneshot::Receiver<()>>,
+    },
+    HoldGateHeartbeat {
+        reached: Option<oneshot::Sender<()>>,
+    },
+    HoldReportBeforeForward {
+        reached: Option<oneshot::Sender<()>>,
+    },
+    HoldReportAfterCommit {
+        committed: Option<oneshot::Sender<()>>,
+    },
+}
+
+struct RestartProxyState {
+    upstream: u16,
+    fault: Option<RestartProxyFault>,
+    release_holds: Arc<Notify>,
+    seen: Vec<String>,
+    forwarded_reports: usize,
+    upstream_report_statuses: Vec<u16>,
+}
+
+struct RestartProxy {
+    port: u16,
+    state: Arc<Mutex<RestartProxyState>>,
+    release_holds: Arc<Notify>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl RestartProxy {
+    async fn start(upstream: u16) -> Self {
+        let release_holds = Arc::new(Notify::new());
+        let state = Arc::new(Mutex::new(RestartProxyState {
+            upstream,
+            fault: None,
+            release_holds: Arc::clone(&release_holds),
+            seen: Vec::new(),
+            forwarded_reports: 0,
+            upstream_report_statuses: Vec::new(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind restart proxy");
+        let port = listener.local_addr().expect("restart proxy addr").port();
+        let state_for_accept = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let state = Arc::clone(&state_for_accept);
+                tokio::spawn(async move {
+                    let service = service_fn(move |req: Request<Incoming>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            let method = req.method().clone();
+                            let path = req
+                                .uri()
+                                .path_and_query()
+                                .map(|p| p.as_str().to_string())
+                                .unwrap_or_default();
+                            let headers = req.headers().clone();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|b| b.to_bytes())
+                                .unwrap_or_default();
+                            let is_started = method == Method::POST
+                                && path.starts_with("/api/qa-node/jobs/")
+                                && path.ends_with("/started");
+                            let is_heartbeat = method == Method::POST
+                                && path.starts_with("/api/qa-node/jobs/")
+                                && path.ends_with("/heartbeat");
+                            let is_report = method == Method::POST
+                                && path.starts_with("/api/qa-node/jobs/")
+                                && path.ends_with("/report");
+
+                            enum Action {
+                                PassThrough,
+                                PauseAfterStarted {
+                                    forwarded: oneshot::Sender<()>,
+                                    release: oneshot::Receiver<()>,
+                                },
+                                HoldBeforeForward {
+                                    reached: Option<oneshot::Sender<()>>,
+                                },
+                                HoldAfterCommit {
+                                    committed: oneshot::Sender<()>,
+                                },
+                            }
+
+                            let (upstream, release_holds, action) = {
+                                let mut guard = state.lock().expect("restart proxy state");
+                                guard.seen.push(format!("{method} {path}"));
+                                let action = match guard.fault.as_mut() {
+                                    Some(RestartProxyFault::PauseAfterStartedAndHoldGate {
+                                        started_forwarded,
+                                        release_started,
+                                    }) if is_started => {
+                                        match (started_forwarded.take(), release_started.take()) {
+                                            (Some(forwarded), Some(release)) => {
+                                                Action::PauseAfterStarted { forwarded, release }
+                                            }
+                                            _ => Action::PassThrough,
+                                        }
+                                    }
+                                    Some(RestartProxyFault::PauseAfterStartedAndHoldGate {
+                                        ..
+                                    }) if is_heartbeat => {
+                                        Action::HoldBeforeForward { reached: None }
+                                    }
+                                    Some(RestartProxyFault::HoldGateHeartbeat { reached })
+                                        if is_heartbeat =>
+                                    {
+                                        Action::HoldBeforeForward {
+                                            reached: reached.take(),
+                                        }
+                                    }
+                                    Some(RestartProxyFault::HoldReportBeforeForward {
+                                        reached,
+                                    }) if is_report => Action::HoldBeforeForward {
+                                        reached: reached.take(),
+                                    },
+                                    Some(RestartProxyFault::HoldReportAfterCommit {
+                                        committed,
+                                    }) if is_report => match committed.take() {
+                                        Some(committed) => Action::HoldAfterCommit { committed },
+                                        None => Action::PassThrough,
+                                    },
+                                    _ => Action::PassThrough,
+                                };
+                                (guard.upstream, Arc::clone(&guard.release_holds), action)
+                            };
+
+                            let resp = match action {
+                                Action::PassThrough => {
+                                    let resp =
+                                        forward(upstream, method, &path, &headers, body).await;
+                                    if is_report {
+                                        let mut guard = state.lock().expect("restart proxy state");
+                                        guard.forwarded_reports += 1;
+                                        guard.upstream_report_statuses.push(resp.status().as_u16());
+                                    }
+                                    resp
+                                }
+                                Action::PauseAfterStarted { forwarded, release } => {
+                                    let resp =
+                                        forward(upstream, method, &path, &headers, body).await;
+                                    assert_eq!(resp.status(), StatusCode::OK, "started response");
+                                    let _ = forwarded.send(());
+                                    let _ = release.await;
+                                    resp
+                                }
+                                Action::HoldBeforeForward { reached } => {
+                                    if let Some(tx) = reached {
+                                        let _ = tx.send(());
+                                    }
+                                    release_holds.notified().await;
+                                    Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Full::new(Bytes::new()))
+                                        .expect("held response")
+                                }
+                                Action::HoldAfterCommit { committed } => {
+                                    let resp =
+                                        forward(upstream, method, &path, &headers, body).await;
+                                    assert_eq!(resp.status(), StatusCode::OK, "committed report");
+                                    {
+                                        let mut guard = state.lock().expect("restart proxy state");
+                                        guard.forwarded_reports += 1;
+                                        guard.upstream_report_statuses.push(resp.status().as_u16());
+                                    }
+                                    let _ = committed.send(());
+                                    release_holds.notified().await;
+                                    resp
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Self {
+            port,
+            state,
+            release_holds,
+            accept_task,
+        }
+    }
+
+    fn set_fault(&self, fault: Option<RestartProxyFault>) {
+        let mut guard = self.state.lock().expect("restart proxy state");
+        guard.fault = fault;
+        guard.seen.clear();
+        guard.forwarded_reports = 0;
+        guard.upstream_report_statuses.clear();
+    }
+
+    fn clear_fault_and_release(&self) {
+        let mut guard = self.state.lock().expect("restart proxy state");
+        guard.fault = None;
+        drop(guard);
+        self.release_holds.notify_waiters();
+    }
+
+    fn snapshot(&self) -> (Vec<String>, usize, Vec<u16>) {
+        let guard = self.state.lock().expect("restart proxy state");
+        (
+            guard.seen.clone(),
+            guard.forwarded_reports,
+            guard.upstream_report_statuses.clone(),
+        )
+    }
+}
+
+impl Drop for RestartProxy {
+    fn drop(&mut self) {
+        self.release_holds.notify_waiters();
+        self.accept_task.abort();
+    }
+}
+
+fn journal_entry_path(journal_dir: &Path, request_id: &str) -> PathBuf {
+    journal_dir.join(format!("{request_id}__android__1.json"))
+}
+
+fn read_journal_entry(journal_dir: &Path, request_id: &str) -> Option<Value> {
+    let raw = fs::read_to_string(journal_entry_path(journal_dir, request_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn count_qa_attempt_rows(data_dir: &Path, request_id: &str) -> i64 {
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open server db");
+    let count = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM qa_attempts WHERE request_id = ?1",
+                [request_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .expect("count qa_attempts");
+    db.close().expect("close server db");
+    count
+}
+
+fn qa_result_events_for_request(data_dir: &Path, request_id: &str) -> Vec<Value> {
+    let db = DeskDb::open(
+        &data_dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open server db");
+    let events = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT payload FROM events WHERE type = 'qa.result'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut matched = Vec::new();
+            for row in rows {
+                let raw = row?;
+                if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    && val["requestId"].as_str() == Some(request_id)
+                {
+                    matched.push(val);
+                }
+            }
+            Ok(matched)
+        })
+        .expect("query qa.result events");
+    db.close().expect("close server db");
+    events
+}
+
+#[cfg(unix)]
+fn probe_kill_zero(target: &str) -> bool {
+    for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
+        match Command::new(kill_bin)
+            .args(["-0", "--", target])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    return true;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                return stderr.contains("operation not permitted") || stderr.contains("eperm");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_process_group_alive(pgid: u32) -> bool {
+    if pgid <= 1 || pgid == std::process::id() {
+        return false;
+    }
+    probe_kill_zero(&format!("-{pgid}"))
+}
+
+#[cfg(not(unix))]
+fn is_process_group_alive(_pgid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    probe_kill_zero(&pid.to_string())
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+async fn setup_paired_restart_node(
+    tag: &str,
+    plan_id: &str,
+) -> (ChildServer, RestartProxy, Arc<NodeHost>) {
+    let server = ChildServer::start(tag, false).await;
+    let node = Arc::new(NodeHost::new(&server.root));
+    let proxy = RestartProxy::start(server.port).await;
+    let code = server
+        .issue_pair_code(RESTART_NODE_ID, RESTART_PROJECT_ID)
+        .await;
+    let url = format!("http://127.0.0.1:{}", proxy.port);
+    let paired = {
+        let node = Arc::clone(&node);
+        tokio::task::spawn_blocking(move || {
+            node.run(&[
+                "pair",
+                "--url",
+                &url,
+                "--code",
+                &code,
+                "--node-id",
+                RESTART_NODE_ID,
+                "--config",
+                &node.config(),
+                "--platform",
+                "android",
+                "--project-id",
+                RESTART_PROJECT_ID,
+            ])
+        })
+        .await
+        .expect("pair task")
+    };
+    assert!(paired.status.success(), "pair: {}", describe(&paired));
+    let registered = {
+        let node = Arc::clone(&node);
+        tokio::task::spawn_blocking(move || node.run_once())
+            .await
+            .expect("register task")
+    };
+    assert!(
+        registered.status.success(),
+        "register: {}",
+        describe(&registered)
+    );
+    server.dispatch_oncall_repro(plan_id, RESTART_PROJECT_ID, RESTART_NODE_ID);
+    (server, proxy, node)
+}
+
+async fn run_node_once_blocking(node: &Arc<NodeHost>) -> std::process::Output {
+    let node = Arc::clone(node);
+    tokio::task::spawn_blocking(move || node.run_once())
+        .await
+        .expect("run_once task")
+}
+
+async fn wait_for_file(path: &Path, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(contents) = fs::read_to_string(path) {
+            return contents;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+#[cfg(unix)]
+struct ExpectedReport<'a> {
+    verdict: &'a str,
+    code: Option<&'a str>,
+    failed_step: Option<&'a str>,
+    forwarded_reports: usize,
+}
+
+#[cfg(unix)]
+async fn assert_single_recorded_report(
+    server: &ChildServer,
+    proxy: &RestartProxy,
+    node: &Arc<NodeHost>,
+    request_id: &str,
+    expected: ExpectedReport<'_>,
+) -> Value {
+    let journal_dir = node.dir.join("journal");
+    let entry = read_journal_entry(&journal_dir, request_id).expect("completed journal");
+    assert_eq!(entry["state"], "completed", "journal: {entry}");
+    assert_eq!(entry["outcome"], "reported", "journal: {entry}");
+
+    let (seen, forwarded_reports, report_statuses) = proxy.snapshot();
+    assert_eq!(
+        forwarded_reports, expected.forwarded_reports,
+        "seen: {seen:?}"
+    );
+    assert_eq!(
+        report_statuses,
+        vec![200; expected.forwarded_reports],
+        "seen: {seen:?}"
+    );
+
+    let (st, request) = server
+        .send(
+            Method::GET,
+            &format!("/api/qa/requests/{request_id}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "request: {request}");
+    assert_eq!(
+        request["attempts"].as_array().map(Vec::len),
+        Some(1),
+        "request: {request}"
+    );
+    let attempt = request["attempts"][0].clone();
+    assert_eq!(attempt["state"], "reported", "attempt: {attempt}");
+    assert_eq!(attempt["verdict"], expected.verdict, "attempt: {attempt}");
+    if let Some(code) = expected.code {
+        assert_eq!(attempt["code"], code, "attempt: {attempt}");
+    }
+    if let Some(step) = expected.failed_step {
+        assert_eq!(attempt["failedStep"], step, "attempt: {attempt}");
+    }
+
+    let data_dir = server.root.join("data");
+    assert_eq!(count_qa_attempt_rows(&data_dir, request_id), 1);
+    let events = qa_result_events_for_request(&data_dir, request_id);
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    assert_eq!(events[0]["status"], expected.verdict);
+    if let Some(code) = expected.code {
+        assert_eq!(events[0]["code"], code);
+    }
+
+    let follow_up = run_node_once_blocking(node).await;
+    assert!(
+        follow_up.status.success(),
+        "follow-up poll: {}",
+        describe(&follow_up)
+    );
+    let (_, forwarded_after, _) = proxy.snapshot();
+    assert_eq!(forwarded_after, expected.forwarded_reports);
+    assert_eq!(qa_result_events_for_request(&data_dir, request_id).len(), 1);
+    attempt
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_node_kill_after_starting_restarts_and_records_a_single_interrupted_report() {
+    let plan_id = "restart-starting";
+    let request_id = format!("oncall-{plan_id}");
+    let (server, proxy, node) = setup_paired_restart_node("restart-starting", plan_id).await;
+    let touched = node.dir.join("app-qa-touched");
+    write_executable(
+        &node.dir.join("app-qa"),
+        &format!("#!/bin/sh\ntouch '{}'\nsleep 20\n", touched.display()),
+    );
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    proxy.set_fault(Some(RestartProxyFault::PauseAfterStartedAndHoldGate {
+        started_forwarded: Some(started_tx),
+        release_started: Some(release_rx),
+    }));
+
+    let child = node.spawn_run_once("starting-first");
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("started request reached proxy")
+        .expect("started signal");
+
+    let journal_dir = node.dir.join("journal");
+    let request_id_for_watch = request_id.clone();
+    let journal_dir_for_watch = journal_dir.clone();
+    let killed_state = tokio::task::spawn_blocking(move || {
+        let mut child = child;
+        let _ = release_tx.send(());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(entry) = read_journal_entry(&journal_dir_for_watch, &request_id_for_watch) {
+                let state = entry["state"].as_str().unwrap_or_default().to_string();
+                if state != "reserved" {
+                    child.kill_and_wait();
+                    return read_journal_entry(&journal_dir_for_watch, &request_id_for_watch)
+                        .and_then(|e| e["state"].as_str().map(str::to_string))
+                        .unwrap_or(state);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        child.kill_and_wait();
+        panic!("journal never left reserved state");
+    })
+    .await
+    .expect("watch starting task");
+
+    assert_eq!(
+        killed_state, "starting",
+        "qa-node must be killed right after journaling Starting"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !touched.exists(),
+        "app-qa must never run when qa-node dies in Starting"
+    );
+    let data_dir = server.root.join("data");
+    assert_eq!(
+        qa_result_events_for_request(&data_dir, &request_id).len(),
+        0,
+        "no report recorded before restart"
+    );
+    assert_eq!(proxy.snapshot().1, 0);
+
+    proxy.clear_fault_and_release();
+    let restarted = run_node_once_blocking(&node).await;
+    assert!(
+        restarted.status.success(),
+        "restart after Starting: {}",
+        describe(&restarted)
+    );
+    let stdout: Value = serde_json::from_slice(&restarted.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "idle", "{}", describe(&restarted));
+    assert!(
+        !touched.exists(),
+        "app-qa must remain untouched after recovery"
+    );
+    let (seen, _, _) = proxy.snapshot();
+    assert!(
+        !seen.iter().any(|req| req.ends_with("/heartbeat")),
+        "Starting recovery must not need gate heartbeat: {seen:?}"
+    );
+    assert_single_recorded_report(
+        &server,
+        &proxy,
+        &node,
+        &request_id,
+        ExpectedReport {
+            verdict: "BLOCKED",
+            code: Some("interrupted"),
+            failed_step: Some("recovered_interrupted_attempt"),
+            forwarded_reports: 1,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_node_kill_after_gated_restarts_and_records_a_single_interrupted_report() {
+    let plan_id = "restart-gated";
+    let request_id = format!("oncall-{plan_id}");
+    let (server, proxy, node) = setup_paired_restart_node("restart-gated", plan_id).await;
+    let touched = node.dir.join("app-qa-touched");
+    write_executable(
+        &node.dir.join("app-qa"),
+        &format!("#!/bin/sh\ntouch '{}'\nsleep 20\n", touched.display()),
+    );
+
+    let (reached_tx, reached_rx) = oneshot::channel();
+    proxy.set_fault(Some(RestartProxyFault::HoldGateHeartbeat {
+        reached: Some(reached_tx),
+    }));
+
+    let mut child = node.spawn_run_once("gated-first");
+    tokio::time::timeout(Duration::from_secs(10), reached_rx)
+        .await
+        .expect("gate heartbeat reached proxy")
+        .expect("gate heartbeat signal");
+
+    let journal_dir = node.dir.join("journal");
+    let gated_entry = read_journal_entry(&journal_dir, &request_id).expect("gated journal");
+    assert_eq!(gated_entry["state"], "gated", "journal: {gated_entry}");
+    let gate_pgid = u32::try_from(
+        gated_entry["process"]["pgid"]
+            .as_u64()
+            .expect("gated process pgid"),
+    )
+    .expect("pgid range");
+
+    child.kill_and_wait();
+    assert_eq!(proxy.snapshot().1, 0);
+    proxy.clear_fault_and_release();
+
+    let restarted = run_node_once_blocking(&node).await;
+    assert!(
+        restarted.status.success(),
+        "restart after Gated: {}",
+        describe(&restarted)
+    );
+    let stdout: Value = serde_json::from_slice(&restarted.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "idle", "{}", describe(&restarted));
+    assert!(
+        !is_process_group_alive(gate_pgid),
+        "gated process group {gate_pgid} must not remain alive after recovery"
+    );
+    assert!(
+        !touched.exists(),
+        "app-qa must never run when killed at gate"
+    );
+    assert_single_recorded_report(
+        &server,
+        &proxy,
+        &node,
+        &request_id,
+        ExpectedReport {
+            verdict: "BLOCKED",
+            code: Some("interrupted"),
+            failed_step: Some("recovered_interrupted_attempt"),
+            forwarded_reports: 1,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_node_kill_after_started_reaps_slow_app_qa_group_and_records_a_single_report() {
+    let plan_id = "restart-started";
+    let request_id = format!("oncall-{plan_id}");
+    let (server, proxy, node) = setup_paired_restart_node("restart-started", plan_id).await;
+    let ready_tmp = node.dir.join("app-qa-ready.tmp");
+    let ready_file = node.dir.join("app-qa-ready");
+    write_executable(
+        &node.dir.join("app-qa"),
+        &format!(
+            "#!/bin/sh\npgid=$(ps -o pgid= -p $$ | tr -d ' ')\nsleep 20 </dev/null >/dev/null 2>&1 &\nchild_pid=$!\nprintf '%s %s %s\\n' \"$$\" \"$pgid\" \"$child_pid\" > '{}'\nmv '{}' '{}'\nwait \"$child_pid\"\n",
+            ready_tmp.display(),
+            ready_tmp.display(),
+            ready_file.display(),
+        ),
+    );
+    proxy.set_fault(None);
+
+    let mut child = node.spawn_run_once("started-first");
+    let ready_raw = wait_for_file(&ready_file, Duration::from_secs(10)).await;
+    let parts: Vec<u32> = ready_raw
+        .split_whitespace()
+        .map(|s| s.parse::<u32>().expect("pid/pgid integer"))
+        .collect();
+    assert_eq!(parts.len(), 3, "ready file: {ready_raw:?}");
+    let (app_qa_pid, script_pgid, grandchild_pid) = (parts[0], parts[1], parts[2]);
+
+    let journal_dir = node.dir.join("journal");
+    let started_entry = read_journal_entry(&journal_dir, &request_id).expect("started journal");
+    assert_eq!(
+        started_entry["state"], "started",
+        "journal: {started_entry}"
+    );
+    let journal_pgid = u32::try_from(
+        started_entry["process"]["pgid"]
+            .as_u64()
+            .expect("started process pgid"),
+    )
+    .expect("pgid range");
+    assert_eq!(
+        journal_pgid, script_pgid,
+        "journal pgid must match running app-qa process group"
+    );
+    assert!(
+        is_process_group_alive(journal_pgid),
+        "app-qa process group must be alive before killing qa-node"
+    );
+    assert!(
+        is_pid_alive(grandchild_pid),
+        "app-qa grandchild must be alive before killing qa-node"
+    );
+
+    child.kill_and_wait();
+
+    assert!(
+        is_process_group_alive(journal_pgid),
+        "orphaned app-qa process group remains alive until restart recovery reaps it"
+    );
+    assert!(
+        is_pid_alive(grandchild_pid),
+        "orphaned app-qa grandchild remains alive until restart recovery reaps it"
+    );
+    let data_dir = server.root.join("data");
+    assert_eq!(
+        qa_result_events_for_request(&data_dir, &request_id).len(),
+        0,
+        "no report recorded before restart"
+    );
+    assert_eq!(proxy.snapshot().1, 0);
+
+    let restarted = run_node_once_blocking(&node).await;
+    assert!(
+        restarted.status.success(),
+        "restart after Started: {}",
+        describe(&restarted)
+    );
+    let stdout: Value = serde_json::from_slice(&restarted.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "idle", "{}", describe(&restarted));
+
+    assert!(
+        !is_process_group_alive(journal_pgid),
+        "app-qa process group {journal_pgid} must be reaped after restart"
+    );
+    assert!(
+        !is_pid_alive(app_qa_pid),
+        "app-qa process {app_qa_pid} must be reaped after restart"
+    );
+    assert!(
+        !is_pid_alive(grandchild_pid),
+        "app-qa grandchild {grandchild_pid} must be reaped after restart"
+    );
+    assert_single_recorded_report(
+        &server,
+        &proxy,
+        &node,
+        &request_id,
+        ExpectedReport {
+            verdict: "BLOCKED",
+            code: Some("interrupted"),
+            failed_step: Some("recovered_interrupted_attempt"),
+            forwarded_reports: 1,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+fn write_slow_reporting_app_qa(node: &NodeHost, plan_id: &str, pgid_file: &Path) {
+    node.write_fail_summary_with_report(plan_id, COMMIT_SHA);
+    let summary = node.dir.join("summary.json");
+    let pgid_tmp = node.dir.join("reporting-pgid.tmp");
+    write_executable(
+        &node.dir.join("app-qa"),
+        &format!(
+            "#!/bin/sh\npgid=$(ps -o pgid= -p $$ | tr -d ' ')\nprintf '%s\\n' \"$pgid\" > '{}'\nmv '{}' '{}'\nsleep 0.2\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --result-json ]; then out=\"$2\"; shift; fi\n  shift\ndone\nprintf '<html><body>fail evidence</body></html>' > \"$(dirname \"$out\")/report.html\"\ncat '{}' > \"$out\"\n",
+            pgid_tmp.display(),
+            pgid_tmp.display(),
+            pgid_file.display(),
+            summary.display(),
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_node_kill_after_reporting_before_commit_replays_once_on_restart() {
+    let plan_id = "restart-reporting-pre";
+    let request_id = format!("oncall-{plan_id}");
+    let (server, proxy, node) = setup_paired_restart_node("restart-reporting-pre", plan_id).await;
+    let pgid_file = node.dir.join("reporting-pgid");
+    write_slow_reporting_app_qa(&node, plan_id, &pgid_file);
+
+    let (reached_tx, reached_rx) = oneshot::channel();
+    proxy.set_fault(Some(RestartProxyFault::HoldReportBeforeForward {
+        reached: Some(reached_tx),
+    }));
+
+    let mut child = node.spawn_run_once("reporting-pre-first");
+    tokio::time::timeout(Duration::from_secs(10), reached_rx)
+        .await
+        .expect("report reached proxy")
+        .expect("report signal");
+
+    let script_pgid: u32 = fs::read_to_string(&pgid_file)
+        .expect("read pgid file")
+        .trim()
+        .parse()
+        .expect("parse pgid");
+    assert!(
+        !is_process_group_alive(script_pgid),
+        "app-qa process group {script_pgid} must already be gone at Reporting"
+    );
+
+    let journal_dir = node.dir.join("journal");
+    let reporting_entry = read_journal_entry(&journal_dir, &request_id).expect("reporting journal");
+    assert_eq!(
+        reporting_entry["state"], "reporting",
+        "journal: {reporting_entry}"
+    );
+
+    let data_dir = server.root.join("data");
+    assert_eq!(
+        qa_result_events_for_request(&data_dir, &request_id).len(),
+        0,
+        "report was held before reaching the real server"
+    );
+    assert_eq!(proxy.snapshot().1, 0);
+
+    child.kill_and_wait();
+    proxy.clear_fault_and_release();
+
+    let restarted = run_node_once_blocking(&node).await;
+    assert!(
+        restarted.status.success(),
+        "restart after Reporting (pre-commit): {}",
+        describe(&restarted)
+    );
+    let stdout: Value = serde_json::from_slice(&restarted.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "idle", "{}", describe(&restarted));
+    assert!(!is_process_group_alive(script_pgid));
+    assert_single_recorded_report(
+        &server,
+        &proxy,
+        &node,
+        &request_id,
+        ExpectedReport {
+            verdict: "FAIL",
+            code: None,
+            failed_step: None,
+            forwarded_reports: 1,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_node_kill_after_reporting_after_commit_replays_idempotently_with_single_record() {
+    let plan_id = "restart-reporting-post";
+    let request_id = format!("oncall-{plan_id}");
+    let (server, proxy, node) = setup_paired_restart_node("restart-reporting-post", plan_id).await;
+    let pgid_file = node.dir.join("reporting-pgid");
+    write_slow_reporting_app_qa(&node, plan_id, &pgid_file);
+
+    let (committed_tx, committed_rx) = oneshot::channel();
+    proxy.set_fault(Some(RestartProxyFault::HoldReportAfterCommit {
+        committed: Some(committed_tx),
+    }));
+
+    let mut child = node.spawn_run_once("reporting-post-first");
+    tokio::time::timeout(Duration::from_secs(10), committed_rx)
+        .await
+        .expect("report committed on real server")
+        .expect("commit signal");
+
+    let script_pgid: u32 = fs::read_to_string(&pgid_file)
+        .expect("read pgid file")
+        .trim()
+        .parse()
+        .expect("parse pgid");
+    assert!(
+        !is_process_group_alive(script_pgid),
+        "app-qa process group {script_pgid} must already be gone at Reporting"
+    );
+
+    let journal_dir = node.dir.join("journal");
+    let reporting_entry = read_journal_entry(&journal_dir, &request_id).expect("reporting journal");
+    assert_eq!(
+        reporting_entry["state"], "reporting",
+        "journal must remain Reporting while response is held: {reporting_entry}"
+    );
+
+    let (st, before_restart) = server
+        .send(
+            Method::GET,
+            &format!("/api/qa/requests/{request_id}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "before_restart: {before_restart}");
+    let first_attempt = &before_restart["attempts"][0];
+    assert_eq!(first_attempt["state"], "reported", "{first_attempt}");
+    assert_eq!(first_attempt["verdict"], "FAIL", "{first_attempt}");
+    let first_updated_at = first_attempt["updatedAt"]
+        .as_str()
+        .expect("first updatedAt")
+        .to_string();
+    let first_result_sha = first_attempt["result"]["resultSha256"]
+        .as_str()
+        .expect("first resultSha256")
+        .to_string();
+    assert_eq!(first_result_sha.len(), 64, "sha: {first_result_sha}");
+
+    let data_dir = server.root.join("data");
+    assert_eq!(
+        qa_result_events_for_request(&data_dir, &request_id).len(),
+        1
+    );
+
+    child.kill_and_wait();
+    proxy.clear_fault_and_release();
+
+    let restarted = run_node_once_blocking(&node).await;
+    assert!(
+        restarted.status.success(),
+        "restart after Reporting (post-commit): {}",
+        describe(&restarted)
+    );
+    let stdout: Value = serde_json::from_slice(&restarted.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "idle", "{}", describe(&restarted));
+    assert!(!is_process_group_alive(script_pgid));
+
+    let attempt = assert_single_recorded_report(
+        &server,
+        &proxy,
+        &node,
+        &request_id,
+        ExpectedReport {
+            verdict: "FAIL",
+            code: None,
+            failed_step: None,
+            forwarded_reports: 2,
+        },
+    )
+    .await;
+    assert_eq!(
+        attempt["updatedAt"], first_updated_at,
+        "idempotent replay must not overwrite the recorded attempt: {attempt}"
+    );
+    assert_eq!(
+        attempt["result"]["resultSha256"], first_result_sha,
+        "idempotent replay must preserve resultSha256: {attempt}"
+    );
 }

@@ -1723,6 +1723,28 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         attachments: [ChatAttachmentDraft],
         materialRef: MaterialRef?
     ) async throws -> String {
+        try await sendSessionMessage(
+            sessionId: sessionId,
+            text: text,
+            model: model,
+            attachments: attachments,
+            materialRef: materialRef,
+            quoteRefs: [],
+            excludeMemoryIds: [],
+            clientMessageId: nil
+        )
+    }
+
+    public func sendSessionMessage(
+        sessionId: String,
+        text: String,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft],
+        materialRef: MaterialRef?,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        clientMessageId: String?
+    ) async throws -> String {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화에 메시지를 보낼 수 없습니다.")
@@ -1733,6 +1755,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
         let effectiveText = materialRef == nil ? trimmed : text
+        let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
+        let cleanExcludes = try ConversationRecallPolicy.validateExcludeMemoryIds(excludeMemoryIds)
+        let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
         let response: SendSessionMessageResponseDTO = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)/messages",
@@ -1740,9 +1765,13 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 text: effectiveText,
                 model: model,
                 attachments: attachments,
-                materialRef: materialRef
+                materialRef: materialRef,
+                quoteRefs: canonicalQuotes.isEmpty ? nil : canonicalQuotes,
+                excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes,
+                clientMessageId: clientMessageId
             ),
-            bearerToken: token
+            bearerToken: token,
+            classifyRecallSend: usesRecall
         )
         return response.status ?? "sent"
     }
