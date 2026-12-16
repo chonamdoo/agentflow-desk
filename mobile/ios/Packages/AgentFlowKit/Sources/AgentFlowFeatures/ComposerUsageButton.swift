@@ -15,9 +15,6 @@ struct ComposerUsageSource: Sendable {
         }
     }
 
-    func identity(for sessionID: String) -> [String] {
-        [profile.id, profile.baseURL.absoluteString, profile.environmentId ?? "", sessionID]
-    }
 }
 
 private struct ComposerUsageKey: EnvironmentKey {
@@ -32,17 +29,17 @@ extension EnvironmentValues {
 }
 
 struct ComposerUsageButton: View {
-    let source: ComposerUsageSource
-    let id: String
+    let repository: any ComposerUsageRepository
+    let scope: ComposerUsageScope
     let busy: Bool
     let wide: Bool
     @Environment(\.colorScheme) private var colorScheme
-    @State private var usage: ComposerUsage?
+    @State private var state = ComposerUsageState()
     @State private var expanded = false
     @State private var refresh = 0
-    @State private var stale = false
 
-    private struct Request: Equatable {
+    private struct RefreshTrigger: Equatable {
+        let scope: ComposerUsageScope
         let busy: Bool
         let refresh: Int
     }
@@ -50,7 +47,8 @@ struct ComposerUsageButton: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ZStack {
-            if let usage {
+            if let reading = state.current(for: scope) {
+                let usage = reading.usage
                 let label = usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "미확인"
                 Button {
                     expanded = true
@@ -81,7 +79,7 @@ struct ComposerUsageButton: View {
                 .popover(isPresented: $expanded) {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                         Text("컨텍스트 · \(label)").font(.headline)
-                        if stale {
+                        if reading.stale {
                             Text("새로고침하지 못해 이전 사용량을 표시합니다.").font(.footnote)
                         }
                         LabeledContent("사용한 토큰", value: usage.usageStatus == "observed" ? usage.usedTokens?.formatted() ?? "—" : "—")
@@ -94,16 +92,12 @@ struct ComposerUsageButton: View {
                 }
             }
         }
-        .task(id: Request(busy: busy, refresh: refresh)) {
+        .task(id: RefreshTrigger(scope: scope, busy: busy, refresh: refresh)) {
             guard !busy || expanded else { return }
-            do {
-                let snapshot = try await source.repository.fetchContextUsage(sessionID: id)
-                guard !Task.isCancelled else { return }
-                usage = snapshot
-                stale = false
-            } catch {
-                if !Task.isCancelled { stale = true }
-            }
+            let request = state.begin(scope)
+            let next = await request.load(using: repository)
+            guard !Task.isCancelled else { return }
+            state.finish(request, usage: next)
         }
     }
 }

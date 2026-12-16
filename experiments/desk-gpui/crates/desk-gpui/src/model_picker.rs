@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -711,8 +712,8 @@ pub fn render_model_picker_popover(
             }
             tab_close_cb(win, app);
         })
-        .w(px(330.0))
-        .max_w(px(370.0))
+        .w(px(dim::legacy::D330))
+        .max_w(px(dim::legacy::D370))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_popover))
         .border_1()
@@ -828,8 +829,7 @@ pub fn render_model_picker_popover(
                 div()
                     .id((id_prefix, 99usize))
                     .flex_shrink_0()
-                    .w(px(24.0))
-                    .h(px(24.0))
+                    .size(px(component_size::REFRESH_BUTTON_SIZE))
                     .rounded(px(radius::SM))
                     .flex()
                     .items_center()
@@ -1091,7 +1091,7 @@ pub fn render_model_picker_popover(
                     .block()
                     .w_full()
                     .min_h_0()
-                    .max_h(px(280.0))
+                    .max_h(px(dim::legacy::D280))
                     .overflow_y_scroll()
                     .child(list_inner),
             );
@@ -1233,8 +1233,8 @@ pub fn render_model_picker_anchored_overlay(
     deferred(
         anchored()
             .anchor(Corner::BottomRight)
-            .position(gpui::point(bounds.right(), bounds.top() - px(6.0)))
-            .snap_to_window_with_margin(px(8.0))
+            .position(gpui::point(bounds.right(), bounds.top() - px(space::S1_5U)))
+            .snap_to_window_with_margin(px(space::S2U))
             .child(popover),
     )
     .with_priority(2)

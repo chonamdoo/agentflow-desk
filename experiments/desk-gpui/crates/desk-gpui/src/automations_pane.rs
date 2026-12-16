@@ -1,3 +1,9 @@
+use crate::theme::{border, component_size, dim};
+use crate::ui_components::{
+    render_fill_column, render_fill_column_compact, render_fill_column_dense,
+    render_row_title_semibold, render_surface_card_column, render_wrap_row_between,
+    render_wrap_row_between_fit,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1020,7 +1026,7 @@ impl AutomationsPane {
             .id(id)
             .w_full()
             .min_w_0()
-            .h(px(34.0))
+            .h(px(component_size::CONTROL_MD))
             .px(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
@@ -1132,15 +1138,7 @@ impl AutomationsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2_5U))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
-                                    .child("자동화 관리"),
-                            )
+                            .child(render_row_title_semibold(palette).child("자동화 관리"))
                             .child(self.probe_children("auto-tabs", tabs)),
                     ),
                 )
@@ -1250,12 +1248,7 @@ impl AutomationsPane {
             .justify_between()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U))
+                render_fill_column_compact()
                     .child(
                         div()
                             .truncate()
@@ -1393,13 +1386,7 @@ impl AutomationsPane {
             .flex_col()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1636,12 +1623,7 @@ impl AutomationsPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
                                 div()
                                     .flex()
@@ -1903,12 +1885,7 @@ impl AutomationsPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
                                 div()
                                     .flex()
@@ -2009,23 +1986,9 @@ impl AutomationsPane {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .w_full()
-                    .p(px(space::S3_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
+                render_surface_card_column(palette)
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -2089,7 +2052,7 @@ impl AutomationsPane {
                     .child(
                         div()
                             .w_full()
-                            .max_h(px(160.0))
+                            .max_h(px(dim::legacy::D160))
                             .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
@@ -2103,16 +2066,7 @@ impl AutomationsPane {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .p(px(space::S3_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
+                render_surface_card_column(palette)
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -2278,10 +2232,10 @@ impl EntityInputHandler for AutomationsPane {
     ) -> Option<Bounds<Pixels>> {
         let ix = self.active_field.map(Self::field_index).unwrap_or(0);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S1U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -2308,7 +2262,7 @@ impl Render for AutomationsPane {
 
         let padded_body = div()
             .w_full()
-            .max_w(px(960.0))
+            .max_w(px(dim::legacy::D960))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
@@ -2358,16 +2312,16 @@ impl Render for AutomationsPane {
             );
         }
 
-        root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
-            render_centered_block_scroll_viewport(
+        root.child(
+            render_fill_column().child(render_centered_block_scroll_viewport(
                 "automations-main-scroll",
                 &self.main_scroll,
                 16.0,
                 16.0,
                 16.0,
                 padded_body,
-            ),
-        ))
+            )),
+        )
     }
 }
 
@@ -2412,7 +2366,7 @@ impl gpui::Element for AutoFieldHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(24.0).into();
+        style.size.height = px(space::S6U).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -2460,7 +2414,7 @@ impl gpui::Element for AutoFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -2488,7 +2442,7 @@ impl gpui::Element for AutoFieldHook {
         }
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -2523,8 +2477,8 @@ impl gpui::Element for AutoFieldHook {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(3.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(bounds.left(), bounds.top() + px(space::legacy::PX3));
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2534,8 +2488,8 @@ impl gpui::Element for AutoFieldHook {
                     let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(caret_x, bounds.top() + px(2.0)),
-                            size(px(1.5), px(18.0)),
+                            gpui::point(caret_x, bounds.top() + px(space::S0_5U)),
+                            size(px(space::legacy::PX1_5), px(space::legacy::PX18)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));

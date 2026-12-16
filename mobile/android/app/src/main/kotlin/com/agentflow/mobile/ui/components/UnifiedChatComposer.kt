@@ -71,11 +71,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -317,7 +317,7 @@ internal fun UnifiedChatComposer(
                                 Text(
                                     text = placeholder,
                                     style = MaterialTheme.typography.bodyLarge.copy(
-                                        lineHeight = AgentFlowSpacing.s6u.value.sp,
+                                        lineHeight = AgentFlowLegacyTypeScale.lh24,
                                         lineHeightStyle = LineHeightStyle(
                                             alignment = LineHeightStyle.Alignment.Center,
                                             trim = LineHeightStyle.Trim.None,
@@ -349,7 +349,7 @@ internal fun UnifiedChatComposer(
                                     .onFocusChanged { isInputFocused = it.isFocused }
                                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    lineHeight = AgentFlowSpacing.s6u.value.sp,
+                                    lineHeight = AgentFlowLegacyTypeScale.lh24,
                                     lineHeightStyle = LineHeightStyle(
                                         alignment = LineHeightStyle.Alignment.Center,
                                         trim = LineHeightStyle.Trim.None,
@@ -521,7 +521,7 @@ internal fun UnifiedChatComposer(
 @Composable
 private fun PlusActionButton(onClick: () -> Unit) {
     TooltipBox(
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
         tooltip = { PlainTooltip { Text("추가") } },
         state = rememberTooltipState(),
     ) {
@@ -577,12 +577,12 @@ private fun ComposerAttachmentChip(
             .background(tokens.s3, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
             .padding(
-                start = 10.dp,
-                end = if (onRemove != null) 0.dp else 10.dp,
-                top = if (onRemove != null) 0.dp else 6.dp,
-                bottom = if (onRemove != null) 0.dp else 6.dp,
+                start = AgentFlowSpacing.s2_5u,
+                end = if (onRemove != null) 0.dp else AgentFlowSpacing.s2_5u,
+                top = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
+                bottom = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
             ),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(

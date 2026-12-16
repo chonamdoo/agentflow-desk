@@ -167,7 +167,7 @@ struct ComposerModelChipLabel: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: AgentFlowLegacyTypeSize.v9, weight: .semibold))
                 .foregroundStyle(palette.fg3)
                 .fixedSize()
                 .background(
@@ -217,7 +217,7 @@ struct ComposerModelPicker: View {
 
     var body: some View {
         let chipTitle = selection?.label ?? currentModel ?? "기본 모델"
-        HStack(spacing: 6) {
+        HStack(spacing: AgentFlowSpace.u1_5) {
             Button {
                 models = nil
                 error = nil
@@ -407,7 +407,7 @@ private struct ComposerModelSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.fg2)
                     }
                     .accessibilityLabel("닫기")
@@ -427,7 +427,7 @@ private struct ComposerModelSheet: View {
                 .foregroundStyle(palette.fg4)
         }
         .padding(.top, AgentFlowSpace.u2)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, AgentFlowSpace.u1)
     }
 
     private func effortSection(active: ComposerModel, palette: AgentFlowPalette) -> some View {
@@ -438,7 +438,7 @@ private struct ComposerModelSheet: View {
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg2)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: AgentFlowSpace.u2) {
                     ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
                         let isSelected: Bool = {
                             if let choice {
@@ -452,15 +452,15 @@ private struct ComposerModelSheet: View {
                             Text(ComposerModelFormatters.effortLabelKo(choice))
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(isSelected ? palette.actionInk : palette.fg2)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
+                                .padding(.horizontal, AgentFlowSpace.u3)
+                                .padding(.vertical, AgentFlowLegacySpace.v7)
                                 .background(
                                     Capsule(style: .continuous)
                                         .fill(isSelected ? palette.action : palette.s2)
                                 )
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: 1)
+                                        .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: AgentFlowBorder.hairline)
                                 )
                                 .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .contentShape(Capsule(style: .continuous))
@@ -473,10 +473,10 @@ private struct ComposerModelSheet: View {
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
         .padding(.horizontal, AgentFlowSpace.u3)
-        .padding(.vertical, 12)
+        .padding(.vertical, AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s1))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 
     private func optionCard(
@@ -489,7 +489,7 @@ private struct ComposerModelSheet: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         return Button(action: action) {
             HStack(spacing: AgentFlowSpace.u3) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     Text(title)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -502,16 +502,16 @@ private struct ComposerModelSheet: View {
                 Spacer(minLength: 0)
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                         .foregroundStyle(palette.action)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u3)
-            .padding(.vertical, 12)
+            .padding(.vertical, AgentFlowSpace.u3)
             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
             .background(shape.fill(palette.s1))
             .overlay(
-                shape.strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: isSelected ? 1.5 : 1)
+                shape.strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline)
             )
             .contentShape(shape)
         }
@@ -545,7 +545,7 @@ private struct ComposerEffortSheet: View {
                             onSelectEffort(choice)
                         } label: {
                             HStack(spacing: AgentFlowSpace.u3) {
-                                VStack(alignment: .leading, spacing: 3) {
+                                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                     Text(ComposerModelFormatters.effortLabelKo(choice))
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -556,18 +556,18 @@ private struct ComposerEffortSheet: View {
                                 Spacer(minLength: 0)
                                 if isSelected {
                                     Image(systemName: "checkmark")
-                                        .font(.system(size: 13, weight: .semibold))
+                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                                         .foregroundStyle(palette.action)
                                 }
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)
-                            .padding(.vertical, 12)
+                            .padding(.vertical, AgentFlowSpace.u3)
                             .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                             .background(shape.fill(palette.s1))
                             .overlay(
                                 shape.strokeBorder(
                                     isSelected ? palette.action : palette.line2,
-                                    lineWidth: isSelected ? 1.5 : 1
+                                    lineWidth: isSelected ? AgentFlowBorder.focus : AgentFlowBorder.hairline
                                 )
                             )
                             .contentShape(shape)
@@ -590,7 +590,7 @@ private struct ComposerEffortSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                             .foregroundStyle(palette.fg2)
                     }
                     .accessibilityLabel("닫기")

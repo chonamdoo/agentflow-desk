@@ -15,6 +15,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.*
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.*
 
@@ -31,7 +32,7 @@ fun AccountFailoverSectionPanel(
     modifier: Modifier = Modifier,
 ) {
     val state = stateProvider(); val tokens = AgentFlowTokens.colors
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         AccountFailoverHeader()
         if (state.isLoading && state.slices.all { it.backupAccounts.isEmpty() && it.availableAccounts.isEmpty() }) {
             Text("프로바이더 계정 설정을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -56,7 +57,7 @@ fun AccountFailoverSectionPanel(
 fun AccountFailoverHeader(modifier: Modifier = Modifier) {
     val observer = LocalAccountFailoverComposeObserver.current
     if (observer != null) SideEffect { observer("header") }
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         SectionLabel(FailoverNoticeCopy.SECTION_TITLE)
         NoticeBox(title = FailoverNoticeCopy.AUTO_SWITCH_LABEL, body = "${FailoverNoticeCopy.DO_NOT_ASK_AGAIN_NOTICE}\n${FailoverNoticeCopy.HANDOFF_NOTICE}", icon = DsIcons.Info, emphasized = false)
     }
@@ -115,9 +116,9 @@ private fun BackupAccountRow(
     onMoveUp: () -> Unit, onMoveDown: () -> Unit, onRemove: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    Row(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("failover-backup-${account.provider.wire}-${account.id}"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("failover-backup-${account.provider.wire}-${account.id}"), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
         Text("$orderNumber.", style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(account.displayLabel, style = MaterialTheme.typography.bodyLarge, color = tokens.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited), style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = if (account.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg3)
         }
@@ -135,8 +136,8 @@ private fun BackupIconButton(icon: ImageVector, contentDescription: String, tag:
 @Composable
 private fun AvailableAccountRow(account: ProviderAccountItem, enabled: Boolean, onAdd: () -> Unit) {
     val tokens = AgentFlowTokens.colors
-    Row(modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Row(modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
             Text(account.displayLabel, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited), style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
         }
@@ -177,11 +178,11 @@ fun LimitNoticeDialog(notice: DeskRealtimeEvent.ProviderLimitReached, onEnableAu
     AlertDialog(
         onDismissRequest = onDismiss, title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
                 Text(FailoverNoticeCopy.HANDOFF_NOTICE, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                 if (!notice.allBackupsLimited) {
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         Checkbox(checked = doNotAskAgain, onCheckedChange = { doNotAskAgain = it }, modifier = Modifier.testTag("limit-modal-do-not-ask"))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(FailoverNoticeCopy.doNotAskAgainLabel(providerDisplay), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)

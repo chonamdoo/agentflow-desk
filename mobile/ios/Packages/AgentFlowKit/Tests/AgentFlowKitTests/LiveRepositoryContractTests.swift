@@ -1,7 +1,7 @@
 import AgentFlowAGUI
 import AgentFlowData
 import AgentFlowDomain
-import AgentFlowFeatures
+@testable import AgentFlowFeatures
 import Foundation
 import CryptoKit
 import XCTest
@@ -98,6 +98,91 @@ final class LiveRepositoryContractTests: XCTestCase {
             }
         }
         return data
+    }
+
+    func testContextUsageRejectsWrongSessionAndRecoversAfterFailedRefresh() async throws {
+        let (repo, _) = try await makeRepository()
+        let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
+        let room = ComposerUsageScope(profile: host, sessionID: "room:42")
+        var state = ComposerUsageState()
+        func respond(_ body: String, status: Int = 200) {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.path(percentEncoded: true), "/api/usage/sessions/room:42")
+                return (try self.response(url, status), Data(body.utf8))
+            }
+        }
+        respond(#"{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":32}}"#)
+        let first = state.begin(room)
+        state.finish(first, usage: await first.load(using: repo))
+        XCTAssertEqual(state.current(for: room)?.usage.percent, 32)
+        XCTAssertEqual(state.current(for: room)?.stale, false)
+
+        let wrongSession = #"{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedPercent":99}}"#
+        respond(wrongSession)
+        do {
+            _ = try await repo.fetchContextUsage(sessionID: "room:42")
+            XCTFail("Mismatched context session must fail")
+        } catch let error as DomainError {
+            guard case .invalidInput = error else { throw error }
+        }
+        for (status, body) in [
+            (200, wrongSession),
+            (200, #"{"sessionId":"room:42","contextUsage":null}"#),
+            (503, "{}"),
+        ] {
+            respond(body, status: status)
+            let request = state.begin(room)
+            state.finish(request, usage: await request.load(using: repo))
+            XCTAssertEqual(state.current(for: room)?.stale, true)
+            XCTAssertEqual(state.current(for: room)?.usage.percent, 32)
+        }
+
+        respond(#"{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":41}}"#)
+        let recovered = state.begin(room)
+        state.finish(recovered, usage: await recovered.load(using: repo))
+        XCTAssertEqual(state.current(for: room)?.usage.percent, 41)
+        XCTAssertEqual(state.current(for: room)?.stale, false)
+    }
+
+    func testContextUsageNeverReusesOtherHostOrSessionAndRejectsLateReplies() async throws {
+        let (repo, _) = try await makeRepository()
+        let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
+        let bot = ComposerUsageScope(profile: host, sessionID: "bot:42")
+        let room = ComposerUsageScope(profile: host, sessionID: "room:42")
+        let second = RemoteHostProfile(id: "second", label: "Desk", baseURL: url)
+        let otherHost = ComposerUsageScope(profile: second, sessionID: bot.sessionID)
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path(percentEncoded: true) == "/api/usage/sessions/bot:42" {
+                return (try self.response(url), Data(#"{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedPercent":32}}"#.utf8))
+            }
+            XCTAssertEqual(url.path(percentEncoded: true), "/api/usage/sessions/room:42")
+            return (try self.response(url, 503), Data("{}".utf8))
+        }
+        var state = ComposerUsageState()
+        let first = state.begin(bot)
+        let firstResponse = await first.load(using: repo)
+        let snapshot = try XCTUnwrap(firstResponse)
+        state.finish(first, usage: snapshot)
+        XCTAssertEqual(state.current(for: bot)?.usage.percent, 32)
+        XCTAssertNil(state.current(for: room))
+        let late = state.begin(bot)
+        let failed = state.begin(room)
+        XCTAssertNil(state.current(for: bot))
+        state.finish(failed, usage: await failed.load(using: repo))
+        XCTAssertNil(state.current(for: room))
+        let retry = state.begin(bot)
+        state.finish(late, usage: snapshot)
+        XCTAssertNil(state.current(for: bot))
+        state.finish(retry, usage: snapshot)
+        XCTAssertEqual(state.current(for: bot)?.usage.percent, 32)
+        let nextHost = state.begin(otherHost)
+        state.finish(nextHost, usage: nil)
+        XCTAssertNil(state.current(for: otherHost))
+        XCTAssertNil(state.current(for: bot))
     }
 
     func testOpeningBotWithNoConversationDecodesInitialHistoryAndSnapshot() async throws {

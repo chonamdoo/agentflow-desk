@@ -9,6 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub mod aead;
 mod encoding;
+pub mod keychain_file;
 pub mod keystore;
 pub mod os_keystore;
 mod storage;

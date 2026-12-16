@@ -1,3 +1,12 @@
+use crate::theme::{border, component_size, dim, opacity};
+use crate::ui_components::{
+    render_column_tight_clamped, render_fill_column_clip, render_fill_column_compact,
+    render_fill_column_sm, render_fill_row, render_fill_row_clip, render_fixed_wrap_row_tight,
+    render_muted_note_panel, render_row_between_clamped, render_row_between_tight,
+    render_section_caption_bold, render_sunk_section, render_sunk_section_card, render_wrap_row,
+    render_wrap_row_between, render_wrap_row_between_tight_clamped, render_wrap_row_tight,
+    render_wrap_row_tight_clamped,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -100,7 +109,8 @@ use crate::ui_components::{
     format_bot_model_badge, format_provider_display_name, parse_bot_call_events,
     parse_mention_segments, render_approval_reason_callout, render_bot_call_row,
     render_bot_mention_popup, render_bot_model_badge, render_mcp_preview_tray,
-    render_user_message_bubble, render_user_message_with_mentions, truncate_utf8_chars,
+    render_user_message_bubble, render_user_message_with_mentions, render_wrap_chip_row,
+    truncate_utf8_chars,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingBotIdentity, WorkingCardCallbacks, WorkingCardData,
@@ -951,7 +961,7 @@ pub fn splice_prepend_preserving_anchor(
     }
     let pending_adjust = if was_above_messages {
         first_msg_screen_y
-            .filter(|y| *y > px(0.5))
+            .filter(|y| *y > px(space::legacy::PX0_5))
             .map(|desired_y| (preamble_after.saturating_add(prepended_count), desired_y))
     } else {
         None
@@ -2544,7 +2554,7 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
-    usage: Option<desk_protocol::UsageSessionSummary>,
+    usage: crate::composer_usage::SessionUsageReading,
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
     context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
@@ -2684,8 +2694,8 @@ impl BotsPane {
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
             runs_scroll: ScrollHandle::new(),
-            bot_list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
-            room_list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            bot_list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
+            room_list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             bot_list_preamble_count: std::cell::Cell::new(0),
             room_list_preamble_count: std::cell::Cell::new(0),
             bot_pending_anchor: std::cell::RefCell::new(None),
@@ -2704,7 +2714,7 @@ impl BotsPane {
             composer_drag: ComposerDragState::default(),
             composer_scroll_y: px(0.0),
             composer_content_height: px(COMPOSER_LINE_HEIGHT_PX),
-            composer_viewport_height: px(44.0),
+            composer_viewport_height: px(space::legacy::PX44),
             text_selection: ChatTextSelection::shared(),
             last_delta_seq_by_msg: HashMap::new(),
             stream_cleaners_by_msg: HashMap::new(),
@@ -2732,7 +2742,7 @@ impl BotsPane {
             picker_providers: Vec::new(),
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
-            usage: None,
+            usage: Default::default(),
             context_toggle_bounds: Default::default(),
             context_panel_for: None,
             model_picker_tab_provider: None,
@@ -2805,7 +2815,7 @@ impl BotsPane {
         {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
-            self.usage = None;
+            self.usage = Default::default();
             self.context_panel_for = None;
             self.connected = connected;
             cx.notify();
@@ -4276,7 +4286,7 @@ impl BotsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const ROOM_REPLY_PICKER_MEMBER_LIST_MAX_H_PX: f32 = 256.0;
+        const ROOM_REPLY_PICKER_MEMBER_LIST_MAX_H_PX: f32 = dim::legacy::D256;
         let active_target = self.effective_room_reply_target(room);
         let room_id = room.room_id.clone();
         let member_ids = room.member_bot_ids();
@@ -4302,9 +4312,9 @@ impl BotsPane {
             })
             .id("room-reply-picker-popover")
             .occlude()
-            .w(px(248.0))
-            .max_w(px(280.0))
-            .p(px(6.0))
+            .w(px(dim::legacy::D248))
+            .max_w(px(dim::legacy::D280))
+            .p(px(space::S1_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
             .border_1()
@@ -4312,7 +4322,7 @@ impl BotsPane {
             .shadow(palette.lift_3())
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(space::S0_5U))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
@@ -4335,8 +4345,8 @@ impl BotsPane {
                 .id("room-reply-opt-auto")
                 .flex_shrink_0()
                 .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(if auto_selected {
                     rgb(palette.s2)
@@ -4347,7 +4357,7 @@ impl BotsPane {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_room_reply_target(&rid_auto, None, cx);
@@ -4357,7 +4367,7 @@ impl BotsPane {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
+                        .gap(px(space::legacy::PX1))
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -4388,8 +4398,8 @@ impl BotsPane {
                 .id("room-reply-opt-all")
                 .flex_shrink_0()
                 .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(if all_selected {
                     rgb(palette.s2)
@@ -4400,7 +4410,7 @@ impl BotsPane {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_room_reply_target(&rid_all, Some(RoomReplyTarget::All), cx);
@@ -4410,7 +4420,7 @@ impl BotsPane {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.0))
+                        .gap(px(space::legacy::PX1))
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -4439,12 +4449,12 @@ impl BotsPane {
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .h(px(1.0))
-                    .my(px(4.0))
+                    .h(px(space::legacy::PX1))
+                    .my(px(space::S1U))
                     .bg(rgba(palette.line)),
             );
 
-            let mut members_list = div().w_full().flex().flex_col().gap(px(2.0));
+            let mut members_list = div().w_full().flex().flex_col().gap(px(space::S0_5U));
             for (idx, member_id) in member_ids.into_iter().enumerate() {
                 let bot_view = self.bots.iter().find(|b| b.bot_id == member_id);
                 let title = bot_view
@@ -4467,15 +4477,15 @@ impl BotsPane {
                         .id(("room-reply-opt-bot", idx))
                         .flex_shrink_0()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(6.5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX6_5))
                         .rounded(px(radius::MD))
                         .bg(rgb(row_bg))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.set_room_reply_target(
@@ -4493,7 +4503,7 @@ impl BotsPane {
                                 .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(space::legacy::PX7))
                                 .overflow_hidden()
                                 .child(render_resolved_bot_avatar(
                                     &avatar, palette, None, 18.0, row_bg,
@@ -4848,26 +4858,30 @@ impl BotsPane {
             .or_else(|| self.selected_bot_id.as_ref().map(|id| format!("bot:{id}")))
     }
 
-    pub(crate) fn apply_usage(
+    pub(crate) fn apply_usage_result(
         &mut self,
-        summary: desk_protocol::UsageSessionSummary,
+        id: &str,
+        result: Option<desk_protocol::UsageSessionSummary>,
         cx: &mut Context<Self>,
     ) {
-        if self.usage_id().as_deref() == Some(summary.session_id.as_str())
-            && self.usage.as_ref() != Some(&summary)
-        {
-            self.usage = Some(summary);
+        if self.usage_id().as_deref() != Some(id) {
+            return;
+        }
+        let previous = self.usage.clone();
+        self.usage.refresh(id, result);
+        if self.usage != previous {
             cx.notify();
         }
     }
 
-    fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
+    pub(crate) fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
         let id = self.usage_id()?;
-        let summary = self.usage.as_ref().filter(|v| v.session_id == id)?;
-        summary
-            .context_usage
-            .as_ref()
-            .map(crate::thread_pane::build_session_context_display)
+        let summary = self.usage.get(&id)?;
+        let usage = summary.context_usage.as_ref()?;
+        Some(
+            crate::thread_pane::build_session_context_display(usage)
+                .with_freshness(self.usage.stale),
+        )
     }
 
     fn usage_button(
@@ -5999,7 +6013,7 @@ impl BotsPane {
     }
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
-        self.usage = None;
+        self.usage = Default::default();
         self.context_panel_for = None;
         if self.active_room_id.is_some() {
             self.park_composer();
@@ -8108,7 +8122,7 @@ impl EntityInputHandler for BotsPane {
             let x = self.search_caret_x.unwrap_or_else(|| base.left());
             return Some(Bounds::new(
                 gpui::point(x, base.top()),
-                size(px(12.0), px(18.0)),
+                size(px(space::S3U), px(space::legacy::PX18)),
             ));
         }
         let base = self.composer_bounds.unwrap_or(element_bounds);
@@ -8120,7 +8134,7 @@ impl EntityInputHandler for BotsPane {
         });
         Some(Bounds::new(
             pos,
-            size(px(12.0), px(COMPOSER_LINE_HEIGHT_PX)),
+            size(px(space::S3U), px(COMPOSER_LINE_HEIGHT_PX)),
         ))
     }
 
@@ -8214,8 +8228,9 @@ impl gpui::Element for BotsComposerInputHook {
                         gpui::AvailableSpace::Definite(w) => Some(w),
                         _ => None,
                     })
-                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - 32.0));
-                let wrap_width = (width - px(COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - space::S7U));
+                let wrap_width =
+                    (width - px(space::both_sides(COMPOSER_PAD_X_PX))).max(px(dim::legacy::D80));
                 let shaped_height = if is_placeholder {
                     line_height
                 } else {
@@ -8233,7 +8248,7 @@ impl gpui::Element for BotsComposerInputHook {
                         Err(_) => line_height * (estimate_composer_rows(&text_for_fallback) as f32),
                     }
                 };
-                let height = (shaped_height + px(COMPOSER_PAD_Y_PX * 2.0))
+                let height = (shaped_height + px(space::both_sides(COMPOSER_PAD_Y_PX)))
                     .max(min_height)
                     .min(px(COMPOSER_MAX_HEIGHT_PX));
                 size(width, height)
@@ -8257,7 +8272,8 @@ impl gpui::Element for BotsComposerInputHook {
         } else {
             self.text.clone().into()
         };
-        let wrap_width = (bounds.size.width - px(COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+        let wrap_width = (bounds.size.width - px(space::both_sides(COMPOSER_PAD_X_PX)))
+            .max(px(dim::legacy::D80));
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
         let runs = build_composer_text_runs(
             display.len(),
@@ -8412,10 +8428,10 @@ impl gpui::Element for BotsComposerInputHook {
 
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
         let content_bounds = Bounds::new(
-            gpui::point(bounds.left(), bounds.top() + px(4.0)),
+            gpui::point(bounds.left(), bounds.top() + px(space::S1U)),
             size(
                 bounds.size.width,
-                (bounds.size.height - px(8.0)).max(px(0.0)),
+                (bounds.size.height - px(space::S2U)).max(px(0.0)),
             ),
         );
         let show_selection = (self.focused || self.pane.read(cx).composer_drag.active)
@@ -8516,7 +8532,7 @@ impl gpui::Element for BotsSearchInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(20.0).into();
+        style.size.height = px(space::S5U).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -8544,7 +8560,7 @@ impl gpui::Element for BotsSearchInputHook {
         );
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if is_placeholder {
             0
         } else {
@@ -8577,8 +8593,8 @@ impl gpui::Element for BotsSearchInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
-            let _ = line.paint(origin, px(16.0), window, cx);
+            let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
+            let _ = line.paint(origin, px(type_scale::legacy::LH_16), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -8587,7 +8603,10 @@ impl gpui::Element for BotsSearchInputHook {
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::legacy::PX1_5), px(space::legacy::PX15)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -8692,36 +8711,29 @@ impl Render for BotsPane {
             root = root.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S2U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
         }
 
-        let mut body = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("bots-body-first", b);
-                        }
-                        if let Some(b) = children.get(1).copied() {
-                            map.insert("bots-body-second", b);
-                        }
+        let mut body = render_fill_row_clip().when_some(self.layout_probe.clone(), |el, probe| {
+            el.on_children_prepainted(move |children, _, _| {
+                if let Ok(mut map) = probe.lock() {
+                    if let Some(b) = children.first().copied() {
+                        map.insert("bots-body-first", b);
                     }
-                })
-            });
+                    if let Some(b) = children.get(1).copied() {
+                        map.insert("bots-body-second", b);
+                    }
+                }
+            })
+        });
 
         if let Some((room, room_msgs)) = self.active_room_and_messages_ref() {
             body = body.child(self.render_room_workspace(
@@ -9002,7 +9014,7 @@ impl Render for BotsPane {
                 deferred(
                     anchored()
                         .position(menu.position)
-                        .snap_to_window_with_margin(px(8.0))
+                        .snap_to_window_with_margin(px(space::S2U))
                         .child(popover),
                 )
                 .with_priority(1),
@@ -9041,8 +9053,8 @@ impl Render for BotsPane {
                 deferred(
                     anchored()
                         .anchor(Corner::BottomLeft)
-                        .position(gpui::point(bounds.left(), bounds.top() - px(6.0)))
-                        .snap_to_window_with_margin(px(8.0))
+                        .position(gpui::point(bounds.left(), bounds.top() - px(space::S1_5U)))
+                        .snap_to_window_with_margin(px(space::S2U))
                         .child(popover),
                 )
                 .with_priority(2),
@@ -9171,40 +9183,40 @@ impl BotsPane {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
-                .px(px(24.0))
+                .gap(px(space::S2U))
+                .px(px(space::S6U))
                 .bg(rgb(palette.bg))
                 .child(
                     div()
-                        .text_size(px(14.0))
+                        .text_size(px(type_scale::BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child("대화할 봇을 선택하세요"),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg4))
                         .child("좌측 사이드바의 봇 목록에서 봇을 누르면 바로 대화가 열립니다."),
                 )
                 .child(
                     div()
-                        .mt_2()
+                        .mt(px(space::S2U))
                         .flex()
                         .items_center()
                         .flex_wrap()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id("bots-empty-refresh-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(8.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_refresh())
@@ -9213,14 +9225,14 @@ impl BotsPane {
                         .child(
                             div()
                                 .id("bots-empty-open-web-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(8.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::legacy::PX5))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_xs()
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg))
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_open_web())
@@ -9230,14 +9242,14 @@ impl BotsPane {
                             row.child(
                                 div()
                                     .id("bots-empty-upgrade-template-instructions-btn")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(8.0))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::legacy::R8))
                                     .bg(palette.tint_bg(palette.ember))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(palette.tint_border(palette.ember))
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.ember))
                                     .whitespace_nowrap()
@@ -9355,9 +9367,9 @@ impl BotsPane {
             .child(
                 div()
                     .absolute()
-                    .left(px(-3.0))
-                    .bottom(px(-3.0))
-                    .size(px(15.0))
+                    .left(px(-space::legacy::PX3))
+                    .bottom(px(-space::legacy::PX3))
+                    .size(px(space::legacy::PX15))
                     .rounded_full()
                     .bg(rgb(palette.s2))
                     .border_1()
@@ -9375,8 +9387,8 @@ impl BotsPane {
         let identity = div()
             .flex()
             .items_center()
-            .gap(px(12.0))
-            .min_w(px(180.0))
+            .gap(px(space::S3U))
+            .min_w(px(dim::legacy::D180))
             .max_w_full()
             .flex_grow()
             .when_some(self.layout_probe.clone(), |el, probe| {
@@ -9394,22 +9406,22 @@ impl BotsPane {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .min_w_0()
                     .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .min_w_0()
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .min_w(px(60.0))
+                                    .min_w(px(space::legacy::PX60))
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(px(15.0))
+                                    .text_size(px(type_scale::legacy::T15))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(display_title),
@@ -9418,13 +9430,13 @@ impl BotsPane {
                                 d.child(
                                     div()
                                         .flex_shrink_0()
-                                        .px(px(7.0))
-                                        .py(px(1.0))
+                                        .px(px(space::legacy::PX7))
+                                        .py(px(space::legacy::PX1))
                                         .rounded_full()
                                         .bg(palette.tint_bg(palette.ember))
                                         .border_1()
                                         .border_color(palette.tint_border(palette.ember))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.ember))
                                         .whitespace_nowrap()
@@ -9437,7 +9449,7 @@ impl BotsPane {
                             .w_full()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg3))
                             .child(subtitle),
                     ),
@@ -9463,20 +9475,20 @@ impl BotsPane {
             .flex_wrap()
             .min_w_0()
             .max_w_full()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .flex_shrink_0()
             .when(outdated_template_count > 0, |bar| {
                 bar.child(
                     div()
                         .id("bots-upgrade-template-instructions-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(8.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::legacy::R8))
                         .bg(palette.tint_bg(palette.ember))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(palette.tint_border(palette.ember))
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if busy || upgrading_templates {
                             rgb(palette.fg4)
@@ -9517,14 +9529,14 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-toggle-state-btn")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if busy {
                         rgb(palette.fg4)
@@ -9545,13 +9557,13 @@ impl BotsPane {
                 d.child(
                     div()
                         .id("bots-estop-btn")
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
                         .rounded_full()
                         .bg(rgb(palette.failed))
                         .border_1()
                         .border_color(rgb(palette.failed))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.bg))
                         .whitespace_nowrap()
@@ -9565,9 +9577,9 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-inspector-toggle-btn")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if inspector_open {
                         rgb(palette.s3)
                     } else {
@@ -9576,7 +9588,7 @@ impl BotsPane {
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
@@ -9599,9 +9611,9 @@ impl BotsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .px(px(space::S6U))
-            .py(px(12.0))
+            .py(px(space::S3U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
@@ -9649,9 +9661,9 @@ impl BotsPane {
         let header = div()
             .flex_shrink_0()
             .w_full()
-            .px(px(24.0))
-            .pt(px(12.0))
-            .pb(px(6.0))
+            .px(px(space::S6U))
+            .pt(px(space::S3U))
+            .pb(px(space::S1_5U))
             .flex()
             .justify_center()
             .child(
@@ -9663,7 +9675,7 @@ impl BotsPane {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("대화"),
@@ -9671,7 +9683,7 @@ impl BotsPane {
                     .child(
                         div()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(count_text),
                     ),
@@ -9768,7 +9780,7 @@ impl BotsPane {
                             let viewport_top = pane.bot_list_state.viewport_bounds().origin.y;
                             let actual_y = bounds.origin.y - viewport_top;
                             let delta = actual_y - desired_y;
-                            if delta.abs() > px(0.5) {
+                            if delta.abs() > px(space::legacy::PX0_5) {
                                 pane.bot_list_state.scroll_by(delta);
                                 Some(())
                             } else {
@@ -9790,7 +9802,7 @@ impl BotsPane {
                 .flex()
                 .flex_col()
                 .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                    let delta_y = event.delta.pixel_delta(px(24.0)).y;
+                    let delta_y = event.delta.pixel_delta(px(space::S6U)).y;
                     if delta_y > px(0.0) && this.bot_list_state.logical_scroll_top().item_ix <= 2 {
                         this.request_load_older_bot_messages(&bot_id_for_wheel, cx);
                     }
@@ -9820,8 +9832,8 @@ impl BotsPane {
                                 )
                                 .into_any_element(),
                             )
-                            .pt(px(12.0))
-                            .pb(px(6.0))
+                            .pt(px(space::S3U))
+                            .pb(px(space::S1_5U))
                             .into_any_element();
                         }
                         if has_preamble_cards && row_ix == usize::from(has_load_older) {
@@ -9836,7 +9848,7 @@ impl BotsPane {
                                     )
                                     .into_any_element(),
                                 )
-                                .py(px(6.0))
+                                .py(px(space::S1_5U))
                                 .into_any_element();
                             }
                             return div().into_any_element();
@@ -9930,7 +9942,7 @@ impl BotsPane {
                                     )
                                     .child(bubble);
                                 return centered_bots_feed_row(row_content.into_any_element())
-                                    .py(px(6.0))
+                                    .py(px(space::S1_5U))
                                     .into_any_element();
                             }
                             return div().into_any_element();
@@ -9959,7 +9971,7 @@ impl BotsPane {
                                 )
                                 .into_any_element(),
                             )
-                            .pt(px(6.0))
+                            .pt(px(space::S1_5U))
                             .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
                             .into_any_element();
                         }
@@ -9975,7 +9987,7 @@ impl BotsPane {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(12.0));
+                .gap(px(space::S3U));
             if has_preamble_cards {
                 feed_inner = feed_inner.child(self.render_bot_preamble_section(
                     bot,
@@ -9990,14 +10002,14 @@ impl BotsPane {
                     div()
                         .relative()
                         .flex_shrink_0()
-                        .mt(px(12.0))
+                        .mt(px(space::S3U))
                         .flex()
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(10.0))
-                        .px(px(24.0))
-                        .py(px(28.0))
+                        .gap(px(space::S2_5U))
+                        .px(px(space::S6U))
+                        .py(px(space::legacy::PX28))
                         .rounded(px(radius::XL))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -10007,14 +10019,14 @@ impl BotsPane {
                         .child(render_bot_avatar(bot, state_tone, 44.0, palette.s1, palette))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(px(type_scale::legacy::T13_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(format!("{bot_title}과 바로 대화할 수 있습니다")),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child(
                                     "프로젝트 범위를 따로 고르지 않아도 필요한 저장소를 확인하고 바로 답합니다.",
@@ -10060,14 +10072,7 @@ impl BotsPane {
             .into_any_element()
         };
 
-        let mut section = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(header);
+        let mut section = render_fill_column_clip().child(header);
 
         if self.search_open {
             let raw_query = self.search_composer.text().to_string();
@@ -10081,8 +10086,8 @@ impl BotsPane {
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(24.0))
-                    .pb(px(8.0))
+                    .px(px(space::S6U))
+                    .pb(px(space::S2U))
                     .flex()
                     .justify_center()
                     .child(
@@ -10090,15 +10095,15 @@ impl BotsPane {
                             .id("bots-search-bar")
                             .w_full()
                             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(palette.field_border(self.search_focused))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -10128,7 +10133,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg4))
                                     .whitespace_nowrap()
                                     .child(match_label),
@@ -10137,12 +10142,12 @@ impl BotsPane {
                                 d.child(
                                     div()
                                         .id("bots-search-clear")
-                                        .px(px(6.0))
-                                        .py(px(2.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s1))
                                         .hover(|s| s.bg(rgb(palette.s3)))
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .text_color(rgb(palette.fg3))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -10160,7 +10165,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id("bots-search-close")
-                                    .size(px(20.0))
+                                    .size(px(component_size::ICON_LG))
                                     .rounded(px(radius::SM))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .flex()
@@ -10212,26 +10217,31 @@ impl BotsPane {
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
 
         let short_sha = crate::ui_components::truncate_utf8_chars(&req.commit_sha, 8);
-        let mut header_badges = div().flex().items_center().flex_wrap().gap(px(6.0)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(radius::PILL))
-                .bg(chip_bg)
-                .border_1()
-                .border_color(chip_border)
-                .child(icon_svg(IconName::Shield, 11.0, rgb(palette.ember).into()))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child("AgentFlow가 만든 카드"),
-                ),
-        );
+        let mut header_badges = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::legacy::PX5))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
+                    .rounded(px(radius::PILL))
+                    .bg(chip_bg)
+                    .border_1()
+                    .border_color(chip_border)
+                    .child(icon_svg(IconName::Shield, 11.0, rgb(palette.ember).into()))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("AgentFlow가 만든 카드"),
+                    ),
+            );
 
         if req.participants.len() > 1 {
             let group_label = format_qa_card_group_badge(req.participants.len(), room_hops);
@@ -10252,19 +10262,13 @@ impl BotsPane {
             .id(id)
             .flex_shrink_0()
             .w_full()
-            .px(px(16.0))
-            .py(px(14.0))
+            .px(px(space::S4U))
+            .py(px(space::S3_5U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .flex_wrap()
+                render_wrap_row_between()
                     .child(header_badges)
                     .child(verdict_badge),
             )
@@ -10274,14 +10278,14 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .flex_wrap()
-                    .gap(px(8.0))
-                    .text_size(px(12.5))
+                    .gap(px(space::S2U))
+                    .text_size(px(type_scale::UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child(format!("모바일 QA · {}", req.suite_id))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(rgb(palette.fg3))
                             .child(format!("{} · 커밋 {}", req.af_run, short_sha)),
@@ -10297,25 +10301,25 @@ impl BotsPane {
             card = card.child(
                 div()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX7))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("봇 메모 (판정 입력 아님)"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg2))
                             .child(note.to_string()),
                     ),
@@ -10323,12 +10327,7 @@ impl BotsPane {
         }
 
         if req.state != QaRequestState::Draft {
-            let mut platform_row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0));
+            let mut platform_row = render_wrap_row_tight();
             for &platform in &req.required_platforms {
                 let latest = latest_attempt_for_platform(&req.attempts, platform);
                 let pill = match latest {
@@ -10387,15 +10386,13 @@ impl BotsPane {
             card = card.child(platform_row);
         }
 
-        let mut actions_row = div()
-            .w_full()
+        let mut actions_row = render_wrap_row_between();
+
+        let mut buttons = div()
             .flex()
             .items_center()
-            .justify_between()
             .flex_wrap()
-            .gap(px(8.0));
-
-        let mut buttons = div().flex().items_center().flex_wrap().gap(px(6.0));
+            .gap(px(space::S1_5U));
         if can_approve_qa_request(QaSessionCapability::Owner, req, self.connected) {
             let on_approve = self.callbacks.on_approve_qa_request.clone();
             let req_id = req.request_id.clone();
@@ -10403,12 +10400,12 @@ impl BotsPane {
             buttons = buttons.child(
                 div()
                     .id(("bots-qa-approve", id.1))
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(action_bg)
                     .text_color(action_fg)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -10425,14 +10422,14 @@ impl BotsPane {
             buttons = buttons.child(
                 div()
                     .id(("bots-qa-discard", id.1))
-                    .px(px(11.0))
-                    .py(px(6.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
                     .text_color(danger_fg)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -10454,14 +10451,14 @@ impl BotsPane {
             buttons = buttons.child(
                 div()
                     .id(("bots-qa-coding", id.1))
-                    .px(px(11.0))
-                    .py(px(6.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(done_bg)
                     .border_1()
                     .border_color(done_border)
                     .text_color(done_fg)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -10482,15 +10479,15 @@ impl BotsPane {
                     buttons = buttons.child(
                         div()
                             .id(("bots-qa-rerun", id.1 * 10 + plat_ix))
-                            .px(px(10.0))
-                            .py(px(5.5))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5_5))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line2))
                             .text_color(rgb(palette.fg2))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .on_click(move |_, _, _| {
@@ -10509,15 +10506,15 @@ impl BotsPane {
         buttons = buttons.child(
             div()
                 .id(("bots-qa-open-tab", id.1))
-                .px(px(10.0))
-                .py(px(5.5))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX5_5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s1))
                 .hover(|s| s.bg(rgb(palette.s2)))
                 .border_1()
                 .border_color(rgba(palette.line2))
                 .text_color(rgb(palette.fg2))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .on_click(move |_, _, _| {
@@ -10528,7 +10525,7 @@ impl BotsPane {
 
         actions_row = actions_row.child(buttons).child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child("통과해도 병합·완료는 승인되지 않습니다"),
         );
@@ -10678,7 +10675,7 @@ impl BotsPane {
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3U));
         let bot_title = display_bot_title(bot);
         let visible_genui: Vec<&GenUiBlock> = self
             .genui_blocks_by_bot
@@ -10756,20 +10753,20 @@ impl BotsPane {
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3U));
         if show_no_search_match {
             col = col.child(
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(20.0))
-                    .py(px(24.0))
+                    .px(px(space::S5U))
+                    .py(px(space::S6U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_center()
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("일치하는 대화가 없습니다. 다른 검색어를 입력하거나 Esc로 닫아 보세요."),
             );
@@ -10825,22 +10822,22 @@ impl BotsPane {
                     .id(("bots-inline-confirm", ix))
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(16.0))
+                    .px(px(space::S4U))
+                    .pt(px(space::S3_5U))
+                    .pb(px(space::S4U))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .w_full()
                             .flex_shrink_0()
                             .flex()
                             .items_start()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .text_color(rgb(palette.needs))
                                     .flex_shrink_0()
                                     .child("◉"),
@@ -10848,9 +10845,9 @@ impl BotsPane {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(120.0))
-                                    .text_size(px(12.5))
-                                    .line_height(px(19.0))
+                                    .min_w(px(dim::legacy::D120))
+                                    .text_size(px(type_scale::UI))
+                                    .line_height(px(type_scale::legacy::LH_19))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(SelectableText::new(
@@ -10873,13 +10870,13 @@ impl BotsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(12.0))
+                                    .px(px(space::S3U))
                                     .rounded(px(radius::MD))
                                     .bg(action_bg)
                                     .hover(|s| {
@@ -10900,7 +10897,7 @@ impl BotsPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(action_fg)
                                     .whitespace_nowrap()
@@ -10915,9 +10912,9 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-deny", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(12.0))
+                                    .px(px(space::S3U))
                                     .rounded(px(radius::MD))
                                     .bg(danger_bg)
                                     .hover(|s| {
@@ -10933,7 +10930,7 @@ impl BotsPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(danger_fg)
                                     .whitespace_nowrap()
@@ -10948,9 +10945,9 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-open", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(12.0))
+                                    .px(px(space::S3U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -10961,7 +10958,7 @@ impl BotsPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
@@ -10972,9 +10969,9 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-defer", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(12.0))
+                                    .px(px(space::S3U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -10985,7 +10982,7 @@ impl BotsPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
@@ -11040,11 +11037,11 @@ impl BotsPane {
                     .border_1()
                     .border_color(palette.authority_border())
                     .shadow(palette.lift_2())
-                    .px(px(16.0))
-                    .py(px(14.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S3_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .w_full()
@@ -11052,15 +11049,15 @@ impl BotsPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .max_w_full()
                                     .flex_1()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .child(div().flex_shrink_0().child(icon_svg(
                                         IconName::Shield,
                                         13.0,
@@ -11069,9 +11066,9 @@ impl BotsPane {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w(px(100.0))
+                                            .min_w(px(dim::legacy::D100))
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(px(type_scale::XS2))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(palette.fg))
                                             .child("외부 전송 미리보기 (내용 보고 승인하기)"),
@@ -11092,8 +11089,8 @@ impl BotsPane {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
-                            .text_size(px(11.5))
+                            .gap(px(space::S1U))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .child(div().text_color(rgb(palette.fg2)).child(format!(
                                 "전송 대상: [{}] {}",
                                 connector_kind_label(preview.kind),
@@ -11118,17 +11115,17 @@ impl BotsPane {
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S2_5U))
+                            .text_size(px(type_scale::legacy::T12))
+                            .line_height(px(type_scale::LH_UI))
                             .text_color(rgb(palette.fg))
                             .child(preview.body_preview.clone()),
                     );
 
                 if send_gate_blocked {
                     auth_card =
-                        auth_card.child(div().text_size(px(11.0)).text_color(danger_fg).child(
+                        auth_card.child(div().text_size(px(type_scale::XS2)).text_color(danger_fg).child(
                             "재개 대기 또는 전체 정지 상태에서는 외부 발송을 승인할 수 없습니다.",
                         ));
                 }
@@ -11137,15 +11134,15 @@ impl BotsPane {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .id(("bots-send-approve-btn", ix))
-                                .h(px(32.0))
-                                .px(px(12.0))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .px(px(space::S3U))
                                 .rounded(px(radius::MD))
                                 .bg(action_bg)
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(action_fg)
                                 .flex()
@@ -11154,19 +11151,19 @@ impl BotsPane {
                                     d.cursor_pointer()
                                         .on_click(move |_, _, _| on_approve(approve_card.clone()))
                                 })
-                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .when(send_gate_blocked, |d| d.opacity(opacity::MUTED))
                                 .child("승인 후 발송"),
                         )
                         .child(
                             div()
                                 .id(("bots-send-deny-btn", ix))
-                                .h(px(32.0))
-                                .px(px(12.0))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                .px(px(space::S3U))
                                 .rounded(px(radius::MD))
                                 .bg(danger_bg)
                                 .border_1()
                                 .border_color(danger_border)
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(danger_fg)
                                 .flex()
@@ -11175,7 +11172,7 @@ impl BotsPane {
                                     d.cursor_pointer()
                                         .on_click(move |_, _, _| on_deny(deny_card.clone()))
                                 })
-                                .when(send_gate_blocked, |d| d.opacity(0.45))
+                                .when(send_gate_blocked, |d| d.opacity(opacity::MUTED))
                                 .child("거절"),
                         ),
                 );
@@ -11279,12 +11276,12 @@ impl BotsPane {
         let card_bg = if is_user { palette.s2 } else { palette.s1 };
         let mut meta_left = div()
             .flex_1()
-            .min_w(px(120.0))
+            .min_w(px(dim::legacy::D120))
             .max_w_full()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         if !is_user {
             let bot_key = msg.sender_bot_id.as_deref().unwrap_or("bot");
             let avatar = resolve_bot_avatar(
@@ -11300,7 +11297,7 @@ impl BotsPane {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if is_user {
                     rgb(palette.ember)
@@ -11372,8 +11369,8 @@ impl BotsPane {
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(2.0))
+                            .px(px(space::legacy::PX7))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::PILL))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -11411,11 +11408,11 @@ impl BotsPane {
 
         let mut meta_row = div()
             .w_full()
-            .min_w(px(120.0))
+            .min_w(px(dim::legacy::D120))
             .flex()
             .items_start()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(meta_left);
 
         if let Some(reply_bot_id) = quick_reply_bot_id {
@@ -11437,8 +11434,8 @@ impl BotsPane {
                         div()
                             .id(("room-msg-reply-btn", ix))
                             .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.5))
+                            .px(px(space::legacy::PX7))
+                            .py(px(space::legacy::PX2_5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -11523,15 +11520,15 @@ impl BotsPane {
             .flex_shrink_0()
             .w_full()
             .max_w_full()
-            .px(px(16.0))
-            .py(px(12.0))
+            .px(px(space::S4U))
+            .py(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(card_bg))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .when_some(
                 (!is_user).then(|| self.layout_probe.clone()).flatten(),
                 |el, probe| {
@@ -11557,14 +11554,14 @@ impl BotsPane {
             room_card = room_card.child(
                 div()
                     .w_full()
-                    .min_w(px(120.0))
-                    .px(px(9.0))
-                    .py(px(4.5))
+                    .min_w(px(dim::legacy::D120))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg2))
                     .when_some(
                         (!is_user).then(|| self.layout_probe.clone()).flatten(),
@@ -11585,12 +11582,12 @@ impl BotsPane {
         room_card = room_card.child(
             div()
                 .w_full()
-                .min_w(px(120.0))
+                .min_w(px(dim::legacy::D120))
                 .max_w_full()
                 .flex()
                 .flex_col()
-                .text_size(px(13.0))
-                .line_height(px(19.0))
+                .text_size(px(type_scale::legacy::T13))
+                .line_height(px(type_scale::legacy::LH_19))
                 .text_color(rgb(palette.fg))
                 .when_some(
                     (!is_user).then(|| self.layout_probe.clone()).flatten(),
@@ -11690,7 +11687,7 @@ impl BotsPane {
             );
         });
 
-        let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3U));
         if messages.is_empty() && room_qas.is_empty() && room.owner_cards.is_empty() {
             let can_start = can_interact_cards && !room_is_terminal(room);
             let starters = [
@@ -11752,12 +11749,12 @@ impl BotsPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(20.0))
+                    .p(px(space::S5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(13.0))
+                    .text_size(px(type_scale::legacy::T13))
                     .text_color(rgb(palette.fg3))
                     .child("그룹 대화가 시작되었습니다. 아래에 지시나 안건을 보내 첫 턴을 시작해 보세요."),
             );
@@ -11875,24 +11872,19 @@ impl BotsPane {
                     let card_el = amber_rimmed_card(palette)
                         .id(("room-owner-ask", card_ix))
                         .w_full()
-                        .px(px(16.0))
-                        .py(px(12.0))
+                        .px(px(space::S4U))
+                        .py(px(space::S3U))
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(8.0))
+                            render_wrap_row()
                                 .child(status_pill(palette, "?", "확인 필요", StatusTone::Needs))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(120.0))
-                                        .text_size(px(12.0))
+                                        .min_w(px(dim::legacy::D120))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(format!("{bot_title}의 확인 요청")),
@@ -11901,9 +11893,9 @@ impl BotsPane {
                         .child(
                             div()
                                 .w_full()
-                                .min_w(px(120.0))
-                                .text_size(px(13.0))
-                                .line_height(px(19.0))
+                                .min_w(px(dim::legacy::D120))
+                                .text_size(px(type_scale::legacy::T13))
+                                .line_height(px(type_scale::legacy::LH_19))
                                 .text_color(rgb(palette.fg))
                                 .child(render_selectable_markdown_blocks(
                                     &SelectableMarkdownParams {
@@ -11949,34 +11941,28 @@ impl BotsPane {
                         .id(("room-owner-halted", card_ix))
                         .flex_shrink_0()
                         .w_full()
-                        .px(px(16.0))
-                        .py(px(12.0))
+                        .px(px(space::S4U))
+                        .py(px(space::S3U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s1))
                         .border_1()
                         .border_color(danger_border)
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(px(8.0))
+                            render_wrap_row_between()
                                 .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
                                 .child(
                                     div()
                                         .id(("room-owner-resume-btn", card_ix))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(12.0))
-                                        .py(px(5.5))
+                                        .px(px(space::S3U))
+                                        .py(px(space::legacy::PX5_5))
                                         .rounded(px(radius::MD))
                                         .bg(resume_bg)
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(resume_fg)
                                         .when(can_interact_cards, |d| {
@@ -11993,9 +11979,9 @@ impl BotsPane {
                         .child(
                             div()
                                 .w_full()
-                                .min_w(px(120.0))
-                                .text_size(px(12.5))
-                                .line_height(px(18.5))
+                                .min_w(px(dim::legacy::D120))
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::legacy::LH_18_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(detail.to_string()),
                         );
@@ -12031,8 +12017,8 @@ impl BotsPane {
                     .id("room-halted-fallback-resume")
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(12.0))
+                    .px(px(space::S4U))
+                    .py(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .border_1()
@@ -12041,21 +12027,21 @@ impl BotsPane {
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(160.0))
+                            .min_w(px(dim::legacy::D160))
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(status_pill(palette, "⊘", badge_label, StatusTone::Failed))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(120.0))
-                                    .text_size(px(12.5))
+                                    .min_w(px(dim::legacy::D120))
+                                    .text_size(px(type_scale::UI))
                                     .text_color(rgb(palette.fg2))
                                     .child(
                                         room.halt_reason
@@ -12072,11 +12058,11 @@ impl BotsPane {
                             .id("room-halted-fallback-resume-btn")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(12.0))
-                            .py(px(5.5))
+                            .px(px(space::S3U))
+                            .py(px(space::legacy::PX5_5))
                             .rounded(px(radius::MD))
                             .bg(resume_bg)
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(resume_fg)
                             .when(can_interact_cards, |d| {
@@ -12168,13 +12154,13 @@ impl BotsPane {
         };
 
         let mut header_badges = div()
-            .min_w(px(180.0))
+            .min_w(px(dim::legacy::D180))
             .max_w_full()
             .flex_grow()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(render_composite_group_avatar(
                 &room_member_avatars,
                 palette,
@@ -12184,10 +12170,10 @@ impl BotsPane {
             ))
             .child(
                 div()
-                    .min_w(px(120.0))
+                    .min_w(px(dim::legacy::D120))
                     .max_w_full()
                     .truncate()
-                    .text_size(px(15.0))
+                    .text_size(px(type_scale::legacy::T15))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child(format!("그룹 대화 · {}", room.name)),
@@ -12264,7 +12250,7 @@ impl BotsPane {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         if !terminal && !is_completed && !is_running {
             let on_advance = self.callbacks.on_advance_room.clone();
             let room_id = room.room_id.clone();
@@ -12276,12 +12262,12 @@ impl BotsPane {
                     .id("room-advance-btn")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(11.0))
-                    .py(px(5.5))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::legacy::PX5_5))
                     .rounded(px(radius::MD))
                     .bg(adv_bg)
                     .text_color(adv_fg)
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
@@ -12330,8 +12316,8 @@ impl BotsPane {
                     .id("room-edit-members-btn")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.5))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5_5))
                     .rounded(px(radius::MD))
                     .bg(if editor_open {
                         rgb(palette.s3)
@@ -12346,7 +12332,7 @@ impl BotsPane {
                         rgba(palette.line2)
                     })
                     .text_color(rgb(palette.fg2))
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -12363,15 +12349,15 @@ impl BotsPane {
                 .id("room-archive-btn")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(10.0))
-                .py(px(5.5))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX5_5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
                 .text_color(rgb(palette.fg2))
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .on_click(move |_, _, _| {
@@ -12382,12 +12368,7 @@ impl BotsPane {
                 .child("보관"),
         );
 
-        let mut member_pills = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0));
+        let mut member_pills = render_wrap_row_tight();
         for (idx, bot_id) in member_ids.iter().enumerate() {
             let is_speaking = self
                 .room_progress_by_room
@@ -12409,9 +12390,9 @@ impl BotsPane {
                 .max_w_full()
                 .flex()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(9.0))
-                .py(px(4.0))
+                .gap(px(space::legacy::PX5))
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
                 .rounded(px(radius::PILL))
                 .bg(if is_turn_owner {
                     palette.tint_bg(palette.ember)
@@ -12439,10 +12420,10 @@ impl BotsPane {
                 ))
                 .child(
                     div()
-                        .min_w(px(48.0))
+                        .min_w(px(space::S8U))
                         .max_w_full()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(if is_turn_owner {
                             FontWeight::SEMIBOLD
                         } else {
@@ -12463,7 +12444,7 @@ impl BotsPane {
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(if is_speaking {
                             palette.running
                         } else {
@@ -12478,14 +12459,14 @@ impl BotsPane {
         let mut header = div()
             .flex_shrink_0()
             .w_full()
-            .px(px(20.0))
-            .py(px(14.0))
+            .px(px(space::S5U))
+            .py(px(space::S3_5U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .bg(rgb(palette.s1))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .w_full()
@@ -12493,7 +12474,7 @@ impl BotsPane {
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -12512,12 +12493,7 @@ impl BotsPane {
             .child(member_pills);
 
         if editor_open {
-            let mut draft_chips = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0));
+            let mut draft_chips = render_wrap_row_tight();
             for (ix, bot) in self
                 .bots
                 .iter()
@@ -12544,8 +12520,8 @@ impl BotsPane {
                     .id(("room-member-edit-toggle", ix))
                     .flex_shrink_0()
                     .max_w_full()
-                    .px(px(9.0))
-                    .py(px(4.5))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::PILL))
                     .bg(rgb(chip_bg))
                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -12557,7 +12533,7 @@ impl BotsPane {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(space::legacy::PX5))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         toggle_room_member_id(&mut this.room_members_draft_ids, &bot_id);
@@ -12568,10 +12544,10 @@ impl BotsPane {
                     ))
                     .child(
                         div()
-                            .min_w(px(48.0))
+                            .min_w(px(space::S8U))
                             .max_w_full()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -12601,30 +12577,30 @@ impl BotsPane {
                 div()
                     .id("room-members-editor")
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .child("참여 봇 편집 (누른 순서대로 발언)"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(if is_running {
                                         palette.needs
                                     } else {
@@ -12643,18 +12619,18 @@ impl BotsPane {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .id("room-member-edit-cancel")
-                                    .px(px(10.0))
-                                    .py(px(4.5))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -12668,11 +12644,11 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id("room-member-edit-save")
-                                    .px(px(11.0))
-                                    .py(px(4.5))
+                                    .px(px(space::legacy::PX11))
+                                    .py(px(space::legacy::PX4_5))
                                     .rounded(px(radius::SM))
                                     .bg(save_bg)
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(save_fg)
                                     .when(can_save_members, |d| {
@@ -12706,13 +12682,13 @@ impl BotsPane {
             |d, reason| {
                 d.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::SM))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(danger_fg)
                         .child(format!("중단 사유: {reason}")),
                 )
@@ -12750,7 +12726,7 @@ impl BotsPane {
                         let viewport_top = pane.room_list_state.viewport_bounds().origin.y;
                         let actual_y = bounds.origin.y - viewport_top;
                         let delta = actual_y - desired_y;
-                        if delta.abs() > px(0.5) {
+                        if delta.abs() > px(space::legacy::PX0_5) {
                             pane.room_list_state.scroll_by(delta);
                             Some(())
                         } else {
@@ -12772,7 +12748,7 @@ impl BotsPane {
             .flex()
             .flex_col()
             .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
-                let delta_y = event.delta.pixel_delta(px(24.0)).y;
+                let delta_y = event.delta.pixel_delta(px(space::S6U)).y;
                 if delta_y > px(0.0) && this.room_list_state.logical_scroll_top().item_ix <= 2 {
                     this.request_load_older_room_messages(&room_id_for_wheel, cx);
                 }
@@ -12802,8 +12778,8 @@ impl BotsPane {
                             )
                             .into_any_element(),
                         )
-                        .pt(px(12.0))
-                        .pb(px(6.0))
+                        .pt(px(space::S3U))
+                        .pb(px(space::S1_5U))
                         .into_any_element();
                     }
                     if row_ix >= preamble_count && row_ix < tail_row_ix {
@@ -12848,7 +12824,7 @@ impl BotsPane {
                                 )
                                 .child(room_card);
                             return centered_bots_feed_row(row_content.into_any_element())
-                                .py(px(6.0))
+                                .py(px(space::S1_5U))
                                 .into_any_element();
                         }
                         return div().into_any_element();
@@ -12865,7 +12841,7 @@ impl BotsPane {
                             )
                             .into_any_element(),
                         )
-                        .pt(px(6.0))
+                        .pt(px(space::S1_5U))
                         .pb(px(spacing::CHAT_TAIL_BREATHING_PX))
                         .into_any_element();
                     }
@@ -12930,7 +12906,7 @@ impl BotsPane {
         let reply_pill = div()
             .relative()
             .flex_shrink_0()
-            .max_w(px(184.0))
+            .max_w(px(dim::legacy::D184))
             .on_children_prepainted(move |children, _, _| {
                 if let Some(first) = children.first().copied() {
                     if let Ok(mut guard) = reply_bounds_slot.lock() {
@@ -13018,8 +12994,14 @@ impl BotsPane {
                 |wrap| {
                     let popover = self.build_room_reply_picker_popover(room, palette, cx);
                     wrap.child(
-                        deferred(div().absolute().bottom(px(34.0)).left_0().child(popover))
-                            .with_priority(2),
+                        deferred(
+                            div()
+                                .absolute()
+                                .bottom(px(space::legacy::PX34))
+                                .left_0()
+                                .child(popover),
+                        )
+                        .with_priority(2),
                     )
                 },
             );
@@ -13064,7 +13046,7 @@ impl BotsPane {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .max_w(px(210.0))
+                    .max_w(px(dim::legacy::D210))
                     .when_some(model_probe, |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()
@@ -13272,12 +13254,12 @@ impl BotsPane {
                     .child({
                         let mut hint_col = div()
                             .flex_1()
-                            .min_w(px(160.0))
+                            .min_w(px(dim::legacy::D160))
                             .max_w_full()
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
@@ -13302,8 +13284,8 @@ impl BotsPane {
                                 .id("room-deep-drill-toggle")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .px(px(9.0))
-                                .py(px(4.0))
+                                .px(px(space::legacy::PX9))
+                                .py(px(space::S1U))
                                 .rounded(px(radius::PILL))
                                 .bg(if room_dd_active {
                                     rgb(palette.s3)
@@ -13319,7 +13301,7 @@ impl BotsPane {
                                 })
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(space::legacy::PX5))
                                 .text_size(px(type_scale::XS2))
                                 .line_height(px(type_scale::LH_XS2))
                                 .font_weight(if room_dd_active {
@@ -13339,7 +13321,7 @@ impl BotsPane {
                                 .when(room_dd_active, |d| {
                                     d.child(
                                         div()
-                                            .size(px(6.0))
+                                            .size(px(space::S1_5U))
                                             .flex_shrink_0()
                                             .rounded_full()
                                             .bg(rgb(palette.ember)),
@@ -13361,8 +13343,8 @@ impl BotsPane {
                                         .id("room-send-mode-steer")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::PILL))
                                         .bg(if steer_active {
                                             palette.tint_bg(palette.running)
@@ -13451,8 +13433,8 @@ impl BotsPane {
                                         .id("room-send-mode-stop-and-send")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::S1U))
                                         .rounded(px(radius::PILL))
                                         .bg(if stop_send_active {
                                             danger_bg
@@ -13502,7 +13484,7 @@ impl BotsPane {
             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .when_some(self.layout_probe.clone(), |el, probe| {
                 let id = crate::composer::composer_probe_id(&composer_card);
                 el.on_children_prepainted(move |children, _, _| {
@@ -13535,23 +13517,23 @@ impl BotsPane {
                 div()
                     .id("room-workspace-footer")
                     .w_full()
-                    .px(px(6.0))
+                    .px(px(space::S1_5U))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("room-workspace-footer-btn")
                             .max_w_full()
                             .overflow_hidden()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .hover(|s| s.bg(rgb(palette.s2)))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .font_weight(FontWeight::MEDIUM)
@@ -13591,7 +13573,7 @@ impl BotsPane {
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px(px(24.0))
+                    .px(px(space::S6U))
                     .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                     .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                     .flex()
@@ -13641,17 +13623,12 @@ impl BotsPane {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
 
         if runs_len == 0
             && let Some(copy) = pack_copy
         {
-            let mut chips = div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0));
+            let mut chips = render_fixed_wrap_row_tight();
             for (idx, starter) in copy.starters.iter().enumerate() {
                 let is_active_chip = current_text == *starter;
                 let starter_text = *starter;
@@ -13661,10 +13638,10 @@ impl BotsPane {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .px(px(10.0))
-                        .py(px(5.5))
-                        .rounded(px(10.0))
+                        .gap(px(space::S1_5U))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5_5))
+                        .rounded(px(radius::legacy::R10))
                         .bg(if is_active_chip {
                             rgb(palette.s3)
                         } else {
@@ -13677,7 +13654,7 @@ impl BotsPane {
                         } else {
                             rgba(palette.line2)
                         })
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(if is_active_chip {
                             FontWeight::SEMIBOLD
                         } else {
@@ -13695,7 +13672,7 @@ impl BotsPane {
                         .when(is_active_chip, |d| {
                             d.child(
                                 div()
-                                    .size(px(6.0))
+                                    .size(px(space::S1_5U))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(palette.ember)),
@@ -13717,7 +13694,7 @@ impl BotsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(render_attach_button(
                 "bots-attach-btn",
                 layout,
@@ -13736,8 +13713,8 @@ impl BotsPane {
                     .id("bots-deep-drill-toggle")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .bg(if dd_active {
                         rgb(palette.s3)
@@ -13753,8 +13730,8 @@ impl BotsPane {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.0))
+                    .gap(px(space::legacy::PX5))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if dd_active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -13776,7 +13753,7 @@ impl BotsPane {
                     .when(dd_active, |d| {
                         d.child(
                             div()
-                                .size(px(6.0))
+                                .size(px(space::S1_5U))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(rgb(palette.ember)),
@@ -13792,14 +13769,14 @@ impl BotsPane {
                 let on_open_new_session = self.callbacks.on_open_new_session.clone();
                 div()
                     .id("bots-open-coding-session-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if disabled {
                         rgb(palette.fg4)
@@ -13820,14 +13797,14 @@ impl BotsPane {
             left_hints = left_hints.child(
                 div()
                     .id("bots-clear-prompt-btn")
-                    .px(px(7.0))
-                    .py(px(3.0))
+                    .px(px(space::legacy::PX7))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if disabled {
                         rgb(palette.fg4)
@@ -14039,7 +14016,7 @@ impl BotsPane {
         div()
             .flex_shrink_0()
             .w_full()
-            .px(px(24.0))
+            .px(px(space::S6U))
             .pt(px(spacing::COMPOSER_TOP_GAP_PX))
             .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
             .flex()
@@ -14093,24 +14070,16 @@ impl BotsPane {
         );
         let title = |label| {
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(label)
         };
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        let mut card = render_sunk_section(palette)
             .child(title("상세 지침 · 프롬프트"))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
                     .line_clamp(3)
                     .child(preview),
@@ -14123,19 +14092,19 @@ impl BotsPane {
             let button = |id| {
                 div()
                     .id(id)
-                    .px_2()
-                    .py_1()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|style| style.bg(rgb(palette.s3)))
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
             };
             let buttons = div()
                 .flex()
                 .flex_wrap()
-                .gap_1()
+                .gap(px(space::S1U))
                 .when_some(instructions.map(str::to_string), |row, content| {
                     row.child(
                         button("copy-bot-instructions")
@@ -14177,15 +14146,7 @@ impl BotsPane {
             None if tone_entry.is_some() => "등록된 말투 파일 없음".to_string(),
             None => "말투 파일 불러오는 중…".to_string(),
         };
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .p(px(space::S3U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        let mut card = render_sunk_section(palette)
             .child(
                 div()
                     .text_size(px(type_scale::UI))
@@ -14252,45 +14213,36 @@ impl BotsPane {
         let skills_entry = self.skills_by_bot.get(&bot.bot_id);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let bot_id_import = bot.bot_id.clone();
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .p(px(space::S3U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("스킬 패키지 (Skills)"),
-                    )
-                    .child(
-                        div()
-                            .id("import-bot-skill-zip")
-                            .px(px(space::S2U))
-                            .py(px(space::S1U))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s2))
-                            .hover(|style| style.bg(rgb(palette.s3)))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_bot_skill_zip_picker(bot_id_import.clone(), cx);
-                            }))
-                            .child("ZIP 가져오기"),
-                    ),
-            );
+        let mut card = render_sunk_section(palette).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("스킬 패키지 (Skills)"),
+                )
+                .child(
+                    div()
+                        .id("import-bot-skill-zip")
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .hover(|style| style.bg(rgb(palette.s3)))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_bot_skill_zip_picker(bot_id_import.clone(), cx);
+                        }))
+                        .child("ZIP 가져오기"),
+                ),
+        );
 
         match skills_entry {
             None => {
@@ -14409,23 +14361,17 @@ impl BotsPane {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                render_row_between_clamped()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child("서브 에이전트 · 한도 전환"),
@@ -14434,14 +14380,14 @@ impl BotsPane {
                         div()
                             .id("bots-subagent-edit-toggle")
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg2))
                             .whitespace_nowrap()
                             .cursor_pointer()
@@ -14460,19 +14406,13 @@ impl BotsPane {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
+                render_wrap_row_tight_clamped()
                     .when_some(badge, |row, (label, tone)| {
                         row.child(status_pill(palette, "◈", label, tone))
                     })
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(format!(
                                 "{mode_label} · 최대 {}개{}",
@@ -14487,7 +14427,7 @@ impl BotsPane {
             );
 
         if !config.sub_agents.is_empty() && !editor_open {
-            let mut slots_preview = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+            let mut slots_preview = render_wrap_chip_row();
             for spec in &config.sub_agents {
                 if let Some(label) = format_bot_model_badge(
                     &self.registry,
@@ -14508,7 +14448,7 @@ impl BotsPane {
             return card;
         }
 
-        let mut mode_pills = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+        let mut mode_pills = render_wrap_chip_row();
         for (idx, (wire, label)) in [
             ("auto", "자동 (구독 2개 이상)"),
             ("manual", "직접 지정"),
@@ -14523,8 +14463,8 @@ impl BotsPane {
                 div()
                     .id(("bots-insp-subagent-mode", idx))
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .bg(if active {
                         rgb(palette.s2)
@@ -14537,7 +14477,7 @@ impl BotsPane {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -14572,7 +14512,7 @@ impl BotsPane {
 
         let bid_failover = bot.bot_id.clone();
         let failover_on = config.failover_on_limit;
-        let mut conc_row = div().flex().items_center().gap(px(4.0));
+        let mut conc_row = div().flex().items_center().gap(px(space::S1U));
         for count in 1u8..=3 {
             let active = config.max_concurrency == count;
             let bid_c = bot.bot_id.clone();
@@ -14580,8 +14520,8 @@ impl BotsPane {
                 div()
                     .id(("bots-insp-subagent-conc", count as usize))
                     .flex_shrink_0()
-                    .px(px(7.0))
-                    .py(px(2.0))
+                    .px(px(space::legacy::PX7))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -14594,7 +14534,7 @@ impl BotsPane {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -14612,20 +14552,13 @@ impl BotsPane {
         }
 
         card = card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
+            render_wrap_row_between_tight_clamped()
                 .child(
                     div()
                         .id("bots-insp-subagent-failover")
                         .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX3))
                         .rounded(px(radius::SM))
                         .bg(if failover_on {
                             rgb(palette.s2)
@@ -14638,7 +14571,7 @@ impl BotsPane {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(if failover_on {
                             rgb(palette.fg)
                         } else {
@@ -14661,10 +14594,10 @@ impl BotsPane {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
                                 .child("동시 실행"),
@@ -14678,7 +14611,7 @@ impl BotsPane {
                 .registry
                 .normalize_or_raw(&spec.harness)
                 .to_ascii_lowercase();
-            let mut slot_prov = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+            let mut slot_prov = render_wrap_chip_row();
             for (p_ix, prov) in providers.iter().enumerate() {
                 let active = self
                     .registry
@@ -14691,8 +14624,8 @@ impl BotsPane {
                     div()
                         .id(("bots-insp-slot-prov", slot_ix * 32 + p_ix))
                         .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .bg(if active {
                             rgb(palette.s2)
@@ -14705,7 +14638,7 @@ impl BotsPane {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -14738,15 +14671,15 @@ impl BotsPane {
             let refresh_pid = selected_provider
                 .map(|p| p.id.clone())
                 .unwrap_or_else(|| spec_norm.clone());
-            let mut slot_models = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+            let mut slot_models = render_wrap_chip_row();
             let default_model_active = spec.model.is_none();
             let bid_def = bot.bot_id.clone();
             slot_models = slot_models.child(
                 div()
                     .id(("bots-insp-slot-model-default", slot_ix))
                     .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(if default_model_active {
                         rgb(palette.s2)
@@ -14759,7 +14692,7 @@ impl BotsPane {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(if default_model_active {
                         rgb(palette.fg)
                     } else {
@@ -14799,8 +14732,8 @@ impl BotsPane {
                     div()
                         .id(("bots-insp-slot-model", slot_ix * 32 + m_ix))
                         .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .bg(if active {
                             rgb(palette.s2)
@@ -14813,7 +14746,7 @@ impl BotsPane {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -14847,7 +14780,7 @@ impl BotsPane {
                 spec.model.as_deref(),
             );
             let show_effort_row = !effort_choices.is_empty();
-            let mut slot_efforts = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+            let mut slot_efforts = render_wrap_chip_row();
             for (e_ix, (wire, label)) in effort_choices.into_iter().enumerate() {
                 let active = spec.effort.as_deref() == wire.as_deref();
                 let bid = bot.bot_id.clone();
@@ -14855,8 +14788,8 @@ impl BotsPane {
                     div()
                         .id(("bots-insp-slot-effort", slot_ix * 16 + e_ix))
                         .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .bg(if active {
                             rgb(palette.s2)
@@ -14869,7 +14802,7 @@ impl BotsPane {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -14894,18 +14827,13 @@ impl BotsPane {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
+                    render_row_between_tight()
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg3))
                                 .child("모델"),
                         )
@@ -14916,14 +14844,14 @@ impl BotsPane {
                                     .id(("bots-insp-slot-refresh-models", slot_ix))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(9.5))
+                                    .text_size(px(type_scale::legacy::T9_5))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -14942,7 +14870,7 @@ impl BotsPane {
                     section.child(
                         div()
                             .w_full()
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg3))
                             .child(msg),
                     )
@@ -14951,23 +14879,23 @@ impl BotsPane {
                 div()
                     .w_full()
                     .min_w_0()
-                    .p(px(8.0))
+                    .p(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("슬롯 #{}", slot_ix + 1)),
@@ -14975,11 +14903,11 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-insp-slot-remove", slot_ix))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -15008,15 +14936,15 @@ impl BotsPane {
                 div()
                     .id("bots-insp-subagent-add")
                     .w_full()
-                    .py(px(5.0))
-                    .px(px(8.0))
+                    .py(px(space::legacy::PX5))
+                    .px(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .text_center()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -15068,13 +14996,13 @@ impl BotsPane {
             .flex()
             .items_center()
             .justify_between()
-            .px(px(14.0))
-            .py(px(10.0))
+            .px(px(space::S3_5U))
+            .py(px(space::S2_5U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child("봇 설정"),
@@ -15082,14 +15010,14 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-inspector-close-btn")
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .whitespace_nowrap()
                     .cursor_pointer()
@@ -15104,9 +15032,9 @@ impl BotsPane {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .px(px(12.0))
-            .py(px(8.0))
+            .gap(px(space::S1U))
+            .px(px(space::S3U))
+            .py(px(space::S2U))
             .border_b_1()
             .border_color(rgba(palette.line));
 
@@ -15117,11 +15045,11 @@ impl BotsPane {
                     .id(("bots-inspector-tab", idx))
                     .flex_1()
                     .min_w_0()
-                    .py(px(5.0))
-                    .px(px(4.0))
+                    .py(px(space::legacy::PX5))
+                    .px(px(space::S1U))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .rounded(px(7.0))
+                    .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
@@ -15135,7 +15063,7 @@ impl BotsPane {
                         crate::theme::transparent()
                     })
                     .text_center()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -15164,29 +15092,29 @@ impl BotsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
+            .gap(px(space::S2U))
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(130.0))
+                    .min_w(px(dim::legacy::D130))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg2))
                             .child("도구 연결 (MCP)"),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child("마켓플레이스에서 검증된 MCP 도구를 연결합니다."),
                     ),
@@ -15196,14 +15124,14 @@ impl BotsPane {
                     .id("bots-open-mcp-marketplace")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -15218,9 +15146,9 @@ impl BotsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(14.0));
+            .gap(px(space::S3U))
+            .px(px(space::S3_5U))
+            .py(px(space::S3_5U));
 
         body_col = match self.inspector_tab {
             BotsInspectorTab::Overview => body_col
@@ -15274,8 +15202,10 @@ impl BotsPane {
                 "bots-inspector-slide",
                 Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
                 move |this, delta| {
-                    this.w(px(inspector_w * (0.72 + 0.28 * delta)))
-                        .opacity(0.35 + 0.65 * delta)
+                    this.w(px(inspector_w
+                        * (motion::legacy::RATIO0_72
+                            + motion::legacy::RATIO0_28 * delta)))
+                        .opacity(opacity::legacy::O0_35 + opacity::legacy::O0_65 * delta)
                 },
             )
     }
@@ -15293,25 +15223,25 @@ impl BotsPane {
         div()
             .w_full()
             .flex_shrink_0()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(danger_border)
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(danger_fg)
                     .child("위험 영역"),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .line_height(px(17.0))
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::legacy::LH_17))
                     .text_color(rgb(palette.fg3))
                     .child("이 봇을 삭제하면 활성 봇 목록과 멘션 후보에서 제거됩니다."),
             )
@@ -15319,8 +15249,8 @@ impl BotsPane {
                 div()
                     .id("bots-inspector-delete-btn")
                     .w_full()
-                    .h(px(32.0))
-                    .px(px(12.0))
+                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                    .px(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
@@ -15331,11 +15261,11 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
+                    .gap(px(space::S1_5U))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(danger_fg)
-                    .when(busy, |d| d.opacity(0.45))
+                    .when(busy, |d| d.opacity(opacity::MUTED))
                     .when(!busy, |d| {
                         d.cursor_pointer().on_click(move |_, _, _| {
                             on_delete_bot(bot_id.clone());
@@ -15357,9 +15287,9 @@ impl BotsPane {
         let mut seg = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .p(px(4.0))
-            .rounded(px(8.0))
+            .gap(px(space::S1U))
+            .p(px(space::S1U))
+            .rounded(px(radius::legacy::R8))
             .bg(rgb(palette.bg))
             .border_1()
             .border_color(rgba(palette.line));
@@ -15372,9 +15302,9 @@ impl BotsPane {
                 div()
                     .id(("bots-write-mode", idx))
                     .w_full()
-                    .py(px(6.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .py(px(space::S1_5U))
+                    .px(px(space::S2U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
@@ -15388,7 +15318,7 @@ impl BotsPane {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .cursor_pointer()
                     .on_click(move |_, _, _| {
                         if !busy && let Some(cb) = on_set.as_ref() {
@@ -15400,8 +15330,8 @@ impl BotsPane {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
-                            .text_size(px(11.5))
+                            .gap(px(space::S1_5U))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -15417,7 +15347,7 @@ impl BotsPane {
                                 d.child(
                                     div()
                                         .flex_shrink_0()
-                                        .size(px(6.0))
+                                        .size(px(space::S1_5U))
                                         .rounded_full()
                                         .bg(rgb(palette.tone_hex(mode.tone()))),
                                 )
@@ -15425,23 +15355,14 @@ impl BotsPane {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(mode.description()),
                     ),
             );
         }
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        render_sunk_section_card(palette)
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock()
@@ -15453,7 +15374,7 @@ impl BotsPane {
             })
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child("파일 수정 권한"),
@@ -15483,9 +15404,9 @@ impl BotsPane {
         let mut seg = div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .p(px(4.0))
-            .rounded(px(8.0))
+            .gap(px(space::S1U))
+            .p(px(space::S1U))
+            .rounded(px(radius::legacy::R8))
             .bg(rgb(palette.bg))
             .border_1()
             .border_color(rgba(palette.line));
@@ -15498,9 +15419,9 @@ impl BotsPane {
                 div()
                     .id(("bots-approval-mode", idx))
                     .w_full()
-                    .py(px(6.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .py(px(space::S1_5U))
+                    .px(px(space::S2U))
+                    .rounded(px(radius::legacy::R6))
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
@@ -15515,8 +15436,8 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
-                    .text_size(px(11.0))
+                    .gap(px(space::S1_5U))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -15541,7 +15462,7 @@ impl BotsPane {
                     .when(active, |d| {
                         d.child(
                             div()
-                                .size(px(6.0))
+                                .size(px(space::S1_5U))
                                 .rounded_full()
                                 .bg(rgb(palette.tone_hex(mode.tone()))),
                         )
@@ -15549,16 +15470,7 @@ impl BotsPane {
             );
         }
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        render_sunk_section_card(palette)
             .child(
                 div()
                     .flex()
@@ -15566,14 +15478,14 @@ impl BotsPane {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
                             .child("권한 기준"),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .text_color(rgb(palette.fg4))
                             .child("4단계"),
                     ),
@@ -15581,7 +15493,7 @@ impl BotsPane {
             .child(seg)
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
                     .child(current.description()),
             )
@@ -15602,53 +15514,27 @@ impl BotsPane {
         let on_delete = self.callbacks.on_delete_binding.clone();
         let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
 
-        let mut card = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .max_w_full()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child("연결된 채널"),
-                    )
-                    .child(
-                        div()
-                            .id("bots-open-connections-link")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(radius::SM))
-                            .hover(|s| s.bg(rgb(palette.s2)))
-                            .active(|s| s.bg(rgb(palette.s3)))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_open_connections())
-                            .child("채널 관리 →"),
-                    ),
-            );
+        let mut card = render_sunk_section_card(palette).child(
+            render_wrap_row_between_tight_clamped()
+                .child(render_section_caption_bold(palette).child("연결된 채널"))
+                .child(
+                    div()
+                        .id("bots-open-connections-link")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::SM))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .active(|s| s.bg(rgb(palette.s3)))
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg2))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_open_connections())
+                        .child("채널 관리 →"),
+                ),
+        );
 
         let integrations = self
             .integrations_by_bot
@@ -15659,7 +15545,7 @@ impl BotsPane {
         if self.available_connectors.is_empty() && integrations.is_empty() {
             return card.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 채널이나 연동 서버가 없습니다. 상단 '채널 관리 →'에서 먼저 연결하세요."),
             );
@@ -15688,10 +15574,10 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(8.0))
+                    .gap(px(space::S1_5U))
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.bg))
                     .border_1()
                     .border_color(rgba(palette.line))
@@ -15699,7 +15585,7 @@ impl BotsPane {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
                             .child(format!(
                                 "{} · {mode_label}",
@@ -15710,17 +15596,17 @@ impl BotsPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .id(("bot-bind-toggle", ix))
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(6.0))
+                                    .px(px(space::legacy::PX7))
+                                    .py(px(space::legacy::PX2_5))
+                                    .rounded(px(radius::legacy::R6))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg))
                                     .when(!gate_blocked, |d| {
                                         d.cursor_pointer().on_click(move |_, _, _| {
@@ -15742,11 +15628,11 @@ impl BotsPane {
                                 row.child(
                                     div()
                                         .id(("bot-bind-unlink", ix))
-                                        .px(px(6.0))
-                                        .py(px(2.5))
-                                        .rounded(px(6.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::legacy::PX2_5))
+                                        .rounded(px(radius::legacy::R6))
                                         .bg(rgb(palette.s2))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.fg3))
                                         .when(!gate_blocked, |d| {
                                             d.cursor_pointer().on_click(move |_, _, _| {
@@ -15763,8 +15649,8 @@ impl BotsPane {
         if !integrations.is_empty() {
             card = card.child(
                 div()
-                    .pt(px(4.0))
-                    .text_size(px(10.5))
+                    .pt(px(space::S1U))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child(format!("연동 도구 · MCP / OAuth ({})", integrations.len())),
@@ -15813,10 +15699,10 @@ impl BotsPane {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
+                        .gap(px(space::S1_5U))
+                        .px(px(space::S2U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::legacy::R8))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(rgba(palette.line))
@@ -15824,7 +15710,7 @@ impl BotsPane {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg))
                                 .truncate()
                                 .child(title.to_string()),
@@ -15845,46 +15731,36 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let open = self.diagnostics_open;
-        let mut card = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .id("bots-diagnostics-toggle")
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(radius::SM))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .active(|s| s.bg(rgb(palette.s3)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.diagnostics_open = !this.diagnostics_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child("문제 해결 정보"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg4))
-                            .child(if open { "접기 ▴" } else { "펼치기 ▾" }),
-                    ),
-            );
+        let mut card = render_sunk_section_card(palette).child(
+            div()
+                .id("bots-diagnostics-toggle")
+                .px(px(space::S1_5U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .active(|s| s.bg(rgb(palette.s3)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.diagnostics_open = !this.diagnostics_open;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("문제 해결 정보"),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .text_color(rgb(palette.fg4))
+                        .child(if open { "접기 ▴" } else { "펼치기 ▾" }),
+                ),
+        );
 
         if open {
             let soul_preview = bot
@@ -15898,16 +15774,16 @@ impl BotsPane {
                 .unwrap_or_else(|| "없음".to_string());
             card = card.child(
                 div()
-                    .p(px(9.0))
-                    .rounded(px(8.0))
+                    .p(px(space::legacy::PX9))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.bg))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
                     .child(format!("botId: {}", bot.bot_id))
                     .child(format!("policyEpoch: {}", bot.policy_epoch))
@@ -15947,38 +15823,29 @@ impl BotsPane {
         let bot_id_read = bot.bot_id.clone();
         let bot_id_interact = bot.bot_id.clone();
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        render_sunk_section_card(palette)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg3))
                             .child("내장 브라우저"),
                     )
                     .child(
                         div()
-                            .px(px(7.0))
-                            .py(px(1.5))
+                            .px(px(space::legacy::PX7))
+                            .py(px(space::legacy::PX1_5))
                             .rounded_full()
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .text_size(px(9.5))
+                            .text_size(px(type_scale::legacy::T9_5))
                             .text_color(rgb(palette.fg3))
                             .child("로컬 · 클라우드 지원"),
                     ),
@@ -15989,9 +15856,9 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::legacy::PX7))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if read_enabled {
                         rgb(palette.s2)
                     } else {
@@ -16021,7 +15888,7 @@ impl BotsPane {
                     }))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if read_enabled {
                                 rgb(palette.fg)
@@ -16032,7 +15899,7 @@ impl BotsPane {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(if read_enabled {
                                 rgb(palette.fg2)
                             } else {
@@ -16047,9 +15914,9 @@ impl BotsPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(8.0))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::legacy::PX7))
+                    .rounded(px(radius::legacy::R8))
                     .bg(if interact_enabled {
                         rgb(palette.s2)
                     } else {
@@ -16077,7 +15944,7 @@ impl BotsPane {
                     }))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if !read_enabled {
                                 rgb(palette.fg4)
@@ -16090,7 +15957,7 @@ impl BotsPane {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(if interact_enabled {
                                 rgb(palette.fg2)
                             } else {
@@ -16127,32 +15994,32 @@ impl BotsPane {
             .id("bots-browser-wall-card")
             .flex_shrink_0()
             .w_full()
-            .px(px(16.0))
-            .pt(px(14.0))
-            .pb(px(16.0))
+            .px(px(space::S4U))
+            .pt(px(space::S3_5U))
+            .pb(px(space::S4U))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .text_color(rgb(palette.needs))
                                     .child("◉"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("확인 필요 · {wall_kind_ko}")),
@@ -16161,15 +16028,15 @@ impl BotsPane {
                     .child(
                         div()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(wall.site_etld1.clone()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
+                    .text_size(px(type_scale::legacy::T12))
+                    .line_height(px(type_scale::LH_UI))
                     .text_color(rgb(palette.fg2))
                     .child("보안 확인이나 로그인 화면에서는 봇이 자동으로 우회하거나 계속 진행하지 않습니다. 작업을 마치거나 나중에 다시 시작해 주세요."),
             )
@@ -16177,19 +16044,19 @@ impl BotsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("bots-browser-wall-finish")
-                            .h(px(32.0))
-                            .px(px(12.0))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
+                            .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .shadow(palette.lift_1())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .cursor_pointer()
@@ -16215,8 +16082,8 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-browser-wall-abort")
-                            .h(px(32.0))
-                            .px(px(12.0))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
+                            .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -16225,7 +16092,7 @@ impl BotsPane {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg2))
                             .cursor_pointer()
@@ -16270,55 +16137,32 @@ impl BotsPane {
         let create_bot_id = bot.bot_id.clone();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut card = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .max_w_full()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child(format!("예약 스케줄 ({total_schedules})")),
-                    )
-                    .child(
-                        div()
-                            .id("bots-routine-create")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
-                            .child("+ 새 스케줄"),
-                    ),
-            );
+        let mut card = render_sunk_section_card(palette).child(
+            render_wrap_row_between_tight_clamped()
+                .child(
+                    render_section_caption_bold(palette)
+                        .child(format!("예약 스케줄 ({total_schedules})")),
+                )
+                .child(
+                    div()
+                        .id("bots-routine-create")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX3))
+                        .rounded(px(radius::legacy::R6))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
+                        .child("+ 새 스케줄"),
+                ),
+        );
 
         if blocked {
             let msg = if self.estop_active {
@@ -16328,13 +16172,13 @@ impl BotsPane {
             };
             card = card.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::SM))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
                     .border_color(palette.tint_border(palette.needs))
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.needs))
                     .child(msg),
             );
@@ -16343,14 +16187,14 @@ impl BotsPane {
         if let Some(notice) = &self.routine_dry_run_notice {
             card = card.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX5))
+                    .rounded(px(radius::SM))
                     .bg(rgb(palette.bg))
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.done))
                     .child(format!("사전 점검 결과: {notice}")),
             );
@@ -16359,7 +16203,7 @@ impl BotsPane {
         if routine_list.is_empty() && automations.is_empty() {
             return card.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg4))
                     .child("등록된 스케줄이 없습니다. 위 버튼으로 주기를 추가하세요."),
             );
@@ -16404,25 +16248,25 @@ impl BotsPane {
             card = card.child(
                 div()
                     .id(("bots-routine-card", idx))
-                    .p(px(8.0))
-                    .rounded(px(8.0))
+                    .p(px(space::S2U))
+                    .rounded(px(radius::legacy::R8))
                     .bg(rgb(palette.bg))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(space::legacy::PX5))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .truncate()
@@ -16442,7 +16286,7 @@ impl BotsPane {
                     .child(
                         div()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(9.5))
+                            .text_size(px(type_scale::legacy::T9_5))
                             .text_color(rgb(palette.fg3))
                             .truncate()
                             .child(policy_summary),
@@ -16453,17 +16297,17 @@ impl BotsPane {
                             .flex_shrink_0()
                             .flex()
                             .flex_wrap()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .id(("bots-routine-edit", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
@@ -16474,13 +16318,13 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-routine-toggle", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(if blocked && is_paused {
                                         rgb(palette.fg4)
                                     } else {
@@ -16501,13 +16345,13 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-routine-dry", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(if blocked {
                                         rgb(palette.fg4)
                                     } else {
@@ -16524,13 +16368,13 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-routine-del", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
+                                    .px(px(space::S1_5U))
+                                    .py(px(space::S0_5U))
+                                    .rounded(px(radius::XS))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(danger_fg)
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
@@ -16545,8 +16389,8 @@ impl BotsPane {
         if !automations.is_empty() {
             card = card.child(
                 div()
-                    .pt(px(4.0))
-                    .text_size(px(10.5))
+                    .pt(px(space::S1U))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child(format!("자동화 작업 ({})", automations.len())),
@@ -16584,25 +16428,20 @@ impl BotsPane {
                 card = card.child(
                     div()
                         .id(("bots-automation-item", ix))
-                        .p(px(8.0))
-                        .rounded(px(8.0))
+                        .p(px(space::S2U))
+                        .rounded(px(radius::legacy::R8))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                            render_fill_column_compact()
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .truncate()
@@ -16611,7 +16450,7 @@ impl BotsPane {
                                 .child(
                                     div()
                                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.fg4))
                                         .truncate()
                                         .child(schedule.to_string()),
@@ -16655,55 +16494,32 @@ impl BotsPane {
         let create_bot_id = bot.bot_id.clone();
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let mut card = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .max_w_full()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child(format!("다단계 워크플로우 ({})", defs.len())),
-                    )
-                    .child(
-                        div()
-                            .id("bots-workflow-create")
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
-                            .child("+ 새 워크플로우"),
-                    ),
-            );
+        let mut card = render_sunk_section_card(palette).child(
+            render_wrap_row_between_tight_clamped()
+                .child(
+                    render_section_caption_bold(palette)
+                        .child(format!("다단계 워크플로우 ({})", defs.len())),
+                )
+                .child(
+                    div()
+                        .id("bots-workflow-create")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX3))
+                        .rounded(px(radius::legacy::R6))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .cursor_pointer()
+                        .on_click(move |_, _, _| on_open_create(create_bot_id.clone(), None))
+                        .child("+ 새 워크플로우"),
+                ),
+        );
 
         if let Some(dry) = &self.workflow_dry_run_notice {
             card = card.child(bot_workflows_view::render_workflow_dry_run_notice(
@@ -16714,7 +16530,7 @@ impl BotsPane {
         if defs.is_empty() {
             card = card.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg4))
                     .child("저장된 다단계 워크플로우가 없습니다."),
             );
@@ -16742,25 +16558,25 @@ impl BotsPane {
                 card = card.child(
                     div()
                         .id(("bots-workflow-card", idx))
-                        .p(px(8.0))
-                        .rounded(px(8.0))
+                        .p(px(space::S2U))
+                        .rounded(px(radius::legacy::R8))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(space::legacy::PX5))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .truncate()
@@ -16769,7 +16585,7 @@ impl BotsPane {
                                 .child(
                                     div()
                                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                                        .text_size(px(9.5))
+                                        .text_size(px(type_scale::legacy::T9_5))
                                         .text_color(rgb(palette.fg3))
                                         .child(format!("{step_total}단계")),
                                 ),
@@ -16780,17 +16596,17 @@ impl BotsPane {
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .id(("bots-wf-edit", idx))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::XS))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
                                         .on_click(move |_, _, _| {
@@ -16801,13 +16617,13 @@ impl BotsPane {
                                 .child(
                                     div()
                                         .id(("bots-wf-dry", idx))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::XS))
                                         .bg(rgb(palette.s2))
                                         .border_1()
                                         .border_color(rgba(palette.line))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(if blocked {
                                             rgb(palette.fg4)
                                         } else {
@@ -16824,13 +16640,13 @@ impl BotsPane {
                                 .child(
                                     div()
                                         .id(("bots-wf-run", idx))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::XS))
                                         .bg(rgb(palette.s3))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if blocked {
                                             rgb(palette.fg4)
@@ -16848,13 +16664,13 @@ impl BotsPane {
                                 .child(
                                     div()
                                         .id(("bots-wf-del", idx))
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(5.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::XS))
                                         .bg(danger_bg)
                                         .border_1()
                                         .border_color(danger_border)
-                                        .text_size(px(10.0))
+                                        .text_size(px(type_scale::XS3))
                                         .text_color(danger_fg)
                                         .cursor_pointer()
                                         .on_click(move |_, _, _| {
@@ -16870,8 +16686,8 @@ impl BotsPane {
         if !wf_runs.is_empty() {
             card = card.child(
                 div()
-                    .pt(px(4.0))
-                    .text_size(px(10.0))
+                    .pt(px(space::S1U))
+                    .text_size(px(type_scale::XS3))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg3))
                     .child("최근 워크플로우 실행"),
@@ -16886,22 +16702,22 @@ impl BotsPane {
                 card = card.child(
                     div()
                         .id(("bots-wf-run-row", ridx))
-                        .px(px(7.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
+                        .px(px(space::legacy::PX7))
+                        .py(px(space::legacy::PX5))
+                        .rounded(px(radius::legacy::R6))
                         .bg(rgb(palette.bg))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(9.5))
+                                .text_size(px(type_scale::legacy::T9_5))
                                 .text_color(rgb(palette.fg2))
                                 .truncate()
                                 .child(format!(
@@ -16916,15 +16732,15 @@ impl BotsPane {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(
                                     div()
                                         .id(("bots-wf-run-inspect", ridx))
-                                        .px(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
+                                        .px(px(space::legacy::PX5))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::legacy::R4))
                                         .bg(rgb(palette.s2))
-                                        .text_size(px(9.5))
+                                        .text_size(px(type_scale::legacy::T9_5))
                                         .text_color(rgb(palette.fg2))
                                         .cursor_pointer()
                                         .on_click(move |_, _, _| on_inspect(run_id_i.clone()))
@@ -16934,11 +16750,11 @@ impl BotsPane {
                                     d.child(
                                         div()
                                             .id(("bots-wf-run-cancel", ridx))
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
+                                            .px(px(space::legacy::PX5))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::legacy::R4))
                                             .bg(danger_bg)
-                                            .text_size(px(9.5))
+                                            .text_size(px(type_scale::legacy::T9_5))
                                             .text_color(danger_fg)
                                             .cursor_pointer()
                                             .on_click(move |_, _, _| {
@@ -16988,10 +16804,10 @@ impl BotsPane {
 
         let info = div()
             .flex_1()
-            .min_w(px(180.0))
+            .min_w(px(dim::legacy::D180))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .overflow_hidden()
             .child(status_pill(
                 palette,
@@ -17005,7 +16821,7 @@ impl BotsPane {
                     .min_w_0()
                     .overflow_hidden()
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .child(model.detail_line.clone()),
@@ -17016,8 +16832,8 @@ impl BotsPane {
             .id("bots-computer-takeover-btn")
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::SM))
             .bg(rgb(palette.surface_elevated))
             .when(!busy, |el| {
@@ -17025,11 +16841,13 @@ impl BotsPane {
                     .active(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_1()))
                     .cursor_pointer()
             })
-            .when(busy, |el| el.opacity(0.6).cursor_default())
+            .when(busy, |el| {
+                el.opacity(opacity::legacy::O0_6).cursor_default()
+            })
             .border_1()
             .border_color(rgba(palette.border_strong))
             .shadow(palette.lift_1())
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(palette.text_primary))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -17048,18 +16866,20 @@ impl BotsPane {
             .id("bots-computer-stop-btn")
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::SM))
             .bg(stop_bg)
             .when(!busy, |el| {
                 el.hover(|s| s.shadow(palette.lift_2())).cursor_pointer()
             })
-            .when(busy, |el| el.opacity(0.6).cursor_default())
+            .when(busy, |el| {
+                el.opacity(opacity::legacy::O0_6).cursor_default()
+            })
             .border_1()
             .border_color(stop_border)
             .shadow(palette.lift_1())
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(stop_fg)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -17079,7 +16899,7 @@ impl BotsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
@@ -17102,9 +16922,9 @@ impl BotsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
-            .px(px(20.0))
-            .py(px(10.0))
+            .gap(px(space::S2_5U))
+            .px(px(space::S5U))
+            .py(px(space::S2_5U))
             .bg(palette.tint_bg(accent_hex))
             .border_b_1()
             .border_color(palette.tint_border(accent_hex))
@@ -17164,22 +16984,17 @@ impl BotsPane {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
-            .px(px(20.0))
-            .py(px(8.0))
+            .gap(px(space::S2_5U))
+            .px(px(space::S5U))
+            .py(px(space::S2U))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .flex_1()
+                render_fill_row()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(accent))
                             .flex_shrink_0()
                             .child(if liveness.needs_resync() {
@@ -17192,7 +17007,7 @@ impl BotsPane {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .truncate()
                             .child(notice),
@@ -17201,8 +17016,8 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-liveness-resync-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -17210,7 +17025,7 @@ impl BotsPane {
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .shadow(palette.lift_1())
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -17235,22 +17050,17 @@ impl BotsPane {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
-            .px(px(20.0))
-            .py(px(9.0))
+            .gap(px(space::S2_5U))
+            .px(px(space::S5U))
+            .py(px(space::legacy::PX9))
             .bg(rgb(palette.s1))
             .border_b_1()
             .border_color(rgba(palette.line))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .flex_1()
+                render_fill_row()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.needs))
                             .flex_shrink_0()
                             .child("◉"),
@@ -17259,7 +17069,7 @@ impl BotsPane {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .truncate()
                             .child("이 봇은 외부에 남기는 동작마다 실행 전에 확인을 요청합니다."),
@@ -17268,8 +17078,8 @@ impl BotsPane {
             .child(
                 div()
                     .id("bots-safety-change-perm-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -17277,7 +17087,7 @@ impl BotsPane {
                     .border_1()
                     .border_color(rgba(palette.line2))
                     .shadow(palette.lift_1())
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -17376,7 +17186,7 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
         .max_w_full()
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(px(space::S2U));
     let md_style = MarkdownBlockStyle {
         palette,
         base_color: params.base_color,
@@ -17488,14 +17298,14 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
                         div()
                             .w_full()
                             .min_w_0()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_t(px(radius::MD - 1.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded_t(px(radius::MD - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(language),
                     );
@@ -17510,11 +17320,11 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S2U))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.5))
-                        .line_height(px(18.5))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .line_height(px(type_scale::legacy::LH_18_5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
                             md_ctx.next_block_id(),
@@ -17551,7 +17361,7 @@ fn render_assistant_markdown_blocks_with_params(
         .max_w_full()
         .flex()
         .flex_col()
-        .gap(px(8.0));
+        .gap(px(space::S2U));
     let md_style = MarkdownBlockStyle {
         palette,
         base_color: params.base_color,
@@ -17652,35 +17462,24 @@ fn render_assistant_markdown_blocks_with_params(
                 if is_inline_fence {
                     let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
                     if params.is_streaming_msg && !closed {
-                        container = container.child(
-                            div()
-                                .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_xs()
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        container = container
+                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                     if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
                         container = container.child(
                             div()
                                 .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .text_xs()
+                                .gap(px(space::S2U))
+                                .text_size(px(type_scale::legacy::T12))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::BOLD)
@@ -17696,19 +17495,8 @@ fn render_assistant_markdown_blocks_with_params(
                         continue;
                     }
                     if params.has_later_user_message {
-                        container = container.child(
-                            div()
-                                .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_xs()
-                                .text_color(rgb(palette.fg3))
-                                .child("응답 완료"),
-                        );
+                        container =
+                            container.child(render_muted_note_panel(palette).child("응답 완료"));
                         continue;
                     }
                     if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
@@ -17791,19 +17579,8 @@ fn render_assistant_markdown_blocks_with_params(
                         continue;
                     }
                     if params.is_streaming_msg {
-                        container = container.child(
-                            div()
-                                .w_full()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_xs()
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        container = container
+                            .child(render_muted_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                 }
@@ -17823,14 +17600,14 @@ fn render_assistant_markdown_blocks_with_params(
                         div()
                             .w_full()
                             .min_w_0()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_t(px(radius::MD - 1.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded_t(px(radius::MD - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child(language),
                     );
@@ -17845,11 +17622,11 @@ fn render_assistant_markdown_blocks_with_params(
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S2U))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.5))
-                        .line_height(px(18.5))
+                        .text_size(px(type_scale::legacy::T11_5))
+                        .line_height(px(type_scale::legacy::LH_18_5))
                         .text_color(rgb(palette.fg2))
                         .child(SelectableText::new(
                             md_ctx.next_block_id(),
@@ -18397,7 +18174,7 @@ pub fn render_bot_subagent_event_strip(
     if items.is_empty() {
         return None;
     }
-    let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(6.0));
+    let mut list = render_column_tight_clamped();
     for (idx, item) in items.iter().enumerate() {
         let (status_glyph, status_label, status_tone) = match item.status.as_str() {
             "done" | "completed" | "ok" => ("●", "완료".to_string(), StatusTone::Done),
@@ -18422,8 +18199,8 @@ pub fn render_bot_subagent_event_strip(
             .id(("bots-subagent-event-row", idx))
             .w_full()
             .min_w_0()
-            .px(px(10.0))
-            .py(px(7.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX7))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
@@ -18431,11 +18208,11 @@ pub fn render_bot_subagent_event_strip(
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
@@ -18460,7 +18237,7 @@ pub fn render_bot_subagent_event_strip(
             row = row.child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
@@ -18470,9 +18247,9 @@ pub fn render_bot_subagent_event_strip(
         row = row.child(
             div()
                 .flex_1()
-                .min_w(px(80.0))
+                .min_w(px(dim::legacy::D80))
                 .truncate()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg3))
                 .child(truncate_utf8_chars(&item.summary, 64).to_string()),
         );
@@ -18569,16 +18346,16 @@ pub fn render_bot_enabled_tools_tray(
     }
     let mut row = div()
         .w_full()
-        .px(px(14.0))
-        .pt(px(8.0))
-        .pb(px(4.0))
+        .px(px(space::S3_5U))
+        .pt(px(space::S2U))
+        .pb(px(space::S1U))
         .flex()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .child("활성 도구"),
@@ -18883,20 +18660,20 @@ pub fn render_bot_activity_pill_strip(
     if summarized.is_empty() {
         return None;
     }
-    let mut strip = div().w_full().flex().flex_wrap().items_center().gap_1p5();
+    let mut strip = render_wrap_row_tight();
     for entry in &summarized {
         let label = format_summarized_activity_pill_label(entry);
         strip = strip.child(
             div()
                 .flex_shrink_0()
                 .max_w_full()
-                .px(px(8.0))
-                .py(px(2.5))
+                .px(px(space::S2U))
+                .py(px(space::legacy::PX2_5))
                 .rounded_full()
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line2))
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .child(div().w_full().whitespace_nowrap().truncate().child(label)),
@@ -18906,12 +18683,17 @@ pub fn render_bot_activity_pill_strip(
 }
 
 fn centered_bots_feed_row(child: AnyElement) -> gpui::Div {
-    div().w_full().px(px(24.0)).flex().justify_center().child(
-        div()
-            .w_full()
-            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-            .child(child),
-    )
+    div()
+        .w_full()
+        .px(px(space::S6U))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(THREAD_READING_MAX_WIDTH_PX))
+                .child(child),
+        )
 }
 
 /// Renders the clickable top pagination row (`이전 대화 불러오기`) for virtualized bot and room feeds.
@@ -18934,13 +18716,13 @@ where
             .id(id)
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(14.0))
-            .py(px(6.0))
+            .px(px(space::S3_5U))
+            .py(px(space::S1_5U))
             .rounded_full()
             .bg(rgb(palette.s2))
             .border_1()
             .border_color(rgba(palette.line2))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if loading {
                 rgb(palette.fg3)
@@ -19038,44 +18820,37 @@ where
         }
     };
 
-    let mut header = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(120.0))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(status_pill(palette, "▤", "도구 출력", StatusTone::Idle))
-                .when_some(size_note, |d, note| {
-                    d.child(
-                        div()
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(note),
-                    )
-                }),
-        );
+    let mut header = render_wrap_row_between().child(
+        div()
+            .flex_1()
+            .min_w(px(dim::legacy::D120))
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(space::S1_5U))
+            .child(status_pill(palette, "▤", "도구 출력", StatusTone::Idle))
+            .when_some(size_note, |d, note| {
+                d.child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::legacy::T10_5))
+                        .text_color(rgb(palette.fg3))
+                        .whitespace_nowrap()
+                        .child(note),
+                )
+            }),
+    );
 
     let action_btn = div()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(4.0))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line2))
-        .text_size(px(11.0))
+        .text_size(px(type_scale::XS2))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if loading {
             rgb(palette.fg3)
@@ -19096,23 +18871,23 @@ where
     let mut card = div()
         .id(id)
         .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
+        .px(px(space::S3U))
+        .py(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(header);
 
     if let Some(err) = error_note {
         card = card.child(
             div()
                 .w_full()
-                .min_w(px(120.0))
-                .text_size(px(11.0))
+                .min_w(px(dim::legacy::D120))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.failed))
                 .child(err),
         );
@@ -19122,10 +18897,10 @@ where
         card = card.child(
             div()
                 .w_full()
-                .min_w(px(120.0))
+                .min_w(px(dim::legacy::D120))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(11.0))
-                .line_height(px(16.5))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::legacy::LH_16_5))
                 .text_color(rgb(palette.fg2))
                 .child(display_text),
         );
@@ -19215,7 +18990,7 @@ fn render_chat_message_bubble(
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let id = ctx_id.clone();
@@ -19256,10 +19031,10 @@ fn render_chat_message_bubble(
             user_row = user_row.child(
                 div()
                     .flex_shrink_0()
-                    .mt(px(4.0))
-                    .pr(px(4.0))
+                    .mt(px(space::S1U))
+                    .pr(px(space::S1U))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
                     .child(ts),
             );
@@ -19286,15 +19061,9 @@ fn render_chat_message_bubble(
         .max_w_full()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+            render_row_between_clamped()
                 .when_some(layout_probe.cloned(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock()
@@ -19305,12 +19074,7 @@ fn render_chat_message_bubble(
                     })
                 })
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                    render_fill_row()
                         .child(render_resolved_bot_avatar(
                             &resolve_bot_avatar(
                                 bot.avatar_seed.as_deref(),
@@ -19324,10 +19088,10 @@ fn render_chat_message_bubble(
                         ))
                         .child(
                             div()
-                                .min_w(px(60.0))
+                                .min_w(px(space::legacy::PX60))
                                 .max_w_full()
                                 .truncate()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(bot_title.to_string()),
@@ -19380,8 +19144,8 @@ fn render_chat_message_bubble(
                     .max_w_full()
                     .flex()
                     .flex_col()
-                    .text_size(px(13.5))
-                    .line_height(px(22.0))
+                    .text_size(px(type_scale::legacy::T13_5))
+                    .line_height(px(type_scale::LH_BODY))
                     .text_color(rgb(palette.fg))
                     .when_some(layout_probe.cloned(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
@@ -19422,7 +19186,7 @@ fn render_chat_message_bubble(
 
     let bot_calls = parse_bot_call_events(&msg.tool_events);
     if !bot_calls.is_empty() {
-        let mut call_list = div().w_full().flex().flex_col().gap(px(6.0));
+        let mut call_list = div().w_full().flex().flex_col().gap(px(space::S1_5U));
         for (call_ix, call) in bot_calls.iter().enumerate() {
             let call_key = format!("{}:{call_ix}", msg.message_id);
             let expanded = expanded_bot_calls.contains(&call_key);
@@ -19464,13 +19228,13 @@ fn render_chat_message_bubble(
         body = body.child(
             div()
                 .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
+                .px(px(space::S2_5U))
+                .py(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg2))
                 .child(format!("연결 작업 · {title}")),
@@ -19504,14 +19268,14 @@ fn render_chat_message_bubble(
         body = body.child(
             div()
                 .flex_shrink_0()
-                .pt(px(2.0))
+                .pt(px(space::S0_5U))
                 .flex()
                 .items_center()
                 .justify_end()
                 .child(
                     div()
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.fg4))
                         .child(ts),
                 ),
@@ -19525,8 +19289,8 @@ fn render_chat_message_bubble(
         .w_full()
         .min_w_0()
         .max_w_full()
-        .px(px(16.0))
-        .py(px(13.0))
+        .px(px(space::S4U))
+        .py(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
         .border_1()
@@ -19607,9 +19371,9 @@ fn render_run_card(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .px(px(15.0))
-        .py(px(13.0))
+        .gap(px(space::S2_5U))
+        .px(px(space::legacy::PX15))
+        .py(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(rgb(card_bg))
         .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
@@ -19649,12 +19413,12 @@ fn render_run_card(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(status_badge(palette, spec))
                 .child(
                     div()
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg4))
                         .whitespace_nowrap()
                         .child(format_run_timestamp(run.created_at)),
@@ -19666,17 +19430,17 @@ fn render_run_card(
                 .min_w_0()
                 .flex()
                 .items_start()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .child(
                     div()
-                        .size(px(20.0))
+                        .size(px(component_size::ICON_LG))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(rgb(palette.s3))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg2))
                         .child("나"),
@@ -19685,8 +19449,8 @@ fn render_run_card(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.0))
-                        .line_height(px(21.0))
+                        .text_size(px(type_scale::legacy::T13))
+                        .line_height(px(type_scale::legacy::LH_21))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.fg))
                         .child(render_selectable_markdown_blocks(
@@ -19710,12 +19474,12 @@ fn render_run_card(
             div()
                 .w_full()
                 .min_w_0()
-                .pt(px(8.0))
+                .pt(px(space::S2U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .items_start()
-                .gap(px(9.0))
+                .gap(px(space::legacy::PX9))
                 .child(render_resolved_bot_avatar(
                     &resolve_bot_avatar(
                         bot.avatar_seed.as_deref(),
@@ -19728,15 +19492,10 @@ fn render_run_card(
                     card_bg,
                 ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
+                    render_fill_column_sm()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg3))
                                 .child(bot_title.to_string()),
@@ -19745,8 +19504,8 @@ fn render_run_card(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(12.5))
-                                .line_height(px(21.0))
+                                .text_size(px(type_scale::UI))
+                                .line_height(px(type_scale::legacy::LH_21))
                                 .text_color(rgb(palette.fg2))
                                 .child(render_selectable_markdown_blocks(
                                     &SelectableMarkdownParams {
@@ -19797,11 +19556,11 @@ fn render_run_card(
 
     card.child(
         div()
-            .pt(px(2.0))
+            .pt(px(space::S0_5U))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(render_copy_chip(
                 ("bots-run-copy", ix),
                 copied,
@@ -19817,7 +19576,7 @@ fn render_run_card(
             .child(
                 div()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg4))
                     .whitespace_nowrap()
                     .child(short_run_id(&run.run_id)),
@@ -19834,19 +19593,10 @@ fn render_inspector_summary_card(
     let state_spec = roster_status_badge(bot, runs, pending_approvals);
     let approval_mode = BotApprovalMode::from_bot(bot.approval_mode.as_deref(), bot.autonomy_level);
 
-    div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(rgb(palette.sunk))
-        .border_1()
-        .border_color(rgba(palette.line))
+    render_sunk_section_card(palette)
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg3))
                 .child("요약"),
@@ -19860,7 +19610,7 @@ fn render_inspector_summary_card(
         .child(render_inspector_kv_row(
             "확인 기준",
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child(approval_mode.label())
@@ -19871,7 +19621,7 @@ fn render_inspector_summary_card(
         .child(render_inspector_kv_row(
             "적용 범위",
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child("모든 등록 프로젝트 재사용")
                 .into_any_element(),
@@ -19882,7 +19632,7 @@ fn render_inspector_summary_card(
             "대화 기록",
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child(format!("{}건", runs.len()))
                 .into_any_element(),
@@ -19945,41 +19695,31 @@ fn render_inspector_permissions_summary_card(
         ("자격 증명 평문 접근", "차단", StatusTone::Refusal),
     ];
 
-    let mut card = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(rgb(palette.sunk))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg3))
-                        .child("허용·묻기 목록"),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(palette.fg4))
-                        .child("6개 항목"),
-                ),
-        );
+    let mut card = render_sunk_section_card(palette).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("허용·묻기 목록"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child("6개 항목"),
+            ),
+    );
 
     for (idx, (label, status, tone)) in items.into_iter().enumerate() {
         card = card.child(render_inspector_kv_row(
             label,
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.tone_hex(tone)))
                 .child(status)
@@ -19996,41 +19736,31 @@ fn render_inspector_history_card(
     runs: &[BotRunItemView],
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let mut card = div()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(rgb(palette.sunk))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg3))
-                        .child("최근 기록"),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(rgb(palette.fg4))
-                        .child(format!("{}건", runs.len())),
-                ),
-        );
+    let mut card = render_sunk_section_card(palette).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child("최근 기록"),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg4))
+                    .child(format!("{}건", runs.len())),
+            ),
+    );
 
     if runs.is_empty() {
         return card.child(
             div()
-                .py(px(8.0))
-                .text_size(px(11.0))
+                .py(px(space::S2U))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg4))
                 .child("아직 실행 기록이 없습니다."),
         );
@@ -20041,22 +19771,24 @@ fn render_inspector_history_card(
         card = card.child(
             div()
                 .when(idx > 0, |d| {
-                    d.pt(px(8.0)).border_t_1().border_color(rgba(palette.line))
+                    d.pt(px(space::S2U))
+                        .border_t_1()
+                        .border_color(rgba(palette.line))
                 })
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg))
                                 .overflow_hidden()
@@ -20068,7 +19800,7 @@ fn render_inspector_history_card(
                 .when_some(run.summary.as_ref(), |d, summary| {
                     d.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(humanize_bot_summary(summary)),
                     )
@@ -20089,13 +19821,15 @@ fn render_inspector_kv_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .when(top_border, |d| {
-            d.pt(px(7.0)).border_t_1().border_color(rgba(palette.line))
+            d.pt(px(space::legacy::PX7))
+                .border_t_1()
+                .border_color(rgba(palette.line))
         })
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg4))
                 .whitespace_nowrap()
                 .child(label),
@@ -20123,22 +19857,22 @@ fn render_inspector_description_card(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .p(px(12.0))
-        .rounded(px(12.0))
+        .gap(px(space::S1_5U))
+        .p(px(space::S3U))
+        .rounded(px(radius::LG))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
         .child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg3))
                 .child("설명"),
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child(description),
         )
@@ -20178,18 +19912,18 @@ fn render_browser_activity_card(
         .flex_shrink_0()
         .flex()
         .flex_wrap()
-        .gap(px(5.0));
+        .gap(px(space::legacy::PX5));
     for (idx, step) in state.steps.iter().enumerate() {
         step_trail = step_trail.child(
             div()
                 .id(("bots-browser-step-chip", idx))
-                .px(px(7.0))
-                .py(px(2.5))
+                .px(px(space::legacy::PX7))
+                .py(px(space::legacy::PX2_5))
                 .rounded_full()
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg2))
                 .child(browser_step_kind_ko(&step.kind)),
         );
@@ -20199,7 +19933,7 @@ fn render_browser_activity_card(
         .relative()
         .flex_shrink_0()
         .w_full()
-        .p(px(14.0))
+        .p(px(space::S3_5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -20207,16 +19941,16 @@ fn render_browser_activity_card(
         .shadow(palette.lift_1())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child(format!("내장 브라우저 · {title}")),
@@ -20224,7 +19958,7 @@ fn render_browser_activity_card(
                 .child(
                     div()
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.0))
+                        .text_size(px(type_scale::XS3))
                         .text_color(rgb(palette.fg3))
                         .child(origin.to_string()),
                 ),
@@ -20245,18 +19979,18 @@ fn render_browser_activity_card(
             shot_box = shot_box.child(
                 gpui::img(img_arc.clone())
                     .w_full()
-                    .max_h(px(220.0))
+                    .max_h(px(dim::legacy::D220))
                     .object_fit(gpui::ObjectFit::Contain),
             );
         }
         shot_box = shot_box.child(
             div()
-                .px(px(10.0))
-                .py(px(5.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX5))
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .text_color(rgb(palette.fg3))
                 .child(format!("{} × {} px", shot.width, shot.height))
                 .child(if shot.redacted {
@@ -20279,25 +20013,25 @@ fn render_untrusted_web_snippet_card(
     div()
         .flex_shrink_0()
         .w_full()
-        .p(px(10.0))
+        .p(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(space::S1U))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg3))
                 .child(format!("웹에서 읽은 내용 · {}", snippet.origin)),
         )
         .child(
             div()
-                .text_size(px(11.5))
-                .line_height(px(17.0))
+                .text_size(px(type_scale::legacy::T11_5))
+                .line_height(px(type_scale::legacy::LH_17))
                 .text_color(rgb(palette.fg2))
                 .child(preview),
         )
@@ -21194,8 +20928,8 @@ struct RoomHintTooltip {
 impl gpui::Render for RoomHintTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(9.0))
-            .py(px(5.0))
+            .px(px(space::legacy::PX9))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::SM))
             .bg(rgb(self.palette.surface_popover))
             .border_1()

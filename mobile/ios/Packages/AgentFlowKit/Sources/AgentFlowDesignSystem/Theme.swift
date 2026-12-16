@@ -217,6 +217,20 @@ public enum AgentFlowSpace {
     public static let u9: CGFloat = GeneratedAgentFlowSpace.u9
 }
 
+public enum AgentFlowLegacySpace {
+    public static let v1: CGFloat = 1
+    public static let v3: CGFloat = 3
+    public static let v4_5: CGFloat = 4.5
+    public static let v5: CGFloat = 5
+    public static let v7: CGFloat = 7
+    public static let v9: CGFloat = 9
+    public static let v11: CGFloat = 11
+    public static let v13: CGFloat = 13
+    public static let v15: CGFloat = 15
+    public static let v40: CGFloat = 40
+    public static let v58: CGFloat = 58
+}
+
 public enum AgentFlowRadius {
     public static let xs: CGFloat = GeneratedAgentFlowRadius.xs
     public static let sm: CGFloat = GeneratedAgentFlowRadius.sm
@@ -227,9 +241,18 @@ public enum AgentFlowRadius {
     public static let pill: CGFloat = GeneratedAgentFlowRadius.pill
 }
 
+public enum AgentFlowLegacyRadius {
+    public static let v2: CGFloat = 2
+    public static let v3: CGFloat = 3
+    public static let v24: CGFloat = 24
+}
+
 public enum AgentFlowBorder {
     public static let hairline: CGFloat = GeneratedAgentFlowBorder.hairline
     public static let thick: CGFloat = GeneratedAgentFlowBorder.thick
+    public static let focus: CGFloat = 1.5
+    public static let badgeCutout: CGFloat = 1.5
+    public static let progressRing: CGFloat = 1.5
 }
 
 public enum AgentFlowOpacity {
@@ -255,6 +278,32 @@ public enum AgentFlowComponentSize {
     public static let composerButton: CGFloat = GeneratedAgentFlowComponentSize.composerButton
     public static let composerCompactButton: CGFloat = GeneratedAgentFlowComponentSize.composerCompactButton
     public static let composerPanel: CGFloat = GeneratedAgentFlowComponentSize.composerPanel
+}
+
+public enum AgentFlowTypeSize {
+    public static let hero: CGFloat = GeneratedAgentFlowTypeSize.hero
+    public static let display: CGFloat = GeneratedAgentFlowTypeSize.display
+    public static let h2: CGFloat = GeneratedAgentFlowTypeSize.h2
+    public static let title: CGFloat = GeneratedAgentFlowTypeSize.title
+    public static let body: CGFloat = GeneratedAgentFlowTypeSize.body
+    public static let ui: CGFloat = GeneratedAgentFlowTypeSize.ui
+    public static let xxs: CGFloat = GeneratedAgentFlowTypeSize.xxs
+    public static let xxxs: CGFloat = GeneratedAgentFlowTypeSize.xxxs
+}
+
+public enum AgentFlowLegacyTypeSize {
+    public static let v9: CGFloat = 9
+    public static let v10: CGFloat = 10
+    public static let v11: CGFloat = 11
+    public static let v12_5: CGFloat = 12.5
+    public static let v14: CGFloat = 14
+    public static let v18: CGFloat = 18
+    public static let v19: CGFloat = 19
+    public static let v30: CGFloat = 30
+}
+
+public enum AgentFlowBrandMetrics {
+    public static let tileInsetRatio: CGFloat = 0.12
 }
 
 public enum AgentFlowFont {

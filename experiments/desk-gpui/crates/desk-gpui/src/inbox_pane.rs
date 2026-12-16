@@ -1,3 +1,8 @@
+use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_fill_column_sm, render_fill_row_clip, render_row_between_clamped,
+    render_wrap_row_between_clamped,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -419,14 +424,14 @@ fn render_managed_readonly_chip(palette: &'static ThemePalette) -> gpui::Div {
     div()
         .flex()
         .items_center()
-        .gap_1()
-        .px_2()
-        .py_0p5()
+        .gap(px(space::S1U))
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
         .rounded_full()
         .bg(bg)
         .border_1()
         .border_color(border)
-        .text_xs()
+        .text_size(px(type_scale::legacy::T12))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .whitespace_nowrap()
@@ -467,7 +472,7 @@ impl Render for InboxPane {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
         for (ix, filter) in InboxFilter::ALL.iter().copied().enumerate() {
             let is_active = self.active_filter == filter;
             let bot_matches = match filter {
@@ -488,8 +493,8 @@ impl Render for InboxPane {
                 div()
                     .id(("inbox-filter-pill", ix))
                     .relative()
-                    .px(px(12.0))
-                    .py(px(5.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX5))
                     .rounded_full()
                     .bg(if is_active {
                         action_bg
@@ -511,7 +516,7 @@ impl Render for InboxPane {
                         rgba(palette.line2)
                     })
                     .shadow(palette.lift_1())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if is_active {
                         action_fg
@@ -531,10 +536,10 @@ impl Render for InboxPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .px(px(24.0))
-            .pt(px(20.0))
-            .pb(px(14.0))
+            .gap(px(space::S3U))
+            .px(px(space::S6U))
+            .pt(px(space::S5U))
+            .pb(px(space::S3_5U))
             .child(
                 div()
                     .w_full()
@@ -543,13 +548,13 @@ impl Render for InboxPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .max_w_full()
-                            .text_size(px(22.0))
+                            .text_size(px(type_scale::legacy::T22))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(heading_text),
@@ -558,7 +563,7 @@ impl Render for InboxPane {
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg3))
                             .child("승인 · 질문 · 충돌 · 병합 결정"),
                     ),
@@ -590,12 +595,12 @@ impl Render for InboxPane {
             root = root.child(
                 div()
                     .flex_shrink_0()
-                    .px(px(24.0))
-                    .py(px(8.0))
+                    .px(px(space::S6U))
+                    .py(px(space::S2U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
-                    .text_xs()
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -641,7 +646,7 @@ impl Render for InboxPane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
                     .child("선택한 필터에 맞는 항목이 없습니다."),
             );
@@ -657,7 +662,7 @@ impl Render for InboxPane {
                     div()
                         .w_full()
                         .min_w_0()
-                        .pb(px(10.0))
+                        .pb(px(space::S2_5U))
                         .child(render_bot_approval_inbox_card(ix, card, self, palette, cx)),
                 );
             }
@@ -679,13 +684,7 @@ impl Render for InboxPane {
             );
         }
 
-        let mut split = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
+        let mut split = render_fill_row_clip()
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
@@ -716,11 +715,11 @@ fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_2p5()
-        .px_6()
+        .gap(px(space::S2_5U))
+        .px(px(space::S6U))
         .child(
             div()
-                .size(px(40.0))
+                .size(px(space::legacy::PX40))
                 .rounded_full()
                 .bg(done_bg)
                 .border_1()
@@ -728,21 +727,21 @@ fn render_empty_inbox(palette: &'static ThemePalette) -> gpui::Div {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::BOLD)
                 .text_color(done_fg)
                 .child("✓"),
         )
         .child(
             div()
-                .text_sm()
+                .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
                 .child("확인이 필요한 항목이 없습니다"),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child("승인 요청이나 에이전트 알림이 도착하면 여기에 표시됩니다."),
         )
@@ -827,8 +826,8 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return div()
-            .text_size(px(11.5))
-            .line_height(px(18.5))
+            .text_size(px(type_scale::legacy::T11_5))
+            .line_height(px(type_scale::legacy::LH_18_5))
             .text_color(rgb(palette.fg3))
             .child("추가 설명이 없습니다.");
     }
@@ -837,8 +836,8 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
         return div()
             .w_full()
             .min_w_0()
-            .text_size(px(12.0))
-            .line_height(px(19.0))
+            .text_size(px(type_scale::legacy::T12))
+            .line_height(px(type_scale::legacy::LH_19))
             .text_color(rgb(palette.fg2))
             .child(normalized);
     }
@@ -846,17 +845,17 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
     let mut diff_box = div()
         .w_full()
         .min_w_0()
-        .p(px(10.0))
+        .p(px(space::S2_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.sunk))
         .border_1()
         .border_color(rgba(palette.line))
         .font_family(MONO_FONT_FAMILY)
-        .text_size(px(11.0))
-        .line_height(px(17.0))
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::legacy::LH_17))
         .flex()
         .flex_col()
-        .gap(px(1.5));
+        .gap(px(space::legacy::PX1_5));
 
     for line in normalized.lines().take(60) {
         let (line_bg, line_fg) = if line.starts_with("@@") {
@@ -871,8 +870,8 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
         let mut row = div()
             .w_full()
             .min_w_0()
-            .px(px(6.0))
-            .py(px(1.0))
+            .px(px(space::S1_5U))
+            .py(px(space::legacy::PX1))
             .rounded(px(radius::XS))
             .text_color(line_fg)
             .child(line.to_string());
@@ -915,19 +914,19 @@ fn render_inbox_detail(
 
     let mut context_section = div()
         .flex_shrink_0()
-        .p(px(13.0))
+        .p(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(palette.authority_border())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(icon_svg(
                     IconName::Shield,
                     13.0,
@@ -935,7 +934,7 @@ fn render_inbox_detail(
                 ))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg2))
                         .child("맥락 및 검증 요약"),
@@ -947,17 +946,17 @@ fn render_inbox_detail(
 
     let question_and_preview = div()
         .flex_shrink_0()
-        .p(px(13.0))
+        .p(px(space::legacy::PX13))
         .rounded(px(radius::LG))
         .bg(palette.bot_prose_bg())
         .border_1()
         .border_color(palette.bot_prose_border())
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(
             div()
-                .text_size(px(10.0))
+                .text_size(px(type_scale::XS3))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg4))
                 .child(if has_diff_preview {
@@ -980,23 +979,23 @@ fn render_inbox_detail(
 
     let card = base_card
         .w_full()
-        .p(px(16.0))
+        .p(px(space::S4U))
         .shadow(palette.lift_2())
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_start()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .flex_1()
                         .min_w_0()
                         .child(bot_character_avatar(
@@ -1007,18 +1006,13 @@ fn render_inbox_detail(
                             palette.s1,
                         ))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
+                            render_fill_column_sm()
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .text_size(px(13.5))
-                                        .line_height(px(19.0))
+                                        .text_size(px(type_scale::legacy::T13_5))
+                                        .line_height(px(type_scale::legacy::LH_19))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(item.title.clone()),
@@ -1028,7 +1022,7 @@ fn render_inbox_detail(
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(space::legacy::PX5))
                                         .child(status_badge(palette, kind_spec))
                                         .when(af_managed, |d| {
                                             d.child(render_managed_readonly_chip(palette))
@@ -1040,7 +1034,7 @@ fn render_inbox_detail(
                     div()
                         .id("inbox-detail-close")
                         .flex_shrink_0()
-                        .size(px(26.0))
+                        .size(px(space::legacy::PX26))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -1079,12 +1073,12 @@ fn render_inbox_detail(
         .child(
             div()
                 .flex_shrink_0()
-                .pt(px(4.0))
+                .pt(px(space::S1U))
                 .border_t_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .when(attach_retry_target.is_some(), |d| {
                     d.child(
                         div()
@@ -1128,7 +1122,7 @@ fn render_inbox_detail(
                         div()
                             .id("inbox-detail-approve")
                             .w_full()
-                            .py(px(9.0))
+                            .py(px(space::legacy::PX9))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .hover(|s| s.shadow(palette.lift_2()))
@@ -1137,8 +1131,8 @@ fn render_inbox_detail(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.5))
+                            .gap(px(space::S1_5U))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .cursor_pointer()
@@ -1154,7 +1148,7 @@ fn render_inbox_detail(
                         div()
                             .id("inbox-detail-deny")
                             .w_full()
-                            .py(px(8.5))
+                            .py(px(space::legacy::PX8_5))
                             .rounded(px(radius::MD))
                             .bg(danger_bg)
                             .hover(|s| s.shadow(palette.lift_2()))
@@ -1164,8 +1158,8 @@ fn render_inbox_detail(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .gap(px(6.0))
-                            .text_size(px(12.0))
+                            .gap(px(space::S1_5U))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(danger_fg)
                             .cursor_pointer()
@@ -1182,13 +1176,13 @@ fn render_inbox_detail(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .when_some(session_id, |d, sid| {
                             d.child(
                                 div()
                                     .id("inbox-detail-jump")
                                     .flex_1()
-                                    .py(px(7.0))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -1196,7 +1190,7 @@ fn render_inbox_detail(
                                     .border_color(rgba(palette.line2))
                                     .shadow(palette.lift_1())
                                     .text_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
@@ -1211,14 +1205,14 @@ fn render_inbox_detail(
                                 div()
                                     .id("inbox-detail-dismiss")
                                     .flex_1()
-                                    .py(px(7.0))
+                                    .py(px(space::legacy::PX7))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_center()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1258,8 +1252,8 @@ fn render_inbox_detail(
             &pane.detail_scroll_handle,
             div()
                 .w_full()
-                .px(px(14.0))
-                .py(px(14.0))
+                .px(px(space::S3_5U))
+                .py(px(space::S3_5U))
                 .flex()
                 .flex_col()
                 .child(card),
@@ -1268,8 +1262,10 @@ fn render_inbox_detail(
             "inbox-detail-slide",
             Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
             move |this, delta| {
-                this.w(px(detail_width * (0.76 + 0.24 * delta)))
-                    .opacity(0.35 + 0.65 * delta)
+                this.w(px(detail_width
+                    * (motion::legacy::RATIO0_76
+                        + motion::legacy::RATIO0_24 * delta)))
+                    .opacity(opacity::legacy::O0_35 + opacity::legacy::O0_65 * delta)
             },
         )
 }
@@ -1279,17 +1275,11 @@ fn render_authority_kv(
     value: impl Into<gpui::SharedString>,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
+    render_row_between_clamped()
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg3))
                 .child(label),
         )
@@ -1298,7 +1288,7 @@ fn render_authority_kv(
                 .min_w_0()
                 .truncate()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .child(value.into()),
@@ -1363,10 +1353,10 @@ fn render_inbox_row(
             })
         })
         .id(("inbox-row-wrap", ix))
-        .min_h(px(106.0))
+        .min_h(px(dim::legacy::D106))
         .flex_shrink_0()
         .w_full()
-        .pb(px(10.0))
+        .pb(px(space::S2_5U))
         .child(
             div()
                 .id(("inbox-row", ix))
@@ -1374,10 +1364,10 @@ fn render_inbox_row(
                 .flex()
                 .flex_row()
                 .items_start()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .w_full()
-                .px(px(15.0))
-                .py(px(12.0))
+                .px(px(space::legacy::PX15))
+                .py(px(space::S3U))
                 .rounded(px(radius::XL))
                 .bg(rgb(card_bg))
                 .hover(|s| s.bg(rgb(palette.s2)).shadow(palette.lift_2()))
@@ -1408,17 +1398,10 @@ fn render_inbox_row(
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .text_xs()
+                        .gap(px(space::S2U))
+                        .text_size(px(type_scale::legacy::T12))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                            render_wrap_row_between_clamped()
                                 .when(ix == 0, |el| {
                                     el.when_some(pane.layout_probe.clone(), |el, probe| {
                                         el.on_children_prepainted(move |children, _, _| {
@@ -1436,10 +1419,10 @@ fn render_inbox_row(
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .truncate()
-                                        .text_size(px(13.5))
+                                        .text_size(px(type_scale::legacy::T13_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(item.title.clone()),
@@ -1451,15 +1434,15 @@ fn render_inbox_row(
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap_1p5()
+                                        .gap(px(space::S1_5U))
                                         .when(is_busy && attach_retry_target.is_none(), |d| {
                                             d.child(
                                                 div()
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_md()
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::legacy::R6))
                                                     .bg(rgb(palette.s2))
                                                     .text_color(rgb(palette.fg3))
                                                     .child("처리 중…"),
@@ -1508,8 +1491,8 @@ fn render_inbox_row(
                                                     .id(("inbox-jump", ix))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px_2()
-                                                    .py_0p5()
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
                                                     .rounded(px(radius::SM))
                                                     .bg(rgb(palette.s2))
                                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1531,8 +1514,8 @@ fn render_inbox_row(
                                                     .id(("inbox-approve", ix))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px_2p5()
-                                                    .py_0p5()
+                                                    .px(px(space::S2_5U))
+                                                    .py(px(space::S0_5U))
                                                     .rounded(px(radius::SM))
                                                     .bg(action_bg)
                                                     .text_color(action_fg)
@@ -1556,8 +1539,8 @@ fn render_inbox_row(
                                                     .id(("inbox-deny", ix))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px_2()
-                                                    .py_0p5()
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
                                                     .rounded(px(radius::SM))
                                                     .bg(danger_bg)
                                                     .border_1()
@@ -1584,8 +1567,8 @@ fn render_inbox_row(
                                                     .id(("inbox-dismiss", ix))
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
-                                                    .px_2()
-                                                    .py_0p5()
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
                                                     .rounded(px(radius::SM))
                                                     .bg(rgb(palette.s2))
                                                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1634,7 +1617,7 @@ fn render_inbox_row(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap(px(space::S1_5U))
                                 .overflow_hidden()
                                 .child(status_badge(palette, kind_spec))
                                 .child(status_badge(palette, prio_spec))
@@ -1799,12 +1782,12 @@ fn render_bot_approval_inbox_card(
         .id(("inbox-bot-approval", ix))
         .w_full()
         .flex_shrink_0()
-        .px(px(16.0))
-        .pt(px(14.0))
-        .pb(px(14.0))
+        .px(px(space::S4U))
+        .pt(px(space::S3_5U))
+        .pb(px(space::S3_5U))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .w_full()
@@ -1814,19 +1797,19 @@ fn render_bot_approval_inbox_card(
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .min_w(px(140.0))
+                        .min_w(px(dim::legacy::D140))
                         .max_w_full()
                         .flex_1()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .text_color(rgb(palette.needs))
                                 .child(badge_glyph),
                         )
@@ -1835,7 +1818,7 @@ fn render_bot_approval_inbox_card(
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(bot_label),
@@ -1852,8 +1835,8 @@ fn render_bot_approval_inbox_card(
             div()
                 .w_full()
                 .min_w_0()
-                .text_size(px(12.5))
-                .line_height(px(19.0))
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::legacy::LH_19))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.fg))
                 .child(question_text),
@@ -1867,21 +1850,21 @@ fn render_bot_approval_inbox_card(
         let mut context_panel = div()
             .w_full()
             .min_w_0()
-            .p(px(11.0))
+            .p(px(space::legacy::PX11))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for (label, value) in context_rows {
             context_panel = context_panel.child(render_authority_kv(label, value, palette));
         }
         if let Some(body) = preview_body {
             context_panel = context_panel.child(
                 div()
-                    .pt(px(4.0))
+                    .pt(px(space::S1U))
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .child(render_inbox_body_or_diff_preview(&body, palette)),
@@ -1891,11 +1874,11 @@ fn render_bot_approval_inbox_card(
             let mut opts_row = div()
                 .w_full()
                 .min_w_0()
-                .pt(px(4.0))
+                .pt(px(space::S1U))
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
             for (opt_ix, opt_label) in question_options.iter().enumerate() {
                 let is_selected = selected_option.as_deref() == Some(opt_label.as_str());
                 let card_id_for_opt = card.card_id.clone();
@@ -1970,26 +1953,26 @@ fn render_bot_approval_inbox_card(
         div()
             .w_full()
             .flex_shrink_0()
-            .pt(px(4.0))
+            .pt(px(space::S1U))
             .border_t_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id(("inbox-bot-approve", ix))
-                            .h(px(32.0))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(12.0))
+                            .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
                             .when(can_primary_submit, |s| {
@@ -2000,7 +1983,7 @@ fn render_bot_approval_inbox_card(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(action_fg)
                             .whitespace_nowrap()
@@ -2025,9 +2008,9 @@ fn render_bot_approval_inbox_card(
                     .child(
                         div()
                             .id(("inbox-bot-deny", ix))
-                            .h(px(32.0))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .flex_shrink_0()
-                            .px(px(12.0))
+                            .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(danger_bg)
                             .hover(|s| {
@@ -2043,7 +2026,7 @@ fn render_bot_approval_inbox_card(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(danger_fg)
                             .whitespace_nowrap()
@@ -2058,7 +2041,7 @@ fn render_bot_approval_inbox_card(
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg4))
                     .child(if pane.bot_action_busy {
                         "응답을 전달하고 있습니다…"

@@ -369,7 +369,7 @@ struct UnifiedChatComposer: View {
                             let isExplicit = replyTargetConfig.selection != .auto
                             HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                                 Image(systemName: "bubble.left.and.bubble.right")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                                     .foregroundStyle(isExplicit ? palette.accent : palette.fg2)
                                     .fixedSize()
                                 Text(replyTargetConfig.contextLabelKo)
@@ -428,7 +428,7 @@ struct UnifiedChatComposer: View {
                                 HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
                                     if !inRoom {
                                         Image(systemName: item.isImage ? "photo" : "doc")
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .medium))
                                             .foregroundStyle(palette.fg2)
                                     }
                                     Text(item.name)
@@ -449,7 +449,7 @@ struct UnifiedChatComposer: View {
                                         attachmentsBinding.wrappedValue.removeAll { $0.id == item.id }
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 10, weight: .bold))
+                                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
                                             .foregroundStyle(inRoom ? palette.accent : palette.fg3)
                                             .frame(
                                                 minWidth: ComposerLayoutMetrics.buttonTouchTarget,
@@ -529,8 +529,9 @@ struct UnifiedChatComposer: View {
                         }
                     }
                     if let usageSource, let usageID, !usageID.isEmpty {
-                        ComposerUsageButton(source: usageSource, id: usageID, busy: isRunning || isSending, wide: wide)
-                            .id(usageSource.identity(for: usageID))
+                        let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
+                        ComposerUsageButton(repository: usageSource.repository, scope: scope, busy: isRunning || isSending, wide: wide)
+                            .id(scope)
                     }
                     if showVoice && !compact {
                         voiceMicControl
@@ -549,7 +550,7 @@ struct UnifiedChatComposer: View {
             .overlay(
                 shape.strokeBorder(
                     palette.fieldBorder(focused: isFocused.wrappedValue),
-                    lineWidth: isFocused.wrappedValue ? 1.5 : 1
+                    lineWidth: isFocused.wrappedValue ? AgentFlowBorder.focus : AgentFlowBorder.hairline
                 )
             )
             .accessibilityElement(children: .contain)
@@ -760,7 +761,7 @@ struct UnifiedChatComposer: View {
             Group {
                 if inRoom {
                     Image(systemName: "plus")
-                        .font(.system(size: 19, weight: .regular))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v19, weight: .regular))
                         .foregroundStyle(palette.fg)
                         .frame(
                             minWidth: ComposerLayoutMetrics.buttonTouchTarget,
@@ -770,11 +771,11 @@ struct UnifiedChatComposer: View {
                 } else {
                     Circle()
                         .fill(chipFill)
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                        .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                         .frame(width: 34, height: 34)
                         .overlay {
                             Image(systemName: "plus")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                                 .foregroundStyle(palette.fg2)
                         }
                         .frame(
@@ -849,7 +850,7 @@ struct UnifiedChatComposer: View {
                     .fill(palette.composerColors.stoppingFill)
                     .overlay(
                         Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(width: 34, height: 34)
                     .overlay {
@@ -891,12 +892,12 @@ struct UnifiedChatComposer: View {
                     .fill(isDark ? palette.s3 : palette.action)
                     .overlay(
                         Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(width: 34, height: 34)
                     .overlay {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                             .foregroundStyle(isDark ? palette.fg : palette.actionInk)
                     }
                     .frame(
@@ -924,7 +925,7 @@ struct UnifiedChatComposer: View {
                     .fill(canSend ? palette.action : palette.s3)
                     .overlay(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: 1)
+                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
                     .overlay {

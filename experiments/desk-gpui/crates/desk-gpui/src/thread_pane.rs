@@ -6,6 +6,11 @@ mod send_recovery;
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
+use crate::theme::{border, component_size, dim};
+use crate::ui_components::{
+    render_note_panel, render_ui_title_semibold, render_wrap_row_between,
+    render_wrap_row_between_fit, render_wrap_row_between_tight_clamped,
+};
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
 use std::collections::{HashMap, HashSet};
@@ -864,7 +869,7 @@ pub fn build_inline_markdown_runs_with_links(
                     color: link_color.into(),
                     background_color: None,
                     underline: Some(gpui::UnderlineStyle {
-                        thickness: px(1.0),
+                        thickness: px(border::HAIRLINE),
                         color: Some(link_color.into()),
                         wavy: false,
                     }),
@@ -977,15 +982,15 @@ pub fn render_markdown_heading_block(
     };
     let mut heading = div()
         .w_full()
-        .min_w(px(120.0))
-        .pt(px(2.0))
+        .min_w(px(dim::legacy::D120))
+        .pt(px(space::S0_5U))
         .text_size(px(size_px))
         .line_height(px(line_px))
         .font_weight(weight)
         .text_color(rgb(palette.fg));
     if bottom_border {
         heading = heading
-            .pb(px(4.0))
+            .pb(px(space::S1U))
             .border_b_1()
             .border_color(rgba(palette.line));
     }
@@ -1048,7 +1053,7 @@ pub fn render_markdown_list_block(
                 .w_full()
                 .flex()
                 .items_start()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .text_size(px(style.text_size_px))
                 .line_height(px(style.line_height_px))
                 .text_color(style.base_color)
@@ -1063,7 +1068,7 @@ pub fn render_markdown_list_block(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(120.0))
+                        .min_w(px(dim::legacy::D120))
                         .max_w_full()
                         .child(row_child),
                 ),
@@ -1096,10 +1101,10 @@ pub fn render_markdown_blockquote_block(
     };
     div()
         .w_full()
-        .min_w(px(120.0))
-        .pl(px(10.0))
-        .py(px(3.0))
-        .border_l_2()
+        .min_w(px(dim::legacy::D120))
+        .pl(px(space::S2_5U))
+        .py(px(space::legacy::PX3))
+        .border_l(px(border::THICK))
         .border_color(rgba(palette.line2))
         .text_size(px(style.text_size_px))
         .line_height(px(style.line_height_px))
@@ -1161,10 +1166,10 @@ pub fn render_markdown_table_inner(
             header_row = header_row.child(
                 div()
                     .flex_1()
-                    .min_w(px(108.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_xs()
+                    .min_w(px(dim::legacy::D108))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::legacy::T12))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child(cell_child),
@@ -1212,10 +1217,10 @@ pub fn render_markdown_table_inner(
             row_el = row_el.child(
                 div()
                     .flex_1()
-                    .min_w(px(108.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .text_xs()
+                    .min_w(px(dim::legacy::D108))
+                    .px(px(space::S3U))
+                    .py(px(space::S2U))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(cell_color)
                     .child(cell_child),
             );
@@ -1687,7 +1692,7 @@ pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
 }
 
 /// Maximum vertical height for the expanded work-items scroll viewport inside `ThreadPane`.
-pub const WORK_ITEMS_LIST_MAX_H_PX: f32 = 152.0;
+pub const WORK_ITEMS_LIST_MAX_H_PX: f32 = dim::legacy::D152;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct WorkItemsOrderMarker {
@@ -1943,6 +1948,7 @@ pub struct ThreadPane {
     pub workspace_root: Option<PathBuf>,
     pub session_context_tokens: Option<u64>,
     pub session_context_usage: Option<SessionContextUsageSummary>,
+    session_usage_stale: bool,
     pub context_panel_expanded: bool,
     context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub compaction_policy_pending: bool,
@@ -2044,7 +2050,7 @@ impl ThreadPane {
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
             cursor_blink: CursorBlink::default(),
-            list_state: ListState::new(0, ListAlignment::Bottom, px(400.0)),
+            list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             unread_message_id: None,
             composer_bounds: None,
@@ -2128,6 +2134,7 @@ impl ThreadPane {
             workspace_root: None,
             session_context_tokens: None,
             session_context_usage: None,
+            session_usage_stale: false,
             context_panel_expanded: false,
             context_toggle_bounds: Arc::new(Mutex::new(None)),
             compaction_policy_pending: false,
@@ -2307,15 +2314,7 @@ impl ThreadPane {
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("할 일"),
-            )
+            .child(render_ui_title_semibold(palette).child("할 일"))
             .child(status_pill(
                 palette,
                 summary_badge_glyph,
@@ -2345,12 +2344,7 @@ impl ThreadPane {
 
         let header_probe = probe.clone();
         let header_child_probe = child_probe.cloned();
-        let mut header_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let mut header_row = render_wrap_row_between_fit()
             .when(
                 header_probe.is_some() || header_child_probe.is_some(),
                 |el| {
@@ -2464,13 +2458,7 @@ impl ThreadPane {
             if let Some(closed_toggle_label) =
                 work_items_closed_toggle_label(closed_count, self.work_items_show_closed)
             {
-                let mut filter_bar = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U));
+                let mut filter_bar = render_wrap_row_between();
                 if displayed_items.is_empty() {
                     filter_bar = filter_bar.child(
                         div()
@@ -2517,11 +2505,11 @@ impl ThreadPane {
                     let is_open = item.is_open();
 
                     let mut text_col = div()
-                        .min_w(px(120.0))
+                        .min_w(px(dim::legacy::D120))
                         .flex_1()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap(px(space::S0_5U))
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -2552,7 +2540,7 @@ impl ThreadPane {
                         .flex_wrap()
                         .items_start()
                         .gap(px(space::S2U))
-                        .min_w(px(120.0))
+                        .min_w(px(dim::legacy::D120))
                         .flex_1()
                         .when_some(child_probe.cloned(), |el, p| {
                             el.on_children_prepainted(move |children, _, _| {
@@ -2695,9 +2683,11 @@ impl ThreadPane {
         &mut self,
         tokens: Option<u64>,
         context_usage: Option<SessionContextUsageSummary>,
+        stale: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
+        let mut changed = self.session_usage_stale != stale;
+        self.session_usage_stale = stale;
         if self.session_context_tokens != tokens {
             self.session_context_tokens = tokens;
             changed = true;
@@ -2833,7 +2823,7 @@ impl ThreadPane {
             return None;
         }
         let usage = self.session_context_usage.as_ref()?;
-        let display = build_session_context_display(usage);
+        let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
         let is_archived = self.is_session_archived();
         let is_pending = self.compaction_policy_pending;
         let draft_pct = self
@@ -4369,7 +4359,11 @@ impl ThreadPane {
         if let Some(state) = &self.search_list_state {
             state.reset(count);
         } else {
-            self.search_list_state = Some(ListState::new(count, ListAlignment::Bottom, px(400.0)));
+            self.search_list_state = Some(ListState::new(
+                count,
+                ListAlignment::Bottom,
+                px(dim::legacy::D400),
+            ));
         }
     }
 
@@ -5372,7 +5366,7 @@ impl EntityInputHandler for ThreadPane {
         });
         Some(Bounds::new(
             pos,
-            size(px(12.0), px(THREAD_COMPOSER_LINE_HEIGHT_PX)),
+            size(px(space::S3U), px(THREAD_COMPOSER_LINE_HEIGHT_PX)),
         ))
     }
 
@@ -5464,8 +5458,9 @@ impl gpui::Element for ComposerInputHook {
                         gpui::AvailableSpace::Definite(w) => Some(w),
                         _ => None,
                     })
-                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - 64.0));
-                let wrap_width = (width - px(THREAD_COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+                    .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - space::legacy::PX64));
+                let wrap_width = (width - px(space::both_sides(THREAD_COMPOSER_PAD_X_PX)))
+                    .max(px(dim::legacy::D80));
                 let shaped_height = if is_placeholder {
                     line_height
                 } else {
@@ -5492,7 +5487,7 @@ impl gpui::Element for ComposerInputHook {
                         }
                     }
                 };
-                let height = (shaped_height + px(THREAD_COMPOSER_PAD_Y_PX * 2.0))
+                let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
                     .min(px(COMPOSER_MAX_HEIGHT_PX));
                 size(width, height)
@@ -5516,7 +5511,8 @@ impl gpui::Element for ComposerInputHook {
         } else {
             self.text.clone().into()
         };
-        let wrap_width = (bounds.size.width - px(THREAD_COMPOSER_PAD_X_PX * 2.0)).max(px(80.0));
+        let wrap_width = (bounds.size.width - px(space::both_sides(THREAD_COMPOSER_PAD_X_PX)))
+            .max(px(dim::legacy::D80));
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
         let runs = build_composer_text_runs(
             display.len(),
@@ -5663,10 +5659,10 @@ impl gpui::Element for ComposerInputHook {
 
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
         let content_bounds = Bounds::new(
-            gpui::point(bounds.left(), bounds.top() + px(2.0)),
+            gpui::point(bounds.left(), bounds.top() + px(space::S0_5U)),
             size(
                 bounds.size.width,
-                (bounds.size.height - px(4.0)).max(px(0.0)),
+                (bounds.size.height - px(space::S1U)).max(px(0.0)),
             ),
         );
         let show_selection = (self.focused || self.pane.read(cx).composer_drag.active)
@@ -6606,9 +6602,9 @@ impl Render for ThreadPane {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .px_6()
-                    .py_2p5()
+                    .gap(px(space::S3U))
+                    .px(px(space::S6U))
+                    .py(px(space::S2_5U))
                     .bg(rgb(palette.s1))
                     .border_b_1()
                     .border_color(rgba(palette.line))
@@ -6616,7 +6612,7 @@ impl Render for ThreadPane {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap(px(space::S2_5U))
                             .min_w_0()
                             .flex_1()
                             .overflow_hidden()
@@ -6637,7 +6633,7 @@ impl Render for ThreadPane {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_sm()
+                                    .text_size(px(type_scale::BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(display_title),
@@ -6707,8 +6703,8 @@ impl Render for ThreadPane {
                 div()
                     .flex_shrink_0()
                     .w_full()
-                    .px_6()
-                    .py_2()
+                    .px(px(space::S6U))
+                    .py(px(space::S2U))
                     .bg(rgb(palette.s1))
                     .border_b_1()
                     .border_color(rgba(palette.line))
@@ -6719,15 +6715,15 @@ impl Render for ThreadPane {
                             .id("thread-search-bar")
                             .w_full()
                             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(palette.field_border(self.search_focused))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
@@ -6746,7 +6742,7 @@ impl Render for ThreadPane {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
+                                    .text_size(px(type_scale::UI))
                                     .text_color(if query.is_empty() {
                                         rgb(palette.fg4)
                                     } else {
@@ -6763,7 +6759,7 @@ impl Render for ThreadPane {
                                 div()
                                     .flex_shrink_0()
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg4))
                                     .whitespace_nowrap()
                                     .child(match_label),
@@ -6774,12 +6770,12 @@ impl Render for ThreadPane {
                                         .id("thread-search-clear")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
+                                        .px(px(space::S1_5U))
+                                        .py(px(space::S0_5U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s1))
                                         .hover(|s| s.bg(rgb(palette.s3)))
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .text_color(rgb(palette.fg3))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -6794,7 +6790,7 @@ impl Render for ThreadPane {
                                 div()
                                     .id("thread-search-close")
                                     .flex_shrink_0()
-                                    .size(px(20.0))
+                                    .size(px(component_size::ICON_LG))
                                     .rounded(px(radius::SM))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .flex()
@@ -6818,14 +6814,14 @@ impl Render for ThreadPane {
             root = root.child(
                 centered_reading_row(
                     div()
-                        .mt_2()
-                        .px_3p5()
-                        .py_2()
+                        .mt(px(space::S2U))
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2U))
                         .rounded(px(radius::MD))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(danger_fg)
                         .child(err.clone()),
                 )
@@ -6927,7 +6923,7 @@ impl Render for ThreadPane {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .text_size(px(type_scale::BODY))
                 .text_color(rgb(palette.fg3))
                 .child("기록 불러오는 중…")
         } else if item_count == 0 {
@@ -6950,18 +6946,18 @@ impl Render for ThreadPane {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_1p5()
-                .px_6()
+                .gap(px(space::S1_5U))
+                .px(px(space::S6U))
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(type_scale::legacy::T14_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child(empty_heading),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(type_scale::UI))
                         .text_color(rgb(palette.fg4))
                         .child(empty_hint),
                 )
@@ -7211,8 +7207,8 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt_2()
-                    .pb_1()
+                    .pt(px(space::S2U))
+                    .pb(px(space::S1U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(render_working_card(
                         &working_card,
@@ -7232,26 +7228,19 @@ impl Render for ThreadPane {
             root = root.child(
                 centered_reading_row(
                     div()
-                        .mb_2()
+                        .mb(px(space::S2U))
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_3p5()
+                        .gap(px(space::S2U))
+                        .p(px(space::S3_5U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s1))
                         .border_1()
                         .border_color(rgba(palette.line2))
                         .shadow(palette.lift_1())
-                        .text_xs()
+                        .text_size(px(type_scale::legacy::T12))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
+                            render_wrap_row_between_tight_clamped()
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -7266,7 +7255,7 @@ impl Render for ThreadPane {
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(space::S1_5U))
                                         .child(render_copy_chip(
                                             "thread-detail-copy",
                                             detail_copied,
@@ -7282,9 +7271,9 @@ impl Render for ThreadPane {
                                         .child(
                                             div()
                                                 .id("thread-detail-close")
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_md()
+                                                .px(px(space::S2U))
+                                                .py(px(space::S0_5U))
+                                                .rounded(px(radius::legacy::R6))
                                                 .bg(rgb(palette.s2))
                                                 .border_1()
                                                 .border_color(rgba(palette.line))
@@ -7300,15 +7289,15 @@ impl Render for ThreadPane {
                         )
                         .child(
                             div()
-                                .p_3()
-                                .rounded_lg()
+                                .p(px(space::S3U))
+                                .rounded(px(radius::legacy::R8))
                                 .bg(rgb(palette.sunk))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .text_color(rgb(palette.fg2))
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .line_height(px(18.0))
-                                .max_h(px(180.0))
+                                .line_height(px(type_scale::LH_UI))
+                                .max_h(px(dim::legacy::D180))
                                 .overflow_hidden()
                                 .child(SelectableText::new(
                                     make_block_id(0, 9, 0),
@@ -7331,6 +7320,13 @@ impl Render for ThreadPane {
                     .p(px(space::S3U))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(palette.fg2))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Ok(mut map), Some(bounds)) = (probe.lock(), children.first()) {
+                                map.insert("thread-archive-notice", *bounds);
+                            }
+                        })
+                    })
                     .child("보관한 대화 · 읽기 전용"),
             );
         }
@@ -7385,9 +7381,9 @@ impl Render for ThreadPane {
             .when(turn_active && has_draft, |card| {
                 card.child(
                     div()
-                        .px_3p5()
-                        .pt_2()
-                        .text_xs()
+                        .px(px(space::S3_5U))
+                        .pt(px(space::S2U))
+                        .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg3))
                         .child("응답이 끝나면 보낼 수 있습니다."),
                 )
@@ -7453,7 +7449,7 @@ impl Render for ThreadPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(render_attach_button(
                                 "thread-attach-btn", layout,
                                 palette,
@@ -7611,19 +7607,19 @@ impl Render for ThreadPane {
             if !self.pending_approvals.is_empty() {
                 let (approve_bg, approve_fg) = primary_action_style(palette, true);
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
-                let mut pending_col = div().w_full().flex().flex_col().gap(px(8.0));
+                let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
                 for (ix, item) in self.pending_approvals.iter().enumerate() {
                     let approve_item = item.clone();
                     let reject_item = item.clone();
                     let mut card = amber_rimmed_card(palette)
                         .flex_shrink_0()
                         .w_full()
-                        .px(px(16.0))
-                        .pt(px(14.0))
-                        .pb(px(16.0))
+                        .px(px(space::S4U))
+                        .pt(px(space::S3_5U))
+                        .pb(px(space::S4U))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .w_full()
@@ -7632,22 +7628,22 @@ impl Render for ThreadPane {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(space::S1_5U))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .text_color(rgb(palette.needs))
                                                 .child("◉"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(type_scale::legacy::T12))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.needs))
                                                 .child("승인 필요"),
@@ -7657,7 +7653,7 @@ impl Render for ThreadPane {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .truncate()
@@ -7673,8 +7669,8 @@ impl Render for ThreadPane {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_xs()
-                                .line_height(px(18.0))
+                                .text_size(px(type_scale::legacy::T12))
+                                .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
                                 .child(humanize_approval_reason_ko(&item.body)),
                         );
@@ -7686,13 +7682,13 @@ impl Render for ThreadPane {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id(("thread-inline-reject", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(14.0))
+                                    .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
                                     .bg(reject_bg)
                                     .hover(|s| s.shadow(palette.lift_2()))
@@ -7702,7 +7698,7 @@ impl Render for ThreadPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(reject_fg)
                                     .whitespace_nowrap()
@@ -7719,9 +7715,9 @@ impl Render for ThreadPane {
                             .child(
                                 div()
                                     .id(("thread-inline-approve", ix))
-                                    .h(px(32.0))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
-                                    .px(px(14.0))
+                                    .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
                                     .bg(approve_bg)
                                     .hover(|s| s.shadow(palette.lift_2()))
@@ -7730,7 +7726,7 @@ impl Render for ThreadPane {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_xs()
+                                    .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(approve_fg)
                                     .whitespace_nowrap()
@@ -7752,7 +7748,7 @@ impl Render for ThreadPane {
                     .block()
                     .track_scroll(&self.approvals_scroll_handle)
                     .w_full()
-                    .max_h(px(220.0))
+                    .max_h(px(dim::legacy::D220))
                     .overflow_y_scroll()
                     .child(pending_col);
                 approvals_col = approvals_col.child(pending_scroll);
@@ -7761,7 +7757,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt_2()
+                    .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(approvals_col)),
             );
@@ -7808,7 +7804,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .pt_2()
+                    .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(card)),
             );
@@ -8051,7 +8047,7 @@ impl Render for ThreadPane {
                 deferred(
                     anchored()
                         .position(menu.position)
-                        .snap_to_window_with_margin(px(8.0))
+                        .snap_to_window_with_margin(px(space::S2U))
                         .child(popover),
                 )
                 .with_priority(1),
@@ -8238,12 +8234,17 @@ fn render_unread_divider(palette: &'static ThemePalette) -> Div {
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .py_2()
-            .text_xs()
+            .gap(px(space::S3U))
+            .py(px(space::S2U))
+            .text_size(px(type_scale::legacy::T12))
             .text_color(rgb(palette.running))
             .child(div().flex_shrink_0().child("새 메시지"))
-            .child(div().flex_1().h(px(1.0)).bg(rgb(palette.running))),
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(space::legacy::PX1))
+                    .bg(rgb(palette.running)),
+            ),
     )
 }
 
@@ -8287,7 +8288,7 @@ fn render_user_message(
             ))
             .into_any_element()
     } else {
-        let mut para_col = div().min_w_0().flex().flex_col().gap_2();
+        let mut para_col = div().min_w_0().flex().flex_col().gap(px(space::S2U));
         for (p_ix, para) in paragraphs.into_iter().enumerate() {
             para_col = para_col.child(div().min_w_0().child(SelectableText::new(
                 make_block_id(ix, 0, p_ix),
@@ -8310,7 +8311,7 @@ fn render_user_message(
         .flex()
         .flex_col()
         .items_end()
-        .gap(px(6.0))
+        .gap(px(space::S1_5U))
         .child(div().w_full().min_w_0().flex().justify_end().child(bubble));
 
     if !media_refs.images.is_empty() {
@@ -8336,10 +8337,10 @@ fn render_user_message(
     {
         col = col.child(
             div()
-                .mt_1()
-                .pr_1()
+                .mt(px(space::S1U))
+                .pr(px(space::S1U))
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
@@ -8352,7 +8353,7 @@ fn render_user_message(
             .id(("thread-user", ix))
             .w_full()
             .min_w_0()
-            .py_2()
+            .py(px(space::S2U))
             .flex()
             .justify_end()
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -8442,7 +8443,7 @@ fn render_assistant_message(
         .max_w_full()
         .flex()
         .flex_col()
-        .gap_3();
+        .gap(px(space::S3U));
 
     let link_open_loopback = media_callbacks.on_open_loopback_url.clone();
     let link_workspace_root = media_callbacks.workspace_root.clone();
@@ -8492,8 +8493,8 @@ fn render_assistant_message(
                         .w_full()
                         .min_w_0()
                         .max_w_full()
-                        .text_size(px(14.0))
-                        .line_height(px(24.0))
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::legacy::LH_24))
                         .text_color(rgb(palette.fg))
                         .child(
                             SelectableText::new(
@@ -8550,19 +8551,8 @@ fn render_assistant_message(
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
                     if is_streaming_item && !closed {
-                        content = content.child(
-                            div()
-                                .w_full()
-                                .px_3p5()
-                                .py_2p5()
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_xs()
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        content =
+                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                     if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
@@ -8585,16 +8575,16 @@ fn render_assistant_message(
                         content = content.child(
                             div()
                                 .w_full()
-                                .px_3p5()
-                                .py_2p5()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S2_5U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s1))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .text_xs()
+                                .gap(px(space::S2U))
+                                .text_size(px(type_scale::legacy::T12))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::BOLD)
@@ -8613,16 +8603,16 @@ fn render_assistant_message(
                         content = content.child(
                             div()
                                 .w_full()
-                                .px_3p5()
-                                .py_2p5()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S2_5U))
                                 .rounded(px(radius::LG))
                                 .bg(rgb(palette.s1))
                                 .border_1()
                                 .border_color(rgba(palette.line))
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .text_xs()
+                                .gap(px(space::S2U))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg3))
                                 .child("응답 완료"),
                         );
@@ -8723,19 +8713,8 @@ fn render_assistant_message(
                         continue;
                     }
                     if is_streaming_item {
-                        content = content.child(
-                            div()
-                                .w_full()
-                                .px_3p5()
-                                .py_2p5()
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_xs()
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        content =
+                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                 }
@@ -8752,14 +8731,14 @@ fn render_assistant_message(
                 if let Some(language) = lang {
                     code_box = code_box.child(
                         div()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded_t(px(radius::LG - 1.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::S1_5U))
+                            .rounded_t(px(radius::LG - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg4))
                             .child(language),
                     );
@@ -8776,11 +8755,11 @@ fn render_assistant_message(
                     .w_full()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .px_3p5()
-                    .py_3()
+                    .px(px(space::S3_5U))
+                    .py(px(space::S3U))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(12.0))
-                    .line_height(px(19.5))
+                    .text_size(px(type_scale::legacy::T12))
+                    .line_height(px(type_scale::legacy::LH_19_5))
                     .text_color(rgb(palette.fg2))
                     .child(SelectableText::new(
                         block_id,
@@ -8797,19 +8776,7 @@ fn render_assistant_message(
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
                 if is_streaming_item && !closed {
-                    content = content.child(
-                        div()
-                            .w_full()
-                            .px(px(space::S3_5U))
-                            .py(px(space::S2_5U))
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .child("선택 카드 준비 중…"),
-                    );
+                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
@@ -8956,19 +8923,7 @@ fn render_assistant_message(
                     continue;
                 }
                 if is_streaming_item {
-                    content = content.child(
-                        div()
-                            .w_full()
-                            .px(px(space::S3_5U))
-                            .py(px(space::S2_5U))
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .child("선택 카드 준비 중…"),
-                    );
+                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(
@@ -9027,7 +8982,7 @@ fn render_assistant_message(
             div()
                 .flex_shrink_0()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
@@ -9044,7 +8999,7 @@ fn render_assistant_message(
             .w_full()
             .min_w_0()
             .max_w_full()
-            .py_2p5()
+            .py(px(space::S2_5U))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let body = ctx_body.clone();
@@ -9245,7 +9200,12 @@ where
         .shadow(palette.lift_1())
         .cursor_pointer()
         .on_click(on_click)
-        .child(div().size(px(10.0)).rounded(px(2.0)).bg(square_fg))
+        .child(
+            div()
+                .size(px(space::S2_5U))
+                .rounded(px(radius::legacy::R2))
+                .bg(square_fg),
+        )
 }
 
 pub(crate) fn tool_row_error_state(item: &ThreadItemView) -> (bool, Option<&str>) {
@@ -9431,16 +9391,21 @@ fn render_error_row(
     evidence_row: Option<Div>,
 ) -> AnyElement {
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-    let mut header = div().flex().items_center().justify_between().gap_2().child(
-        div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(danger_fg)
-            .child(icon_svg(IconName::Alert, 13.0, Hsla::from(danger_fg)))
-            .child(item.badge.clone()),
-    );
+    let mut header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(danger_fg)
+                .child(icon_svg(IconName::Alert, 13.0, Hsla::from(danger_fg)))
+                .child(item.badge.clone()),
+        );
 
     if let Some(meta) = &item.meta
         && !meta.is_empty()
@@ -9448,7 +9413,7 @@ fn render_error_row(
         header = header.child(
             div()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
@@ -9460,7 +9425,7 @@ fn render_error_row(
         div()
             .id(("thread-error", ix))
             .w_full()
-            .py_1p5()
+            .py(px(space::S1_5U))
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let body = ctx_body.clone();
@@ -9480,22 +9445,22 @@ fn render_error_row(
                 div()
                     .w_full()
                     .min_w_0()
-                    .px_3p5()
-                    .py_2p5()
+                    .px(px(space::S3_5U))
+                    .py(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .text_xs()
+                    .gap(px(space::S1U))
+                    .text_size(px(type_scale::legacy::T12))
                     .child(header)
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .line_height(px(19.0))
+                            .line_height(px(type_scale::legacy::LH_19))
                             .text_color(rgb(palette.fg))
                             .child(SelectableText::new(
                                 make_block_id(ix, 4, 0),
@@ -9552,13 +9517,13 @@ fn render_other_row(
 
     let base_card = if is_approval {
         amber_rimmed_card(palette)
-            .px(px(16.0))
-            .pt(px(12.0))
-            .pb(px(14.0))
+            .px(px(space::S4U))
+            .pt(px(space::S3U))
+            .pb(px(space::S3_5U))
     } else {
         div()
-            .px_3p5()
-            .py_2()
+            .px(px(space::S3_5U))
+            .py(px(space::S2U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s1))
             .border_1()
@@ -9576,7 +9541,7 @@ fn render_other_row(
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(space::S2U))
             .child(icon_svg(
                 IconName::Shield,
                 13.0,
@@ -9594,7 +9559,7 @@ fn render_other_row(
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(space::S2U))
             .child(icon_svg(
                 IconName::Shield,
                 13.0,
@@ -9713,21 +9678,21 @@ fn render_folded_approval_row(
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(6.0))
+        .px(px(space::S3U))
+        .py(px(space::S1_5U))
         .rounded(px(radius::MD))
         .bg(rgb(palette.s1))
         .border_1()
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(space::S2U))
         .child(status_badge(palette, badge_spec))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg2))
                 .truncate()
                 .child(summary_text),
@@ -10402,6 +10367,15 @@ pub struct SessionContextDisplayModel {
     pub is_provider_delegated: bool,
 }
 
+impl SessionContextDisplayModel {
+    pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
+        if stale {
+            self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
+        }
+        self
+    }
+}
+
 pub fn format_compact_token_count(tokens: i64) -> String {
     let clamped = tokens.max(0);
     if clamped >= 1_000_000 {
@@ -10548,30 +10522,30 @@ pub fn render_idle_compact_suggestion_card(
         .bg(palette.tint_bg(palette.ember))
         .border_1()
         .border_color(palette.tint_border(palette.ember))
-        .px(px(12.0))
-        .py(px(9.0))
+        .px(px(space::S3U))
+        .py(px(space::legacy::PX9))
         .flex()
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .child(
             div()
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(dim::legacy::D180))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(space::S0_5U))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
                         .child("대화가 길어졌습니다"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(body_text),
                 ),
@@ -10581,17 +10555,17 @@ pub fn render_idle_compact_suggestion_card(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
                         .id("thread-compact-suggestion-new-task")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.ember))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.ember_ink))
                         .cursor_pointer()
@@ -10603,13 +10577,13 @@ pub fn render_idle_compact_suggestion_card(
                         .id("thread-compact-suggestion-dismiss")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(8.0))
-                        .py(px(5.0))
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line2))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg2))
                         .cursor_pointer()
                         .on_click(on_dismiss)

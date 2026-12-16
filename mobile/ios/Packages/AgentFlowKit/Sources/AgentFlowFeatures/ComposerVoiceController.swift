@@ -1048,13 +1048,13 @@ struct VoiceMicButton: View {
                     .fill(isListening ? palette.ember : idleFill)
                     .overlay {
                         if !isListening {
-                            Circle().strokeBorder(palette.line, lineWidth: 1)
+                            Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         }
                     }
                     .frame(width: 34, height: 34)
                     .overlay {
                         Image(systemName: isListening ? "stop.fill" : "mic")
-                            .font(.system(size: isListening ? 12 : 15, weight: .semibold))
+                            .font(.system(size: isListening ? AgentFlowTypeSize.xxxs : AgentFlowTypeSize.ui, weight: .semibold))
                             .foregroundStyle(
                                 isListening
                                     ? palette.emberInk
@@ -1114,10 +1114,10 @@ struct VoiceListeningStrip: View {
             .accessibilityLabel("음성 입력 중지")
             .accessibilityIdentifier("composer-voice-stop")
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 2)
+        .padding(.leading, AgentFlowSpace.u2_5)
+        .padding(.trailing, AgentFlowSpace.u0_5)
         .background(shape.fill(palette.sunk))
-        .overlay(shape.strokeBorder(palette.ember.opacity(0.38), lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.ember.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
         .onAppear {
             pulseExpanded = !reduceMotion
         }
@@ -1140,7 +1140,7 @@ struct VoiceStatusBanner: View {
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "mic")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                         .foregroundStyle(accent)
 
                     Text(message)
@@ -1150,7 +1150,7 @@ struct VoiceStatusBanner: View {
 
                     Button(action: onDismiss) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Circle())
@@ -1165,8 +1165,8 @@ struct VoiceStatusBanner: View {
                         Text("설정 열기")
                             .font(AgentFlowFont.ui.weight(.semibold))
                             .foregroundStyle(palette.emberInk)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, AgentFlowSpace.u3_5)
+                            .padding(.vertical, AgentFlowSpace.u2)
                             .background(Capsule(style: .continuous).fill(palette.ember))
                             .frame(minHeight: 44)
                             .contentShape(Capsule(style: .continuous))
@@ -1180,7 +1180,7 @@ struct VoiceStatusBanner: View {
             .padding(.trailing, AgentFlowSpace.u1)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(shape.fill(palette.s1))
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
             .accessibilityIdentifier("composer-voice-banner")
         }
     }

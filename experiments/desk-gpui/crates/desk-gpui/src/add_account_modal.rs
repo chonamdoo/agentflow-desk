@@ -1,3 +1,5 @@
+use crate::theme::dim;
+use crate::ui_components::{render_fixed_column_sm, render_fixed_row_between};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,7 +16,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::provider_accounts_view::{ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
+    type_scale,
 };
 
 actions!(desk_add_account, [AddAccountPaste]);
@@ -543,10 +546,10 @@ impl EntityInputHandler for AddAccountModal {
             AddAccountField::Endpoint => (self.endpoint_bounds, self.endpoint_caret_x),
         };
         let base = bounds.unwrap_or(element_bounds);
-        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        let x = caret_x.unwrap_or_else(|| base.left() + px(space::S3U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(10.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S2_5U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -602,7 +605,7 @@ impl gpui::Element for AccountFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(40.0).into();
+        style.size.height = px(space::legacy::PX40).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -656,7 +659,7 @@ impl gpui::Element for AccountFieldInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -683,9 +686,10 @@ impl gpui::Element for AccountFieldInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(13.0), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T13), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else if self.masked {
@@ -693,7 +697,7 @@ impl gpui::Element for AccountFieldInputHook {
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             AddAccountField::Label => {
@@ -732,8 +736,11 @@ impl gpui::Element for AccountFieldInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
-                let _ = line.paint(origin, px(20.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::S2_5U),
+                );
+                let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -742,7 +749,10 @@ impl gpui::Element for AccountFieldInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::legacy::PX18)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -780,8 +790,11 @@ impl Render for AddAccountModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(560.0))
-            .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+            .max_w(px(dim::legacy::D560))
+            .max_h(
+                (window.viewport_size().height - px(space::S8U))
+                    .clamp(px(dim::legacy::D240), px(dim::legacy::D680)),
+            )
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s1))
@@ -793,12 +806,7 @@ impl Render for AddAccountModal {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
                         div()
                             .flex_1()
@@ -944,12 +952,7 @@ impl Render for AddAccountModal {
 
         let label_active = self.state.active_field == AddAccountField::Label;
         body = body.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
+            render_fixed_column_sm()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
@@ -996,12 +999,7 @@ impl Render for AddAccountModal {
         if self.state.auth_mode == ProviderAccountAuthMode::ApiKey && !self.state.is_local_http() {
             let key_active = self.state.active_field == AddAccountField::ApiKey;
             body = body.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
@@ -1049,12 +1047,7 @@ impl Render for AddAccountModal {
         if self.state.needs_endpoint() {
             let ep_active = self.state.active_field == AddAccountField::Endpoint;
             body = body.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))

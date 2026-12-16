@@ -513,7 +513,7 @@ public struct WorkingCardView: View {
         let bottomLine = headerBottomBorderColor(palette: palette)
         let botGround = model.state == .done ? palette.sunk : palette.s1
 
-        HStack(spacing: 9) {
+        HStack(spacing: AgentFlowLegacySpace.v9) {
             if !model.isPlain, let botIdentity = model.botIdentity {
                 BotCharacterView(
                     identity: botIdentity,
@@ -523,7 +523,7 @@ public struct WorkingCardView: View {
                 )
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: AgentFlowLegacySpace.v7) {
                 if !model.isPlain, let botName = model.botName, !botName.isEmpty {
                     Text(botName)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -559,7 +559,7 @@ public struct WorkingCardView: View {
 
             headerActionButton(palette: palette)
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, AgentFlowLegacySpace.v15)
         .padding(.vertical, AgentFlowSpace.u1_5)
         .frame(minHeight: 52)
         .background(headerBg)
@@ -673,7 +673,7 @@ public struct WorkingCardView: View {
                 DsGlyphView(.workingCheck, size: 14, color: palette.done)
             }
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, AgentFlowLegacySpace.v15)
         .padding(.vertical, AgentFlowSpace.u2_5)
         .opacity(step.status == .skipped ? 0.5 : 1.0)
     }
@@ -685,8 +685,8 @@ public struct WorkingCardView: View {
             .font(AgentFlowFont.body)
             .lineSpacing(6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 15)
-            .padding(.vertical, 13)
+            .padding(.horizontal, AgentFlowLegacySpace.v15)
+            .padding(.vertical, AgentFlowLegacySpace.v13)
             .overlay(alignment: .top) {
                 Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
             }
@@ -703,8 +703,8 @@ public struct WorkingCardView: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 11)
+        .padding(.horizontal, AgentFlowLegacySpace.v15)
+        .padding(.vertical, AgentFlowLegacySpace.v11)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
@@ -715,14 +715,14 @@ public struct WorkingCardView: View {
     private func noteSection(_ note: WorkingNote, palette: AgentFlowPalette) -> some View {
         HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             DsGlyphView(note.kind.glyph, size: 15, color: noteIconColor(note.kind, palette: palette))
-                .padding(.top, 1)
+                .padding(.top, AgentFlowLegacySpace.v1)
 
             noteText(note, palette: palette)
                 .font(AgentFlowFont.xxs)
                 .lineSpacing(4)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 15)
+        .padding(.horizontal, AgentFlowLegacySpace.v15)
         .padding(.vertical, AgentFlowSpace.u3)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
@@ -744,9 +744,9 @@ public struct WorkingCardView: View {
 
     @ViewBuilder
     private func detailsSection(_ details: WorkingDetailPayload, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v13) {
             if let command = details.fullCommand, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v7) {
                     Text(WorkingCopyCatalog.fullCommandHeading)
                         .font(AgentFlowFont.xxxs.weight(.bold))
                         .tracking(0.8)
@@ -775,15 +775,15 @@ public struct WorkingCardView: View {
                         }
                         .accessibilityIdentifier("working-card-copy-command")
                     }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 11)
+                    .padding(.horizontal, AgentFlowLegacySpace.v13)
+                    .padding(.vertical, AgentFlowLegacySpace.v11)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                     .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
             }
 
             if !details.readFiles.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v7) {
                     Text(WorkingCopyCatalog.readFilesHeading(details.readFiles.count))
                         .font(AgentFlowFont.xxxs.weight(.bold))
                         .tracking(0.8)
@@ -791,7 +791,7 @@ public struct WorkingCardView: View {
 
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                         ForEach(details.readFiles) { file in
-                            HStack(spacing: 9) {
+                            HStack(spacing: AgentFlowLegacySpace.v9) {
                                 DsGlyphView(.workingFolder, size: 14, color: palette.fg4)
                                 Text(file.path)
                                     .font(AgentFlowFont.monoXxs)
@@ -809,7 +809,7 @@ public struct WorkingCardView: View {
             }
 
             if let breakdown = details.timeBreakdown, breakdown.isDisplayable {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v7) {
                     Text(WorkingCopyCatalog.timeBreakdownHeading(elapsedLabel: model.formattedElapsed))
                         .font(AgentFlowFont.xxxs.weight(.bold))
                         .tracking(0.8)
@@ -841,8 +841,8 @@ public struct WorkingCardView: View {
                 }
             }
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 13)
+        .padding(.horizontal, AgentFlowLegacySpace.v15)
+        .padding(.vertical, AgentFlowLegacySpace.v13)
         .overlay(alignment: .top) {
             Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
@@ -955,7 +955,7 @@ public struct WorkingRoomStackView: View {
                     .truncationMode(.tail)
 
                 if activeCount > 0 {
-                    HStack(spacing: 7) {
+                    HStack(spacing: AgentFlowLegacySpace.v7) {
                         WorkingSpinnerRing(color: palette.running, size: 12)
                         Text(WorkingCopyCatalog.roomAnsweringCountLabel(activeCount))
                             .font(AgentFlowFont.xxxs.weight(.semibold))
@@ -963,7 +963,7 @@ public struct WorkingRoomStackView: View {
                             .lineLimit(1)
                     }
                     .padding(.horizontal, AgentFlowSpace.u2_5)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(palette.running.opacity(0.13)))
                     .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
                 }
@@ -1024,7 +1024,7 @@ private struct WorkingCompactButton: View {
         let border = isDanger ? palette.failed.opacity(0.38) : palette.line2
 
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: AgentFlowLegacySpace.v5) {
                 DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm, color: foreground)
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.semibold))

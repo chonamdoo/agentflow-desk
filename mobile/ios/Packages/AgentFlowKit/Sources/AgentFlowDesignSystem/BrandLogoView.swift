@@ -67,7 +67,7 @@ public struct BrandLogoView: View {
                     .overlay(TopHighlightOverlay(cornerRadius: tileRadius, color: Color.white.opacity(0.09)))
                     .overlay(
                         RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: 1)
+                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
             }
             ZStack {
@@ -78,7 +78,7 @@ public struct BrandLogoView: View {
                         .stroke(fill, style: StrokeStyle(lineWidth: size * (36.0 / 1024.0), lineJoin: .round))
                 }
             }
-            .padding(showTile ? size * 0.12 : 0)
+            .padding(showTile ? size * AgentFlowBrandMetrics.tileInsetRatio : 0)
         }
         .frame(width: size, height: size)
         .accessibilityLabel("AgentFlow")

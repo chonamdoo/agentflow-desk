@@ -1497,7 +1497,7 @@ pub fn run() {
             pane.set_room_detail(room_detail, cx);
             pane.select_bot_external(bot_id.clone(), cx);
             assert_eq!(pane.usage_id().as_deref(), Some(fixture.bot_usage.session_id.as_str()));
-            pane.apply_usage(fixture.bot_usage.clone(), cx);
+            pane.apply_usage_result(&fixture.bot_usage.session_id, Some(fixture.bot_usage.clone()), cx);
             pane
         });
 
@@ -1566,9 +1566,14 @@ pub fn run() {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
                 assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
-                pane.apply_usage(fixture.room_usage.clone(), cx);
-                pane.apply_usage(fixture.bot_usage.clone(), cx);
-                assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
+                pane.apply_usage_result(&fixture.room_usage.session_id, Some(fixture.room_usage.clone()), cx);
+                pane.apply_usage_result(&fixture.bot_usage.session_id, Some(fixture.bot_usage.clone()), cx);
+                let id = &fixture.room_usage.session_id;
+                let fresh = pane.usage_display().expect("room usage after late bot response").usage_summary;
+                pane.apply_usage_result(id, None, cx);
+                assert!(pane.usage_display().expect("retained on failure").usage_summary.contains("갱신 실패"));
+                pane.apply_usage_result(id, Some(fixture.room_usage.clone()), cx);
+                assert_eq!(pane.usage_display().expect("recovered").usage_summary, fresh);
                 pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(

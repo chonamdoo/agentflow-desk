@@ -76,7 +76,7 @@ public struct ProjectSessionView: View {
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                     }
-                    AgentFlowWrapLayout(spacing: 7) {
+                    AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                         StatusPill(
                             text: session?.statusLabelKo ?? "대기",
                             tone: session?.statusTone ?? .idle
@@ -317,7 +317,7 @@ public struct ProjectSessionView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
-                            .strokeBorder(palette.line2, lineWidth: 1)
+                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
             }
         } else if message.isError {

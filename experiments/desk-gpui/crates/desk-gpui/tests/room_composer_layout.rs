@@ -282,15 +282,15 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 pane.set_rooms(vec![room], cx);
                 pane.set_room_detail(detail, cx);
                 pane.select_room(Some("room-ux-p2".to_string()), cx);
-                pane.apply_usage(desk_protocol::UsageSessionSummary {
+                pane.apply_usage_result("room:room-ux-p2", Some(desk_protocol::UsageSessionSummary {
                     session_id: "room:room-ux-p2".to_string(),
                     context_usage: Some(Default::default()),
                     ..Default::default()
-                }, cx);
-                pane.apply_usage(desk_protocol::UsageSessionSummary {
+                }), cx);
+                pane.apply_usage_result("bot:bot-long-kr", Some(desk_protocol::UsageSessionSummary {
                     session_id: "bot:bot-long-kr".to_string(),
                     ..Default::default()
-                }, cx);
+                }), cx);
                 pane
             });
 

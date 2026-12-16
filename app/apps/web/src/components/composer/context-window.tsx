@@ -251,6 +251,7 @@ function useContextReading(source: ContextSource) {
     session: "session" in source ? source.session : undefined,
     refetch,
     isRefetchError,
+    contextStale: sessionUsage?.contextStale === true,
     hasObservedUsage,
     pct,
     pctLabel,
@@ -265,6 +266,10 @@ export function ComposerContext(source: ContextSource) {
   const usage = useContextReading(source);
   const { pct, pctLabel, reading } = usage;
   const label = lang === "ko" ? "컨텍스트" : "Context";
+  const previous = usage.contextStale || usage.isRefetchError;
+  const description = previous
+    ? `${label} ${reading} · ${lang === "ko" ? "이전 사용량" : "Previous usage"}`
+    : `${label} ${reading}`;
   if (!usage.session && !usage.sessionUsage?.contextUsage) return null;
   return (
     <Popover
@@ -278,8 +283,8 @@ export function ComposerContext(source: ContextSource) {
           size="sm"
           variant="ghost"
           data-composer-picker="context"
-          aria-label={`${label} ${reading}`}
-          title={`${label} ${reading}`}
+          aria-label={description}
+          title={description}
         >
           <svg
             viewBox="0 0 20 20"
@@ -340,13 +345,19 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
         </h3>
         {session && <CompactNow key={session.id} session={session} />}
       </div>
-      {usage.isRefetchError && (
-        <p className="text-2xs text-muted-foreground">
+      {usage.isRefetchError ? (
+        <p role="status" className="text-2xs text-muted-foreground">
           {isKo
             ? "새로고침하지 못해 이전 사용량을 표시합니다."
             : "Could not refresh. Showing previous usage."}
         </p>
-      )}
+      ) : usage.contextStale ? (
+        <p role="status" className="text-2xs text-muted-foreground">
+          {isKo
+            ? "컨텍스트 사용량을 갱신하지 못해 마지막 값을 표시합니다."
+            : "Showing the last reported context usage."}
+        </p>
+      ) : null}
       {pct !== null && (
         <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
           <div
@@ -374,7 +385,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
         </span>
         <SessionCostText sessionId={sessionId} />
       </div>
-      {!session && sessionUsage?.contextUsage?.remainingTokens != null && (
+      {!session && hasObservedUsage && sessionUsage?.contextUsage?.remainingTokens != null && (
         <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
           <span>{isKo ? "남은 토큰" : "Remaining tokens"}</span>
           <span>{compact(sessionUsage.contextUsage.remainingTokens)}</span>

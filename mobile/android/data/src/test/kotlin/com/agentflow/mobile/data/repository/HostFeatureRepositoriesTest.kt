@@ -44,6 +44,22 @@ import retrofit2.Response
 class HostFeatureRepositoriesTest {
 
     @Test
+    fun contextUsageRejectsOtherSessionAndAcceptsNextMatchingResponse() = runTest {
+        MockWebServer().use { server ->
+            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(FakeHostRepository(), api)
+            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedPercent":99}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":null}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":41}}"""))
+            assertTrue(repo.sessionUsage("room:42").isFailure)
+            assertTrue(repo.sessionUsage("room:42").isFailure)
+            assertEquals(41.0, repo.sessionUsage("room:42").getOrThrow().percent)
+        }
+    }
+
+    @Test
     fun bothComposersLoadScopedModelsAndSendOnlyTheSelectedAccountAndModel() = runTest {
         val json = NetworkModule.provideJson()
         MockWebServer().use { server ->

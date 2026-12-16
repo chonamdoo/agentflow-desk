@@ -38,7 +38,10 @@ import com.agentflow.mobile.core.designsystem.components.StatusGlyphIcon
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.WaitingKindChip
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AfExitCode
 import com.agentflow.mobile.core.model.BoardProjection
@@ -102,8 +105,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.capabilities() {
 private fun CapabilityRow(label: String, trailing: String?, allowed: Boolean, accent: Boolean) {
     val tokens = AgentFlowTokens.colors
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = AgentFlowSpacing.s2u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
@@ -135,7 +138,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tabs(ongoingText: Str
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 TopLevelTab.entries.forEachIndexed { index, tab ->
                     val on = index == selected
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                         Box(
                             Modifier
                                 .width(60.dp)
@@ -143,7 +146,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tabs(ongoingText: Str
                                     if (on) tokens.fg.copy(alpha = 0.13f) else Color.Transparent,
                                     RoundedCornerShape(AgentFlowRadius.pill),
                                 )
-                                .padding(vertical = 6.dp),
+                                .padding(vertical = AgentFlowSpacing.s1_5u),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(tabIcon(tab), null, tint = if (on) tokens.fg else tokens.fg4, modifier = Modifier.size(24.dp))
@@ -185,14 +188,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.badges() {
     item { SectionLabel("색을 지워도") }
     item {
         val tokens = AgentFlowTokens.colors
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             CardState.entries.forEach { state ->
                 Row(
                     modifier = Modifier
-                        .background(tokens.s2, RoundedCornerShape(999.dp))
-                        .border(1.dp, tokens.line2, RoundedCornerShape(999.dp))
-                        .padding(start = 8.dp, end = 10.dp, top = 4.dp, bottom = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.pill))
+                        .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.pill))
+                        .padding(start = AgentFlowSpacing.s2u, end = AgentFlowSpacing.s2_5u, top = AgentFlowSpacing.s1u, bottom = AgentFlowSpacing.s1u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusGlyphIcon(glyph = state.glyph, color = tokens.fg2, size = 14.dp)
@@ -230,7 +233,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.buttons() {
         val tokens = AgentFlowTokens.colors
         DsCard {
             AfExitCode.entries.forEach { code ->
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                     Text(
                         code.code.toString(),
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
@@ -259,14 +262,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
     item {
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u),
         ) {
             BotCharacterState.entries.forEach { state ->
                 Column(
                     modifier = Modifier.width(96.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     BotAvatar(seed = "reference-${state.name}", state = state, size = 64.dp, ground = AgentFlowTokens.colors.bg)
                     Text(state.labelKo, style = MaterialTheme.typography.labelMedium, color = AgentFlowTokens.colors.fg2)
@@ -276,7 +279,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.characters() {
     }
     item { SectionLabel("16px 판독") }
     item {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
             BotCharacterState.entries.forEach { state ->
                 BotAvatar(seed = "reference-${state.name}", state = state, size = 16.dp, ground = AgentFlowTokens.colors.bg)
             }
@@ -295,7 +298,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.tokens() {
     }
     item {
         val t = AgentFlowTokens.colors
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u)) {
             SectionLabel("바탕 · 액션 · 브랜드")
             Swatches(
                 listOf(
@@ -343,14 +346,14 @@ private fun InfoRow(label: String, value: String) {
 @Composable
 private fun Swatches(items: List<Pair<String, Color>>) {
     val tokens = AgentFlowTokens.colors
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         items.forEach { (name, color) ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                 Box(
                     Modifier
                         .size(48.dp)
-                        .background(color, RoundedCornerShape(12.dp))
-                        .border(1.dp, tokens.line2, RoundedCornerShape(12.dp)),
+                        .background(color, RoundedCornerShape(AgentFlowRadius.md))
+                        .border(AgentFlowBorder.hairline, tokens.line2, RoundedCornerShape(AgentFlowRadius.md)),
                 )
                 Text(name, style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace), color = tokens.fg3)
             }

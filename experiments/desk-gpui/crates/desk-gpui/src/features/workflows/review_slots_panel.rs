@@ -1,3 +1,4 @@
+use crate::ui_components::render_wrap_row_tight;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -563,12 +564,7 @@ pub fn render_review_panel<T: 'static>(
     let save_cb_p1 = callbacks.map(|c| c.on_save_config.clone());
     let save_cb_p2 = callbacks.map(|c| c.on_save_config.clone());
     card = card.child(
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
+        render_wrap_row_tight()
             .child(
                 chip_button(
                     state.max_parallel <= 1,
@@ -641,12 +637,7 @@ pub fn render_review_panel<T: 'static>(
             .is_some_and(|v| !v.is_empty());
 
         card = card.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
+            render_wrap_row_tight()
                 .child(
                     chip_button(
                         is_selected,
@@ -726,12 +717,7 @@ pub fn render_review_panel<T: 'static>(
         "단일 리뷰만 사용"
     };
     card = card.child(
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
+        render_wrap_row_tight()
             .child(
                 chip_button(
                     st.floor == "single",

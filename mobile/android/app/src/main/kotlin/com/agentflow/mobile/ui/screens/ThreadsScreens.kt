@@ -100,6 +100,7 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStepState
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -421,7 +422,7 @@ private fun ThreadBotRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             BotAvatar(seed = bot.botId, state = bot.characterState, size = 44.dp)
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
                     bot.subtitle,
@@ -1155,7 +1156,7 @@ private fun BotThreadMessageList(
                     ) {
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                         ) {
                             Text(
                                 install.titleKo,
@@ -1335,7 +1336,7 @@ private fun BotThreadHeader(
         estopActive = estopActive,
         hostMode = hostMode,
     )
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
@@ -1348,7 +1349,7 @@ private fun BotThreadHeader(
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             CardStateBadge(bot.cardState)
@@ -1431,7 +1432,7 @@ private fun WorkflowRunCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(run.displayTitle, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
                     "${run.completedSteps} / ${run.stepCount} 단계",
@@ -1447,7 +1448,7 @@ private fun WorkflowRunCard(
                 .height(6.dp)
                 .clip(barShape)
                 .background(tokens.sunk, barShape)
-                .border(1.dp, tokens.line, barShape),
+                .border(AgentFlowBorder.hairline, tokens.line, barShape),
         ) {
             Box(
                 modifier = Modifier
@@ -1756,7 +1757,7 @@ private fun InlineGenUiSubmitBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(tokens.s1)
-            .border(1.dp, tokens.line)
+            .border(AgentFlowBorder.hairline, tokens.line)
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
@@ -1823,7 +1824,7 @@ private fun BotChatMessageItem(
                             shape = bubbleShape,
                             borderColor = tokens.line2,
                         )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(
@@ -1975,7 +1976,7 @@ private fun BotThreadInlineQaCard(
     Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         DsCard(borderColorOverride = borderColor) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(14.dp))
@@ -2059,11 +2060,11 @@ private fun BotThreadInlineQaCard(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     QaOverallBadge(verdict)
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                         Text(headline, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         Text(
                             "${request.cardKey} · ${request.commitSha.take(7)} · attempt $latestAttemptNumber",
@@ -2074,7 +2075,7 @@ private fun BotThreadInlineQaCard(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     MonoTag("${request.suiteId} ${request.suiteVersion}")
@@ -2180,7 +2181,7 @@ internal fun RestartRecoveryCard(
     DsCard(contentPadding = 12) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusPill("중단 복구", StatusTone.NEEDS)
@@ -2214,7 +2215,7 @@ private fun McpPreSendPreviewTray(
             .fillMaxWidth()
             .background(tokens.s1)
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Text(
             text = "전송 전 MCP 상태",
@@ -2222,8 +2223,8 @@ private fun McpPreSendPreviewTray(
             color = tokens.fg3,
         )
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             servers.forEach { server ->
                 StatusPill(
@@ -2243,12 +2244,12 @@ private fun BotIntegrationRowCard(
     DsCard(modifier = Modifier.testTag("bot-integration-row"), contentPadding = 12) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = integration.displayName,
@@ -2278,12 +2279,12 @@ private fun BotAutomationRowCard(
     DsCard(contentPadding = 12) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = automation.name,

@@ -101,6 +101,7 @@ import com.agentflow.mobile.core.designsystem.components.WorkingStepKind
 import com.agentflow.mobile.core.designsystem.components.WorkingStepState
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -529,7 +530,7 @@ fun RoomThreadScreen(
                     val elapsedText = if (uploadSeconds >= 2L) " · ${uploadSeconds}초" else ""
                     DsCard {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CircularProgressIndicator(
@@ -731,7 +732,7 @@ private fun RoomHeaderSection(
     participants: List<RoomParticipantInfo>,
 ) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
@@ -745,7 +746,7 @@ private fun RoomHeaderSection(
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         ) {
             StatusPill(room.stateLabelKo, room.stateTone)
             StatusPill(room.modeLabelKo, tokens.fg2)
@@ -767,7 +768,7 @@ private fun RoomHeaderSection(
         if (participants.isNotEmpty()) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 participants.forEach { member ->
                     val isSpeaking = room.isRunning && room.turnOwner == member.botId
@@ -776,12 +777,12 @@ private fun RoomHeaderSection(
                         modifier = Modifier
                             .background(tokens.s2, pillShape)
                             .border(
-                                1.dp,
+                                AgentFlowBorder.hairline,
                                 if (isSpeaking) tokens.running else tokens.line,
                                 pillShape,
                             )
                             .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(
@@ -920,7 +921,7 @@ internal fun RoomOwnerCardView(
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1128,7 +1129,7 @@ private fun RoomMessageRow(
                             shape = bubbleShape,
                             borderColor = tokens.line2,
                         )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
                 ) {
                     SelectionContainer {
                         Text(
@@ -1159,7 +1160,7 @@ private fun RoomMessageRow(
             DsCard(borderColorOverride = borderOverride) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BotAvatar(
@@ -1172,7 +1173,7 @@ private fun RoomMessageRow(
                         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1198,7 +1199,7 @@ private fun RoomMessageRow(
                         }
                     }
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (message.content.isNotBlank()) {
@@ -1265,7 +1266,7 @@ private fun RoomQuickReplyButton(
         Box(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
-                .border(1.dp, tokens.line, chipShape)
+                .border(AgentFlowBorder.hairline, tokens.line, chipShape)
                 .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
             contentAlignment = Alignment.Center,
         ) {
@@ -1306,7 +1307,7 @@ private fun RoomReplyTargetPicker(
             onDismissRequest = { expanded = false },
             containerColor = tokens.s2,
             shape = RoundedCornerShape(AgentFlowRadius.lg),
-            border = BorderStroke(1.dp, tokens.line2),
+            border = BorderStroke(AgentFlowBorder.hairline, tokens.line2),
         ) {
             DropdownMenuItem(
                 text = {
@@ -1791,7 +1792,7 @@ private fun RoomEditorSheetBody(
                 .heightIn(min = 48.dp)
                 .clip(inputShape)
                 .background(tokens.sunk, inputShape)
-                .border(1.dp, tokens.line2, inputShape)
+                .border(AgentFlowBorder.hairline, tokens.line2, inputShape)
                 .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
             contentAlignment = Alignment.CenterStart,
         ) {
@@ -1849,7 +1850,7 @@ private fun RoomEditorSheetBody(
                         BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 34.dp)
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                         ) {
                             Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                             formatProviderModelBadge(bot.provider, bot.model)?.let { badge ->

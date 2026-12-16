@@ -86,7 +86,13 @@ export function createHttpUsageApi(origin: string): UsageApi {
         UsageBreakdownResponse.parse(v),
       ),
     session: (id) =>
-      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => SessionUsage.parse(v)),
+      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => {
+        const usage = SessionUsage.parse(
+          isRecord(v) && v.contextUsage === null ? { ...v, contextUsage: undefined } : v,
+        );
+        if (usage.sessionId !== id) throw new Error("session_usage_id_mismatch");
+        return usage;
+      }),
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),
@@ -141,11 +147,22 @@ export function useUsageBreakdown(q: UsageBreakdownQuery | null) {
   });
 }
 
+type SessionUsageReading = SessionUsage & { contextStale?: true };
+
 export function useSessionUsage(sessionId: string | undefined) {
   const api = useUsageApi();
-  return useQuery({
+  return useQuery<SessionUsageReading>({
     queryKey: usageKeys.session(sessionId ?? ""),
-    queryFn: () => api.session(sessionId ?? ""),
+    queryFn: async ({ client, queryKey }) => {
+      const current = await api.session(sessionId ?? "");
+      if (current.sessionId !== sessionId) throw new Error("session_usage_id_mismatch");
+      if (current.contextUsage != null) return current;
+      const previous = client.getQueryData<SessionUsage>(queryKey);
+      if (previous?.sessionId !== sessionId || previous?.contextUsage?.usageStatus !== "observed") {
+        return current;
+      }
+      return { ...current, contextUsage: previous.contextUsage, contextStale: true };
+    },
     enabled: Boolean(sessionId),
     staleTime: 10_000,
   });

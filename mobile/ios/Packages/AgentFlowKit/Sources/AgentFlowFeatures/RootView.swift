@@ -167,7 +167,7 @@ public struct RootView: View {
                 if hasTopShellBanner {
                     if stores.connection.state.requiresRepair {
                         HStack(spacing: AgentFlowSpace.u2) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                 Text("세션 인증이 만료되었습니다")
                                     .font(AgentFlowFont.xxs.weight(.semibold))
                                 Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")

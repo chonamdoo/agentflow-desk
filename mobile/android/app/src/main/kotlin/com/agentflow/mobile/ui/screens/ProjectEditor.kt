@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.ui.components.ChatModelPicker
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 @Composable
 internal fun ProjectEditor(
@@ -70,7 +71,7 @@ internal fun ProjectEditor(
         onDismissRequest = { if (!busy) onClose() },
         title = { Text(form.label) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 if (form != ProjectForm.ADD) Text(project?.name.orEmpty())
                 when (form) {
                     ProjectForm.ARCHIVE -> Text("${session?.title} 대화를 보관하면 실행 중인 작업은 중지되고 작업 폴더가 정리될 수 있습니다.")

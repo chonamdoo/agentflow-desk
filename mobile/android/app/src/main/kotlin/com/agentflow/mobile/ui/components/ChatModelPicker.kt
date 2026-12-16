@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -287,7 +288,7 @@ internal fun ChatModelPicker(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = AgentFlowSpacing.s3u, horizontal = AgentFlowSpacing.s1u),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     CircularProgressIndicator(
@@ -504,7 +505,7 @@ private fun EffortSelectorSection(
             .fillMaxWidth()
             .clip(cardShape)
             .background(tokens.s1, cardShape)
-            .border(1.dp, tokens.line, cardShape)
+            .border(AgentFlowBorder.hairline, tokens.line, cardShape)
             .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
@@ -544,7 +545,7 @@ private fun EffortSelectorSection(
                             .clip(pillShape)
                             .background(if (isSelected) tokens.action else tokens.s2, pillShape)
                             .border(
-                                1.dp,
+                                AgentFlowBorder.hairline,
                                 if (isSelected) tokens.action else tokens.line2,
                                 pillShape,
                             )
@@ -582,7 +583,7 @@ private fun ModelOptionCard(
             .clip(cardShape)
             .background(if (isSelected) tokens.s2 else tokens.s1, cardShape)
             .border(
-                width = 1.dp,
+                width = AgentFlowBorder.hairline,
                 color = if (isSelected) tokens.ember.copy(alpha = 0.55f) else tokens.line,
                 shape = cardShape,
             )
@@ -591,13 +592,13 @@ private fun ModelOptionCard(
                 role = selectionRole,
                 onClick = onClick,
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
         ) {
             Text(
                 text = title,

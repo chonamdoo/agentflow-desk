@@ -55,13 +55,13 @@ public struct BoardView: View {
                     .overlay(alignment: .topTrailing) {
                         if unreadCount > 0 {
                             Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
                                 .monospacedDigit()
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, AgentFlowSpace.u1)
                                 .frame(minWidth: 18, minHeight: 18)
                                 .background(Capsule(style: .continuous).fill(palette.failed))
-                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: 1.5))
+                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.badgeCutout))
                                 .offset(x: 2, y: -2)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
@@ -75,14 +75,14 @@ public struct BoardView: View {
                         chips(state: state)
                         Button(action: onOpenHalt) {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Image(systemName: "stop.fill").font(.system(size: 11))
+                                Image(systemName: "stop.fill").font(.system(size: AgentFlowLegacyTypeSize.v11))
                                 Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
                             }
                             .foregroundStyle(estopActive ? Color.white : palette.stopFg)
                             .padding(.horizontal, AgentFlowSpace.u3)
                             .frame(minHeight: 44)
                             .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
-                            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
+                            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
                         }
                         .buttonStyle(TactilePillButtonStyle())
                         .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")

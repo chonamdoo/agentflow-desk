@@ -38,6 +38,7 @@ import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
 import kotlinx.coroutines.launch
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 internal enum class SettingsArea(val label: String) { PERSONAL("개인 설정"), WORKSPACE("작업 공간"), SYSTEM("시스템") }
 
@@ -122,7 +123,7 @@ private fun PreferenceDialog(
         onDismissRequest = { if (!busy) close() },
         title = { Text(title) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 content(busy)
                 error?.let { Text(it) }
             }
