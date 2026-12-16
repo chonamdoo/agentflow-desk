@@ -77,6 +77,7 @@ fn home_view(
             .gap(px(space::S3U))
             .child(render_home_starter_surface(
                 width,
+                f32::from(scroll.bounds().size.height),
                 resume.as_ref(),
                 None,
                 &DraftTargetKey::Home,
