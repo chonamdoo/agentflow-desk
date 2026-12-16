@@ -32,11 +32,10 @@ import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.espresso.Espresso
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
-import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import java.net.HttpURLConnection
 import java.net.URL
+import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -47,6 +46,8 @@ class ShellAndApprovalsRealServerE2eTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
+    private var restoreCtrlUrl: String? = null
+
     @Test
     fun verifiesFourTabShellDarkLightAndRealApprovalEmptyErrorRejectApproveFlows() {
         val args = InstrumentationRegistry.getArguments()
@@ -56,14 +57,12 @@ class ShellAndApprovalsRealServerE2eTest {
         require(ctrlUrl.isNotEmpty()) { "Missing instrumentation argument 'afdesk_proxy_ctrl_url'" }
 
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
+        restoreCtrlUrl = ctrlUrl
         postControl(ctrlUrl, "/__test_ctrl/restore")
         postControl(ctrlUrl, "/__test_ctrl/theme?mode=dark")
-        try {
-            context.startActivity(launchIntent)
+        composeRule.withRealServerMainActivity(launchIntent) {
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
@@ -75,22 +74,16 @@ class ShellAndApprovalsRealServerE2eTest {
                     waitForNode("프로젝트", 20_000L) &&
                     waitForNode("봇", 20_000L),
             )
-            assertTrue(
-                "Home screen must show live connected status, canonical title, auth-expired lock/reason, 3 starter rows, and integrated composer controls",
-                waitForCondition(25_000L) {
-                    hasAnyNodeWithText("연결됨") &&
-                        !hasAnyNodeWithText("재연결 필요") &&
-                        !hasAnyNodeWithText("기기 다시 연결") &&
-                        hasAnyNodeWithText("무엇을 도와드릴까요?") &&
-                        hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") &&
-                        hasAnyNodeWithText("글 다듬기") &&
-                        hasAnyNodeWithText("할 일 정리하기") &&
-                        hasAnyNodeWithText("프로젝트 이어가기") &&
-                        hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
-                        composeRule.onAllNodesWithTag("home-status-pill").fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodesWithTag("home-project-target-picker").fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodesWithTag("home-composer-permission-mode").fetchSemanticsNodes().isNotEmpty()
-                },
+            assertHomeReady(
+                stage = "dark-home",
+                ctrlUrl = ctrlUrl,
+                message = "Home screen must show live connected status, canonical title, auth-expired lock/reason, 3 starter rows, and integrated composer controls",
+                checks = homeBaseChecks() + listOf(
+                    "hasRecentTitle" to { hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") },
+                    "hasStatusPill" to { hasTag("home-status-pill") },
+                    "hasTargetPicker" to { hasTag("home-project-target-picker") },
+                    "hasPermissionMode" to { hasTag("home-composer-permission-mode") },
+                ),
             )
             composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
             assertTrue("Default Home composer must show 서버 정책 before selecting read-only project", waitForNode("서버 정책", 10_000L))
@@ -276,11 +269,23 @@ class ShellAndApprovalsRealServerE2eTest {
             Log.i("ShellApprovalsE2E", "reject_toast_seen=$rejectToastSeen")
             assertTrue("Rejecting approval must show '접수했습니다' feedback snackbar", rejectToastSeen)
             val rejectShownAt = composeRule.mainClock.currentTime
+            val rejectSettled = waitForCondition(25_000L) {
+                hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다") &&
+                    !hasAnyNodeWithText("거절") &&
+                    !hasAnyNodeWithText("거절 보내기") &&
+                    !hasAnyNodeWithText("확인 요청")
+            }
+            val rejectHasSettledNotice = hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다")
+            val rejectHasRejectButton = hasAnyNodeWithText("거절")
+            val rejectHasSubmitButton = hasAnyNodeWithText("거절 보내기")
+            val rejectHasPendingTitle = hasAnyNodeWithText("확인 요청")
+            Log.i(
+                "ShellApprovalsE2E",
+                "stage=reject_settled ready=$rejectSettled hasSettledNotice=$rejectHasSettledNotice hasRejectBtn=$rejectHasRejectButton hasSubmitBtn=$rejectHasSubmitButton hasPendingTitle=$rejectHasPendingTitle",
+            )
             assertTrue(
-                "Rejected approval must leave pending state",
-                waitForCondition(25_000L) {
-                    hasAnyNodeWithText("이 확인 요청은 더 이상 대기 중이 아닙니다") || hasSubstringNode("거절")
-                },
+                "Rejected approval must settle from authoritative snapshot and remove the pending detail: hasSettledNotice=$rejectHasSettledNotice hasRejectBtn=$rejectHasRejectButton hasSubmitBtn=$rejectHasSubmitButton hasPendingTitle=$rejectHasPendingTitle",
+                rejectSettled,
             )
             Espresso.pressBack()
             composeRule.waitForIdle()
@@ -413,19 +418,13 @@ class ShellAndApprovalsRealServerE2eTest {
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-confirm-empty")
 
             clickTab("홈")
-            assertTrue(
-                "Light Home screen must show live connected status, auth-expired lock/reason, 3 starter rows, and zero transient snackbar",
-                waitForCondition(25_000L) {
-                    hasAnyNodeWithText("연결됨") &&
-                        !hasAnyNodeWithText("재연결 필요") &&
-                        !hasAnyNodeWithText("기기 다시 연결") &&
-                        !hasSubstringNode("접수했습니다") &&
-                        hasAnyNodeWithText("무엇을 도와드릴까요?") &&
-                        hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") &&
-                        hasAnyNodeWithText("글 다듬기") &&
-                        hasAnyNodeWithText("할 일 정리하기") &&
-                        hasAnyNodeWithText("프로젝트 이어가기")
-                },
+            assertHomeReady(
+                stage = "light-home",
+                ctrlUrl = ctrlUrl,
+                message = "Light Home screen must show live connected status, auth-expired lock/reason, 3 starter rows, and zero transient snackbar",
+                checks = homeBaseChecks() + listOf(
+                    "noFeedbackToast" to { !hasSubstringNode("접수했습니다") },
+                ),
             )
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
@@ -449,17 +448,48 @@ class ShellAndApprovalsRealServerE2eTest {
             clickTab("봇")
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
-        } finally {
-            runCatching { postControl(ctrlUrl, "/__test_ctrl/restore") }
-            runCatching {
-                InstrumentationRegistry.getInstrumentation().runOnMainSync {
-                    ActivityLifecycleMonitorRegistry.getInstance()
-                        .getActivitiesInStage(Stage.RESUMED)
-                        .forEach { it.finish() }
-                }
-            }
         }
     }
+
+    @After
+    fun restoreProxyControl() {
+        val ctrlUrl = restoreCtrlUrl ?: return
+        runCatching { postControl(ctrlUrl, "/__test_ctrl/restore") }
+    }
+
+    private fun homeBaseChecks(): List<Pair<String, () -> Boolean>> = listOf(
+        "connected" to { hasAnyNodeWithText("연결됨") },
+        "noReconnectNeeded" to { !hasAnyNodeWithText("재연결 필요") },
+        "noRepairNeeded" to { !hasAnyNodeWithText("기기 다시 연결") },
+        "hasCanonicalTitle" to { hasAnyNodeWithText("무엇을 도와드릴까요?") },
+        "hasAuthExpiredReason" to { hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") },
+        "hasStarterPolish" to { hasAnyNodeWithText("글 다듬기") },
+        "hasStarterTodo" to { hasAnyNodeWithText("할 일 정리하기") },
+        "hasStarterProject" to { hasAnyNodeWithText("프로젝트 이어가기") },
+    )
+
+    private fun assertHomeReady(
+        stage: String,
+        ctrlUrl: String,
+        message: String,
+        checks: List<Pair<String, () -> Boolean>>,
+    ) {
+        val ready = waitForCondition(25_000L) { checks.all { it.second() } }
+        val diagnostics = checks + listOf(
+            "hasRecentSessionRow" to { hasTag("home-recent-session-row") },
+            "hasAuthRequiredReason" to { hasAnyNodeWithText("로그인 필요 · 이전 대화 열기") },
+            "hasWelcomeHeader" to { hasTag("home-welcome-header") },
+        )
+        val summary = diagnostics.joinToString(" ") { (name, check) -> "$name=${check()}" }
+        Log.i("ShellApprovalsE2E", "stage=$stage ready=$ready $summary")
+        if (!ready) {
+            runCatching { postControl(ctrlUrl, "/__test_ctrl/capture?name=fail-$stage") }
+        }
+        assertTrue("$message: $summary", ready)
+    }
+
+    private fun hasTag(tag: String): Boolean =
+        runCatching { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private fun clickTab(label: String) {
         composeRule.onNode(hasText(label).and(isSelectable())).assertIsDisplayed().performClick()
