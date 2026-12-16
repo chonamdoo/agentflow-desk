@@ -9,7 +9,7 @@
     [data-slot="context-menu-item"],
     [data-slot="select-item"],
     [data-slot="command-item"] {
-      min-width: calc(var(--s8u) - var(--s1u));
+      min-width: var(--sz-control-lg);
     }
 
     button:not([data-slot="switch"]):not([role="switch"]):not([data-testid="info-hint"]),
@@ -18,8 +18,8 @@
     .seg > button,
     .set-row,
     [data-touch-target="true"] {
-      min-height: calc(var(--s8u) - var(--s1u));
-      min-width: calc(var(--s8u) - var(--s1u));
+      min-height: var(--sz-control-lg);
+      min-width: var(--sz-control-lg);
     }
   }
 }
@@ -35,15 +35,18 @@
   [data-slot="select-item"]:not([class*="min-h-"]),
   [data-slot="command-item"]:not([class*="min-h-"]),
   [data-touch-target="true"]:not([class*="min-h-"]),
+  button[class~="pointer-coarse:min-h-10"],
+  a[class~="pointer-coarse:min-h-10"],
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([class*="min-h-"]),
   textarea:not([class*="min-h-"]),
   select:not([class*="min-h-"]) {
-    min-height: calc(var(--s8u) - var(--s1u));
+    min-height: var(--sz-control-lg);
   }
 
   [data-variant][data-size^="icon"]:not([class*="min-w-"]),
-  [data-slot="button"][class*="pointer-coarse:min-w-10"] {
-    min-width: calc(var(--s8u) - var(--s1u));
+  [data-touch-target="true"]:not([class*="min-w-"]),
+  [data-slot="button"][class~="pointer-coarse:min-w-10"] {
+    min-width: var(--sz-control-lg);
   }
 }
 
@@ -52,13 +55,13 @@
     [data-e810-shell="true"] [data-testid="ambient-footer"],
     [data-testid="ambient-footer"]
   ).statusbar {
-    height: calc(var(--s8u) - var(--s1u));
-    min-height: calc(var(--s8u) - var(--s1u));
+    height: var(--sz-control-lg);
+    min-height: var(--sz-control-lg);
   }
 
   [data-testid="ambient-footer"].statusbar a {
-    min-height: calc(var(--s8u) - var(--s1u));
-    min-width: calc(var(--s8u) - var(--s1u));
+    min-height: var(--sz-control-lg);
+    min-width: var(--sz-control-lg);
     justify-content: center;
   }
 }
