@@ -1,0 +1,22 @@
+{
+  "states": {
+    "bots.chat": 40,
+    "thread.composer": 30,
+    "component.composer": 20
+  },
+  "buttons": {
+    "bots-attach-btn": 40,
+    "bots-run-submit-btn": 40,
+    "thread-attach-btn": 30,
+    "thread-send-btn": 30,
+    "gallery-composer-attach": 20
+  },
+  "dims": {
+    "bots-attach-btn:36x36, icon 20x20": 40,
+    "bots-run-submit-btn:36x36, icon 20x20": 40,
+    "thread-attach-btn:36x36, icon 20x20": 30,
+    "thread-send-btn:36x36, icon 20x20": 30,
+    "gallery-composer-attach:36x36, icon 20x20": 20
+  },
+  "issues": []
+}

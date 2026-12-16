@@ -1,0 +1,3162 @@
+{
+ "counts": {
+  "items": 2780,
+  "prev_nodes": 267298,
+  "post_nodes": 266714,
+  "layout": 180,
+  "color_only": 740,
+  "source_only": 1860
+ },
+ "rule_before": {
+  "L08": 92120,
+  "L14": 14480,
+  "L07": 762,
+  "L09": 392,
+  "L10": 720,
+  "L04": 180,
+  "L05": 268,
+  "L12": 502,
+  "L03": 116,
+  "L01": 58
+ },
+ "rule_after": {
+  "L08": 91576,
+  "L14": 14480,
+  "L07": 762,
+  "L09": 392,
+  "L10": 720,
+  "L04": 180,
+  "L05": 268,
+  "L12": 502,
+  "L03": 116,
+  "L01": 58
+ },
+ "added": {},
+ "fixed": {
+  "L08": 544
+ },
+ "screens": {
+  "bots.chat": {
+   "items": 70,
+   "prev_nodes": 5240,
+   "post_nodes": 5076,
+   "layout": 40,
+   "color_only": 0,
+   "source_only": 30
+  },
+  "thread.composer": {
+   "items": 30,
+   "prev_nodes": 1040,
+   "post_nodes": 950,
+   "layout": 30,
+   "color_only": 0,
+   "source_only": 0
+  },
+  "settings.general": {
+   "items": 40,
+   "prev_nodes": 9410,
+   "post_nodes": 9410,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 20
+  },
+  "settings.updates": {
+   "items": 50,
+   "prev_nodes": 6910,
+   "post_nodes": 6910,
+   "layout": 0,
+   "color_only": 50,
+   "source_only": 0
+  },
+  "modal.add-bot": {
+   "items": 20,
+   "prev_nodes": 9330,
+   "post_nodes": 9330,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 0
+  },
+  "modal.new-session": {
+   "items": 40,
+   "prev_nodes": 1150,
+   "post_nodes": 1150,
+   "layout": 0,
+   "color_only": 40,
+   "source_only": 0
+  },
+  "factory.autonomy": {
+   "items": 30,
+   "prev_nodes": 4870,
+   "post_nodes": 4870,
+   "layout": 0,
+   "color_only": 30,
+   "source_only": 0
+  },
+  "health.studio": {
+   "items": 50,
+   "prev_nodes": 5910,
+   "post_nodes": 5910,
+   "layout": 0,
+   "color_only": 30,
+   "source_only": 20
+  },
+  "connections.overview": {
+   "items": 40,
+   "prev_nodes": 4860,
+   "post_nodes": 4860,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 30
+  },
+  "channels.ops": {
+   "items": 60,
+   "prev_nodes": 4720,
+   "post_nodes": 4720,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 40
+  },
+  "banners.showcase": {
+   "items": 40,
+   "prev_nodes": 3220,
+   "post_nodes": 3220,
+   "layout": 0,
+   "color_only": 40,
+   "source_only": 0
+  },
+  "component.self-improvement": {
+   "items": 50,
+   "prev_nodes": 3570,
+   "post_nodes": 3570,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 30
+  },
+  "mcp.marketplace": {
+   "items": 50,
+   "prev_nodes": 10918,
+   "post_nodes": 10918,
+   "layout": 0,
+   "color_only": 40,
+   "source_only": 10
+  },
+  "modal.global-search": {
+   "items": 60,
+   "prev_nodes": 4970,
+   "post_nodes": 4970,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 40
+  },
+  "setup.onboarding": {
+   "items": 60,
+   "prev_nodes": 3570,
+   "post_nodes": 3570,
+   "layout": 0,
+   "color_only": 30,
+   "source_only": 30
+  },
+  "modal.mobile-pairing": {
+   "items": 50,
+   "prev_nodes": 6390,
+   "post_nodes": 6390,
+   "layout": 0,
+   "color_only": 30,
+   "source_only": 20
+  },
+  "modal.af-start": {
+   "items": 100,
+   "prev_nodes": 7700,
+   "post_nodes": 7700,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 90
+  },
+  "modal.af-workflow": {
+   "items": 90,
+   "prev_nodes": 19350,
+   "post_nodes": 19350,
+   "layout": 0,
+   "color_only": 80,
+   "source_only": 10
+  },
+  "agent.config": {
+   "items": 50,
+   "prev_nodes": 3260,
+   "post_nodes": 3260,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 40
+  },
+  "thread.turn-diff": {
+   "items": 50,
+   "prev_nodes": 2100,
+   "post_nodes": 1950,
+   "layout": 50,
+   "color_only": 0,
+   "source_only": 0
+  },
+  "component.composer": {
+   "items": 60,
+   "prev_nodes": 1950,
+   "post_nodes": 1770,
+   "layout": 60,
+   "color_only": 0,
+   "source_only": 0
+  },
+  "studios.think": {
+   "items": 40,
+   "prev_nodes": 2410,
+   "post_nodes": 2410,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 30
+  },
+  "sidebar.tasks": {
+   "items": 80,
+   "prev_nodes": 8560,
+   "post_nodes": 8560,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 60
+  },
+  "workbench.git": {
+   "items": 50,
+   "prev_nodes": 2690,
+   "post_nodes": 2690,
+   "layout": 0,
+   "color_only": 50,
+   "source_only": 0
+  },
+  "qa.browser-panel": {
+   "items": 60,
+   "prev_nodes": 3670,
+   "post_nodes": 3670,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 40
+  },
+  "qa.pane": {
+   "items": 50,
+   "prev_nodes": 6920,
+   "post_nodes": 6920,
+   "layout": 0,
+   "color_only": 50,
+   "source_only": 0
+  },
+  "pane.automations": {
+   "items": 40,
+   "prev_nodes": 3200,
+   "post_nodes": 3200,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 30
+  },
+  "pane.inbox": {
+   "items": 50,
+   "prev_nodes": 3530,
+   "post_nodes": 3530,
+   "layout": 0,
+   "color_only": 10,
+   "source_only": 40
+  },
+  "pane.reports": {
+   "items": 50,
+   "prev_nodes": 8750,
+   "post_nodes": 8750,
+   "layout": 0,
+   "color_only": 50,
+   "source_only": 0
+  },
+  "theme.catalog": {
+   "items": 40,
+   "prev_nodes": 1460,
+   "post_nodes": 1460,
+   "layout": 0,
+   "color_only": 20,
+   "source_only": 20
+  }
+ },
+ "items": {
+  "bots.chat/typical@900x640/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@900x640/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@900x640/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@900x640/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@900x640/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@900x640/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@900x640/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -4
+   }
+  },
+  "bots.chat/long-text-ko@900x640/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -4
+   }
+  },
+  "thread.composer/typical@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@900x640/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@900x640/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1024x700/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1024x700/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1024x700/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1024x700/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1024x700/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1024x700/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1024x700/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1024x700/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1024x700/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1024x700/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1120x720/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1120x720/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1120x720/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1120x720/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1120x720/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1120x720/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1120x720/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1120x720/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1120x720/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1120x720/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1280x800/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1280x800/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1280x800/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1280x800/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1280x800/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -4
+   }
+  },
+  "bots.chat/dense@1280x800/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -4
+   }
+  },
+  "bots.chat/long-text-ko@1280x800/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1280x800/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1280x800/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1280x800/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1440x900/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/typical@1440x900/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1440x900/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/empty@1440x900/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1440x900/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/dense@1440x900/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1440x900/dark": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "bots.chat/long-text-ko@1440x900/light": {
+   "fields": [
+    "border",
+    "bounds",
+    "clip",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "mask",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/typical@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/send-failed@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.composer/earlier-draft@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/typical@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/empty@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/dense@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/blocked@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "thread.turn-diff/long-text@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "id",
+    "interactive",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/typical@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/empty@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/dense@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/blocked@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-text@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1440x900/dark": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  },
+  "component.composer/long-attachments@1440x900/light": {
+   "fields": [
+    "bounds",
+    "gap",
+    "kind",
+    "nodes",
+    "padding",
+    "parent",
+    "text"
+   ],
+   "delta": {
+    "L08": -3
+   }
+  }
+ }
+}

@@ -1,0 +1,187 @@
+{
+ "items": 740,
+ "pairs": [
+  {
+   "old": [
+    "d6dbe4ff",
+    "9c99ad26"
+   ],
+   "new": [
+    "d6dbe4ff",
+    "9aa2ae26"
+   ],
+   "count": 1570,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "343a45ff",
+    "625f731e"
+   ],
+   "new": [
+    "343a45ff",
+    "5d65731e"
+   ],
+   "count": 1570,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "b3b0c4ff",
+    "b3b0c426"
+   ],
+   "new": [
+    "a9b8ccff",
+    "a9b8cc26"
+   ],
+   "count": 75,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "575269ff",
+    "5752691e"
+   ],
+   "new": [
+    "3f5a78ff",
+    "3f5a781e"
+   ],
+   "count": 75,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "c5adffff",
+    "c5adff26"
+   ],
+   "new": [
+    "73e2c8ff",
+    "73e2c826"
+   ],
+   "count": 25,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "6745bfff",
+    "6745bf1e"
+   ],
+   "new": [
+    "006b68ff",
+    "006b681e"
+   ],
+   "count": 25,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "9c99adff",
+    "05060aff"
+   ],
+   "new": [
+    "9aa2aeff",
+    "05060aff"
+   ],
+   "count": 10,
+   "old_ratio": 7.304085939946418,
+   "new_ratio": 7.863291709886189
+  },
+  {
+   "old": [
+    "625f73ff",
+    "edeff3ff"
+   ],
+   "new": [
+    "5d6573ff",
+    "edeff3ff"
+   ],
+   "count": 10,
+   "old_ratio": 5.3592553664529525,
+   "new_ratio": 5.103343366982226
+  },
+  {
+   "old": [
+    "d6dbe4ff",
+    "b3b0c426"
+   ],
+   "new": [
+    "d6dbe4ff",
+    "a9b8cc26"
+   ],
+   "count": 10,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "343a45ff",
+    "5752691e"
+   ],
+   "new": [
+    "343a45ff",
+    "3f5a781e"
+   ],
+   "count": 10,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "b0adffff",
+    "b0adff26"
+   ],
+   "new": [
+    "9dbaffff",
+    "9dbaff26"
+   ],
+   "count": 10,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "4f46baff",
+    "4f46ba1e"
+   ],
+   "new": [
+    "2f55a8ff",
+    "2f55a81e"
+   ],
+   "count": 10,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "f2f4faff",
+    "b0adff26"
+   ],
+   "new": [
+    "f2f4faff",
+    "9dbaff26"
+   ],
+   "count": 5,
+   "old_ratio": null,
+   "new_ratio": null
+  },
+  {
+   "old": [
+    "181c23ff",
+    "4f46ba1e"
+   ],
+   "new": [
+    "181c23ff",
+    "2f55a81e"
+   ],
+   "count": 5,
+   "old_ratio": null,
+   "new_ratio": null
+  }
+ ]
+}
