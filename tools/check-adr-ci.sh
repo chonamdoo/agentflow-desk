@@ -173,6 +173,7 @@ SERVER_TEST_TARGETS=(
   "session_role_policy_e2e"
   "provider_contract_n02_e2e"
   "provider_contract_execution_e2e"
+  "room_n02_policy_order_e2e"
   "direct_api_binding_gate_e2e"
   "c48_project_agents_hooks_compaction_e2e"
   "lsp_manager_ls1_e2e"

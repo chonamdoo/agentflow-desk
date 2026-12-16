@@ -24,8 +24,8 @@ use crate::agy_routing::{
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
     extract_rewritten_prompt, is_deep_drill_bot, is_mention_prefix_boundary, resolve_bot_provider,
-    strip_mention_boundary, strip_prefix_case_insensitive, strip_rewritten_prompt_tags,
-    tool_profile_for_bot,
+    resolve_bot_provider_target, strip_mention_boundary, strip_prefix_case_insensitive,
+    strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::decision_evidence::{
@@ -1423,6 +1423,41 @@ struct BotTurnFailure {
     provider: Option<String>,
     model: Option<String>,
     tokens_used: i64,
+    policy_deny_reason: Option<af_protocol::policy::PolicyDenyReason>,
+}
+
+impl BotTurnFailure {
+    fn new(
+        error: CliTurnError,
+        provider: Option<String>,
+        model: Option<String>,
+        tokens_used: i64,
+    ) -> Self {
+        Self {
+            error,
+            provider,
+            model,
+            tokens_used,
+            policy_deny_reason: None,
+        }
+    }
+
+    fn policy_denied(
+        reason: af_protocol::policy::PolicyDenyReason,
+        provider: Option<String>,
+        model: Option<String>,
+    ) -> Self {
+        Self {
+            error: CliTurnError::new(
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason),
+            ),
+            provider,
+            model,
+            tokens_used: 0,
+            policy_deny_reason: Some(reason),
+        }
+    }
 }
 
 enum TurnExecutionResult {
@@ -2022,12 +2057,12 @@ async fn run_room_cli_pass(
         params.provider,
         &turn,
     ) {
-        return TurnExecutionResult::Failed(BotTurnFailure {
-            error: CliTurnError::new(err.code(), err.message()),
-            provider: Some(params.provider.id().to_string()),
-            model: params.model.map(ToString::to_string),
-            tokens_used: 0,
-        });
+        return TurnExecutionResult::Failed(BotTurnFailure::new(
+            CliTurnError::new(err.code(), err.message()),
+            Some(params.provider.id().to_string()),
+            params.model.map(ToString::to_string),
+            0,
+        ));
     }
     let staged_ro_attachments = if effective_permission.policy()
         == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
@@ -2044,26 +2079,26 @@ async fn run_room_cli_pass(
         {
             Ok(Ok(staged)) => staged,
             Ok(Err(err)) => {
-                return TurnExecutionResult::Failed(BotTurnFailure {
-                    error: CliTurnError::new(
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    CliTurnError::new(
                         "attachment_staging_failed",
                         format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
                     ),
-                    provider: Some(params.provider.id().to_string()),
-                    model: params.model.map(ToString::to_string),
-                    tokens_used: 0,
-                });
+                    Some(params.provider.id().to_string()),
+                    params.model.map(ToString::to_string),
+                    0,
+                ));
             }
             Err(err) => {
-                return TurnExecutionResult::Failed(BotTurnFailure {
-                    error: CliTurnError::new(
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    CliTurnError::new(
                         "attachment_staging_failed",
                         format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
                     ),
-                    provider: Some(params.provider.id().to_string()),
-                    model: params.model.map(ToString::to_string),
-                    tokens_used: 0,
-                });
+                    Some(params.provider.id().to_string()),
+                    params.model.map(ToString::to_string),
+                    0,
+                ));
             }
         }
     } else {
@@ -2201,12 +2236,12 @@ async fn run_room_cli_pass(
             if let Some(mcp_session) = readonly_mcp_session {
                 mcp_session.server.close();
             }
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: CliTurnError::new(err.code(), err.message()),
-                provider: Some(params.provider.id().to_string()),
-                model: params.model.map(ToString::to_string),
-                tokens_used: 0,
-            });
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(err.code(), err.message()),
+                Some(params.provider.id().to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
         }
     };
     let native_routing = match (&mut transport, params.routing) {
@@ -2217,12 +2252,12 @@ async fn run_room_cli_pass(
                     Some(server)
                 }
                 Err(error) => {
-                    return TurnExecutionResult::Failed(BotTurnFailure {
-                        error: CliTurnError::new("room_routing_unavailable", error.to_string()),
-                        provider: Some(params.provider.id().to_owned()),
-                        model: params.model.map(str::to_owned),
-                        tokens_used: 0,
-                    });
+                    return TurnExecutionResult::Failed(BotTurnFailure::new(
+                        CliTurnError::new("room_routing_unavailable", error.to_string()),
+                        Some(params.provider.id().to_owned()),
+                        params.model.map(str::to_owned),
+                        0,
+                    ));
                 }
             }
         }
@@ -2296,15 +2331,15 @@ async fn run_room_cli_pass(
                 if let Some(session) = readonly_mcp_session {
                     session.server.close();
                 }
-                return TurnExecutionResult::Failed(BotTurnFailure {
-                    error: CliTurnError::new(
+                return TurnExecutionResult::Failed(BotTurnFailure::new(
+                    CliTurnError::new(
                         "workspace_lease_timeout",
                         "작업 폴더 사용 대기 시간이 초과되었습니다.",
                     ),
-                    provider: Some(provider_id.to_string()),
-                    model: params.model.map(ToString::to_string),
-                    tokens_used: 0,
-                });
+                    Some(provider_id.to_string()),
+                    params.model.map(ToString::to_string),
+                    0,
+                ));
             }
         }
     } else {
@@ -2362,15 +2397,11 @@ async fn run_room_cli_pass(
                     }
                 }
                 crate::policy_shadow::StopEnforceError::Denied(other) => {
-                    TurnExecutionResult::Failed(BotTurnFailure {
-                        error: CliTurnError::new(
-                            other.as_str(),
-                            crate::policy_shadow::stop_deny_message(other),
-                        ),
-                        provider: Some(provider_id.to_string()),
-                        model: params.model.map(ToString::to_string),
-                        tokens_used: 0,
-                    })
+                    TurnExecutionResult::Failed(BotTurnFailure::policy_denied(
+                        other,
+                        Some(provider_id.to_string()),
+                        params.model.map(ToString::to_string),
+                    ))
                 }
                 crate::policy_shadow::StopEnforceError::StateUnavailable(_) => {
                     TurnExecutionResult::Stopped {
@@ -2392,15 +2423,15 @@ async fn run_room_cli_pass(
             if let Some(mcp_session) = readonly_mcp_session {
                 mcp_session.server.close();
             }
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: CliTurnError::new(
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(
                     crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
                     crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
                 ),
-                provider: Some(provider_id.to_string()),
-                model: params.model.map(ToString::to_string),
-                tokens_used: 0,
-            });
+                Some(provider_id.to_string()),
+                params.model.map(ToString::to_string),
+                0,
+            ));
         }
     };
     let launch =
@@ -2679,15 +2710,15 @@ async fn run_room_cli_pass(
                 let tokens_used = out.usage.as_ref().map(usage_total_tokens).unwrap_or(0);
                 let empty_reply = out.machine_fallback || out.parsed.text.trim().is_empty();
                 if empty_reply && route_fallback_text(out.routing_call.as_deref()).is_none() {
-                    TurnExecutionResult::Failed(BotTurnFailure {
-                        error: CliTurnError::new(
+                    TurnExecutionResult::Failed(BotTurnFailure::new(
+                        CliTurnError::new(
                             "empty_cli_response",
                             "모델이 답변을 반환하지 않았습니다.",
                         ),
-                        provider: Some(provider_id.to_string()),
-                        model: effective_model_used.clone(),
+                        Some(provider_id.to_string()),
+                        effective_model_used.clone(),
                         tokens_used,
-                    })
+                    ))
                 } else {
                     let mut events = out.parsed.tool_events;
                     crate::session_runner::merge_activity_events(
@@ -2718,12 +2749,12 @@ async fn run_room_cli_pass(
                 )
                 .await;
                 let tokens_used = fallback.as_ref().map(usage_total_tokens).unwrap_or(0);
-                TurnExecutionResult::Failed(BotTurnFailure {
-                    error: err,
-                    provider: Some(provider_id.to_string()),
-                    model: effective_model_used,
+                TurnExecutionResult::Failed(BotTurnFailure::new(
+                    err,
+                    Some(provider_id.to_string()),
+                    effective_model_used,
                     tokens_used,
-                })
+                ))
             }
         },
     }
@@ -2790,66 +2821,84 @@ async fn execute_single_room_bot_cli(
 
     let tool_profile = tool_profile_for_bot(bot);
     let write_mode = BotWriteMode::from_bot(bot);
+    let initial_elevation_grant = if suppress_bot_deep_drill || !is_deep_drill_bot(bot) {
+        elevation_grant
+    } else {
+        af_protocol::policy::ElevationGrant::Absent
+    };
     let bot_id_for_db = bot_id.clone();
+    let policy_data_dir = runtime.data_dir.clone();
+    let policy_host_mode = runtime.state.current_host_mode();
     let resolved = run_db(&runtime.db, move |db| {
-        resolve_room_bot_execution_context(db, &bot_id_for_db)
+        resolve_and_enforce_room_bot_policy(
+            db,
+            &policy_data_dir,
+            policy_host_mode,
+            &bot_id_for_db,
+            initial_elevation_grant,
+        )
     })
     .await;
 
-    let RoomBotDbResolution {
-        provider: raw_provider,
-        model: raw_model,
-        account_id,
-        effort,
-        instructions,
-        bot_tone_section,
+    let RoomBotPolicyResolution {
+        ctx:
+            RoomBotDbResolution {
+                provider: raw_provider,
+                model: raw_model,
+                account_id,
+                effort,
+                instructions,
+                bot_tone_section,
+            },
+        policy_result,
     } = match resolved {
-        Ok(pair) => pair,
+        Ok(resolved) => resolved,
         Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: db_err_to_cli(err),
-                provider: None,
-                model: None,
-                tokens_used: 0,
-            });
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                db_err_to_cli(err),
+                None,
+                None,
+                0,
+            ));
+        }
+    };
+
+    let enforced = match policy_result {
+        Ok(enforced) => enforced,
+        Err(af_protocol::policy::PolicyDenyReason::EstopActive) => {
+            return TurnExecutionResult::Stopped {
+                trigger: StopTrigger::Estop,
+                unsettled_tokens: 0,
+            };
+        }
+        Err(other) if other.is_stop_reason() => {
+            return TurnExecutionResult::Stopped {
+                trigger: StopTrigger::Policy(other),
+                unsettled_tokens: 0,
+            };
+        }
+        Err(other) => {
+            return TurnExecutionResult::Failed(BotTurnFailure::policy_denied(
+                other,
+                Some(raw_provider),
+                raw_model,
+            ));
         }
     };
 
     let provider = match SupportedProvider::from_id(&raw_provider) {
         Ok(provider) => provider,
         Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: CliTurnError::new("unsupported_provider", err.to_string()),
-                provider: Some(raw_provider),
-                model: raw_model,
-                tokens_used: 0,
-            });
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new("unsupported_provider", err.to_string()),
+                Some(raw_provider),
+                raw_model,
+                0,
+            ));
         }
     };
 
-    let room_settings = af_desk_db::read_settings_json(&runtime.data_dir);
-    let room_model_input = crate::policy_shadow::build_model_resolution_input(
-        &room_settings,
-        provider.id(),
-        raw_model.as_deref(),
-        account_id.as_deref(),
-        true,
-        Vec::new(),
-    );
-    let model = match af_protocol::policy::resolve_model(&room_model_input) {
-        Ok(resolved) => crate::policy_shadow::resolved_model_for_cli(&resolved),
-        Err(reason) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: CliTurnError::new(
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason),
-                ),
-                provider: Some(provider.id().to_string()),
-                model: raw_model,
-                tokens_used: 0,
-            });
-        }
-    };
+    let model = crate::policy_shadow::resolved_model_for_cli(&enforced.resolved_model);
 
     let room_cwd = match crate::workspace_isolation::ensure_room_workspace_dir(
         &runtime.data_dir,
@@ -2857,27 +2906,27 @@ async fn execute_single_room_bot_cli(
     ) {
         Ok(dir) => dir,
         Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: CliTurnError::new(
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                CliTurnError::new(
                     "room_workspace_unavailable",
                     format!("그룹 룸 작업 디렉터리를 준비하지 못했습니다: {err}"),
                 ),
-                provider: Some(provider.id().to_string()),
+                Some(provider.id().to_string()),
                 model,
-                tokens_used: 0,
-            });
+                0,
+            ));
         }
     };
     let room_cwd_kind = crate::workspace_isolation::classify_executed_cwd(&room_cwd);
     let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
         Ok(cli) => cli,
         Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: err,
-                provider: Some(provider.id().to_string()),
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                err,
+                Some(provider.id().to_string()),
                 model,
-                tokens_used: 0,
-            });
+                0,
+            ));
         }
     };
 
@@ -2885,12 +2934,12 @@ async fn execute_single_room_bot_cli(
     {
         Ok(env) => env,
         Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: err,
-                provider: Some(provider.id().to_string()),
+            return TurnExecutionResult::Failed(BotTurnFailure::new(
+                err,
+                Some(provider.id().to_string()),
                 model,
-                tokens_used: 0,
-            });
+                0,
+            ));
         }
     };
     let extra_readable_dirs =
@@ -3471,6 +3520,12 @@ enum DeepDrillEntryOutcome {
         rewritten_prompt: Option<String>,
         tokens_used: i64,
     },
+    PolicyDenied {
+        reason: af_protocol::policy::PolicyDenyReason,
+        provider: Option<String>,
+        model: Option<String>,
+        tokens_used: i64,
+    },
     Cancelled,
     Stopped(StopTrigger),
 }
@@ -3488,7 +3543,7 @@ fn resolve_room_bot_execution_context(
     db: &DeskDb,
     bot_id: &str,
 ) -> Result<RoomBotDbResolution, af_desk_db::DbError> {
-    let (provider, model, account_id) = resolve_bot_provider(db, bot_id)?;
+    let (provider, model, account_id) = resolve_bot_provider_target(db, bot_id)?;
     let effort = crate::bot_chat_runner::resolve_account_default_effort(db, account_id.as_deref());
     let instructions = db.get_bot_effective_instructions_md(bot_id)?;
     let bot_tone_section = db
@@ -3503,6 +3558,47 @@ fn resolve_room_bot_execution_context(
         instructions,
         bot_tone_section,
     })
+}
+
+struct RoomBotPolicyResolution {
+    ctx: RoomBotDbResolution,
+    policy_result:
+        Result<crate::policy_shadow::EnforcedProviderPolicy, af_protocol::policy::PolicyDenyReason>,
+}
+
+fn resolve_and_enforce_room_bot_policy(
+    db: &DeskDb,
+    data_dir: &Path,
+    host_mode: crate::config::HostMode,
+    bot_id: &str,
+    caller_grant: af_protocol::policy::ElevationGrant,
+) -> Result<RoomBotPolicyResolution, af_desk_db::DbError> {
+    let ctx = resolve_room_bot_execution_context(db, bot_id)?;
+    let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, bot_id);
+    let settings = af_desk_db::read_settings_json(data_dir);
+    let stored_grant = crate::policy_shadow::bot_write_mode_elevation_grant(db, bot_id);
+    let autonomy = crate::policy_shadow::autonomy_input_for_kind(
+        crate::policy_shadow::ExecutionAutonomyKind::RoomTurn,
+        &settings,
+        crate::policy_shadow::narrow_elevation_grant(stored_grant, caller_grant),
+        crate::policy_shadow::is_blackbox_model(&settings, &ctx.provider, ctx.model.as_deref()),
+    );
+    let policy_result =
+        crate::policy_shadow::enforce_provider_policy(crate::policy_shadow::ProviderPolicyParams {
+            db,
+            data_dir,
+            host_mode,
+            scope_paused: bot_paused,
+            project_paused: false,
+            requested_provider: &ctx.provider,
+            requested_model: ctx.model.as_deref(),
+            requested_account: ctx.account_id.as_deref(),
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
+            autonomy,
+        });
+    Ok(RoomBotPolicyResolution { ctx, policy_result })
 }
 
 async fn run_room_deep_drill_entry_pass1(
@@ -3522,50 +3618,27 @@ async fn run_room_deep_drill_entry_pass1(
     let dd_host_mode = runtime.state.current_host_mode();
     let dd_caller_grant = params.elevation_grant;
     let dd_resolved = run_db(&runtime.db, move |db| {
-        let ctx = resolve_room_bot_execution_context(db, &bot_id_for_db)?;
-        let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id_for_db);
-        let dd_settings = af_desk_db::read_settings_json(&dd_data_dir);
-        let stored_grant = crate::policy_shadow::bot_write_mode_elevation_grant(db, &bot_id_for_db);
-        let dd_autonomy = crate::policy_shadow::autonomy_input_for_kind(
-            crate::policy_shadow::ExecutionAutonomyKind::RoomTurn,
-            &dd_settings,
-            crate::policy_shadow::narrow_elevation_grant(stored_grant, dd_caller_grant),
-            crate::policy_shadow::is_blackbox_model(
-                &dd_settings,
-                &ctx.provider,
-                ctx.model.as_deref(),
-            ),
-        );
-        let policy_result = crate::policy_shadow::enforce_provider_policy(
-            crate::policy_shadow::ProviderPolicyParams {
-                db,
-                data_dir: &dd_data_dir,
-                host_mode: dd_host_mode,
-                scope_paused: bot_paused,
-                project_paused: false,
-                requested_provider: &ctx.provider,
-                requested_model: ctx.model.as_deref(),
-                requested_account: ctx.account_id.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                write_targets: crate::policy_shadow::WriteTargetsInput::empty(),
-                autonomy: dd_autonomy,
-            },
-        );
-        Ok((ctx, policy_result))
+        resolve_and_enforce_room_bot_policy(
+            db,
+            &dd_data_dir,
+            dd_host_mode,
+            &bot_id_for_db,
+            dd_caller_grant,
+        )
     })
     .await;
-    let Ok((
-        RoomBotDbResolution {
-            provider: raw_provider,
-            model: _,
-            account_id,
-            effort,
-            instructions,
-            bot_tone_section,
-        },
+    let Ok(RoomBotPolicyResolution {
+        ctx:
+            RoomBotDbResolution {
+                provider: raw_provider,
+                model: raw_model,
+                account_id,
+                effort,
+                instructions,
+                bot_tone_section,
+            },
         policy_result,
-    )) = dd_resolved
+    }) = dd_resolved
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -3574,8 +3647,19 @@ async fn run_room_deep_drill_entry_pass1(
     };
     let model = match policy_result {
         Ok(enforced) => crate::policy_shadow::resolved_model_for_cli(&enforced.resolved_model),
-        Err(reason) => {
+        Err(af_protocol::policy::PolicyDenyReason::EstopActive) => {
+            return DeepDrillEntryOutcome::Stopped(StopTrigger::Estop);
+        }
+        Err(reason) if reason.is_stop_reason() => {
             return DeepDrillEntryOutcome::Stopped(StopTrigger::Policy(reason));
+        }
+        Err(reason) => {
+            return DeepDrillEntryOutcome::PolicyDenied {
+                reason,
+                provider: Some(raw_provider),
+                model: raw_model,
+                tokens_used: 0,
+            };
         }
     };
     let Ok(provider) = SupportedProvider::from_id(&raw_provider) else {
@@ -3677,9 +3761,17 @@ async fn run_room_deep_drill_entry_pass1(
                 tokens_used: out.tokens_used,
             }
         }
-        TurnExecutionResult::Failed(fail) => DeepDrillEntryOutcome::Completed {
-            rewritten_prompt: None,
-            tokens_used: fail.tokens_used,
+        TurnExecutionResult::Failed(fail) => match fail.policy_deny_reason {
+            Some(reason) => DeepDrillEntryOutcome::PolicyDenied {
+                reason,
+                provider: fail.provider,
+                model: fail.model,
+                tokens_used: fail.tokens_used,
+            },
+            None => DeepDrillEntryOutcome::Completed {
+                rewritten_prompt: None,
+                tokens_used: fail.tokens_used,
+            },
         },
         TurnExecutionResult::BudgetExceeded { tokens_used } => DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -4000,6 +4092,51 @@ async fn execute_room_chain(
                 if let Some(rewritten) = rewritten_prompt {
                     initial_task_prompt = rewritten;
                 }
+            }
+            DeepDrillEntryOutcome::PolicyDenied {
+                reason,
+                provider,
+                model,
+                tokens_used,
+            } => {
+                let settled_via_pass = entry_pass_guard.settle_now(tokens_used).await;
+                let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
+                record_room_policy_stop(
+                    runtime,
+                    &req.room_id,
+                    expected_chain_id.as_deref(),
+                    reason,
+                )
+                .await;
+                let sanitized =
+                    sanitize_room_cli_failure(crate::policy_shadow::stop_deny_message(reason));
+                let commit = RoomBotTurnCommit {
+                    room_id: req.room_id.clone(),
+                    expected_chain_id: expected_chain_id.clone(),
+                    expected_turn_seq: None,
+                    expected_turn_progress: Some((
+                        entry_snapshot.hops,
+                        entry_snapshot.standup_next_index,
+                    )),
+                    bot_id: entry_bot_id.to_owned(),
+                    content: format!("실행 실패 · {sanitized}"),
+                    provider,
+                    model,
+                    handoff_summary: None,
+                    status: "failed".to_string(),
+                    tool_events: Vec::new(),
+                    tokens_used: commit_tokens_delta,
+                    duration_ms: None,
+                    action_proposal: None,
+                    next: RoomTurnNext::Failed,
+                };
+                if commit_room_bot_turn_with_recovery(runtime, &commit)
+                    .await
+                    .is_some()
+                {
+                    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                }
+                return;
             }
             DeepDrillEntryOutcome::Cancelled => {
                 entry_pass_guard.settle_now(0).await;
@@ -4390,6 +4527,7 @@ async fn execute_room_chain(
                 provider,
                 model,
                 tokens_used,
+                policy_deny_reason,
             }) => {
                 let sanitized = sanitize_room_cli_failure(&cli_err.message);
                 let settled_via_pass = pass_guard.settle_now(tokens_used).await;
@@ -4413,6 +4551,15 @@ async fn execute_room_chain(
                     action_proposal: None,
                     next: RoomTurnNext::Failed,
                 };
+                if let Some(reason) = policy_deny_reason {
+                    record_room_policy_stop(
+                        runtime,
+                        &req.room_id,
+                        expected_chain_id.as_deref(),
+                        reason,
+                    )
+                    .await;
+                }
                 if commit_room_bot_turn_with_recovery(runtime, &commit)
                     .await
                     .is_some()
@@ -7528,5 +7675,219 @@ mod tests {
                 .expect("transcript present");
         assert!(!transcript.contains(&secret), "{transcript}");
         assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn execute_single_room_bot_cli_enforces_order_2a_before_model_and_account_resolution() {
+        let dir =
+            std::env::temp_dir().join(format!("room-n02-unit-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            Arc::new(DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("open db"));
+
+        db.create_provider_account(&json!({
+            "id": "acc-unit-claude",
+            "providerKind": "claude",
+            "label": "Unit Claude Account",
+            "authMode": "subscription_cli",
+            "enabled": true,
+        }))
+        .expect("create claude account");
+        db.create_bot(&json!({
+            "botId": "bot-cross",
+            "slug": "bot-cross",
+            "displayName": "Cross Bot",
+            "role": "reviewer",
+            "agentHarness": "claude",
+            "providerAccountId": "acc-unit-claude"
+        }))
+        .expect("create bot");
+        db.update_bot("bot-cross", &json!({ "agentHarness": "codex" }))
+            .expect("switch harness leaving cross-provider account");
+
+        let bot = db.get_bot("bot-cross").expect("get bot");
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": "room-n02-unit",
+            "name": "N02 Unit Room",
+            "mode": "pipeline",
+            "members": ["bot-cross"]
+        }))
+        .expect("create room");
+
+        let runtime = RoomRunnerRuntime {
+            db: Arc::clone(&db),
+            state: Arc::new(Batch3State::default()),
+            realtime: Arc::new(Batch4State::default()),
+            data_dir: dir.clone(),
+        };
+        let snapshot = RoomExecutionSnapshot {
+            room_id: "room-n02-unit".to_string(),
+            name: "N02 Unit Room".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: None,
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-cross".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 6,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: None,
+            taint: 0,
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: vec!["bot-cross".to_string()],
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+        let active_members = vec!["bot-cross".to_string()];
+        let bots_by_id = HashMap::from([("bot-cross".to_string(), bot.clone())]);
+        let planned_ws =
+            crate::workspace_isolation::planned_room_workspace_dir(&dir, Some("room-n02-unit"));
+
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let outcome_unallowlisted = execute_single_room_bot_cli(
+            &RoomBotExecParams {
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-n02-1",
+                bot: &bot,
+                active_members: &active_members,
+                bots_by_id: &bots_by_id,
+                turn_prompt: "check order 2a before model",
+                skill_request: "check order 2a before model",
+                exclude_message_id: None,
+                targeted_single: true,
+                reply_all: false,
+                hop_number: 1,
+                effective_max_hops: 6,
+                estop_epoch: 0,
+                suppress_bot_deep_drill: true,
+                attachments: &[],
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            },
+            &mut cancel_rx,
+        )
+        .await;
+        match outcome_unallowlisted {
+            TurnExecutionResult::Failed(fail) => {
+                assert_eq!(fail.error.code, "credential_forwarding_forbidden");
+                assert_eq!(
+                    fail.policy_deny_reason,
+                    Some(af_protocol::policy::PolicyDenyReason::CredentialForwardingForbidden)
+                );
+            }
+            _ => panic!("expected Failed(credential_forwarding_forbidden)"),
+        }
+        assert!(
+            !planned_ws.exists(),
+            "denied turn must not create room workspace dir"
+        );
+
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({
+                "providers": {
+                    "allowlist": [
+                        { "provider": "codex", "model": "default", "account": "acc-unit-claude" }
+                    ]
+                }
+            }))
+            .expect("encode settings"),
+        )
+        .expect("write allowlisted settings");
+        let (_cancel_tx2, mut cancel_rx2) = oneshot::channel();
+        let outcome_allowlisted = execute_single_room_bot_cli(
+            &RoomBotExecParams {
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-n02-2",
+                bot: &bot,
+                active_members: &active_members,
+                bots_by_id: &bots_by_id,
+                turn_prompt: "check order 2a before account env",
+                skill_request: "check order 2a before account env",
+                exclude_message_id: None,
+                targeted_single: true,
+                reply_all: false,
+                hop_number: 1,
+                effective_max_hops: 6,
+                estop_epoch: 0,
+                suppress_bot_deep_drill: true,
+                attachments: &[],
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            },
+            &mut cancel_rx2,
+        )
+        .await;
+        match outcome_allowlisted {
+            TurnExecutionResult::Failed(fail) => {
+                assert_eq!(fail.error.code, "credential_forwarding_forbidden");
+                assert_eq!(
+                    fail.policy_deny_reason,
+                    Some(af_protocol::policy::PolicyDenyReason::CredentialForwardingForbidden)
+                );
+            }
+            _ => panic!("expected Failed(credential_forwarding_forbidden)"),
+        }
+        assert!(
+            !planned_ws.exists(),
+            "denied turn must not create room workspace dir"
+        );
+
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({
+                "providers": {
+                    "disabled": ["codex"],
+                    "allowlist": [
+                        { "provider": "codex", "model": "default", "account": "acc-unit-claude" }
+                    ]
+                }
+            }))
+            .expect("encode settings"),
+        )
+        .expect("write disabled settings");
+        let (_cancel_tx3, mut cancel_rx3) = oneshot::channel();
+        let outcome_disabled = execute_single_room_bot_cli(
+            &RoomBotExecParams {
+                runtime: &runtime,
+                snapshot: &snapshot,
+                run_id: "run-n02-3",
+                bot: &bot,
+                active_members: &active_members,
+                bots_by_id: &bots_by_id,
+                turn_prompt: "check order 2 before order 2a",
+                skill_request: "check order 2 before order 2a",
+                exclude_message_id: None,
+                targeted_single: true,
+                reply_all: false,
+                hop_number: 1,
+                effective_max_hops: 6,
+                estop_epoch: 0,
+                suppress_bot_deep_drill: true,
+                attachments: &[],
+                elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            },
+            &mut cancel_rx3,
+        )
+        .await;
+        match outcome_disabled {
+            TurnExecutionResult::Failed(fail) => {
+                assert_eq!(fail.error.code, "provider_disabled");
+                assert_eq!(
+                    fail.policy_deny_reason,
+                    Some(af_protocol::policy::PolicyDenyReason::ProviderDisabled)
+                );
+            }
+            _ => panic!("expected Failed(provider_disabled)"),
+        }
+        assert!(
+            !planned_ws.exists(),
+            "disabled turn must not create room workspace dir"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
