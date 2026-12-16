@@ -589,3 +589,125 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
+    let root = unique_temp_dir("direct-owner-only");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-p5".to_string(),
+        instance_id: "inst-p5-direct".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "conn-slack", "kind": "slack", "label": "Slack" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    db.create_provider_account(&json!({
+        "id": "acc-direct",
+        "providerKind": "openai-responses",
+        "label": "Direct",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.acc-direct.apiKey"
+    }))
+    .expect("direct api account");
+    drop(db);
+
+    let (st, body) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/provider-bindings/bind-direct",
+        Some(json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:provider.acc-direct.apiKey",
+            "accountId": "acc-direct"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "binding: {body}");
+
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-direct",
+            "slug": "bot-direct",
+            "displayName": "bot-direct",
+            "bindingId": "bind-direct",
+            "subagentConfig": { "mode": "off" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "bot: {body}");
+
+    let path = "/api/connectors/bots/bot-direct/bindings/conn-slack";
+    for payload in [
+        json!({ "mode": "owner_chat", "ownerOnlyChat": false }),
+        json!({ "mode": "owner_chat", "ownerOnlyChat": true, "allowlist": { "ownerOnlyChat": false } }),
+    ] {
+        let (st, err_body) = http_req(port, Method::PUT, path, Some(payload)).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "open direct api binding: {err_body}"
+        );
+        assert_eq!(
+            err_body["error"]["code"],
+            "direct_api_owner_only_chat_required"
+        );
+    }
+
+    let (st, listed) = http_req(
+        port,
+        Method::GET,
+        "/api/connectors/bots/bot-direct/bindings",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list: {listed}");
+    assert_eq!(listed["bindings"], json!([]));
+
+    let (st, saved) = http_req(
+        port,
+        Method::PUT,
+        path,
+        Some(json!({ "mode": "owner_chat", "ownerOnlyChat": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "owner-only binding: {saved}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

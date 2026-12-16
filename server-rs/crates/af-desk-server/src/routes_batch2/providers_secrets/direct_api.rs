@@ -296,6 +296,12 @@ pub(super) async fn create(
             Err(DbError::NotFound { .. }) => {}
             Err(err) => return Err(Failure::Db(err)),
         }
+        let check_id = id.clone();
+        run_db(&env.db, move |db| {
+            db.ensure_direct_api_account_change_allowed(&check_id)
+        })
+        .await
+        .map_err(Failure::Db)?;
         let registration = new_uuid();
         let (put_name, put_registration) = (name.clone(), registration.clone());
         let previous = env
@@ -375,6 +381,12 @@ pub(super) async fn patch(
             .map_err(Failure::Db)?;
             return Ok(settle(&env, account).await);
         };
+        let check_id = work_id.clone();
+        run_db(&env.db, move |db| {
+            db.ensure_direct_api_account_change_allowed(&check_id)
+        })
+        .await
+        .map_err(Failure::Db)?;
         let name = key_name(&work_id);
         let registration_lookup = work_id.clone();
         let registration = run_db(&env.db, move |db| {
@@ -426,6 +438,12 @@ pub(super) async fn delete(
     let work_id = id.clone();
     let outcome = detach(async move {
         let _guard = guard;
+        let check_id = work_id.clone();
+        run_db(&env.db, move |db| {
+            db.ensure_direct_api_account_change_allowed(&check_id)
+        })
+        .await
+        .map_err(Failure::Db)?;
         let name = key_name(&work_id);
         let remove_name = name.clone();
         let previous = env
