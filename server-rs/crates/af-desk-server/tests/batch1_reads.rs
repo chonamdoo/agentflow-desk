@@ -199,6 +199,7 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
         .expect("seed b1");
     }
 
+    check_project_review_outcomes(port, &data_dir, &proj_dir).await;
     let (st, _, body) = send_get(port, "/.well-known/afdesk/environment", false).await;
     assert_eq!(st, StatusCode::OK);
     let env_json: Value = serde_json::from_slice(&body).expect("env json");
@@ -1577,4 +1578,55 @@ async fn usage_routes_leave_unpriced_turn_cost_null_and_sum_known_cost_only() {
     srv_task.abort();
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
+}
+
+async fn check_project_review_outcomes(port: u16, data: &std::path::Path, root: &std::path::Path) {
+    let route = "/api/projects/p1/review-outcomes";
+    assert_eq!(
+        send_get(port, route, false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, body) = send_get(port, route, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let missing: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(missing["error"]["code"], "review_not_connected");
+    let canonical = root.canonicalize().unwrap();
+    let project = af_review_gate::sha256_hex(canonical.to_str().unwrap().as_bytes());
+    let out = data.join("OuterLoop").join(&project[..16]).join("results");
+    fs::create_dir_all(&out).unwrap();
+    let at = af_review_gate::outcomes::now().unwrap();
+    let head = "0".repeat(40);
+    let report = serde_json::json!({"at":at,"head":head,"schema":"outer-loop/1","project":project,"stats":{"pending":7},"candidates":[],"private_field":"not returned"});
+    fs::write(out.join("latest.json"), report.to_string()).unwrap();
+    fs::write(
+        out.join("status.json"),
+        serde_json::json!({"state":"ok","at":at,"head":head}).to_string(),
+    )
+    .unwrap();
+    fs::write(out.join("project"), &project).unwrap();
+    let (status, _, body) = send_get(port, route, true).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["stats"]["pending"], 7);
+    assert!(payload.get("private_field").is_none());
+    assert_eq!(
+        payload,
+        af_review_gate::outcomes::tool_view(
+            &out,
+            &project,
+            &serde_json::json!({"name":"review_candidates"})
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        send_get(port, "/api/projects/unknown/review-outcomes", true)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    fs::write(out.join("project"), "different").unwrap();
+    assert_eq!(
+        send_get(port, route, true).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }

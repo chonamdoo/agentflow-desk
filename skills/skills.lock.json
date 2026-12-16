@@ -3734,6 +3734,45 @@
           "revoked": false
         }
       ]
+    },
+    {
+      "id": "project-review",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/project-review/1.0.0",
+            "baseCommit": "c7eadf317ecf2a38579366a036d5d772635ed76d"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "045f7009c352586b50c037d028ec89c3ab0c7b7cfbcc8dd34a72038ab4c9a632",
+              "bytes": 1702
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "0c7cce1824dff6dd97c5c73ed23d7a255d96cfdbca2d09f883274b12f9f5613f"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "f62ae2ced4c263660950f519e37d5991985c0d32a5add4d2ed2b5365cf78f271",
+            "bytes": 1466
+          },
+          "toolPolicy": [
+            "review_candidates",
+            "review_outcomes"
+          ],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
     }
   ]
 }

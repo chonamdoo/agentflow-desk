@@ -11,6 +11,7 @@ pub mod git_io;
 pub mod judge;
 pub mod manifest;
 pub mod metrics;
+pub mod outcomes;
 pub mod policy;
 pub mod position;
 pub mod rounds;

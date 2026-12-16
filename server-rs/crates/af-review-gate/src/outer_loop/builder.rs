@@ -1,10 +1,11 @@
-use super::{Result, current, full, git, load, now, save};
+use super::{Result, current, full, git, now, save};
 use af_adr_lint::diff::parse_unified_diff;
 use af_review_gate::eval::{
     EVAL_CASE_SCHEMA, EscapedLayer, EvalCase, EvalCaseKind, EvalCassette, EvalGuards, ExpectedSpot,
     compute_cases_seal, score_corpus, validate_iso_date,
 };
 use af_review_gate::manifest::{HunkRange, extract_hunks_and_counts};
+use af_review_gate::outcomes::{active, scores};
 use af_review_gate::sha256_hex;
 use af_review_gate::submission::{Finding, ReviewSubmission, ReviewerRef, Severity, Verdict};
 use serde::Deserialize;
@@ -221,46 +222,6 @@ pub(super) fn build(root: &Path, out: &Path, project: &str, owner: &str, day: &s
         json!({"cases":tasks.len(),"seal":seal,"prompts":prompts})
     );
     Ok(())
-}
-
-fn active(out: &Path, project: &str) -> Result<Option<Value>> {
-    let path = out.join("active-set.json");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let set = load(&path)?;
-    if set["project"] != project
-        || !set["seal"]
-            .as_str()
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || !set["head"].as_str().is_some_and(full)
-    {
-        return Err("Invalid evaluation set".into());
-    }
-    if !out.join("cases.json").exists()
-        || set["source"] != sha256_hex(&fs::read(out.join("cases.json"))?)
-    {
-        return Ok(None);
-    }
-    Ok(Some(set))
-}
-
-pub(super) fn scores(out: &Path, project: &str) -> Result<Value> {
-    let Some(set) = active(out, project)? else {
-        return Ok(Value::Null);
-    };
-    let path = out
-        .join("sets")
-        .join(set["seal"].as_str().ok_or("Missing seal")?)
-        .join("scores.json");
-    if !path.exists() {
-        return Ok(Value::Null);
-    }
-    let scores = load(&path)?;
-    if scores["seal"] != set["seal"] || scores["project"] != project {
-        return Err("Evaluation set mismatch".into());
-    }
-    Ok(scores)
 }
 
 pub(super) fn grade(

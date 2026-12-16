@@ -139,6 +139,62 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Err(err) => db_error_response(err, ctx),
             })
         }
+        Some("review-outcomes") => {
+            if !matches!(
+                ctx.grant,
+                af_policy::ElevationGrant::Owner | af_policy::ElevationGrant::MobileStandard
+            ) {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "Project access required",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let project = match run_db(ctx.db, move |db| Registry::project(db, &id)).await {
+                Ok(p) => p,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let data = ctx.data_dir.to_owned();
+            let result = tokio::task::spawn_blocking(move || {
+                let base = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|h| {
+                        h.is_absolute()
+                            && (data == h.join(".agentflow-desk")
+                                || data == h.join(".codeden")
+                                || data == h.join("Library/Application Support/AgentFlow"))
+                    })
+                    .map(|h| h.join("Library/Application Support/AgentFlow"))
+                    .unwrap_or(data);
+                af_review_gate::outcomes::read_project(
+                    Path::new(&project.path),
+                    &base.join("OuterLoop"),
+                )
+                .map_err(|_| ())
+            })
+            .await;
+            Some(match result {
+                Ok(Ok(Some(payload))) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Ok(Ok(None)) => json_error_opts(
+                    StatusCode::NOT_FOUND,
+                    "review_not_connected",
+                    "No project report connected",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                _ => json_error_opts(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "review_unavailable",
+                    "No fresh project report",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            })
+        }
         Some("files") => {
             let res = run_db(ctx.db, move |db| Registry::project(db, &id)).await;
             let project = match res {
