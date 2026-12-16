@@ -10,7 +10,7 @@
 
 같은 역할에 같은 토큰 이름을 씁니다. 터치 영역 등 플랫폼별 차이도 원본에서 정합니다. 글자 크기에 여백 토큰을 쓰지 않습니다.
 
-모바일 앱 적용은 보류 중입니다. 갤러리는 확정 시안의 색을 유지합니다. 미리보기에서 웹 색상을 쓰는 항목은 `preview.json`의 `mobilePreviewWebColors`에 명시합니다. 앱별 실제 색상은 `colors.json`의 각 플랫폼 값과 생성기 검사를 기준으로 확인합니다.
+갤러리는 확정 시안의 색을 유지합니다. 미리보기에서 웹 색상을 쓰는 항목은 `preview.json`의 `mobilePreviewWebColors`에 명시합니다. 앱별 실제 색상은 `colors.json`의 각 플랫폼 값과 생성기 검사를 기준으로 확인합니다.
 
 ## 구현 순서
 
@@ -36,4 +36,5 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - `node docs/design/agentflow-1215/check-gallery.mjs`로 갤러리와 홈 D안의 실제 연결, 테마, 입력 후보를 확인합니다.
 - `node docs/design/agentflow-1215/check-wireframe-theme.mjs`로 화면 유형별 테마 전환과 로고를 확인합니다.
 - [홈 D안](../../../design/ui/agentflow/index.html?device=Mac&theme=light#d-start)을 직접 열 수 있습니다. `?embed&device=Web&theme=dark&screen=d-start`는 갤러리 바깥에 넣는 미리보기 주소입니다. `node docs/design/agentflow-1215/check-final-composer.mjs`로 입력창과 좁은 화면의 사용량 메뉴를 확인합니다.
+- `node docs/design/agentflow-1215/check-subscription-navigation.mjs`로 서비스별 구독과 좁은 사이드바의 더보기, 리포트 연결, 휴대폰 메뉴를 닫은 뒤 초안 복구를 확인합니다.
 - `node docs/design/agentflow-1215/check-all-views.mjs`로 전체 지원 조합의 본문과 배경, 테마, 가로 넘침, 갤러리의 화면 ID와 크기를 대조합니다.

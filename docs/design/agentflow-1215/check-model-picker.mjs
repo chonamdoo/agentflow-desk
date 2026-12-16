@@ -9,7 +9,7 @@ const errors = [];
 let samples = 0;
 
 try {
-  for (const device of ["Mac", "Web", "iOS", "Android"]) {
+  for (const [device, width] of [["Mac", 1700], ["Web", 1700], ["iOS", 390], ["Android", 390], ["iOS", 239], ["Android", 239]]) {
     const mobile = device === "iOS" || device === "Android";
     const base = mobile ? ".mQuick .mod" : ".preview.model";
     const scenes = {
@@ -17,20 +17,20 @@ try {
       "base-model": base,
       "supp-composer": '[data-measure="model-picker-btn"]',
       "supp-composer-dialog": '[data-measure="model-picker-btn"]',
-      ...(mobile ? { "flow-session": ".mobile-model" } : { "d-start": ".modelToggle" })
+      ...(mobile ? { "flow-session": ".mobile-model", "d-start": ".mh-model", "d-writing": ".mh-model" } : { "d-start": ".modelToggle" })
     };
-    const page = await browser.newPage({ viewport: { width: mobile ? 390 : 1700, height: mobile ? 844 : 1070 }, offline: true });
+    const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 1070 }, offline: true });
     page.setDefaultTimeout(5000);
     page.on("pageerror", error => errors.push(error.message));
     for (const theme of ["dark", "light"]) {
       for (const [id, selector] of Object.entries(scenes)) {
-        const label = [device, theme, id].join(" ");
+        const label = [device, width, theme, id].join(" ");
         const frame = await preview(page, device, theme, id);
         assert.equal(await page.locator("#dev").inputValue(), device, label);
         assert.equal(new URL(page.url()).hash, "#" + id, label);
         const picker = frame.locator(selector + ":visible");
         await picker.waitFor();
-        const metrics = await picker.evaluate(button => {
+        const metrics = await picker.evaluate((button, mobile) => {
           const arrow = button.querySelector(":scope > svg:last-child");
           if (!arrow) return null;
           const style = getComputedStyle(button);
@@ -38,12 +38,20 @@ try {
           const icon = arrow.getBoundingClientRect();
           return {
             gap: box.right - icon.right - parseFloat(style.borderRightWidth),
-            token: style.getPropertyValue("--af-s3u").trim(),
+            token: style.getPropertyValue(mobile ? "--af-s1_5u" : "--af-s3u").trim(),
+            size: [icon.width, icon.height],
+            hit: [box.width, box.height],
+            inside: box.left >= 0 && box.right <= innerWidth && icon.left >= box.left && icon.right <= box.right,
             visible: icon.width > 0 && icon.height > 0 && getComputedStyle(arrow).visibility === "visible"
           };
-        });
+        }, mobile);
         assert(metrics?.visible, label + " missing model picker arrow");
-        assert.equal(metrics.token, "12px", label);
+        assert.equal(metrics.token, mobile ? "6px" : "12px", label);
+        if (mobile) {
+          const hit = device === "iOS" ? 44 : 48;
+          assert(metrics.inside && metrics.hit.every(v => v >= hit), label + " touch target " + metrics.hit);
+          assert.deepEqual(metrics.size, [16, 16], label);
+        }
         assert(Math.abs(metrics.gap - parseFloat(metrics.token)) < 0.5, label + " right gap " + metrics.gap);
         samples++;
       }
@@ -51,7 +59,7 @@ try {
     await page.close();
   }
   assert.deepEqual(errors, []);
-  console.log(samples, "model picker arrows passed at 12px inside the border");
+  console.log(samples, "model picker arrows passed at 12px desktop and 6px mobile");
 } finally {
   await browser.close();
 }
