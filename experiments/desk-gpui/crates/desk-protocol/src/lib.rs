@@ -53,6 +53,7 @@ pub mod search;
 pub mod sessions;
 pub mod settings_ext;
 pub mod setup;
+pub mod starter_issues;
 pub mod state;
 pub mod tool_search;
 pub mod transcript;
@@ -350,6 +351,14 @@ pub use setup::{
     BrokenExecutable, BrokenExecutableCode, SetupCheck, SetupCheckState, SetupCommand,
     SetupCompleteResponse, SetupLoginCommandResponse, SetupSettings, SetupStatusResponse,
     SetupWarning, is_setup_completed_in_settings,
+};
+pub use starter_issues::{
+    DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+    MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterIssueItem,
+    StarterIssueLinkSource, StarterIssueReasonKind, StarterIssueRevalidationResponse,
+    StarterIssueRevalidationStatus, StarterIssuesApiError, StarterIssuesErrorKind,
+    StarterIssuesListResponse, StarterIssuesStatus, normalize_starter_issue_revalidation,
+    normalize_starter_issues_list, sanitize_starter_plain_text,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{
