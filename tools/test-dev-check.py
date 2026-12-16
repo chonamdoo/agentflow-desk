@@ -566,6 +566,20 @@ class SameContentRuns(unittest.TestCase):
             self.assertFalse(self.check()[1]["cached"])
             self.assertTrue(self.check()[1]["cached"])
 
+    def test_bare_binary_name_is_resolved_on_path(self):
+        tools = self.folder / "path-bin"
+        tools.mkdir()
+        binary = tools / "af-fake-tool"
+        binary.write_text("one")
+        binary.chmod(0o755)
+        path = f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"
+        with patch.dict(os.environ, PATH=path, AF_DESK_TOOL_BIN="af-fake-tool"):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            binary.write_text("other")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+
     def test_state_lock_is_read_once_for_its_hash_and_binary(self):
         state = self.folder / "state"
         state.mkdir()
@@ -614,15 +628,18 @@ class SameContentRuns(unittest.TestCase):
 
     def test_claim_retry_stops_at_the_deadline(self):
         calls = []
+        started = time.monotonic()
 
         def replaced(path, handle):
             calls.append(path)
-            if len(calls) > 10000:
+            if time.monotonic() - started > 5:
                 raise AssertionError("claim retried past its deadline")
             return False
 
-        with patch.dict(API, live=replaced), self.assertRaisesRegex(TimeoutError, "same-check"):
-            API["claim"](contextlib.ExitStack(), self.folder, "3" * 64, time.monotonic() + 0.2)
+        with contextlib.ExitStack() as stack, patch.dict(API, live=replaced), \
+                self.assertRaisesRegex(TimeoutError, "same-check"):
+            API["claim"](stack, self.folder, "3" * 64, started + 0.2)
+        self.assertLess(time.monotonic() - started, 1.0)
         self.assertTrue(calls)
 
     def test_agent_flow_state_lock_and_its_binary_are_keyed(self):

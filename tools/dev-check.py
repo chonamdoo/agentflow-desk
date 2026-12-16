@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import subprocess
@@ -260,11 +261,20 @@ def state_inputs():
     return found
 
 
+def binary_path(folder, value):
+    if os.sep not in value and not (os.altsep and os.altsep in value):
+        found = shutil.which(value)
+        if found:
+            return Path(found)
+    return folder / value
+
+
 def surroundings(task):
     variables = sorted((name, value) for name, value in os.environ.items()
                        if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
     folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
-    binaries = [[name, shape(folder / value)] for name, value in variables if name.endswith("_BIN") and value]
+    binaries = [[name, shape(binary_path(folder, value))]
+                for name, value in variables if name.endswith("_BIN") and value]
     folders = [ROOT, *[parent for parent in reversed(folder.parents) if ROOT in parent.parents], folder]
     env_files = [[str(path), content(path)]
                  for directory in dict.fromkeys(folders) for path in sorted(directory.glob(".env*"))]
