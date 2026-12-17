@@ -10,6 +10,19 @@ final class WorkspaceNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testRepeatedSettingsFromAccountAlertsCloseBackToThePresentingRoute() {
+        let router = AppRouter()
+        router.selectedTab = .projects
+        router.push(.notifications)
+        router.push(.connectionSettings)
+        router.push(.settings)
+        router.push(.settings)
+        router.closeSettings()
+        XCTAssertEqual(router.projectsPath, [.notifications])
+        XCTAssertEqual(router.selectedTab, .projects)
+    }
+
+    @MainActor
     func testClosingSettingsRestoresOnlyItsPresentingTabAndPath() {
         for tab in AppTab.allCases {
             for route in [AppRoute.settings, .connectionSettings, .workflowSettings] {

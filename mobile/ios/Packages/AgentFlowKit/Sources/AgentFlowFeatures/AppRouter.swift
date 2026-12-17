@@ -30,6 +30,13 @@ public enum AppRoute: Hashable, Sendable {
     case capabilities
     case resultCodes
     case designReference(DesignReference)
+
+    fileprivate var isSettings: Bool {
+        switch self {
+        case .settings, .workflowSettings, .connectionSettings: true
+        default: false
+        }
+    }
 }
 
 @MainActor
@@ -55,15 +62,14 @@ public final class AppRouter {
     }
 
     var isShowingSettings: Bool {
-        switch self[keyPath: selectedPath].last {
-        case .settings, .workflowSettings, .connectionSettings: true
-        default: false
-        }
+        self[keyPath: selectedPath].last?.isSettings == true
     }
 
     func closeSettings() {
         guard isShowingSettings else { return }
-        self[keyPath: selectedPath].removeLast()
+        var path = self[keyPath: selectedPath]
+        while path.last?.isSettings == true { path.removeLast() }
+        self[keyPath: selectedPath] = path
     }
 
     public func push(_ route: AppRoute) {
