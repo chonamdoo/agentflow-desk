@@ -49,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -78,7 +77,6 @@ import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.RecallMemoryStatus
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesActions
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesUiState
 import com.agentflow.mobile.viewmodel.ApprovedMemoriesViewModel
@@ -927,6 +925,7 @@ internal fun ApprovedMemoriesRoute(
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: ApprovedMemoriesViewModel = hiltViewModel(),
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val defaultProjectId = projects.firstOrNull()?.projectId
@@ -939,6 +938,7 @@ internal fun ApprovedMemoriesRoute(
         projects = projects,
         writable = writable,
         actions = viewModel.actions,
+        onCloseSettings = onCloseSettings,
         onBack = onBack,
         onOpenPairing = onOpenPairing,
         modifier = modifier,
@@ -955,6 +955,7 @@ internal fun ApprovedMemoriesScreen(
     onBack: () -> Unit,
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val memoryGate = ConversationRecallPolicy.evaluateApprovedRecallGate(
@@ -963,8 +964,7 @@ internal fun ApprovedMemoriesScreen(
         authExpired = state.capabilitiesError == ConversationRecallBlockReason.Unauthorized,
         scope = host?.scope,
     )
-    ScreenList(modifier = modifier.testTag("approved-memories-screen"), spacing = AgentFlowSpacing.s3u) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+    SettingsLayerList(onCloseSettings, modifier, onBack, listModifier = Modifier.testTag("approved-memories-screen")) {
         item {
             ScreenTitle(
                 text = "승인한 기억",
@@ -981,7 +981,7 @@ internal fun ApprovedMemoriesScreen(
             item {
                 PrimaryActionButton("기기 연결", onOpenPairing, Modifier.fillMaxWidth())
             }
-            return@ScreenList
+            return@SettingsLayerList
         }
         if (projects.isNotEmpty()) {
             item {

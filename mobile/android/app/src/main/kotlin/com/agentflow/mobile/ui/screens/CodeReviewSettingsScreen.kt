@@ -27,7 +27,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
 import com.agentflow.mobile.core.designsystem.components.KeyValueRow
@@ -50,7 +49,6 @@ import com.agentflow.mobile.core.model.ReviewDirection
 import com.agentflow.mobile.core.model.ReviewPolicyDrafts
 import com.agentflow.mobile.core.model.ReviewSubscriptionTier
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.ReviewConfigUiState
 import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
 import java.util.UUID
@@ -74,6 +72,7 @@ internal fun CodeReviewSettingsRoute(
     modifier: Modifier = Modifier,
     viewModel: ReviewConfigViewModel = hiltViewModel(),
     changingConfigurations: () -> Boolean = LocalActivity.current.let { activity -> { activity?.isChangingConfigurations == true } },
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val entry = rememberSaveable { UUID.randomUUID().toString() }
     LaunchedEffect(host, writable, entry) { viewModel.bind(host, writable, entry) }
@@ -82,7 +81,7 @@ internal fun CodeReviewSettingsRoute(
         onDispose { if (!isChangingConfigurations()) viewModel.leave(entry) }
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
-    CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier)
+    CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier, onCloseSettings)
 }
 
 @Composable
@@ -93,17 +92,17 @@ internal fun CodeReviewSettingsScreen(
     onBack: () -> Unit,
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var picker by remember { mutableStateOf<ReviewPicker?>(null) }
     val status = state.context?.status
     val draft = state.draft
-    ScreenList(modifier = modifier.testTag("code-review-settings"), spacing = AgentFlowSpacing.s3u) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+    SettingsLayerList(onCloseSettings, modifier, onBack, listModifier = Modifier.testTag("code-review-settings")) {
         item { ScreenTitle("코드 리뷰", subtitle = "병렬 리뷰, 계정별 리뷰어와 최대 라운드") }
         if (!connected) {
             item { SettingsRow("기기 연결", subtitle = "연결한 뒤 프로젝트의 리뷰 설정을 확인하세요.", onClick = onOpenPairing) }
-            return@ScreenList
+            return@SettingsLayerList
         }
         state.loadError?.let { message ->
             item {
@@ -121,7 +120,7 @@ internal fun CodeReviewSettingsScreen(
                     tone = NoticeTone.WARN,
                 )
             }
-            return@ScreenList
+            return@SettingsLayerList
         }
         if (state.capabilityAvailable == null && !state.loading) {
             item {
@@ -133,7 +132,7 @@ internal fun CodeReviewSettingsScreen(
                     tone = NoticeTone.WARN,
                 )
             }
-            return@ScreenList
+            return@SettingsLayerList
         }
         if (state.loading && status == null) item { Text("리뷰 설정을 불러오는 중입니다.", color = tokens.fg3) }
         if (state.capabilityAvailable == true && state.projects.isEmpty() && !state.loading) {
@@ -152,7 +151,7 @@ internal fun CodeReviewSettingsScreen(
                 )
             }
         }
-        if (status == null || draft == null) return@ScreenList
+        if (status == null || draft == null) return@SettingsLayerList
         item { SummaryCard(status) }
         val lockReasons = ReviewPolicyDrafts.lockReasons(status)
         if (lockReasons.isNotEmpty()) {

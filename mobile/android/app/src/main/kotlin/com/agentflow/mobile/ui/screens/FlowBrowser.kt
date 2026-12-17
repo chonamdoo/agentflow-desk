@@ -25,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -39,7 +38,6 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.repository.BotFlow
 import com.agentflow.mobile.domain.repository.InstalledTool
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -91,6 +89,7 @@ internal fun FlowBrowser(
     schedules: () -> Unit,
     newTask: () -> Unit,
     modifier: Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     var tab by remember { mutableStateOf("코딩 작업 흐름") }
     var draft by remember { mutableStateOf(FlowDraft()) }
@@ -107,8 +106,7 @@ internal fun FlowBrowser(
     }
     BackHandler(bot != null && tab == "봇 작업 흐름") { active = null }
     key(tab, bot?.botId) {
-        ScreenList(modifier) {
-            item { BackHeader(close, label = "설정") }
+        SettingsLayerList(onCloseSettings, modifier, close) {
             item { ScreenTitle("작업 흐름", subtitle = "단계와 실행 순서를 관리합니다.") }
             item { ChoiceStrip(listOf("코딩 작업 흐름", "봇 작업 흐름", "실행 기록"), tab, { it }, { tab = it }) }
             when (tab) {
@@ -195,13 +193,13 @@ internal fun AgentConfiguration(
     tools: () -> Unit,
     health: () -> Unit,
     modifier: Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     var section by remember { mutableStateOf("AGENTS.md") }
     var retry by remember { mutableStateOf(0) }
     var installs by remember(section, retry) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
     LaunchedEffect(section, retry) { if (section == "MCP 서버") installs = workspace.installs(host) }
-    ScreenList(modifier) {
-        item { BackHeader(close, label = "설정으로") }
+    SettingsLayerList(onCloseSettings, modifier, close) {
         item { ScreenTitle("에이전트 구성") }
         item { ChoiceStrip(agentSections.keys.toList(), section, { it }, { section = it }) }
         item { SectionLabel(section) }

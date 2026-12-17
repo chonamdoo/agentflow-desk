@@ -14,7 +14,12 @@ import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.CommandEvent
+import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.Workspace
+import dagger.Lazy
+import kotlinx.serialization.json.intOrNull
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import java.io.IOException
@@ -34,6 +39,7 @@ class WorkspaceRepository @Inject constructor(
     private val registry: ActiveHostRegistry,
     private val api: WorkspaceApi,
     private val sessionExpiry: SessionExpiry,
+    private val notes: Lazy<WorkspaceNotes>,
 ) : Workspace {
     private class Rejected(message: String) : Exception(message)
 
@@ -72,6 +78,53 @@ class WorkspaceRepository @Inject constructor(
             else -> "요청을 처리하지 못했습니다 (HTTP ${code()})."
         })
     }
+
+    override suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord> =
+        request(host, write = query is ProjectQuery.Note && query.text != null) { binding ->
+            fun checkConnection() {
+                val endpoint = registry.snapshot()
+                if (endpoint == null || endpoint.binding !== binding || endpoint.isRevoked ||
+                    endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs ||
+                    profiles.activeProfile.value != host || sessionExpiry.isExpired(host) ||
+                    host.id.isBlank() || host.pairedAtEpochMs <= 0 || project.isBlank() ||
+                    MobileScope.fromWire(host.scope) !in setOf(MobileScope.MOBILE_STANDARD, MobileScope.MOBILE_READONLY)
+                ) throw Rejected("연결을 다시 확인하세요.")
+            }
+            checkConnection()
+            val record = when (query) {
+                is ProjectQuery.Note -> try {
+                    val saved = notes.get().access(noteSlot(host, project), query.text, query.expected, ::checkConnection)
+                    ProjectRecord.Note(saved)
+                } catch (_: IOException) {
+                    throw Rejected("기기 메모를 확인할 수 없습니다. 내용을 복사한 뒤 다시 열어 주세요.")
+                }
+                is ProjectQuery.Session -> {
+                    val id = query.id
+                    if (id.isBlank() || id == "." || id == "..") throw Rejected("대화를 다시 선택하세요.")
+                    val detail = api.session(binding, id).value()
+                    checkConnection()
+                    val session = detail.session
+                    if (session == null || session.id != id || session.projectId != project || !session.archivedAt.isNullOrBlank()) {
+                        throw Rejected("프로젝트 또는 대화가 바뀌었습니다. 목록을 새로 고치세요.")
+                    }
+                    if (query.git) {
+                        val status = api.changes(binding, id).value()
+                        ProjectRecord.Git(status.branch, status.ahead, status.behind, status.files.map { "${it.status}  ${it.path}" }, status.truncated)
+                    } else {
+                        ProjectRecord.Commands(detail.items.asReversed().mapNotNull { item ->
+                            if (item.sessionId != id) return@mapNotNull null
+                            val data = item.item as? JsonObject ?: return@mapNotNull null
+                            val tool = data["kind"] == JsonPrimitive("tool_call") && data["toolKind"] == JsonPrimitive("command")
+                            if (!tool && data["type"] != JsonPrimitive("command_execution")) return@mapNotNull null
+                            val code = (data["exitCode"] ?: data["exit_code"]) as? JsonPrimitive
+                            CommandEvent(item.createdAt ?: item.updatedAt, code?.intOrNull)
+                        })
+                    }
+                }
+            }
+            checkConnection()
+            record
+        }
 
     override suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) = request(host) {
         val page = api.search(it, query.trim(), project, cursor).value()

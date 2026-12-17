@@ -52,6 +52,8 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.ImageEngine
+import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
@@ -218,6 +220,8 @@ class UpdatesSettingsViewModelAndUiTest {
 
     private class FakeWorkspace : Workspace {
         var edits = 0
+        var note: suspend (ProjectQuery.Note) -> Result<ProjectRecord> = { Result.success(ProjectRecord.Note("")) }
+        override suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = note(query as ProjectQuery.Note)
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
         override suspend fun installs(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.InstalledTool>())
         override suspend fun connectors(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.ConnectorHealthSummary>())
@@ -234,6 +238,71 @@ class UpdatesSettingsViewModelAndUiTest {
             edits++
             return Result.success("ok")
         }
+    }
+
+    @Test
+    fun projectDraftSurvivesReentryAndSavePublishesOnceEvenAfterLeavingNoteTab() = runTest(testDispatcher) {
+        val repository = FakeWorkspace()
+        val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val host = hostProfile()
+        val release = CompletableDeferred<Unit>()
+        val writes = mutableListOf<ProjectQuery.Note>()
+        repository.note = { change ->
+            if (change.text != null) {
+                writes += change
+                release.await()
+            }
+            Result.success(ProjectRecord.Note(change.text ?: "initial"))
+        }
+        val editor = workspace.noteEditor(host, "atlas")
+        editor.load()
+        advanceUntilIdle()
+        editor.edit("draft")
+        workspace.forgetNotesOutside(host)
+        workspace.noteEditor(host, "atlas").load()
+        advanceUntilIdle()
+        assertEquals("draft", editor.state.value.text)
+        editor.save()
+        editor.save()
+        advanceUntilIdle()
+        assertEquals(listOf(ProjectQuery.Note("draft", "initial")), writes)
+        assertEquals("", workspace.noteEditor(host, "other").state.value.text)
+        release.complete(Unit)
+        advanceUntilIdle()
+        val reopened = workspace.noteEditor(host, "atlas")
+        assertEquals("draft", reopened.state.value.original)
+        reopened.edit("second")
+        reopened.save()
+        advanceUntilIdle()
+        assertEquals(ProjectQuery.Note("second", "draft"), writes.last())
+        val replacement = host.copy(pairedAtEpochMs = host.pairedAtEpochMs + 1)
+        workspace.forgetNotesOutside(replacement)
+        assertEquals("", editor.state.value.text)
+        assertEquals("", workspace.noteEditor(replacement, "atlas").state.value.text)
+    }
+
+    @Test
+    fun noteFailureWithoutMessageCanReloadCommittedValueAndKeepUnsavedText() = runTest(testDispatcher) {
+        val repository = FakeWorkspace()
+        val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val editor = workspace.noteEditor(hostProfile(), "atlas")
+        repository.note = { Result.failure(IllegalStateException()) }
+        editor.load()
+        advanceUntilIdle()
+        assertFalse(editor.state.value.failure.isNullOrBlank())
+        repository.note = { Result.success(ProjectRecord.Note("old")) }
+        editor.load()
+        advanceUntilIdle()
+        editor.edit("draft")
+        repository.note = { Result.failure(IllegalStateException("")) }
+        editor.save()
+        advanceUntilIdle()
+        assertFalse(editor.state.value.failure.isNullOrBlank())
+        repository.note = { Result.success(ProjectRecord.Note("new")) }
+        editor.load()
+        advanceUntilIdle()
+        assertEquals("new", editor.state.value.original)
+        assertEquals("draft", editor.state.value.text)
     }
 
     @Test
