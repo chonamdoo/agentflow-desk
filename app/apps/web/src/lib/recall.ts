@@ -120,24 +120,26 @@ export async function verifyRecallForSend(
   const recall = client.recall;
   if (!recall) return "old_server";
   if (!onlineManager.isOnline() || useConnectionStore.getState().disconnected) return "offline";
-  const results = await Promise.all(
-    check.refs.map(async (ref): Promise<RecallBlockReason | null> => {
-      try {
-        const source = await queryClient.fetchQuery({
-          queryKey: ["recall", "source", ref.sessionId, ref.itemId],
-          queryFn: () => recall.source(ref.sessionId, ref.itemId),
-          staleTime: 0,
-          gcTime: 0,
-          retry: false,
-          networkMode: "always",
-        });
-        return sameRevision(ref, source) ? null : "revision_changed";
-      } catch (error) {
-        return recallErrorReason(error);
-      }
-    }),
-  );
-  return results.find((reason) => reason !== null) ?? null;
+  const results = check.refs.map(async (ref): Promise<RecallBlockReason | null> => {
+    try {
+      const source = await queryClient.fetchQuery({
+        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
+        queryFn: () => recall.source(ref.sessionId, ref.itemId),
+        staleTime: 0,
+        gcTime: 0,
+        retry: false,
+        networkMode: "always",
+      });
+      return sameRevision(ref, source) ? null : "revision_changed";
+    } catch (error) {
+      return recallErrorReason(error);
+    }
+  });
+  for (const result of results) {
+    const reason = await result;
+    if (reason !== null) return reason;
+  }
+  return null;
 }
 
 export function invalidateRecallQueries(queryClient: QueryClient): void {
