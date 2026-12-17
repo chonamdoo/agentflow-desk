@@ -56,7 +56,7 @@ impl SettingsMetrics {
     }
 
     pub fn section_height(&self) -> f32 {
-        (type_scale::BODY * self.text_leading).ceil()
+        type_scale::BODY * self.text_leading
     }
 
     pub fn section_inset(&self) -> f32 {
@@ -472,6 +472,7 @@ pub mod composer_layout {
     pub const ACTION_GAP: f32 = space::S1_5U;
     pub const INSET: f32 = space::S3_5U;
     pub const FULL: f32 = 557.0;
+    pub const INLINE_TOOLS: f32 = FULL + COMPACT_SEND * 4.0;
     pub const PERCENT: f32 = 337.0;
     pub const MODEL: f32 = 284.0;
     pub const PANEL: f32 = component_size::COMPOSER_PANEL;
@@ -2187,6 +2188,10 @@ mod tests {
         );
         let room = metrics.navigation_fill() - component_size::ICON_LG;
         assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
+        assert_eq!(
+            metrics.section_height(),
+            type_scale::BODY * metrics.text_leading
+        );
         assert!(metrics.label_height() > metrics.hint_height());
         let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
         assert!(line >= component_size::CONTROL_LG);

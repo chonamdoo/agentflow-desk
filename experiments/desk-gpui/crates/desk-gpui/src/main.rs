@@ -18598,18 +18598,21 @@ impl DeskApp {
                         pane.render_primary_roles(palette, shared_header, cx)
                     }))
                     .child(
-                        ui_components::render_settings_section("계정", palette).pt(px(
-                            if shared_header {
-                                theme::SHELL_METRICS.settings.section_inset()
-                            } else {
-                                space::S3U
-                            },
-                        )),
-                    )
-                    .children(self.settings_subscriptions(palette, cx))
-                    .child(
-                        self.render_account_controls(view_generation, palette, cx)
-                            .when(shared_header, |controls| controls.pt(px(space::S3U))),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .child(
+                                ui_components::render_settings_section("계정", palette).pt(px(
+                                    if shared_header {
+                                        theme::SHELL_METRICS.settings.section_inset()
+                                    } else {
+                                        space::S3U
+                                    },
+                                )),
+                            )
+                            .children(self.settings_subscriptions(palette, cx))
+                            .child(self.render_account_controls(view_generation, palette, cx)),
                     )
                     .when(self.provider_accounts_state.show_accounts(), |d| {
                         d.child(self.provider_account_search_input.clone())
