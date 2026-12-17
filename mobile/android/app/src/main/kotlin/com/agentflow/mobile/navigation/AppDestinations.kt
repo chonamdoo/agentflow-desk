@@ -125,7 +125,13 @@ sealed interface AppDestination : NavKey {
 }
 
 @Serializable
-enum class ProjectStart { LIST, NEW_CHAT, TASK, CHANGES, MANAGE }
+enum class ProjectStart(val title: String) {
+    LIST("프로젝트"),
+    NEW_CHAT("새 대화"),
+    TASK("새 작업"),
+    CHANGES("Diff · PR"),
+    MANAGE("프로젝트 관리"),
+}
 
 @Serializable
 enum class SettingsStart { INDEX, FLOW, CHANNELS }

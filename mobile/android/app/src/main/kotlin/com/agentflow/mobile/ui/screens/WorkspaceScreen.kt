@@ -81,12 +81,6 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
-    val toolTitle = when (start) {
-        ProjectStart.NEW_CHAT -> "새 대화"
-        ProjectStart.TASK -> "새 작업"
-        ProjectStart.MANAGE -> "프로젝트 관리"
-        ProjectStart.LIST, ProjectStart.CHANGES -> null
-    }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
@@ -149,10 +143,10 @@ internal fun WorkspaceScreen(
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
                         val count = "${snapshot.projects.size}개"
-                        if (toolTitle == null) {
-                            AgentFlowTopBar(title = "프로젝트", subtitle = count, leading = { OpenBotsButton() })
+                        if (start == ProjectStart.LIST) {
+                            AgentFlowTopBar(title = start.title, subtitle = count, leading = { OpenBotsButton() })
                         } else {
-                            BackHeader(onBack = onBack, title = toolTitle, subtitle = count)
+                            BackHeader(onBack = onBack, title = start.title, subtitle = count)
                         }
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {

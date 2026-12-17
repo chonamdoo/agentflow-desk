@@ -633,6 +633,7 @@ fun AgentFlowAppShell(
                     }
                     val evidence: @Composable () -> Unit = {
                     EvidenceListScreen(
+                        title = route.start.title,
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
                         authExpired = homeState.authExpired,
