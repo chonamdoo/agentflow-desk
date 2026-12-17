@@ -27,6 +27,9 @@ use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectRequestUiState;
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
+#[path = "support/workbench_switch.rs"]
+mod workbench_switch;
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -510,6 +513,7 @@ pub fn run() {
     if !std::env::args().any(|arg| arg == "--isolated-client") {
         let result = Command::new(std::env::current_exe().expect("journey executable"))
             .arg("--isolated-client")
+            .args(std::env::args().skip(1).filter(|arg| arg == "--c35"))
             .env("HOME", &root)
             .env("AFDESK_HOME", &root)
             .env("AF_DESK_HOME", &root)
@@ -528,6 +532,10 @@ pub fn run() {
     let token = format!("af-1242-gpui-token-s1-{nanos}");
     let (base_url, server_guard) = start_isolated_desk_server(&root, &token, 0);
     let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+
+    if std::env::args().any(|arg| arg == "--c35") {
+        workbench_switch::run(&root, &base_url, &token, server_guard, tmp_guard);
+    }
 
     let root_s2 = root.join("server2");
     std::fs::create_dir_all(&root_s2).expect("create server2 root");
