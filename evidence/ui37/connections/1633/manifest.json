@@ -1,0 +1,94 @@
+[
+  {
+    "screen": "management",
+    "theme": "light",
+    "app": "iOS-management-light.png",
+    "sha256": "b40ba53b9f7ff9f0f20c61aace8c79b7e77c66b7da7a1365d59208401d710c9b",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "afterRefresh",
+    "theme": "light",
+    "app": "iOS-afterRefresh-light.png",
+    "sha256": "8328bc9d37b86beb2ecd901a21d3116b934d13864e83ed14d9e8b898a7790ec0",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "mcpDetail",
+    "theme": "light",
+    "app": "iOS-mcpDetail-light.png",
+    "sha256": "1c9bc11966564def01ae62889d793892fd147e0b058d9869b14664253126be7b",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "connManage",
+    "theme": "light",
+    "app": "iOS-connManage-light.png",
+    "sha256": "c8db8e0d2a608ae12853aef5bed1cc04894ceb1a91e93d2be455525663fa0dc4",
+    "width": 1170,
+    "height": 2532,
+    "reference": "ref-connManage-light.png",
+    "referenceHash": "bc9ca635e213751fc96deb8572d924db2903b17492bec186a55097d267e9705c",
+    "differentPixels": 2854193
+  },
+  {
+    "screen": "usedApps",
+    "theme": "light",
+    "app": "iOS-usedApps-light.png",
+    "sha256": "5fb79b8ac238d73bd468058ae82c8527fa791329dd51a1bb40540e25469f4823",
+    "width": 1170,
+    "height": 2532,
+    "reference": "ref-usedApps-light.png",
+    "referenceHash": "1bfced931722445d90b33a15c4ff6a0441e0c387658d619f947345997bfe4efd",
+    "differentPixels": 2809177
+  },
+  {
+    "screen": "management",
+    "theme": "dark",
+    "app": "iOS-management-dark.png",
+    "sha256": "8b32bf04f02d4b7a4fb2ca08c775e067cdc9f8e348116de4ac5174d0ef76bae3",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "afterRefresh",
+    "theme": "dark",
+    "app": "iOS-afterRefresh-dark.png",
+    "sha256": "8a812b986aed23c7c9b08126501383722108f6bfb306673d4683cb48ea35849c",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "mcpDetail",
+    "theme": "dark",
+    "app": "iOS-mcpDetail-dark.png",
+    "sha256": "d9b5f6dedd63c37262554d6780f1d7e1705ad674141683dba7bba83fa15a9add",
+    "width": 1170,
+    "height": 2532
+  },
+  {
+    "screen": "connManage",
+    "theme": "dark",
+    "app": "iOS-connManage-dark.png",
+    "sha256": "0aa6e372d2c7ec99b20a665e763fa3b947c95d063940776449807aa2a9507642",
+    "width": 1170,
+    "height": 2532,
+    "reference": "ref-connManage-dark.png",
+    "referenceHash": "87df615c4f9126e24ab475a6315e8f311ed226824599fa698ca26a12f1667639",
+    "differentPixels": 2961879
+  },
+  {
+    "screen": "usedApps",
+    "theme": "dark",
+    "app": "iOS-usedApps-dark.png",
+    "sha256": "1be5b92e2a6ad0bfb27e32cfaf3ca0f0eac53a8ba4e20f1e342a4ce374fa8021",
+    "width": 1170,
+    "height": 2532,
+    "reference": "ref-usedApps-dark.png",
+    "referenceHash": "5058e7d355681d29b71d7cafe43a54bde964e50fa0425785279a2deaee4102d6",
+    "differentPixels": 2962440
+  }
+]

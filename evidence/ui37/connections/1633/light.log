@@ -1,0 +1,12 @@
+LISTFRAMES (16.0, 531.3333129882812, 358.0, 52.0) (16.0, 595.3333129882812, 358.0, 52.0)
+    t =    13.96s Added attachment named 'usedApps'
+GUIDEFRAME (16.0, 661.6666666666667, 358.0, 94.33333333333337)
+    t =    17.69s Added attachment named 'connManage'
+    t =    22.14s Added attachment named 'mcpDetail'
+DISCONNECT1633
+    t =    30.42s Added attachment named 'afterRefresh'
+    t =    33.86s Added attachment named 'management'
+	 Executed 1 test, with 0 failures (0 unexpected) in 34.096 (34.099) seconds
+	 Executed 1 test, with 0 failures (0 unexpected) in 34.096 (34.100) seconds
+	 Executed 1 test, with 0 failures (0 unexpected) in 34.096 (34.101) seconds
+** TEST SUCCEEDED **
