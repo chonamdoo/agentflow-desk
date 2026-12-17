@@ -213,7 +213,7 @@ struct ScheduleCalendarSection: View {
             .padding(.bottom, AgentFlowSpace.u2)
             if items.isEmpty {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    Text(isLoading ? "일정을 불러오는 중…" : window.range.emptyTitle)
+                    Text(isLoading ? "일정을 불러오는 중…" : window.emptyListTitle(for: occurrences))
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg2)
                     if !isLoading {

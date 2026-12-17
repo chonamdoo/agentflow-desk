@@ -90,6 +90,19 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         XCTAssertEqual(items[0].statusLabel, "예정")
     }
 
+    func testEmptySelectedDayDoesNotHideOtherDaysWithRuns() {
+        let window = ScheduleCalendarWindow(range: .month, containing: date(2026, 12, 17), calendar: seoul)
+        let tomorrow = ScheduleCalendarOccurrence(
+            id: "next", routineId: "daily", botId: "bot", botName: "봇", title: "요약",
+            scheduledAtMs: Int64(date(2026, 12, 18, 9).timeIntervalSince1970 * 1000), status: "upcoming"
+        )
+        XCTAssertTrue(window.occurrences([tomorrow], on: window.selectedDay, calendar: seoul).isEmpty)
+        XCTAssertEqual(window.emptyListTitle(for: [tomorrow]), ScheduleCalendarRange.day.emptyTitle)
+        XCTAssertEqual(window.emptyListTitle(for: []), ScheduleCalendarRange.month.emptyTitle)
+        let nextMonth = window.shifted(by: 1, calendar: seoul)
+        XCTAssertEqual(nextMonth.emptyListTitle(for: [tomorrow]), ScheduleCalendarRange.month.emptyTitle)
+    }
+
     func testEmptyTitlesDifferByRange() {
         XCTAssertEqual(Set(ScheduleCalendarRange.allCases.map(\.emptyTitle)).count, 3)
         XCTAssertEqual(ScheduleCalendarRange.allCases.map(\.label), ["일간", "주간", "월간"])

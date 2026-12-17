@@ -183,6 +183,12 @@ public struct ScheduleCalendarWindow: Sendable, Equatable {
         }
     }
 
+    public func emptyListTitle(for items: [ScheduleCalendarOccurrence]) -> String {
+        range == .month && items.contains(where: { contains($0.scheduledAt) })
+            ? ScheduleCalendarRange.day.emptyTitle
+            : range.emptyTitle
+    }
+
     public func occurrences(
         _ items: [ScheduleCalendarOccurrence],
         on day: Date,
