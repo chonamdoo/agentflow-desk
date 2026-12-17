@@ -1,0 +1,21 @@
+UIAutomator
+화면 | 제목 | 카드 수 | 표시
+before-light | 확인 2 | 2 | file.edit → README.md, docs.reject → docs 공개 채널
+offline-light | 확인 | 0 | 최신 상태를 받지 못했습니다 · 다시 시도
+restored-light | 확인 2 | 2 | file.edit → README.md, docs.reject → docs 공개 채널
+before-dark | 확인 2 | 2 | file.edit → README.md, docs.reject → docs 공개 채널
+offline-dark | 확인 | 0 | 최신 상태를 받지 못했습니다 · 다시 시도
+restored-dark | 확인 2 | 2 | file.edit → README.md, docs.reject → docs 공개 채널
+
+GET /api/bots/approvals?status=pending
+done @before-light
+server-pending 2
+done @offline-light
+server-pending 2
+done @restored-light
+server-pending 2
+done @before-dark
+done @offline-dark
+server-pending 2
+done @restored-dark
+server-pending 2
