@@ -645,6 +645,38 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
         1
     );
 
+    assert_eq!(cohort_resp["regressionReview"]["candidates"], json!([]));
+    let incident = |index: u64, run: &str, test: &str, confirmed: bool| {
+        json!({
+            "incidentId":format!("inc-{index}"),"runId":run,"ownerConfirmed":confirmed,
+            "classification":"confirmed_recurrence","linkedIssueId":"issue-1","linkedRegressionTestId":test
+        })
+    };
+    let (status,observed)=http_req(port,Method::POST,"/api/af/retro/incident-cohort",Some(json!({
+        "projectId":project_id,"cohortScope":"all_started_runs","totalStartedRuns":4,
+        "startedRuns":[
+            {"runId":"a","status":"done","startedAt":"2026-12-01T00:00:00Z"},
+            {"runId":"b","status":"aborted","startedAt":"2026-12-02T00:00:00Z"},
+            {"runId":"c","status":"active","startedAt":"2026-12-03T00:00:00Z"},
+            {"runId":"d","status":"done","verifyError":1,"startedAt":"2026-12-04T00:00:00Z"}
+        ],
+        "incidents":[incident(1,"a","cards",true),incident(2,"a","cards",true),
+            incident(3,"b","cards",true),incident(4,"c","cards",true),incident(5,"d","cards",true),
+            incident(6,"a","badge",true),incident(7,"b","badge",false),incident(8,"other","badge",true)],
+        "deployedSampleRunIds":["b"]
+    }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        observed["regressionReview"],
+        json!({
+            "requiresHumanReview":true,"excludedConfirmedIncidents":2,
+            "candidates":[{"issueId":"issue-1","regressionTestId":"cards","distinctTerminalRuns":2,"inDeployedSample":1,"outsideDeployedSample":1}]
+        })
+    );
+    assert_eq!(observed["effectVerified"], false);
+    assert_eq!(observed["mutatesLedger"], false);
+    eprintln!("cohort review {}", observed["regressionReview"]);
+
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&lock_dir);
