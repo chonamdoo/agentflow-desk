@@ -15039,13 +15039,7 @@ impl DeskApp {
             } else {
                 self.show_sidebar
             };
-            if !visible {
-                0.
-            } else if self.center_mode == CenterMode::Settings {
-                theme::SHELL_METRICS.sidebar.max_width
-            } else {
-                rail_width(viewport)
-            }
+            if !visible { 0. } else { rail_width(viewport) }
         } else if self.show_sidebar
             && self.center_mode == CenterMode::Bots
             && viewport >= DESKTOP_RAIL_MIN
@@ -21144,42 +21138,30 @@ impl Render for DeskApp {
             .text_color(rgb(palette.fg))
             .child(
                 render_fill_row_clip()
-                    .when(self.workspace_rail_width(viewport_width) > 0., |d| {
+                    .when(rail_width > 0., |d| {
+                        let navigation = (self.center_mode == CenterMode::Settings).then(|| {
+                            (
+                                self.render_settings_navigation(palette, cx),
+                                self.settings_navigation_scroll.clone(),
+                            )
+                        });
+                        let strip = (!subscriptions.is_empty())
+                            .then(|| self.subscription_strip(&subscriptions, visible, palette, cx));
+                        let sidebar = if navigation.is_some() || strip.is_some() {
+                            self.task_pane.update(cx, |pane, cx| {
+                                pane.render_sidebar(window, cx, navigation, strip)
+                                    .into_any_element()
+                            })
+                        } else {
+                            self.task_pane.clone().into_any_element()
+                        };
                         d.child(
                             div()
-                                .w(px(self.workspace_rail_width(viewport_width)))
+                                .w(px(rail_width))
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().min_h_0().flex_1().child(
-                                    if self.center_mode == CenterMode::Settings {
-                                        let navigation =
-                                            self.render_settings_navigation(palette, cx);
-                                        self.task_pane.update(cx, |pane, cx| {
-                                            pane.render_sidebar(
-                                                window,
-                                                cx,
-                                                Some((
-                                                    navigation,
-                                                    self.settings_navigation_scroll.clone(),
-                                                )),
-                                            )
-                                            .into_any_element()
-                                        })
-                                    } else {
-                                        self.task_pane.clone().into_any_element()
-                                    },
-                                ))
-                                .when(!subscriptions.is_empty(), |column| {
-                                    column.child(self.subscription_strip(
-                                        &subscriptions,
-                                        visible,
-                                        palette,
-                                        cx,
-                                    ))
-                                }),
+                                .child(sidebar),
                         )
                     })
                     .child(workspace_col),

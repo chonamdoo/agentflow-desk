@@ -501,16 +501,23 @@ async fn assert_empty_project_layout(
         })
     })
     .expect("install project layout probe");
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("install sidebar layout probe");
     #[cfg(feature = "gallery-observe")]
     capture_product(cx, app, window, "project").await;
     {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
         assert_eq!(DESKTOP_RAIL_MIN, 970.0, "desktop rail threshold");
         for (viewport, expected) in [
-            (1024.0, 270.0),
-            (1280.0, 270.0),
-            (1440.0, 302.4),
-            (1600.0, 312.0),
+            (1024.0, 240.0),
+            (1280.0, 243.2),
+            (1440.0, 272.0),
+            (1600.0, 272.0),
         ] {
             assert!(
                 (rail_width(viewport) - expected).abs() <= 0.05,
@@ -548,7 +555,7 @@ async fn assert_empty_project_layout(
                 0.
             }
         } else if sidebar {
-            270.
+            243.2
         } else {
             0.
         };
@@ -557,6 +564,15 @@ async fn assert_empty_project_layout(
             "{width}x{height}: workspace rail width"
         );
         let geometry = probe.lock().expect("read geometry");
+        if rail > 0. {
+            let footer = geometry
+                .get("sidebar-footer")
+                .expect("visible sidebar footer");
+            assert!(
+                (f32::from(footer.size.width) + crate::theme::border::HAIRLINE - rail).abs() < 1.
+            );
+            assert_eq!(footer.size.height, px(55.), "footer without a subscription");
+        }
         let visible = |key| {
             let b = *geometry
                 .get(key)
@@ -720,6 +736,7 @@ async fn assert_empty_project_layout(
         .update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))
         .expect("restore wide window");
     app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
         app.thread_pane
             .update(cx, |pane, _| pane.layout_probe = None)
     })
