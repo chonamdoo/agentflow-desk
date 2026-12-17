@@ -85,6 +85,7 @@ export function ComposerBox({
   onOpenSuggestions,
   textareaRef,
   focusOnMount,
+  projectStart = false,
   combobox,
   menu,
   pinnedBanner,
@@ -103,6 +104,7 @@ export function ComposerBox({
   onOpenSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
+  projectStart?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
@@ -138,6 +140,10 @@ export function ComposerBox({
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
+      if (projectStart && (!focusOnMount || window.matchMedia?.("(pointer: coarse)").matches)) {
+        initialFocusDoneRef.current = true;
+        return;
+      }
       const reloadFocus = reloadFocusPending(draftKey);
       if (!focusOnMount && !reloadFocus) return;
       if (
@@ -161,7 +167,7 @@ export function ComposerBox({
       initialFocusDoneRef.current = true;
       node.focus({ preventScroll: true });
     },
-    [draftKey, focusOnMount, locked, ref],
+    [draftKey, focusOnMount, locked, projectStart, ref],
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
@@ -179,13 +185,16 @@ export function ComposerBox({
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
   useComposerBounds(box);
 
+  const lastFocusToken = useRef(focusToken);
   useEffect(() => {
-    if (focusToken > 0) {
+    const changed = lastFocusToken.current !== focusToken;
+    lastFocusToken.current = focusToken;
+    if (focusToken > 0 && (!projectStart || changed)) {
       ref.current?.focus();
       const end = ref.current?.value.length ?? 0;
       ref.current?.setSelectionRange(end, end);
     }
-  }, [focusToken, ref]);
+  }, [focusToken, projectStart, ref]);
 
   const invoke = (key: "@" | "/") => {
     const field = ref.current;
@@ -246,6 +255,24 @@ export function ComposerBox({
     void attach(Array.from(e.dataTransfer.files));
   };
 
+  const shortcuts = onCaret && onOpenSuggestions && (
+    <div className="message-shortcuts">
+      <button type="button" onClick={() => invoke("@")}>
+        <strong>@</strong> {t("composer.mention")}
+      </button>
+      <button type="button" onClick={() => invoke("/")}>
+        <strong>/</strong> {t("composer.skillsGroup")}
+      </button>
+    </div>
+  );
+  const voice = (
+    <div
+      className="message-voice"
+      data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
+    >
+      <VoiceButton dictation={dictation} />
+    </div>
+  );
   return (
     <div className="message-dock">
       <div className="relative">
@@ -329,16 +356,7 @@ export function ComposerBox({
           />
           <DictationStrip dictation={dictation} />
           <ComposerToolbar className="message-responsive" data-expanded={more}>
-            {onCaret && onOpenSuggestions && (
-              <div className="message-shortcuts">
-                <button type="button" onClick={() => invoke("@")}>
-                  <strong>@</strong> {t("composer.mention")}
-                </button>
-                <button type="button" onClick={() => invoke("/")}>
-                  <strong>/</strong> {t("composer.skillsGroup")}
-                </button>
-              </div>
-            )}
+            {!projectStart && shortcuts}
             <input
               ref={fileInput}
               type="file"
@@ -351,7 +369,11 @@ export function ComposerBox({
               }}
             />
             {beforeAttach}
-            <ComposerAttachButton text={attachText} onClick={() => fileInput.current?.click()} />
+            <ComposerAttachButton
+              aria-label={attachText}
+              text={attachText}
+              onClick={() => fileInput.current?.click()}
+            />
             <Button
               type="button"
               variant="ghost"
@@ -367,14 +389,11 @@ export function ComposerBox({
             {options}
             <div className="message-send">
               {actions && <div className="message-actions">{actions}</div>}
-              <div
-                className="message-voice"
-                data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
-              >
-                <VoiceButton dictation={dictation} />
-              </div>
+              {!projectStart && voice}
               {children}
             </div>
+            {projectStart && shortcuts}
+            {projectStart && voice}
           </ComposerToolbar>
         </ComposerFrame>
         {footer && <div className="message-footer">{footer}</div>}

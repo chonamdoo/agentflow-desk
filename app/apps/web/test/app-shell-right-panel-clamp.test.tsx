@@ -165,6 +165,8 @@ describe("PM start shell", () => {
         </ClientProvider>,
       );
       expect(await screen.findByTestId("pm-starter-structure")).toBeTruthy();
+      const field = screen.getByRole("textbox", { name: "Message" });
+      expect(document.activeElement === field).toBe(width >= 768);
       expect(screen.getByRole("link", { name: "Work panel" }).getAttribute("href")).toContain(
         empty.id,
       );

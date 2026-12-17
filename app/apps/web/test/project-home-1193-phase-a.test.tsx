@@ -449,6 +449,11 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       name: MESSAGES.ko["composer.messageAria"],
     }) as HTMLTextAreaElement;
     expect(box.placeholder).toBe(MESSAGES.ko["pm.start.placeholder"]);
+    const permission = screen.getByRole("button", { name: MESSAGES.ko["role.readonly"] });
+    fireEvent.click(permission);
+    expect(await screen.findByText(MESSAGES.ko["role.readonlyTip"])).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(MESSAGES.ko["role.readonlyTip"])).toBeNull());
     fireEvent.click(screen.getByTestId("pm-starter-structure"));
     expect(box.value).toBe(MESSAGES.ko["pm.start.structureDraft"]);
     expect(send).not.toHaveBeenCalled();

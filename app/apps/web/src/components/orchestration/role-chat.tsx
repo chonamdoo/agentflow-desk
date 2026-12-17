@@ -24,6 +24,7 @@ import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
 import { Button } from "@/components/ui/button";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
@@ -420,7 +421,8 @@ export function StartComposer({
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
-        focusOnMount={role === "orchestrator" && !drawerNav}
+        projectStart={focusedStart}
+        focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
         combobox={
           suggestions.open
             ? {
@@ -474,9 +476,17 @@ export function StartComposer({
                   <ChevronDown aria-hidden="true" />
                 </Link>
               </Button>
-              <span className="pm-permission" title={t("role.readonlyTip")}>
-                {t("role.readonly")}
-              </span>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="ghost" size="sm" type="button" className="pm-permission">
+                    {t("role.readonly")}
+                    <ChevronDown aria-hidden="true" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" side="top" aria-label={t("role.readonly")}>
+                  {t("role.readonlyTip")}
+                </PopoverContent>
+              </Popover>
             </>
           ) : activeHomeController ? (
             <div className="flex min-w-0 flex-1 items-center">
@@ -510,7 +520,7 @@ export function StartComposer({
           data-composer-submit=""
           onClick={() => void submit()}
           disabled={!canSend || isBusy}
-          aria-label={t("role.send")}
+          aria-label={t(focusedStart ? "pm.start.send" : "role.send")}
         >
           <span className="message-submit-label">
             {t(focusedStart ? "pm.start.send" : "role.send")}
