@@ -635,3 +635,118 @@ async fn qa_grouping_discard_and_bounded_rooms_http_e2e() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn qa_node_recovery_report_on_expired_running_lease_is_recorded_http_e2e() {
+    let (root, port, state, task) = spawn_test_server("expiry-recovery").await;
+    let repo_path = root.join("repo");
+
+    let (st, proj) = send_json(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "path": repo_path.display().to_string(), "name": "QaExpiryRecovery" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, _) = send_json(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&json!({
+            "nodeId": "mac-qa-rec",
+            "sessionId": "qa-sess-rec",
+            "label": "recovery-node",
+            "platforms": ["android"],
+            "simulators": [{ "platform": "android", "udidOrAvd": "rec-android-1" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        port,
+        "POST",
+        "/api/qa/requests",
+        Some(&json!({
+            "requestId": "req-http-rec",
+            "projectId": pid,
+            "afRun": "run-http-rec",
+            "commitSha": "7c1e4d9",
+            "suiteId": "af-mobile-smoke",
+            "requiredPlatforms": ["android"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        port,
+        "POST",
+        "/api/qa/requests/req-http-rec/approve",
+        Some(&json!({ "approvedBy": "owner" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, claimed) = send_json(
+        port,
+        "POST",
+        "/api/qa-node/claim",
+        Some(&json!({ "nodeId": "mac-qa-rec", "platforms": ["android"], "leaseTtlMs": 5_000 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lease_id = claimed["job"]["leaseId"]
+        .as_str()
+        .expect("leaseId")
+        .to_string();
+    let (st, started) = send_json(
+        port,
+        "POST",
+        "/api/qa-node/jobs/req-http-rec/android/1/started",
+        Some(&json!({ "leaseId": lease_id, "nodeId": "mac-qa-rec", "leaseTtlMs": 40 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(started["state"], "running");
+
+    tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+
+    let recovery = json!({
+        "leaseId": lease_id,
+        "nodeId": "mac-qa-rec",
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    });
+    let mut foreign = recovery.clone();
+    foreign["leaseId"] = json!("lease-not-held");
+    let report_path = "/api/qa-node/jobs/req-http-rec/android/1/report";
+
+    let (st, rejected) = send_json(port, "POST", report_path, Some(&foreign)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "stale_lease");
+    assert!(rejected["error"]["cancelRequested"].is_null());
+
+    let (st, recovered) = send_json(port, "POST", report_path, Some(&recovery)).await;
+    assert_eq!(st, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+
+    let (st, replay) = send_json(port, "POST", report_path, Some(&recovery)).await;
+    assert_eq!(st, StatusCode::OK, "{replay}");
+    assert_eq!(replay, recovered);
+
+    let (st, after) = send_json(port, "GET", "/api/qa/requests/req-http-rec", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after["attempts"][0]["state"], "reported");
+    assert_eq!(after["attempts"][0]["verdict"], "BLOCKED");
+
+    task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
