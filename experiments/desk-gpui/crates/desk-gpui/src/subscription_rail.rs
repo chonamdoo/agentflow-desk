@@ -358,10 +358,8 @@ impl DeskApp {
     ) -> Div {
         let button = |id, title| crate::ui_components::render_settings_button(id, title, palette);
         let label = |title: &'static str, hint: String| {
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
+            crate::ui_components::render_fill_column_wide()
+                .max_w_full()
                 .gap(px(space::S1U))
                 .child(
                     div()
