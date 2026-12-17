@@ -267,6 +267,13 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
     let client =
         DeskClient::new(DeskConfig::new(&base_url, TOKEN).expect("config")).expect("client");
 
+    let initial = client
+        .get_usage_limits()
+        .await
+        .expect("initial usage")
+        .summary
+        .expect("initial subscription summary");
+    assert!(initial.entries.is_empty());
     let mut ids = Vec::new();
     for provider in ["claude", "codex", "agy"] {
         let created = client
@@ -329,6 +336,23 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
             .unwrap_or_default();
         assert_eq!(disabled.iter().any(|id| id == "claude"), !enabled);
         assert!(!disabled.iter().any(|id| id == "codex" || id == "agy"));
+        let refreshed = client
+            .get_usage_limits()
+            .await
+            .expect("refresh after provider switch")
+            .summary
+            .expect("updated subscription summary");
+        assert_eq!(refreshed.entries.len(), if enabled { 3 } else { 2 });
+        assert_eq!(
+            refreshed.entries.iter().any(|row| row.provider == "claude"),
+            enabled
+        );
+        assert!(
+            refreshed
+                .entries
+                .iter()
+                .all(|row| row.remaining_percent.is_none())
+        );
     }
     server.shutdown();
 }
