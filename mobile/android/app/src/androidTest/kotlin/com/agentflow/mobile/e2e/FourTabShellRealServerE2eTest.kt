@@ -11,8 +11,6 @@ import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollToIndexAction
-import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -24,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -122,23 +121,26 @@ class FourTabShellRealServerE2eTest {
             waitForText("agentflow-desk", 15_000L)
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
-            val tabs = composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
-            fun openProjectTab(label: String) {
-                tabs.performScrollToNode(hasText(label))
-                composeRule.onNode(hasAnyAncestor(hasTestTag("project-detail-chip-row")) and hasText(label)).performClick()
+            composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
+            val detail = composeRule.onNodeWithTag("project-detail-list")
+            composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
+            fun openProjectTool(label: String) {
+                detail.performScrollToNode(hasText(label))
+                composeRule.onNodeWithText(label).performScrollTo().performClick()
                 composeRule.waitForIdle()
             }
-            openProjectTab("생각 정리")
+            openProjectTool("생각 정리")
             waitForText("프로젝트 메모", 10_000L)
             composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("project-note-close").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("project-note").assertDoesNotExist()
-            openProjectTab("생각 정리")
+            openProjectTool("생각 정리")
             composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("project-note-close").performClick()
             composeRule.waitForIdle()
-            openProjectTab("Git · 터미널")
+            openProjectTool("Git · 터미널")
+            detail.performScrollToNode(hasText("터미널 기록"))
             composeRule.onNodeWithText("터미널 기록").performScrollTo().performClick()
             composeRule.waitUntil(10_000L) {
                 hasAnyText("활성 대화가 없습니다") || hasAnyText("명령 원문과 출력은 표시하지 않습니다.")
@@ -149,8 +151,9 @@ class FourTabShellRealServerE2eTest {
             }
             composeRule.onAllNodesWithText("조회 실패").assertCountEquals(0)
 
-            composeRule.onNodeWithText("프로젝트 목록").performClick()
-            composeRule.openBotsFromHeader()
+            detail.performScrollToIndex(0)
+            composeRule.onNodeWithContentDescription("프로젝트 목록").performClick()
+            composeRule.openBotsFromProjectMenu()
             val botsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             waitForText("개인 봇", 15_000L)
             val personalBounds = composeRule.onNodeWithText("개인 봇").assertIsDisplayed().getUnclippedBoundsInRoot()

@@ -5,13 +5,19 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,7 +30,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.testTag
+import com.agentflow.mobile.core.designsystem.components.AgentFlowSegmentedTabs
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -45,8 +54,8 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.ProjectStart
-import com.agentflow.mobile.ui.components.AgentFlowTopBar
-import com.agentflow.mobile.ui.components.OpenBotsButton
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
@@ -54,9 +63,11 @@ import kotlinx.coroutines.launch
 
 private enum class ProjectList(val label: String) { ALL("전체"), RECENT("최근"), PINNED("고정") }
 private enum class ProjectTab(val label: String) {
-    OVERVIEW("개요"), TASKS("작업 · PR"), NOTE("생각 정리"), RECORDS("Git · 터미널"),
-    ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"), PM("담당 PM"),
+    OVERVIEW("개요"), TASKS("이슈 · PR"), BOTS("담당 봇"),
+    RECORDS("Git · 터미널"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"),
 }
+private val projectTabs = listOf(ProjectTab.OVERVIEW, ProjectTab.TASKS, ProjectTab.BOTS)
+private val projectTools = ProjectTab.entries.filterNot { it in projectTabs }
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
     ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
@@ -81,10 +92,13 @@ internal fun WorkspaceScreen(
     modifier: Modifier = Modifier,
     start: ProjectStart = ProjectStart.LIST,
     onBack: () -> Unit,
+    onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
+    var managing by rememberSaveable { mutableStateOf(false) }
+    var showTools by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
     var pins by remember(host.id) { mutableStateOf(workspace.pins(host)) }
@@ -98,6 +112,7 @@ internal fun WorkspaceScreen(
     fun open(id: String?) {
         onSelectProject(id)
         tab = ProjectTab.OVERVIEW
+        managing = false
         error = null
     }
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
@@ -132,46 +147,60 @@ internal fun WorkspaceScreen(
     BackHandler(selected != null, onBack = ::back)
     val projects = remember(snapshot.projects, query, filter, pins) {
         val term = query.trim()
-        val matched = snapshot.projects.filter { p ->
-            p.name.contains(term, true) || p.sessions.any { it.title.contains(term, true) }
+        val matched = snapshot.projects.map { p -> p to p.activeProjectSessions() }.filter { (p, sessions) ->
+            p.name.contains(term, true) || sessions.any { it.title.contains(term, true) }
         }
         when (filter) {
-            ProjectList.ALL -> matched.sortedByDescending { it.pinned }
-            ProjectList.RECENT -> matched.filter { it.sessions.isNotEmpty() }.sortedByDescending { it.sessions.first().updatedAtEpochMs }
-            ProjectList.PINNED -> matched.filter { p -> p.pinned || p.sessions.any { it.sessionId in pins } }
+            ProjectList.ALL -> matched.sortedByDescending { it.first.pinned }
+            ProjectList.RECENT -> matched.filter { it.second.isNotEmpty() }.sortedByDescending { it.second.maxOf { session -> session.updatedAtEpochMs } }
+            ProjectList.PINNED -> matched.filter { (p, sessions) -> p.pinned || sessions.any { it.sessionId in pins } }
         }
     }
     Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             if (splitProjects || selected == null) {
-                ScreenList(if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f)) {
+                ScreenList(
+                    if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f),
+                    spacing = androidx.compose.ui.unit.Dp.Hairline,
+                ) {
                     item {
-                        val count = "${snapshot.projects.size}개"
-                        if (start == ProjectStart.LIST) {
-                            AgentFlowTopBar(title = start.title, subtitle = count, leading = { OpenBotsButton() })
-                        } else {
-                            BackHeader(onBack = ::back, title = start.title, subtitle = count)
-                        }
+                        if (start == ProjectStart.LIST) ProjectListHeader(onOpenDrawer)
+                        else BackHeader(onBack = ::back, title = start.title, subtitle = "${snapshot.projects.size}개")
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
-                        Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
-                            TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
+                            TextButton(
+                                onClick = { showTools = !showTools },
+                                modifier = Modifier.semantics { stateDescription = if (showTools) "펼쳐짐" else "접힘" },
+                            ) {
+                                Text(if (filter == ProjectList.ALL) "필터 및 작업" else "필터 · ${filter.label}")
+                            }
                         }
-                        SettingsRow("전체 작업 · PR", subtitle = "변경 증거와 세션 복구", onClick = onAllWork)
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                            ProjectList.entries.forEach { mode -> FilterPill(mode.label, filter == mode, { filter = mode }) }
+                        if (showTools) {
+                            WorkspaceChoices(ProjectList.entries, filter, { it.label }, { filter = it })
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
+                                TextButton(onAllWork) { Text("전체 작업 · PR") }
+                            }
                         }
+                        if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
+                        SectionLabel("프로젝트 ${projects.size}개", Modifier.padding(vertical = AgentFlowSpacing.s2u))
                     }
-                    if (!online) item { TextButton(onRefresh) { Text("연결 오류 · 다시 시도") } }
                     if (projects.isEmpty()) item { Text(if (snapshot.projects.isEmpty()) "등록된 프로젝트가 없습니다" else "검색 결과가 없습니다") }
-                    items(projects, key = { it.projectId }) { p ->
-                        DsCard(onClick = {
-                            open(p.projectId)
-                            if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) show(ProjectForm.START)
-                        }, modifier = Modifier.testTag("project-${p.projectId}")) {
-                            Text(p.name)
-                            Text("${if (p.pinned) "고정 · " else ""}대화 ${p.sessions.size}개 · ${p.defaultModel ?: "기본 모델"}")
-                        }
+                    itemsIndexed(projects, key = { _, entry -> entry.first.projectId }) { index, (p, sessions) ->
+                        NavigationGroupRow(
+                            title = p.name,
+                            subtitle = "${if (p.pinned) "고정 · " else ""}대화 ${sessions.size}개 · ${p.defaultModel ?: "기본 모델"}",
+                            icon = DsIcons.Folder,
+                            index = index,
+                            count = projects.size,
+                            isCurrent = selected == p.projectId,
+                            modifier = Modifier.testTag("project-${p.projectId}"),
+                            onClick = {
+                                open(p.projectId)
+                                if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) show(ProjectForm.START)
+                            },
+                        )
                     }
                 }
             }
@@ -191,34 +220,63 @@ internal fun WorkspaceScreen(
                             }
                         }
                     }
-                    ScreenList(Modifier.weight(1f)) {
-                        item { BackHeader(onBack = ::back, label = "프로젝트 목록") }
+                    ScreenList(Modifier.weight(1f).testTag("project-detail-list")) {
+                        item {
+                            ProjectDetailHeader(
+                                onBack = if (splitProjects && start != ProjectStart.LIST) null else ::back,
+                                onSearch = onSearch,
+                                onAllWork = onAllWork,
+                            )
+                        }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
                             return@ScreenList
                         }
+                        val active = project.activeProjectSessions()
+                        val selectedTab = if (tab in projectTools) ProjectTab.OVERVIEW else tab
                         item {
                             ScreenTitle(project.name)
+                            AgentFlowSegmentedTabs(projectTabs, selectedTab, { it.label }, {
+                                tab = it
+                                managing = false
+                            }, Modifier.testTag("project-detail-chip-row"))
                             if (!online) TextButton(onRefresh) { Text("연결 오류 · 다시 시도") }
                             else if (!writable) Text("읽기 전용")
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
-                                TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
-                            }
-                            WorkspaceChoices(ProjectTab.entries, tab, { it.label }, {
-                                if (it == ProjectTab.NOTE) showNote = true else tab = it
-                            }, Modifier.testTag("project-detail-chip-row"))
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
                         }
-                        when (tab) {
-                            ProjectTab.OVERVIEW -> {
-                                item {
-                                    SettingsRow("활성 대화 ${project.sessions.size}개", onClick = { tab = ProjectTab.TASKS })
-                                    SettingsRow("생각 정리", subtitle = "이 기기의 프로젝트 메모", onClick = { showNote = true })
-                                    SettingsRow("Git · 터미널", subtitle = "Git 상태와 명령 기록", onClick = { tab = ProjectTab.RECORDS })
-                                    SettingsRow("보관함", onClick = { tab = ProjectTab.ARCHIVE })
-                                    SettingsRow("프로젝트 비전", onClick = { show(ProjectForm.VISION) })
-                                    if (writable) {
+                        if (tab == ProjectTab.OVERVIEW) {
+                            item {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
+                                    listOf("열린 이슈", "열린 PR").forEach { label ->
+                                        DsCard(Modifier.weight(1f).semantics { stateDescription = "정보 미제공" }) {
+                                            Text(label, style = MaterialTheme.typography.labelMedium)
+                                            Text("—", style = MaterialTheme.typography.titleLarge)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (selectedTab == ProjectTab.OVERVIEW) {
+                            item {
+                                SettingsRow(
+                                    "프로젝트 관리",
+                                    Modifier.testTag("project-manage-toggle").semantics { stateDescription = if (managing) "펼침" else "접힘" },
+                                    onClick = {
+                                        managing = !managing
+                                        if (!managing) tab = ProjectTab.OVERVIEW
+                                    },
+                                    trailing = { Icon(if (managing) DsIcons.ChevronUp else DsIcons.ChevronDown, null) },
+                                )
+                                if (managing) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                    ) {
+                                        FilterPill("생각 정리", showNote, { showNote = true })
+                                        projectTools.forEach { tool -> FilterPill(tool.label, tab == tool, { tab = tool }) }
+                                        FilterPill("프로젝트 비전", form == ProjectForm.VISION, { show(ProjectForm.VISION) })
+                                    }
+                                    if (tab == ProjectTab.OVERVIEW && writable) {
                                         TextButton({ apply(WorkspaceEdit.Pin(project.projectId, !project.pinned)) }, enabled = !busy) {
                                             Text(if (project.pinned) "고정 해제" else "프로젝트 고정")
                                         }
@@ -226,8 +284,23 @@ internal fun WorkspaceScreen(
                                     }
                                 }
                             }
-                            ProjectTab.TASKS, ProjectTab.PM -> {
-                                val sessions = project.sessions.filter { tab != ProjectTab.PM || it.role == "pm" }.sortedByDescending { it.sessionId in pins }
+                        }
+                        when (tab) {
+                            ProjectTab.OVERVIEW -> item {
+                                FlowRow {
+                                    TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
+                                    TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
+                                }
+                                SettingsRow("활성 대화 ${active.size}개", onClick = { tab = ProjectTab.TASKS })
+                            }
+                            ProjectTab.TASKS, ProjectTab.BOTS -> {
+                                val sessions = active.filter { tab != ProjectTab.BOTS || it.role == "pm" }.sortedByDescending { it.sessionId in pins }
+                                if (tab == ProjectTab.BOTS) {
+                                    item {
+                                        SettingsRow("담당 봇 목록", subtitle = "—", modifier = Modifier.semantics { stateDescription = "정보 미제공" })
+                                        SectionLabel("담당 PM 대화")
+                                    }
+                                } else item { SectionLabel("활성 대화") }
                                 if (sessions.isEmpty()) item { Text("활성 대화가 없습니다") }
                                 items(sessions, key = { it.sessionId }) { session ->
                                     val pinned = session.sessionId in pins
@@ -250,7 +323,6 @@ internal fun WorkspaceScreen(
                                     items(evidence, key = { "run:${it.runId}" }) { run -> SettingsRow(run.title, onClick = { onEvidence(run.runId) }) }
                                 }
                             }
-                            ProjectTab.NOTE -> Unit
                             ProjectTab.RECORDS -> item {
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")

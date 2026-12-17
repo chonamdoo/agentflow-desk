@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -75,6 +76,7 @@ import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.ShellScreen
+import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.screens.ConnectionBrowser
@@ -250,12 +252,18 @@ class UpdatesSettingsViewModelAndUiTest {
             bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
             notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
             projects = listOf(
-                RegisteredProject("one", "책방", pinned = true),
+                RegisteredProject("one", "책방", pinned = true, sessions = persistentListOf(
+                    ProjectSessionSummary("pm", "one", "담당자와 대화", "idle", role = "pm"),
+                    ProjectSessionSummary("other", "two", "다른 프로젝트 담당자", "idle", role = "pm"),
+                    ProjectSessionSummary("closed", "one", "보관된 대화", "archived", role = "pm"),
+                    ProjectSessionSummary("work", "one", "문서 초안", "idle"),
+                )),
                 RegisteredProject("two", "책방 소식"),
                 RegisteredProject("three", "여행", pinned = true),
             ),
         )
         val workspace = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        val opened = mutableListOf<ProjectDrawer>()
         lateinit var back: OnBackPressedDispatcher
         composeRule.setContent {
             back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
@@ -267,6 +275,7 @@ class UpdatesSettingsViewModelAndUiTest {
                     snackbarHostState = remember { SnackbarHostState() },
                 ) { split ->
                     WorkspaceScreen(
+                        onOpenDrawer = { opened += it },
                         start = start,
                         host = host, snapshot = snapshot, online = true, scope = host.scope,
                         selected = selection.value, onSelectProject = { selection.value = it },
@@ -279,17 +288,43 @@ class UpdatesSettingsViewModelAndUiTest {
             }
         }
         val tab = composeRule.onNode(isSelectable() and hasText("프로젝트"))
+        if (start == ProjectStart.LIST) {
+            composeRule.onNodeWithText("프로젝트 목록").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("빠른 메뉴 열기").performClick()
+            composeRule.onNodeWithContentDescription("최근 대화").performClick()
+            assertEquals(listOf(ProjectDrawer.MENU, ProjectDrawer.RECENT), opened)
+        }
+        composeRule.onNodeWithText("고정").assertDoesNotExist()
+        composeRule.onNodeWithText("필터 및 작업").performClick()
         composeRule.onNode(hasSetTextAction()).performTextInput("책방")
         composeRule.onNodeWithText("고정").performClick()
         if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
         for (systemBack in listOf(true, false)) {
             composeRule.onNodeWithTag("project-one").performClick()
             tab.assertDoesNotExist()
-            composeRule.onNodeWithText("프로젝트 목록").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("프로젝트 도구").assertIsDisplayed()
+            composeRule.onNodeWithText("개요").assertIsSelected()
+            composeRule.onNodeWithText("열린 이슈").assertExists()
+            composeRule.onNodeWithText("열린 PR").assertExists()
+            composeRule.onNodeWithText("Git · 터미널").assertDoesNotExist()
+            composeRule.onNodeWithText("담당 봇").performClick().assertIsSelected()
+            composeRule.onNodeWithText("담당 봇 목록").assertExists()
+            composeRule.onNodeWithText("담당자와 대화").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("문서 초안").assertDoesNotExist()
+            composeRule.onNodeWithText("다른 프로젝트 담당자").assertDoesNotExist()
+            composeRule.onNodeWithText("보관된 대화").assertDoesNotExist()
+            composeRule.onNodeWithText("이슈 · PR").performScrollTo().performClick().assertIsSelected()
+            composeRule.onNodeWithText("문서 초안").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("개요").performScrollTo().performClick()
+            composeRule.onNodeWithTag("project-manage-toggle").performClick()
+            composeRule.onNodeWithText("Git · 터미널").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
+            composeRule.onNodeWithText("Git · 터미널").assertDoesNotExist()
+            if (start == ProjectStart.MANAGE) composeRule.onNodeWithContentDescription("프로젝트 목록").assertDoesNotExist()
             if (systemBack) composeRule.runOnIdle { back.onBackPressed() }
-            else if (start == ProjectStart.LIST) composeRule.onNodeWithText("프로젝트 목록").performClick()
+            else if (start == ProjectStart.LIST) composeRule.onNodeWithContentDescription("프로젝트 목록").performClick()
             else composeRule.onNodeWithContentDescription("뒤로").performClick()
-            composeRule.onNodeWithText("프로젝트 목록").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("프로젝트 도구").assertDoesNotExist()
             if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
             composeRule.onNodeWithTag("project-one").assertIsDisplayed()
             composeRule.onNodeWithTag("project-two").assertDoesNotExist()
