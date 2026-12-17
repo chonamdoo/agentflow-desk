@@ -604,6 +604,31 @@ impl SubagentControlCoordinator {
             if next.snapshot_seq < self.projection.snapshot_seq {
                 return;
             }
+            let by_id: HashMap<_, _> = next
+                .children
+                .iter()
+                .map(|child| (child.child_thread_id.as_str(), child))
+                .collect();
+            for previous in &self.projection.children {
+                let id = previous.child_thread_id.as_str();
+                let same_item = by_id.get(id).filter(|child| {
+                    child.parent_thread_id == previous.parent_thread_id
+                        && child.item_id == previous.item_id
+                });
+                if same_item.is_none() && self.active_child_thread_id.as_deref() == Some(id) {
+                    self.active_child_thread_id = None;
+                }
+                let Some(control) = previous.control.control_id().map(str::trim) else {
+                    continue;
+                };
+                if !same_item.is_some_and(|child| {
+                    child.status == ItemStatus::InProgress
+                        && child.control.control_id().map(str::trim) == Some(control)
+                }) {
+                    self.expired_controls.insert(control.to_owned());
+                    self.pending_stop_children.remove(id);
+                }
+            }
             for child in &mut next.children {
                 if child
                     .control
@@ -612,27 +637,6 @@ impl SubagentControlCoordinator {
                 {
                     child.control = SubagentControlCapability::ObservationOnly;
                 }
-            }
-            self.pending_stop_children.retain(|cid, plan| {
-                let retained = next.child(cid).is_some_and(|c| {
-                    c.status == ItemStatus::InProgress
-                        && c.parent_thread_id == plan.parent_thread_id
-                        && c.control.control_id().map(str::trim) == Some(plan.control_id.trim())
-                        && self
-                            .projection
-                            .child(cid)
-                            .is_some_and(|old| old.item_id == c.item_id)
-                });
-                if !retained {
-                    self.expired_controls
-                        .insert(plan.control_id.trim().to_owned());
-                }
-                retained
-            });
-            if let Some(active_cid) = self.active_child_thread_id.as_deref()
-                && next.child(active_cid).is_none()
-            {
-                self.active_child_thread_id = None;
             }
         }
         self.projection = next;
@@ -983,6 +987,69 @@ mod tests {
             coord.request_stop_child("child", &ctx),
             Err(SubagentStopDenial::ObservationOnly)
         );
+        assert_eq!(coord.side_effect_count(), 2);
+    }
+
+    #[test]
+    fn subagent_reused_child_rejects_the_previous_items_control_immediately() {
+        let snapshot = SessionSnapshot {
+            seq: 1,
+            session: make_session("parent", "parent"),
+            project_archived: false,
+            threads: vec![make_thread("parent", "root", None, "root")],
+            turns: Vec::new(),
+            items: ["child", "sibling"]
+                .map(|id| {
+                    make_subagent_record("parent", "root", id, "in_progress", id, None, Some(id))
+                })
+                .into(),
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        let mut coord = SubagentControlCoordinator::from_snapshot(
+            &snapshot,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let ctx = base_ctx("parent", "root");
+        coord.open_child("child").unwrap();
+        let mut idle = coord.clone();
+        let first = coord.request_stop_child("child", &ctx).unwrap();
+        let mut replacement = coord.projection().clone();
+        replacement.snapshot_seq += 1;
+        replacement.children[0].item_id = "new-item".into();
+        idle.reconcile_projection(replacement.clone());
+        assert!(idle.active_return_breadcrumb().is_none());
+        assert_eq!(
+            idle.request_stop_child("child", &ctx),
+            Err(SubagentStopDenial::ObservationOnly)
+        );
+        assert_eq!(idle.side_effect_count(), 0);
+        coord.reconcile_projection(replacement.clone());
+        assert!(!coord.is_stopping("child"));
+        assert_eq!(
+            coord.request_stop_child("child", &ctx),
+            Err(SubagentStopDenial::ObservationOnly)
+        );
+        assert_eq!(coord.side_effect_count(), 1);
+        assert!(
+            coord
+                .projection()
+                .child("sibling")
+                .unwrap()
+                .shows_stop_control(&ctx)
+        );
+        replacement.snapshot_seq += 1;
+        replacement.children[0].control = SubagentControlCapability::IndividuallyControllable {
+            control_id: "fresh".into(),
+        };
+        coord.reconcile_projection(replacement);
+        assert!(!coord.invalidate_sent_control(&first));
+        let next = coord.request_stop_child("child", &ctx).unwrap();
+        assert_eq!(next.control_id, "fresh");
+        assert_eq!(next.item_id, "new-item");
         assert_eq!(coord.side_effect_count(), 2);
     }
 
