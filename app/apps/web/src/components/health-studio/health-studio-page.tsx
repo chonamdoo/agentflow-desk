@@ -172,7 +172,6 @@ function HealthStudioPageView({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   function selectTab(tab: HealthStudioTab) {
-    if (tab === activeTab) return;
     void navigate({ to: "/health-studio", search: tab === "health" ? {} : { tab } });
   }
   const [windowDays, setWindowDays] = useState<HealthWindowDays>(DEFAULT_HEALTH_WINDOW_DAYS);

@@ -153,6 +153,24 @@ test.describe("HealthStudio real server E2E", () => {
     await server?.stop();
   });
 
+  test("keeps the last tab when two selections happen before the next render", async ({ page }) => {
+    await openHealthStudio(page, server);
+    const base = page.url();
+    await page.getByTestId("health-studio-tab-repro").evaluate((repro) => {
+      const health = document.querySelector<HTMLButtonElement>(
+        '[data-testid="health-studio-tab-health"]',
+      );
+      if (!(repro instanceof HTMLElement) || !health) throw new Error("Missing health tabs");
+      repro.click();
+      health.click();
+    });
+    await page.getByTestId("health-studio-tab-hill-climb").click();
+    await expect(page).toHaveURL(`${base}?tab=hill-climb`);
+    await page.goBack();
+    await expect(page).toHaveURL(base);
+    await expect(page.getByTestId("health-studio-bot-panel")).toBeVisible();
+  });
+
   test("keeps the selected operations tab on reload and history navigation", async ({ page }) => {
     await openHealthStudio(page, server);
     const base = page.url();
