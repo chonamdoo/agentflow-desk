@@ -6,12 +6,14 @@ use std::collections::HashMap;
 struct Running {
     db: std::sync::Weak<DeskDb>,
     account: String,
+    request: String,
+    generation: String,
     stop: Option<oneshot::Sender<()>>,
 }
 
-static RUNNING: LazyLock<Mutex<HashMap<String, Running>>> = LazyLock::new(Mutex::default);
+static RUNNING: LazyLock<Mutex<HashMap<Uuid, Running>>> = LazyLock::new(Mutex::default);
 
-struct Lease(String);
+struct Lease(Uuid);
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -23,9 +25,11 @@ impl Drop for Lease {
 
 pub(crate) fn changed(db: &DeskDb, account: &str) {
     let mut jobs = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let current = db.personal_style_generation(account).ok().flatten();
     for item in jobs.values_mut() {
         if std::ptr::eq(db, item.db.as_ptr())
             && item.account == account
+            && current.as_ref() != Some(&item.generation)
             && let Some(stop) = item.stop.take()
         {
             let _ = stop.send(());
@@ -165,19 +169,24 @@ async fn apply<A: DraftAccess>(
             guard.confirm(|| {
                 verify(&guard, &reserved)?;
                 let mut jobs = RUNNING.lock().map_err(|_| DbError::Poisoned)?;
-                let state =
-                    db.reserve_personal_style(&reserved, &key, now(), jobs.contains_key(&key))?;
-                let lease = if matches!(state, StyleResult::Start(_)) {
+                let running = jobs.values().any(|job| {
+                    job.db.ptr_eq(&weak) && job.account == reserved.account_id && job.request == key
+                });
+                let state = db.reserve_personal_style(&reserved, &key, now(), running)?;
+                let lease = if let StyleResult::Start(job) = &state {
+                    let token = Uuid::new_v4();
                     let (tx, rx) = oneshot::channel();
                     jobs.insert(
-                        key.clone(),
+                        token,
                         Running {
+                            request: key,
+                            generation: job.generation.clone(),
                             db: weak,
                             account: reserved.account_id,
                             stop: Some(tx),
                         },
                     );
-                    Some((Lease(key), rx))
+                    Some((Lease(token), rx))
                 } else {
                     None
                 };

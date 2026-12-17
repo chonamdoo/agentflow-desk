@@ -430,3 +430,47 @@ fn style_failure_retains_only_terminal_state_and_expiry_and_restart_precede_styl
         assert_eq!(db.with_conn(|c|Ok(c.query_row("SELECT count(*) FROM personal_styled_drafts WHERE styled IS NOT NULL OR generation IS NOT NULL",[],|r|r.get::<_,i64>(0))?)).unwrap(),0);
     }
 }
+
+#[test]
+fn style_expiry_propagates_cleanup_failure_and_can_retry() {
+    use style::StyleResult;
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    db.add_personal_style_example("a", "예시", NOW).unwrap();
+    let style = reserve_style(&db, &scope, &job);
+    assert!(matches!(
+        db.finish_personal_style(
+            &style.original,
+            &style.generation,
+            DraftCompletion::Success("고맙습니다".into()),
+            NOW,
+            || true
+        )
+        .unwrap(),
+        StyleResult::Success { .. }
+    ));
+    db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER fail_expiry BEFORE UPDATE OF status ON personal_styled_drafts
+        WHEN NEW.status='expired' BEGIN SELECT RAISE(ABORT,'expiry'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let read = || db.read_personal_style(&scope, &job.request_id, NOW + DRAFT_LIFETIME_MS);
+    assert!(read().is_err());
+    db.with_conn(|c| {
+        c.execute_batch("DROP TRIGGER fail_expiry")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        read().unwrap(),
+        StyleResult::Original(DraftResult::Expired)
+    ));
+    assert_eq!(db.with_conn(|c| Ok(c.query_row(
+        "SELECT count(*) FROM personal_reply_drafts d JOIN personal_styled_drafts s USING(account_id,request_id)
+        WHERE d.status='expired' AND s.status='expired' AND d.draft IS NULL AND s.styled IS NULL",
+        [],|r|r.get::<_, i64>(0)
+    )?)).unwrap(),1);
+}

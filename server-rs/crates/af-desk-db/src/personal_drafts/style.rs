@@ -90,10 +90,13 @@ fn source(tx: &Connection, scope: &DraftScope, id: &str, at: i64) -> Result<Sour
         "succeeded" => {
             let closed_at = closed.ok_or_else(store_error)?;
             if !current || at >= closed_at.saturating_add(DRAFT_LIFETIME_MS) {
-                let _ = tx.execute(
+                if tx.execute(
                     &format!("{EXPIRE} AND account_id=?1 AND request_id=?2"),
                     params![scope.account_id, id],
-                );
+                )? != 1
+                {
+                    return Err(store_error());
+                }
                 DraftResult::Expired
             } else {
                 return Ok(SourceState::Ready(Source {
@@ -273,6 +276,18 @@ fn verified(original: &str, candidate: &str) -> bool {
 }
 
 impl DeskDb {
+    pub fn personal_style_generation(&self, account: &str) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT generation FROM personal_style_versions WHERE account_id=?1",
+                    [account],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     pub fn reserve_personal_style(
         &self,
         scope: &DraftScope,

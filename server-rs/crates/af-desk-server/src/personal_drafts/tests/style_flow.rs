@@ -206,6 +206,7 @@ async fn style_pending_survives_disconnect_but_revoke_stops_before_reply() {
             assert_eq!(result.1["error"]["code"], "style_changed");
             assert_eq!(retry(&db, &id).await, result);
         } else {
+            style::changed(&db, "a");
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
             release.send(()).unwrap();
