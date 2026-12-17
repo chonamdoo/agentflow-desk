@@ -2028,7 +2028,23 @@ export function Page() {
         check(&hook.replace(before, after), ui, false, false);
     }
     for extra in [
+        r#"export const tabs = ["notes"];"#,
+        r#"export type NotesSlice = AppState["notes"];"#,
+        "export const DEFAULT_NOTES = INITIAL_STATE.notes;",
+        "const list = INITIAL_STATE.notes ?? [];",
+        r#"const labels = { notes: "Notes" }; export const heading = labels.notes;"#,
+        r#"const labels = { notes: "Notes" }; export const heading = labels["notes"];"#,
+    ] {
+        check(hook, &format!("{ui} {extra}"), true, true);
+    }
+    for extra in [
         "const send = api.notes.add; send();",
+        "const notes = client.notes\nnotes.add()",
+        "const notes = (client.notes); notes.add();",
+        "const notes = client.notes!; notes.add();",
+        "const group = client.notes; group.add(); function identity(group: string) { return group; }",
+        "const group = client.notes; group.add(); const identity = (group: string) => group;",
+        "const group = client.notes; group.add(); function sibling() { const group = item.title; return group; }",
         r#"const group = client["notes"]; const send = group["add"]; send();"#,
         "let group = client.notes; const other = group; group = other; other.add();",
         "const first = client.notes, second: typeof first = first; second.add();",
@@ -2049,6 +2065,20 @@ export function Page() {
         "const group = client.notes; sendElsewhere(group);",
         "const group = client.notes; const { add } = group; add();",
         "export const outside = client.notes;",
+        "export let out; out = client.notes; void out.tag;",
+        "let a; const b = a = client.notes; a.add(); b.toString();",
+        "client.notes.valueOf().add();",
+        "const g = client.notes; export function Other() { g.valueOf().add(); }",
+        "const api = client; const { notes } = api; notes.add();",
+        "const { notes } = createHttpClient(); notes.add();",
+        "const api = client; api[name][key]();",
+        "const service = (client); const g = service.notes; dispatch(g);",
+        "const service = createHttpClient(); const other = service; other[name][key]();",
+        "const x = 1, { notes } = client; notes.add();",
+        "const { notes }: typeof client = client; notes.add();",
+        "let notes; ({ notes } = client); notes.add();",
+        "let g; sendElsewhere(0, g = client.notes, 0); g.add();",
+        "export const version = 1, g = client.notes; g.add();",
         "const { notes: group } = client; group.add();",
         "const g = client.notes; receive(g);",
         "const g = client.notes; const value = g;",
