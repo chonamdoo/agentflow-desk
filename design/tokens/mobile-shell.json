@@ -1,5 +1,7 @@
 {
   "tabletMinWidth": 600,
+  "projectSplitMinWidth": 720,
+  "projectListWidth": 320,
   "tabHeight": 49,
   "tabHorizontalInset": 14,
   "tabGap": 2,
