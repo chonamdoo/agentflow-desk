@@ -37,6 +37,7 @@ import { PairingsPanel } from "@/components/channels/pairings-panel";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { PageHeader } from "@/routes/page-header";
 
 export type ChannelsTab = "connectors" | "pairings" | "tickets" | "inbound" | "catalog";
@@ -61,6 +62,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const { lang, t } = useI18n();
   const catalogCopy = getCatalogCopy(lang);
   const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
+  const [previewEmail, setPreviewEmail] = useState(false);
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
   const [unifiedConnectors, setUnifiedConnectors] = useState<ExternalConnectorStatus[]>([]);
   const [mcpConnectors, setMcpConnectors] = useState<McpConnectorSummary[]>([]);
@@ -124,47 +126,57 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const activePairingCount = pairings.filter((item) => item.revokedAt === null).length;
   const pendingTicketCount = tickets.filter((item) => item.consumedAt === null).length;
 
+  const viewport = useViewport();
+  const inlineActions = activeTab === "inbound" && !viewport.sheetPanels;
+  const actions = (
+    <div className="flex items-center gap-2">
+      <Button
+        type="button"
+        size="sm"
+        data-testid="channels-open-wizard-btn"
+        onClick={() => {
+          setWizardInitialKind("slack");
+          setWizardOpen(true);
+        }}
+        className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+      >
+        <Plus className="mr-1.5 size-3.5" />
+        연결 추가
+      </Button>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        data-testid="channels-refresh-btn"
+        onClick={() => void reloadAll()}
+        disabled={loading}
+      >
+        <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
+        {t("channels.refresh")}
+      </Button>
+    </div>
+  );
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="channels-page">
-      <PageHeader
-        icon={<MessageSquare />}
-        title={t("channels.title")}
-        meta={t("channels.meta", {
-          connected: configuredCount,
-          paired: activePairingCount,
-          tickets: pendingTicketCount,
-        })}
-        actions={
-          <div className="flex items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              data-testid="channels-open-wizard-btn"
-              onClick={() => {
-                setWizardInitialKind("slack");
-                setWizardOpen(true);
-              }}
-              className="border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
-            >
-              <Plus className="mr-1.5 size-3.5" />
-              연결 추가
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="channels-refresh-btn"
-              onClick={() => void reloadAll()}
-              disabled={loading}
-            >
-              <RefreshCw className={cn("mr-1.5 size-3.5", loading && "animate-spin")} />
-              {t("channels.refresh")}
-            </Button>
-          </div>
-        }
-      />
+      {!inlineActions && (
+        <PageHeader
+          icon={<MessageSquare />}
+          title={t("channels.title")}
+          meta={t("channels.meta", {
+            connected: configuredCount,
+            paired: activePairingCount,
+            tickets: pendingTicketCount,
+          })}
+          actions={actions}
+        />
+      )}
 
-      <div className="flex shrink-0 flex-wrap items-center gap-0.5 border-b border-line px-4 sm:px-6">
+      <div
+        className={cn(
+          "flex shrink-0 flex-wrap items-center gap-0.5 border-b border-line px-4 sm:px-6",
+          inlineActions && "pt-[calc(var(--s4u)-var(--border-hairline))]",
+        )}
+      >
         {CHANNEL_TABS.map((tab) => {
           const active = activeTab === tab.id;
           return (
@@ -173,17 +185,25 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
               type="button"
               data-testid={`channels-tab-${tab.id}`}
               aria-current={active ? "page" : undefined}
-              onClick={() => setActiveTab(tab.id)}
-              style={active ? { boxShadow: "inset 0 -2px 0 var(--ember)" } : undefined}
+              onClick={() => {
+                setPreviewEmail(false);
+                setActiveTab(tab.id);
+              }}
+              style={
+                active
+                  ? { boxShadow: "inset 0 calc(-1 * var(--border-thick)) 0 var(--action)" }
+                  : undefined
+              }
               className={cn(
                 "px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
-                active ? "font-semibold text-fg" : "font-normal text-fg3",
+                active ? "font-semibold text-action" : "font-normal text-fg3",
               )}
             >
               {tab.id === "catalog" ? catalogCopy.tabLabel : t(tab.labelKey)}
             </button>
           );
         })}
+        {inlineActions && <div className="ml-auto">{actions}</div>}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-4 pb-14 scroll-pb-14 scroll-thin sm:px-6 sm:pt-6 sm:pb-14">
@@ -273,11 +293,16 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           <InboundInspectorPanel
             connectors={connectors}
             recentEvents={recentEvents}
+            onFindConnections={() => setActiveTab("connectors")}
+            onEmailPreview={() => {
+              setPreviewEmail(true);
+              setActiveTab("catalog");
+            }}
             onSimulateInbound={(input) => simulateChannelInbound(input)}
           />
         ) : null}
 
-        {activeTab === "catalog" ? <ConnectorCatalog /> : null}
+        {activeTab === "catalog" ? <ConnectorCatalog previewEmail={previewEmail} /> : null}
       </div>
       <ConnectWizardModal
         open={wizardOpen}

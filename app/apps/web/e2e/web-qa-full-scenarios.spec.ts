@@ -537,6 +537,24 @@ test("S-06: Channels tabs and Inbox filter pills render cleanly without console/
     await expect(page.getByTestId("ticket-issue-submit")).toBeVisible();
     await page.getByTestId("channels-tab-inbound").click();
     await expect(page.getByTestId("channels-inbound-section")).toBeVisible();
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() === "POST" && path.startsWith("/api/channels/")) posts.push(path);
+    });
+    await page.getByTestId("inbound-test-sender").fill("unpaired-web-check");
+    await page.getByTestId("inbound-test-text").fill("/board");
+    await page.getByTestId("inbound-preview").click();
+    await expect(page.getByTestId("inbound-preview-text")).toHaveText("/board");
+    expect(posts).toEqual([]);
+    await page.getByTestId("inbound-test-run-btn").click();
+    await expect(page.getByTestId("inbound-test-verdict")).toHaveText(/^(차단|Blocked)$/);
+    await page.getByTestId("inbound-test-provider").selectOption("email");
+    await expect(page.getByTestId("inbound-test-result")).toHaveCount(0);
+    await expect(page.getByTestId("inbound-test-run-btn")).toHaveCount(0);
+    await page.getByTestId("inbound-open-email").click();
+    await expect(page.getByTestId("catalog-email-from-input")).toBeFocused();
+    expect(posts).toEqual(["/api/channels/inbound/test"]);
     await page.getByTestId("channels-tab-catalog").click();
     await expect(page.getByTestId("channels-catalog-section")).toBeVisible();
     const overflow = await page.evaluate(

@@ -1,23 +1,27 @@
-import { Activity, Play, ShieldCheck, ShieldOff } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Badge, Chip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { serverOrigin } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { useI18n } from "@/lib/i18n";
+import { shellMetrics } from "@/lib/shell-metrics";
 import {
   type ChannelConnectorEvent,
   type ChannelProvider,
   type InboundSimulationResponse,
+  isMessengerProvider,
   MESSENGER_PROVIDER_LABELS,
+  MESSENGER_PROVIDERS,
   type MessengerAdapterStatus,
+  type MessengerProvider,
 } from "./channels-api";
 
 export interface InboundInspectorPanelProps {
   readonly connectors: readonly MessengerAdapterStatus[];
   readonly recentEvents: readonly ChannelConnectorEvent[];
+  readonly onFindConnections: () => void;
+  readonly onEmailPreview: () => void;
   readonly onSimulateInbound: (input: {
     provider: ChannelProvider;
     senderId: string;
@@ -26,26 +30,47 @@ export interface InboundInspectorPanelProps {
   }) => Promise<InboundSimulationResponse>;
 }
 
+const metrics = shellMetrics.channelInbound;
+const buttonClass = "h-9 px-[var(--s3u)]";
+const fieldClass = "flex min-w-0 flex-col";
+const fieldStyle = { gap: metrics.labelGap };
+const inputStyle = { height: metrics.inputHeight };
+const inputClass =
+  "w-full min-w-0 pointer-coarse:min-h-[var(--sz-control-lg)] rounded-[var(--r-md)] border border-line bg-bg px-[var(--s3u)] text-fg md:text-[length:var(--t-body)]";
+const hintClass = "break-words text-xs text-fg3 leading-[var(--lh-ui)]";
+const resultClass =
+  "min-w-0 rounded-[var(--r-md)] bg-s2 px-[var(--s4u)] py-[var(--s3u)] text-fg2 text-[length:var(--t-ui)] leading-[var(--lh-body)]";
+const titleClass = "font-semibold text-base text-fg";
+
 export function InboundInspectorPanel({
   connectors,
   recentEvents,
+  onFindConnections,
+  onEmailPreview,
   onSimulateInbound,
 }: InboundInspectorPanelProps) {
-  const [provider, setProvider] = useState<ChannelProvider>("telegram");
-  const [senderId, setSenderId] = useState("tg_operator");
+  const { t } = useI18n();
+  const [provider, setProvider] = useState<MessengerProvider | "email">("telegram");
+  const [senderId, setSenderId] = useState("operator");
   const [channelId, setChannelId] = useState("chat-1");
-  const [text, setText] = useState("/board");
+  const [text, setText] = useState("");
+  const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState(false);
   const [result, setResult] = useState<InboundSimulationResponse | null>(null);
-  const [formattedCommandJson, setFormattedCommandJson] = useState("");
+  const events = recentEvents.filter((event) => event.direction === "inbound");
+  const configured = connectors.some((item) => item.configured && item.mode === "webhook");
+  const ready = Boolean(senderId.trim() && channelId.trim() && text.trim());
 
-  const handleSimulate = async () => {
-    if (!senderId.trim() || !channelId.trim()) {
-      setError("Sender ID and Channel ID are required");
-      return;
-    }
-    setError(null);
+  function clearResult() {
+    setPreview(false);
+    setError(false);
+    setResult(null);
+  }
+
+  async function checkPermission() {
+    if (busy || !ready || provider === "email") return;
+    clearResult();
     setBusy(true);
     try {
       const response = await onSimulateInbound({
@@ -54,205 +79,253 @@ export function InboundInspectorPanel({
         channelId: channelId.trim(),
         text,
       });
-      setResult(response);
-      setFormattedCommandJson(JSON.stringify(response.parsedCommand, null, 2));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Inbound test failed");
-      setResult(null);
-      setFormattedCommandJson("");
+      if (
+        response?.taggedMessage?.provider !== provider ||
+        response.taggedMessage.senderId !== senderId.trim() ||
+        response.taggedMessage.channelId !== channelId.trim() ||
+        response.taggedMessage.rawText !== text ||
+        typeof response.wouldAllow !== "boolean" ||
+        typeof response.senderPaired !== "boolean" ||
+        (response.wouldAllow && !response.senderPaired)
+      ) {
+        setError(true);
+      } else setResult(response);
+    } catch {
+      setError(true);
     } finally {
       setBusy(false);
     }
-  };
+  }
 
   return (
-    <section className="flex flex-col gap-4" data-testid="channels-inbound-section">
-      <div className="card p-4">
-        <h2 className="t-ui mb-3 font-semibold text-fg">
-          Webhook Endpoints & Signature Verification
-        </h2>
-        <div className="well overflow-x-auto">
-          <table className="dt">
-            <thead>
-              <tr>
-                <th>Provider</th>
-                <th>Webhook URL</th>
-                <th>Signature Header</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {connectors.map((item) => (
-                <tr key={item.provider} data-testid={`webhook-status-row-${item.provider}`}>
-                  <td className="font-semibold text-fg">
-                    {MESSENGER_PROVIDER_LABELS[item.provider]}
-                  </td>
-                  <td className="font-mono text-2xs text-fg3">
-                    {`${serverOrigin}${item.webhookPath}`}
-                  </td>
-                  <td className="font-mono text-2xs text-fg2">{item.signatureHeader}</td>
-                  <td>
-                    <span className="inline-flex items-center gap-1.5 text-fg2">
-                      {item.signatureVerified ? (
-                        <ShieldCheck className="size-3.5 text-[var(--done)]" />
-                      ) : (
-                        <ShieldOff className="size-3.5 text-[var(--refusal)]" />
-                      )}
-                      {item.configured
-                        ? item.signatureVerified
-                          ? "Verified"
-                          : "Configured (unverified)"
-                        : "Unconfigured"}
-                    </span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="card p-4">
-        <h3 className="t-ui mb-3 font-semibold text-fg">Offline Inbound Command Gate Tester</h3>
-        {error ? (
-          <div
-            className="mb-3 rounded-lg border border-[color-mix(in_oklch,var(--failed)_40%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,transparent)] px-3 py-2 text-xs text-[var(--failed)]"
-            data-testid="inbound-test-error"
+    <section
+      className="mx-auto flex w-full min-w-0 flex-col gap-[var(--s3_5u)]"
+      style={{ maxWidth: metrics.maxWidth }}
+      data-testid="channels-inbound-section"
+    >
+      <div
+        className="flex min-w-0 flex-col gap-[var(--s3_5u)] rounded-[var(--r-xl)] border border-line bg-s1 px-[var(--s5u)]"
+        style={{ paddingBlock: metrics.verticalInset }}
+      >
+        <h2 className={titleClass}>{t("channels.inbound.title")}</h2>
+        <div className="flex items-center justify-between gap-[var(--s3u)] border-line border-b py-[var(--s3u)]">
+          <details className="min-w-0 flex-1" open={configured}>
+            <summary className="cursor-pointer list-none rounded-[var(--r-sm)] focus-visible:outline-ring">
+              <strong className="t-body block">{t("channels.inbound.endpoints")}</strong>
+              {!configured && (
+                <span
+                  className="block text-xs text-fg3"
+                  style={{ lineHeight: shellMetrics.settings.hintLeading }}
+                >
+                  {t("channels.inbound.none")}
+                </span>
+              )}
+            </summary>
+            {connectors.map((item) => (
+              <div
+                key={item.connectorId ?? item.provider}
+                data-testid={`webhook-status-row-${item.provider}`}
+                className="mt-[var(--s2u)] flex min-w-0 flex-col gap-[var(--s1u)] text-xs text-fg2 [overflow-wrap:anywhere]"
+              >
+                <strong>
+                  {MESSENGER_PROVIDER_LABELS[item.provider]} · {item.mode} ·{" "}
+                  {item.configured
+                    ? item.signatureVerified
+                      ? t("channels.inbound.verified")
+                      : t("channels.inbound.unverified")
+                    : t("channels.inbound.notConfigured")}
+                </strong>
+                <code>
+                  {serverOrigin}
+                  {item.webhookPath}
+                </code>
+                <code>{item.signatureHeader}</code>
+              </div>
+            ))}
+          </details>
+          <Button
+            type="button"
+            variant="outline"
+            className={buttonClass}
+            onClick={onFindConnections}
           >
-            {error}
-          </div>
-        ) : null}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="sim-provider" className="text-xs">
-              Provider
-            </Label>
+            {t("channels.inbound.find")}
+          </Button>
+        </div>
+        <fieldset
+          disabled={busy}
+          className="grid min-w-0 grid-cols-1 gap-[var(--s3_5u)] sm:grid-cols-2 [&_label]:leading-[var(--s5u)]"
+        >
+          <div className={fieldClass} style={fieldStyle}>
+            <Label htmlFor="sim-provider">{t("channels.inbound.provider")}</Label>
             <select
               id="sim-provider"
               data-testid="inbound-test-provider"
               value={provider}
-              onChange={(e) => setProvider(e.target.value as ChannelProvider)}
-              className="in h-9 px-2.5 text-xs"
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === "email" || isMessengerProvider(value)) {
+                  clearResult();
+                  setProvider(value);
+                }
+              }}
+              style={inputStyle}
+              className={inputClass}
             >
-              <option value="telegram">telegram</option>
-              <option value="slack">slack</option>
-              <option value="discord">discord</option>
-              <option value="whatsapp">whatsapp</option>
+              {MESSENGER_PROVIDERS.map((id) => (
+                <option key={id} value={id}>
+                  {MESSENGER_PROVIDER_LABELS[id]}
+                </option>
+              ))}
+              <option value="email">{t("channels.inbound.email")}</option>
             </select>
           </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="sim-sender" className="text-xs">
-              Sender ID
-            </Label>
-            <Input
-              id="sim-sender"
-              data-testid="inbound-test-sender"
-              value={senderId}
-              onChange={(e) => setSenderId(e.target.value)}
-            />
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor="sim-channel" className="text-xs">
-              Channel ID
-            </Label>
-            <Input
-              id="sim-channel"
-              data-testid="inbound-test-channel"
-              value={channelId}
-              onChange={(e) => setChannelId(e.target.value)}
-            />
-          </div>
-        </div>
-        <div className="mt-3 flex flex-col gap-1">
-          <Label htmlFor="sim-text" className="text-xs">
-            Inbound Message Text
-          </Label>
-          <Textarea
-            id="sim-text"
-            data-testid="inbound-test-text"
-            rows={2}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder="/board, /start proj-core Check build, /approve act_..."
-          />
-        </div>
-        <div className="mt-3 flex justify-end">
-          <Button
-            type="button"
-            size="sm"
-            data-testid="inbound-test-run-btn"
-            onClick={() => void handleSimulate()}
-            disabled={busy}
-            className="border-0 bg-action text-action-ink hover:opacity-90"
-          >
-            <Play className="mr-1 size-3.5" />
-            Evaluate Command Gate
-          </Button>
-        </div>
-
-        {result ? (
-          <div className="well mt-3 p-3.5 text-xs" data-testid="inbound-test-result">
-            <div className="mb-2.5 flex flex-wrap items-center gap-2">
-              <Badge
-                tone={result.wouldAllow ? "done" : "failed"}
-                icon={result.wouldAllow ? "check" : "blocked"}
-                data-testid="inbound-test-verdict"
+          {provider === "email" ? (
+            <div className="flex items-end">
+              <Button
+                variant="outline"
+                type="button"
+                data-testid="inbound-open-email"
+                onClick={onEmailPreview}
               >
-                {result.wouldAllow ? "Would Allow" : "Blocked / Untrusted"}
-              </Badge>
-              <span className="font-mono text-2xs text-fg2">Kind: {result.parsedCommand.kind}</span>
-              <span className="font-mono text-2xs text-fg2">
-                Sender paired: {result.senderPaired ? "yes" : "no"}
-              </span>
-              <Badge tone="taint" icon="warn">
-                Provenance: {result.taggedMessage.source} (untrusted)
-              </Badge>
+                {t("channels.inbound.openEmail")}
+              </Button>
             </div>
-            <pre className="term max-h-48 overflow-auto p-2.5 text-2xs">{formattedCommandJson}</pre>
-          </div>
-        ) : null}
-      </div>
-
-      <div className="card p-4">
-        <div className="mb-2.5 flex items-center gap-2">
-          <Activity className="size-4 text-fg4" />
-          <h3 className="t-ui font-semibold text-fg">
-            Recent Connector Events ({recentEvents.length})
-          </h3>
-        </div>
-        {recentEvents.length === 0 ? (
-          <p className="text-xs text-fg3" data-testid="connector-events-empty">
-            No connector events recorded yet.
-          </p>
-        ) : (
-          <div className="lst text-xs">
-            {recentEvents.slice(0, 15).map((event) => (
-              <div
-                key={event.id}
-                data-testid={`connector-event-${event.id}`}
-                style={{ gridTemplateColumns: "minmax(0, 1fr) auto" }}
-                className="lrow py-2.5"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-2xs font-semibold text-fg">{event.provider}</span>
-                  <Chip className="px-2 py-0.5 font-mono text-3xs">{event.direction}</Chip>
-                  <span
-                    className={cn(
-                      "text-2xs",
-                      event.outcome === "rejected"
-                        ? "font-medium text-[var(--failed)]"
-                        : "text-fg3",
-                    )}
-                  >
-                    {event.detail}
-                  </span>
-                </div>
-                <span className="shrink-0 font-mono text-3xs text-fg4">{event.at}</span>
+          ) : (
+            <>
+              <div className={fieldClass} style={fieldStyle}>
+                <Label htmlFor="sim-sender">{t("channels.inbound.sender")}</Label>
+                <Input
+                  id="sim-sender"
+                  data-testid="inbound-test-sender"
+                  value={senderId}
+                  onChange={(e) => {
+                    clearResult();
+                    setSenderId(e.target.value);
+                  }}
+                  className={inputClass}
+                  style={inputStyle}
+                />
               </div>
-            ))}
+              <div className="flex min-w-0 flex-col sm:col-span-2" style={fieldStyle}>
+                <Label htmlFor="sim-channel">{t("channels.inbound.channelId")}</Label>
+                <Input
+                  id="sim-channel"
+                  data-testid="inbound-test-channel"
+                  value={channelId}
+                  onChange={(e) => {
+                    clearResult();
+                    setChannelId(e.target.value);
+                  }}
+                  className={inputClass}
+                  style={inputStyle}
+                />
+              </div>
+              <div className="flex min-w-0 flex-col sm:col-span-2" style={fieldStyle}>
+                <Label htmlFor="sim-text">{t("channels.inbound.message")}</Label>
+                <Textarea
+                  id="sim-text"
+                  data-testid="inbound-test-text"
+                  value={text}
+                  onChange={(e) => {
+                    clearResult();
+                    setText(e.target.value);
+                  }}
+                  placeholder={t("channels.inbound.placeholder")}
+                  className={inputClass}
+                  style={{ minHeight: metrics.textareaHeight }}
+                />
+              </div>
+            </>
+          )}
+        </fieldset>
+        {provider !== "email" && (
+          <div className="flex flex-wrap justify-between gap-[var(--s2u)]">
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="inbound-preview"
+              className={buttonClass}
+              disabled={busy || !text.trim()}
+              onClick={() => {
+                clearResult();
+                setPreview(true);
+              }}
+            >
+              {t("channels.inbound.preview")}
+            </Button>
+            <Button
+              type="button"
+              data-testid="inbound-test-run-btn"
+              onClick={() => void checkPermission()}
+              disabled={busy || !ready}
+              className={buttonClass}
+            >
+              {t("channels.inbound.check")}
+            </Button>
           </div>
         )}
+        <div
+          aria-live="polite"
+          className={hintClass}
+          style={{ lineHeight: shellMetrics.settings.hintLeading }}
+        >
+          {error ? (
+            <p data-testid="inbound-test-error" className="text-failed">
+              {t("channels.inbound.failure")}
+            </p>
+          ) : preview ? (
+            <p
+              data-testid="inbound-preview-text"
+              className={`${resultClass} whitespace-pre-wrap [overflow-wrap:anywhere]`}
+            >
+              {text}
+            </p>
+          ) : result ? (
+            <details data-testid="inbound-test-result" className={resultClass}>
+              <summary className="cursor-pointer list-none">
+                <span data-testid="inbound-test-verdict">
+                  {result.wouldAllow ? t("channels.inbound.allow") : t("channels.inbound.deny")}
+                </span>
+                {!result.senderPaired && ` · ${t("channels.inbound.unpaired")}`}
+              </summary>
+              <p>{t("channels.inbound.source", { source: result.taggedMessage.source })}</p>
+              <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                {JSON.stringify(result.parsedCommand, null, 2)}
+              </pre>
+            </details>
+          ) : (
+            t("channels.inbound.note")
+          )}
+        </div>
       </div>
+      <h2 className={titleClass}>{t("channels.inbound.history")}</h2>
+      {events.length === 0 ? (
+        <p
+          className={resultClass}
+          style={{ paddingBlock: metrics.emptyInset }}
+          data-testid="connector-events-empty"
+        >
+          {t("channels.inbound.empty")}
+        </p>
+      ) : (
+        events.slice(0, 15).map((event) => (
+          <div
+            key={event.id}
+            data-testid={`connector-event-${event.id}`}
+            className={
+              resultClass +
+              " flex flex-wrap items-center justify-between gap-[var(--s2u)] [overflow-wrap:anywhere]"
+            }
+          >
+            <strong>
+              {event.provider} · {event.outcome}
+            </strong>
+            <span>{event.detail}</span>
+            <time className="text-xs text-fg3">{event.at}</time>
+          </div>
+        ))
+      )}
     </section>
   );
 }

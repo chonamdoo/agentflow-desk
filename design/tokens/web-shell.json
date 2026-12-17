@@ -45,6 +45,14 @@
     "shadowOffset": 12,
     "shadowBlur": 36
   },
+  "channelInbound": {
+    "maxWidth": 850,
+    "verticalInset": 18,
+    "labelGap": 7,
+    "inputHeight": 42,
+    "emptyInset": 13,
+    "textareaHeight": 90
+  },
   "transcriptSearch": {
     "width": 750,
     "horizontalInset": 22,

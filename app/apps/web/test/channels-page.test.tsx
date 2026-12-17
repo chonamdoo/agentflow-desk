@@ -347,8 +347,22 @@ describe("ChannelsPage Web UI", () => {
     fireEvent.click(screen.getByTestId("channels-tab-inbound"));
     expect(await screen.findByTestId("webhook-status-row-whatsapp")).toBeTruthy();
     expect(screen.getByTestId("connector-event-evt_1")).toBeTruthy();
-    fireEvent.click(screen.getByTestId("inbound-test-run-btn"));
-    expect((await screen.findByTestId("inbound-test-verdict")).textContent).toBe("Would Allow");
+    const run = screen.getByTestId("inbound-test-run-btn");
+    expect(run.hasAttribute("disabled")).toBe(true);
+    fireEvent.change(screen.getByTestId("inbound-test-provider"), { target: { value: "slack" } });
+    fireEvent.change(screen.getByTestId("inbound-test-text"), { target: { value: "/board" } });
+    const before = fetchMock.mock.calls.length;
+    fireEvent.click(screen.getByTestId("inbound-preview"));
+    expect(screen.getByTestId("inbound-preview-text").textContent).toBe("/board");
+    expect(fetchMock.mock.calls).toHaveLength(before);
+    fireEvent.click(run);
+    expect((await screen.findByTestId("inbound-test-verdict")).textContent).toMatch(
+      /^(Would Allow|허용)$/,
+    );
+    fireEvent.change(screen.getByTestId("inbound-test-sender"), {
+      target: { value: "another-sender" },
+    });
+    expect(screen.queryByTestId("inbound-test-verdict")).toBeNull();
   });
 
   it("renders honest unconfigured and paused adapter states and ignores malformed entries without fabricating cards", async () => {

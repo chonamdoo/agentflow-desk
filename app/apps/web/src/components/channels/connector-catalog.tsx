@@ -101,7 +101,11 @@ function formatByteSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-export function ConnectorCatalog() {
+function focusEmailFrom(input: HTMLInputElement | null) {
+  input?.focus();
+}
+
+export function ConnectorCatalog({ previewEmail = false }: { previewEmail?: boolean }) {
   const { lang } = useI18n();
   const copy = getCatalogCopy(lang);
   const client = useClient();
@@ -111,7 +115,7 @@ export function ConnectorCatalog() {
   const [ingressError, setIngressError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
-  const [emailSimOpen, setEmailSimOpen] = useState(false);
+  const [emailSimOpen, setEmailSimOpen] = useState(previewEmail);
   const [emailFrom, setEmailFrom] = useState("alerts@example.com");
   const [emailTo, setEmailTo] = useState("inbox@agentflow.local");
   const [emailSubject, setEmailSubject] = useState("Daily status digest");
@@ -490,6 +494,7 @@ export function ConnectorCatalog() {
                     {copy.emailFromLabel}
                   </Label>
                   <Input
+                    ref={previewEmail ? focusEmailFrom : undefined}
                     id="catalog-email-from"
                     data-testid="catalog-email-from-input"
                     value={emailFrom}
