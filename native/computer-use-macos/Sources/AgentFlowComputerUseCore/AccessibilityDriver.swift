@@ -1235,3 +1235,74 @@ public final class AccessibilityDriver: @unchecked Sendable {
         return size
     }
 }
+
+extension AccessibilityDriver {
+    func pressBackgroundButton(bundleId: String, request: BackgroundButton) throws -> BackgroundClickResult {
+        let started = ProcessInfo.processInfo.systemUptime
+        try ensureSessionUnlocked()
+        try ensureAccessibilityPermission()
+        guard let app = runningApplication(bundleId: bundleId) else {
+            throw HelperError(code: .notFound, message: "Target application is not running")
+        }
+        let pid = app.processIdentifier
+        let entry = try resolveRequestedWindowEntry(windowId: request.windowId, targetPid: pid, bundleId: bundleId)
+        guard let root = matchingAXWindow(for: AXUIElementCreateApplication(pid), entry: entry) else {
+            throw HelperError(code: .outOfScope, message: "Cannot identify the requested window")
+        }
+
+        let button = try request.uniqueMatch(in: root, limit: Self.maxNodesPerSnapshot) { node in
+            let title = try self.backgroundButtonTitle(node)
+            let raw = try self.backgroundAttribute(node, kAXChildrenAttribute)
+            guard raw == nil || raw is [AXUIElement] else {
+                throw HelperError(code: .outOfScope, message: "Invalid window tree")
+            }
+            return (title, raw as? [AXUIElement] ?? [])
+        }
+
+        try verifyElementWindowScope(bundleId: bundleId, element: button, windowId: request.windowId)
+        guard try backgroundButtonTitle(button) == request.title,
+              copyBoolAttribute(button, kAXEnabledAttribute) == true else {
+            throw HelperError(code: .outOfScope, message: "Button changed or is not enabled")
+        }
+        try ensureSessionUnlocked()
+        let foreground = try BackgroundButton.requireBackground(
+            target: pid, active: app.isActive, foreground: currentFrontmostPid()
+        )
+        let located = ProcessInfo.processInfo.systemUptime
+        let performed = pressElement(button)
+        let pressed = ProcessInfo.processInfo.systemUptime
+        let baseline = VerificationSnapshot(targetValue: request.title)
+        let changed = performed && PostActionVerifier.waitForChange(baseline: baseline) {
+            guard let label = try? self.backgroundButtonTitle(button), !label.isEmpty else { return baseline }
+            return VerificationSnapshot(targetValue: label)
+        }
+        let verified = changed && !app.isActive && foreground == currentFrontmostPid()
+        return BackgroundClickResult(
+            performed: performed,
+            verified: verified,
+            summary: verified ? "Background button title changed" : "Background press unverified. Inspect the window before any further input.",
+            lookupMs: (located - started) * 1000,
+            pressMs: (pressed - located) * 1000,
+            verificationMs: (ProcessInfo.processInfo.systemUptime - pressed) * 1000
+        )
+    }
+
+    private func backgroundButtonTitle(_ element: AXUIElement) throws -> String? {
+        guard let role = try backgroundAttribute(element, kAXRoleAttribute) as? String else {
+            throw HelperError(code: .outOfScope, message: "Cannot determine element role")
+        }
+        guard role == kAXButtonRole else { return nil }
+        let title = try backgroundAttribute(element, kAXTitleAttribute) as? String
+        if let title, !title.isEmpty { return title }
+        return try backgroundAttribute(element, kAXDescriptionAttribute) as? String
+    }
+
+    private func backgroundAttribute(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+        var result: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, key as CFString, &result) {
+        case .success: return result
+        case .attributeUnsupported, .noValue: return nil
+        default: throw HelperError(code: .outOfScope, message: "Cannot inspect the complete window tree")
+        }
+    }
+}

@@ -40,6 +40,14 @@ const SUPPORTED_MCP_VERSIONS: &[&str] = &[
     MCP_VERSION_2026,
 ];
 
+fn computer_click_mcp_schema() -> Value {
+    let mut schema = af_desk_db::tool_schema::computer_click_input_schema();
+    schema["properties"]["botId"] = json!({ "type": "string" });
+    schema["properties"]["approvalId"] = json!({ "type": "string" });
+    schema["required"] = json!(["botId", "bundleId"]);
+    schema
+}
+
 /// Returns the canonical `tools/list` payload exposed by `agentflow-desk-mcp`.
 pub fn mcp_tools_list_payload() -> Value {
     let mut tools = vec![
@@ -173,23 +181,8 @@ pub fn mcp_tools_list_payload() -> Value {
         },
         {
             "name": "computer_click",
-            "description": "Click an accessibility element or coordinate in a target app",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "botId": { "type": "string" },
-                    "bundleId": { "type": "string" },
-                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                    "refId": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "button": { "type": "string", "enum": ["left", "right"] },
-                    "doubleClick": { "type": "boolean" },
-                    "restorePreviousApp": { "type": "boolean" },
-                    "approvalId": { "type": "string" }
-                },
-                "required": ["botId", "bundleId"]
-            }
+            "description": "Click a refId or coordinates. For background control use only bundleId, windowId and backgroundButton (exact unique button title), plus botId and approvalId as needed. Never retry by coordinates if background input fails or is unverified.",
+            "inputSchema": computer_click_mcp_schema()
         },
         {
             "name": "computer_set_value",
