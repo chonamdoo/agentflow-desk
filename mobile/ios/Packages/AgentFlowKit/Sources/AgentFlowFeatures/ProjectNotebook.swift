@@ -71,7 +71,7 @@ private struct SessionInspection: View {
 
     var body: some View {
         let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
-        let selected = selectedID.isEmpty ? sessions.first : sessions.first { $0.id == selectedID }
+        let selected = sessions.first { $0.id == selectedID } ?? sessions.first
         let request = Request(session: selected, revision: revision)
         NavigationStack {
             ScrollView {
@@ -81,7 +81,6 @@ private struct SessionInspection: View {
                     KeyValueCard(rows: [("저장소", project.githubRepository ?? "연결 정보 없음"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
                     if !sessions.isEmpty {
                         Picker("대화", selection: Binding(get: { selected?.id ?? "" }, set: { selectedID = $0 })) {
-                            if selected == nil { Text("선택하세요").tag("") }
                             ForEach(sessions) { Text($0.title).tag($0.id) }
                         }.pickerStyle(.menu)
                     }
@@ -114,24 +113,26 @@ private struct SessionInspection: View {
     private func load(_ request: Request) async {
         guard !Task.isCancelled, let session = request.session else { return }
         loaded = nil
-        git = nil
-        actions = nil
-        guard let client = connection.state.workspace else { loaded = request; return }
         let scope = WorkspaceRequest(connection.state)
-        do {
-            let result = try await client.branchStatus(session.id)
-            guard scope.accepts(connection) else { return }
-            git = result
-        } catch {
-            guard scope.accepts(connection, error: error) else { return }
+        var branch: WorkspaceClient.BranchStatus?
+        var count: Int?
+        if let client = connection.state.workspace {
+            do {
+                branch = try await client.branchStatus(session.id)
+            } catch {
+                guard !Task.isCancelled, scope.accepts(connection, error: error) else { return }
+                if case DomainError.unauthorized = error { return }
+            }
+            guard !Task.isCancelled, scope.accepts(connection) else { return }
+            do {
+                count = try await client.commandCount(session)
+            } catch {
+                guard !Task.isCancelled, scope.accepts(connection, error: error) else { return }
+            }
         }
-        do {
-            let count = try await client.commandCount(session)
-            guard scope.accepts(connection) else { return }
-            actions = count
-        } catch {
-            guard scope.accepts(connection, error: error) else { return }
-        }
+        guard !Task.isCancelled, scope.accepts(connection) else { return }
+        git = branch
+        actions = count
         loaded = request
     }
 }
