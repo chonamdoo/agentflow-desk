@@ -21,6 +21,8 @@ use af_desk_db::rusqlite::OptionalExtension;
 use af_desk_db::tool_schema::{builtin_tool_input_schema, validate_args};
 use af_desk_db::write_bots::CreateBotApprovalBoundInput;
 use af_desk_db::{DbError, DeskDb};
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
@@ -698,6 +700,32 @@ impl ComputerUseManager {
             }
         }
 
+        let background_click = method == "click" && req.params.get("backgroundButton").is_some();
+        if background_click {
+            let title = req.params["backgroundButton"].as_str().unwrap_or_default();
+            let valid_fields = req.params.as_object().is_some_and(|fields| {
+                fields.contains_key("windowId")
+                    && fields
+                        .keys()
+                        .all(|k| matches!(k.as_str(), "bundleId" | "windowId" | "backgroundButton"))
+            });
+            if !valid_fields
+                || title.is_empty()
+                || title != title.trim()
+                || title.chars().any(|ch| {
+                    matches!(
+                        CodePointMapData::<GeneralCategory>::new().get(ch),
+                        GeneralCategory::Control | GeneralCategory::Format
+                    )
+                })
+            {
+                return Err(ComputerRouteError::BadRequest {
+                    code: "invalid_computer_params",
+                    message: "background clicks require only bundleId, windowId and an exact backgroundButton title".to_string(),
+                });
+            }
+        }
+
         let initial_estop_epoch = self.estop_epoch.load(Ordering::Acquire);
         let bid = bot_id.to_string();
         let policy_ctx = run_db(db, move |d| load_bot_policy_context(d, &bid)).await?;
@@ -916,11 +944,24 @@ impl ComputerUseManager {
         arbiter_guard.active_app = active_app_after;
         arbiter_guard.summary = Some(summary);
 
-        if is_write && rpc_result.get("verified").and_then(Value::as_bool) == Some(false) {
+        let background_unverified = background_click
+            && (rpc_result["method"] != "ax_background"
+                || rpc_result["performed"] != true
+                || rpc_result["verified"] != true);
+        if background_unverified
+            || (is_write && rpc_result.get("verified").and_then(Value::as_bool) == Some(false))
+        {
             return Ok(ComputerActionResponse {
                 status: "unverified".to_string(),
                 approval_id: consumed_approval_id,
-                reason: Some("value_mismatch".to_string()),
+                reason: Some(
+                    if background_click {
+                        "background_press_unverified"
+                    } else {
+                        "value_mismatch"
+                    }
+                    .to_string(),
+                ),
                 result: Some(rpc_result),
                 tree_diff: None,
                 untrusted: None,
@@ -2584,6 +2625,23 @@ if __name__ == "__main__":
             .await
             .expect("in-scope L3 click ok");
         assert_eq!(in_scope.status, "executed");
+
+        for (bundle, expected) in [
+            ("com.apple.Safari", "unverified"),
+            ("com.apple.Notes", "approval_required"),
+        ] {
+            let response = mgr.execute_action(
+                &db,
+                &realtime,
+                &bot_id,
+                ComputerActionRequest {
+                    method: "click".to_string(),
+                    params: json!({ "bundleId": bundle, "windowId": 8, "backgroundButton": "Apply" }),
+                    approval_id: None,
+                },
+            ).await.expect("background button uses the existing app policy");
+            assert_eq!(response.status, expected);
+        }
 
         let out_click = mgr
             .execute_action(
