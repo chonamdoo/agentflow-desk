@@ -26,7 +26,10 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use url::Url;
 
-use crate::agy_account::{is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir};
+use crate::agy_account::{
+    AgyDir, is_agy_dir_initialized, resolve_agy_account_env, resolve_user_home_dir,
+    valid_isolated_agy_profile,
+};
 use crate::provider_secrets_store::{
     AccountProbeSnapshot, PROBE_CACHE_FILE_NAME, account_vault_secret_key, read_probes_map,
     read_secrets_map_strict,
@@ -2425,13 +2428,26 @@ async fn probe_subscription_cli_account(
                 Some(account),
             );
             let agy_path = PathBuf::from(&resolved.agy_home);
-            if !is_agy_dir_initialized(&agy_path) {
+            let isolated = resolved
+                .env
+                .contains_key(crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV);
+            let initialized = if isolated {
+                agy_path.parent() == Some(data_dir.join("profiles").as_path())
+                    && is_agy_dir_initialized(&agy_path, AgyDir::IsolatedCli)
+            } else {
+                is_agy_dir_initialized(&agy_path, AgyDir::Host)
+            };
+            if !initialized {
                 return AccountProbeSnapshot {
                     auth_state: "needs_login".to_string(),
                     account_email: None,
                     login_expires_at: None,
                     last_checked_at: now_iso(),
-                    error_message: Some("Antigravity 로그인이 필요합니다".to_string()),
+                    error_message: Some(if isolated {
+                        "이 계정의 격리 로그인 명령을 복사해 다시 로그인해 주세요".to_string()
+                    } else {
+                        "Antigravity 로그인이 필요합니다".to_string()
+                    }),
                     quota_status: Some("manual_only".to_string()),
                 };
             }
@@ -3468,6 +3484,19 @@ fn validate_create_provider_account_profile_input(
         _ => format!("profiles/{}", explicit_id.unwrap_or("pending-account")),
     };
     let (_, rel_components) = resolve_isolated_profile_components(data_dir, &effective_raw)?;
+    if body
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .is_some_and(|id| SupportedProvider::from_id(id) == Ok(SupportedProvider::Agy))
+        && (rel_components.len() != 2
+            || rel_components[0] != "profiles"
+            || (body.get("profileDir").is_some_and(|value| !value.is_null())
+                && !explicit_id.is_some_and(|id| id == rel_components[1])))
+    {
+        return Err(ProfileDirError::Invalid(
+            "Expected profiles/<account-id>".to_string(),
+        ));
+    }
     verify_existing_profile_components(data_dir, &rel_components)
 }
 
@@ -3487,6 +3516,22 @@ fn ensure_isolated_profile_dir(
         ));
     };
     let (canonical_data_dir, rel_components) = resolve_isolated_profile_components(data_dir, raw)?;
+    let isolated_agy = account
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .is_some_and(|id| SupportedProvider::from_id(id) == Ok(SupportedProvider::Agy));
+    if isolated_agy
+        && (rel_components.len() != 2
+            || rel_components[0] != "profiles"
+            || !account
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == rel_components[1]))
+    {
+        return Err(ProfileDirError::Invalid(
+            "Expected profiles/<account-id>".to_string(),
+        ));
+    }
 
     let mut cursor = data_dir.to_path_buf();
     for seg in &rel_components {
@@ -3567,6 +3612,11 @@ fn ensure_isolated_profile_dir(
             "profileDir must resolve strictly beneath canonical data_dir".to_string(),
         ));
     }
+    if isolated_agy && !valid_isolated_agy_profile(data_dir, &cursor) {
+        return Err(ProfileDirError::Invalid(
+            "Invalid isolated agy state directory".to_string(),
+        ));
+    }
     Ok(Some(cursor))
 }
 
@@ -3587,15 +3637,27 @@ fn build_login_command_payload(
             if let Some(pdir) = validated_profile_dir {
                 let dir = pdir.display().to_string();
                 let env_key = desc.account_env.profile_dir.env_var_name();
-                let mut env = BTreeMap::new();
-                env.insert(env_key.to_string(), dir.clone());
-                env.insert(
-                    crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
-                    "1".to_string(),
+                let env = crate::agy_account::isolated_profile_env(pdir);
+                let args = crate::agy_account::isolated_acp_args(pdir)?;
+                argv.extend(args.iter().map(String::as_str));
+                let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+                let assignments = env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={}", quote(value)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let command = format!(
+                    "{} {} {} {} {} {}",
+                    assignments,
+                    desc.setup.login_command,
+                    args[0],
+                    quote(&args[1]),
+                    args[2],
+                    args[3]
                 );
                 return Some(json!({
                     "accountId": account_id,
-                    "command": desc.setup.login_command,
+                    "command": command,
                     "argv": argv,
                     "envKeys": [env_key],
                     "env": env,
@@ -4311,8 +4373,24 @@ exit 1
         assert_eq!(agy_uninit.quota_status.as_deref(), Some("manual_only"));
         assert!(!agy_marker.exists());
 
-        std::fs::create_dir_all(data_dir.join("profiles/a-iso")).unwrap();
-        std::fs::write(data_dir.join("profiles/a-iso/settings.json"), "{}").unwrap();
+        let profile = data_dir.join("profiles/a-iso");
+        let legacy = profile.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(profile.join("settings.json"), "{}").unwrap();
+        std::fs::write(legacy.join("installation_id"), "legacy").unwrap();
+        let legacy_probe = super::probe_subscription_cli_account(
+            crate::providers::SupportedProvider::Agy,
+            &agy_acc,
+            &data_dir,
+            &env,
+        )
+        .await;
+        assert_eq!(legacy_probe.auth_state, "needs_login");
+        let state = crate::agy_account::isolated_acp_home(&profile)
+            .unwrap()
+            .join("review");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("installation_id"), "managed").unwrap();
         let agy_init = super::probe_subscription_cli_account(
             crate::providers::SupportedProvider::Agy,
             &agy_acc,
