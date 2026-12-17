@@ -1486,6 +1486,10 @@ public enum MobileBotActionGate {
         return hostMode == .bootHold || hostMode == .quarantine || hostMode == .adopting
     }
 
+    public static func allowsPrompt(state: BotCharacterState?, toggling: Bool) -> Bool {
+        !toggling && state != .paused
+    }
+
     public static func canToggleBotState(scope: MobileScope?, estopActive: Bool) -> Bool {
         scope == .standard && !estopActive
     }

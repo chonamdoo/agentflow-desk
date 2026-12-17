@@ -760,6 +760,10 @@ public struct BotsReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .sendPrompt(let botId, let prompt, let model, let attachments, let deepDrill, let explicitMaterialRef):
+            guard MobileBotActionGate.allowsPrompt(
+                state: next.bots.first(where: { $0.id == botId })?.state,
+                toggling: next.botToggleBusyIds.contains(botId)
+            ) else { return ReduceResult(state: next) }
             let hasText = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard (hasText || !attachments.isEmpty), next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
             let effectiveMaterialRef = explicitMaterialRef ?? next.attachedMaterialByBotId[botId]?.ref
