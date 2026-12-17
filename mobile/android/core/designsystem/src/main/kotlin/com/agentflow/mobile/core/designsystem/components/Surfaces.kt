@@ -460,9 +460,13 @@ fun SettingsRow(
     leading: ImageVector? = null,
     locked: Boolean = false,
     onClick: (() -> Unit)? = null,
+    compact: Boolean = false,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val typography = MaterialTheme.typography
+    val titleStyle = if (compact) typography.labelLarge else typography.titleMedium
+    val subtitleStyle = if (compact) typography.labelMedium.copy(fontWeight = FontWeight.Normal) else typography.bodyMedium
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -474,11 +478,11 @@ fun SettingsRow(
     ) {
         if (leading != null) Icon(leading, null, tint = if (locked) tokens.fg4 else tokens.fg2, modifier = Modifier.size(22.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = if (locked) tokens.fg4 else tokens.fg)
+            Text(title, style = titleStyle, color = if (locked) tokens.fg4 else tokens.fg)
             if (subtitle != null) {
                 Text(
                     subtitle,
-                    style = MaterialTheme.typography.bodyMedium.let { if (subtitleMono) it.copy(fontFamily = FontFamily.Monospace) else it },
+                    style = subtitleStyle.let { if (subtitleMono) it.copy(fontFamily = FontFamily.Monospace) else it },
                     color = tokens.fg3,
                 )
             }
@@ -488,6 +492,46 @@ fun SettingsRow(
             trailing != null -> trailing()
             onClick != null -> Icon(DsIcons.Chevron, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
         }
+    }
+}
+
+@Composable
+fun SettingsActionRow(
+    title: String,
+    subtitle: String,
+    actionLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+) {
+    val colors = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.sm)
+    Column(modifier) {
+        SettingsRow(title, subtitle = subtitle, onClick = onClick, compact = true) {
+            Box(Modifier.heightIn(min = AgentFlowComponentSize.controlLg), contentAlignment = Alignment.Center) {
+                Row(
+                    Modifier
+                        .widthIn(min = AgentFlowLegacySpacing.dp44)
+                        .heightIn(min = AgentFlowLegacySpacing.dp44)
+                        .background(colors.s1, shape)
+                        .border(AgentFlowBorder.hairline, colors.line, shape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (icon != null) Icon(icon, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg)
+                    Text(
+                        actionLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontSize = AgentFlowLegacyTypeScale.size12_5,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = colors.fg,
+                    )
+                }
+            }
+        }
+        HorizontalDivider(thickness = AgentFlowBorder.hairline, color = colors.line)
     }
 }
 

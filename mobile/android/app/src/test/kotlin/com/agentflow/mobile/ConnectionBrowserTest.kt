@@ -1,5 +1,8 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.ExternalConnectorKind
+import com.agentflow.mobile.core.model.ExternalConnectorState
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.InstalledTool
 import org.junit.Assert.assertEquals
@@ -36,5 +39,13 @@ class ConnectionBrowserTest {
         assertEquals(1, DirectoryFilter(group = ServiceGroup.MCP).apply(all).size)
         assertEquals(3, DirectoryFilter(group = ServiceGroup.SOCIAL).apply(all).size)
         assertTrue(DirectoryFilter(query = "unknown-service").apply(all).isEmpty())
+    }
+
+    @Test
+    fun managementKeepsDisconnectedAccountsAndDisabledToolsButExcludesUnregisteredEntries() {
+        val gmail = ConnectorHealthSummary("g", ExternalConnectorKind.GMAIL, "Inbox", "oauth_polling", ExternalConnectorState.DISCONNECTED, false)
+        val entries = serviceEntries(listOf(tool.copy(id = "extra")), listOf(installed), listOf(gmail))
+        assertEquals(listOf("account:g", "install:1"), managementFilter.apply(entries).map { it.key })
+        assertTrue(DirectoryFilter(state = "사용 중").apply(entries).isEmpty())
     }
 }

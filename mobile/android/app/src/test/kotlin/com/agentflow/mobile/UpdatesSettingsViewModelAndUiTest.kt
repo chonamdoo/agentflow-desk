@@ -431,7 +431,9 @@ class UpdatesSettingsViewModelAndUiTest {
         }
         fun click(text: String) = composeRule.onNodeWithText(text).performScrollTo().performClick()
         fun enter(label: String, text: String) = composeRule.onNodeWithContentDescription(label).performScrollTo().performTextInput(text)
-        click("연결 탐색")
+        click("채널 찾기")
+        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
+        click("전체")
         click("승인 티켓")
         click("발급 미리보기")
         val example = composeRule.onNodeWithText("예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.")

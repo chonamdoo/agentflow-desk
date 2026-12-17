@@ -26,6 +26,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -176,6 +177,50 @@ class StateJourneyRealServerAvdTest {
             proxyCtrlUrl = proxyCtrlUrl,
             negativeControl = args.getString("afdesk_negative_control")?.trim().orEmpty(),
         )
+    }
+
+    @Test
+    fun registeredChannelManagementKeepsDisconnectedAccountsReachable() {
+        val args = InstrumentationRegistry.getArguments()
+        val server = requireNotNull(args.getString("afdesk_server_url")).trimEnd('/')
+        val owner = requireNotNull(args.getString("afdesk_owner_token"))
+        require(Uri.parse(server).host == "127.0.0.1" && owner.isNotBlank())
+        val label = "테스트 " + UUID.randomUUID().toString().take(8)
+        val connectorId = "gmail-${UUID.randomUUID()}"
+        val created = rawCall(
+            server, owner, "POST", "/api/connectors",
+            """{"id":"$connectorId","kind":"gmail","label":"$label"}""",
+        )
+        assertEquals(201, created.status)
+        try {
+            val pair = issuePairUri(server, owner, MobileScope.MOBILE_STANDARD.wire)
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
+            composeRule.withRealServerMainActivity(intent) {
+                completeInitialPairing(skipOptionalPermissions = true)
+                waitForText("확인", 15_000L)
+                composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+                composeRule.onNodeWithContentDescription("설정").assertIsDisplayed().performClick()
+                waitForScrollableText("연결 · 채널", 10_000L)
+                scrollToAndClick("연결 · 채널")
+                waitForText("MCP · 소셜 연결", 10_000L)
+                listOf("관리", "도구 찾기", "채널 찾기", "계정 찾기", "MCP 추가", "다시 연결").forEach {
+                    composeRule.onNode(hasText(it)).performScrollTo().assertIsDisplayed()
+                }
+                scrollToAndClick("관리")
+                waitForText("연결 탐색", 10_000L)
+                val account = "Gmail · $label"
+                waitForScrollableText(account, 15_000L)
+                scrollToAndClick("연결 관리")
+                waitForScrollableText(account, 15_000L)
+                scrollToAndClick(account)
+                waitForScrollableText("다시 연결", 10_000L)
+                scrollToAndClick("다시 연결")
+                waitForText("데스크톱에서 대상 계정의 인증을 확인한 뒤 다시 연결하세요.", 5_000L)
+            }
+        } finally {
+            assertEquals(200, rawCall(server, owner, "DELETE", "/api/connectors/$connectorId").status)
+        }
     }
 
     @Test

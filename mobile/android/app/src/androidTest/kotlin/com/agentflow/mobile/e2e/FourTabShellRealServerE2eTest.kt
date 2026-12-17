@@ -182,7 +182,9 @@ class FourTabShellRealServerE2eTest {
 
     private fun verifyChannelJourney() {
         openSettingsPage("연결 · 채널")
-        composeRule.onNodeWithText("연결 탐색").performScrollTo().performClick()
+        composeRule.onNodeWithText("채널 찾기").performScrollTo().performClick()
+        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
+        composeRule.onNodeWithText("전체").performScrollTo().performClick()
         composeRule.onNodeWithText("승인 티켓").performScrollTo().performClick()
         val preview = "예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다."
         composeRule.onNodeWithText("발급 미리보기").performScrollTo().performClick()
