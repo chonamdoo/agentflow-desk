@@ -24,6 +24,7 @@ struct ExportGraph {
     reexports: BTreeMap<FnKey, FnKey>,
     star_reexports: BTreeMap<String, Vec<String>>,
     defined: BTreeSet<FnKey>,
+    recall_checks: BTreeSet<FnKey>,
 }
 
 impl ExportGraph {
@@ -110,6 +111,83 @@ pub(super) fn analyze_web_sources(
     Ok(())
 }
 
+fn checks_recall_gate(name: &str, body: &[WebTok]) -> bool {
+    let (binding, success) = match name {
+        "recallGate" => (
+            r#"const state = capabilityState(capabilities, id); if (state.state === "available")"#,
+            "return { ok: true, capability: id };",
+        ),
+        "useRecallGate" => (
+            "const gate = recallGate(snapshot.capabilities, id, connection);",
+            "return gate;",
+        ),
+        _ => return false,
+    };
+    let pattern = |code| extract_web_calls_with_offsets(code, "guard.ts").map(|f| f.toks);
+    let (Ok(binding), Ok(success)) = (pattern(binding), pattern(success)) else {
+        return false;
+    };
+    let starts = |tokens: &[WebTok], pattern: &[WebTok]| {
+        tokens.len() >= pattern.len()
+            && tokens
+                .iter()
+                .zip(pattern)
+                .all(|(a, b)| match (&a.kind, &b.kind) {
+                    (WebTokKind::Ident(x), WebTokKind::Ident(y))
+                    | (WebTokKind::Str(x), WebTokKind::Str(y)) => x == y,
+                    (WebTokKind::Punct(x), WebTokKind::Punct(y)) => x == y,
+                    _ => false,
+                })
+    };
+    let Some(start) = (0..body.len()).find(|&i| starts(&body[i..], &binding)) else {
+        return false;
+    };
+    let after = start + binding.len();
+    let mut guarded = false;
+    for (i, tok) in body.iter().enumerate() {
+        if name == "useRecallGate"
+            && i >= after
+            && tok.is_ident("gate")
+            && !body[i - 1].is_ident("return")
+            && !body[i - 1].is_punct(b'!')
+            && !body[i - 1].is_punct(b'&')
+        {
+            return false;
+        }
+        if !tok.is_ident("return") {
+            continue;
+        }
+        if tok_punct(body, i + 1, b'{')
+            && tok_ident(body, i + 2) == Some("ok")
+            && tok_punct(body, i + 3, b':')
+            && tok_ident(body, i + 4) == Some("false")
+            && tok_punct(body, i + 5, b',')
+            && tok_ident(body, i + 6) == Some("reason")
+            && tok_punct(body, i + 7, b':')
+            && matching_delim(body, i + 1, b'{', b'}').is_some_and(|end| {
+                let reason = &body[i + 8..end];
+                (str_lit(reason).is_some()
+                    || (reason.len() == 3
+                        && tok_ident(reason, 0) == Some("state")
+                        && tok_punct(reason, 1, b'.')
+                        && tok_ident(reason, 2) == Some("reason")))
+                    && tok_punct(body, end + 1, b';')
+            })
+        {
+            continue;
+        }
+        if guarded
+            || i < after
+            || (name == "recallGate" && i != after)
+            || !starts(&body[i..], &success)
+        {
+            return false;
+        }
+        guarded = true;
+    }
+    guarded
+}
+
 fn collect_file_exports(
     toks: &[WebTok],
     rel_path: &str,
@@ -118,7 +196,13 @@ fn collect_file_exports(
 ) {
     let mut i = 0usize;
     while i < toks.len() {
-        if let Some((name, _, _, next_i, is_default)) = parse_top_web_fn(toks, i) {
+        if let Some((name, start, end, next_i, is_default)) = parse_top_web_fn(toks, i) {
+            if rel_path.ends_with("/lib/recall.ts") && checks_recall_gate(&name, &toks[start..end])
+            {
+                exports
+                    .recall_checks
+                    .insert((rel_path.into(), name.clone()));
+            }
             exports.defined.insert((rel_path.into(), name.clone()));
             if is_default {
                 exports.default_exports.insert(rel_path.into(), name);
@@ -267,6 +351,24 @@ fn analyze_web_file(
     let mut i = 0usize;
     while i < pf.toks.len() {
         let Some((fn_name, b_start, b_close, next_i, _)) = parse_top_web_fn(&pf.toks, i) else {
+            if tok_ident(&pf.toks, i) == Some("client")
+                && is_member_dot(&pf.toks, i + 1)
+                && is_member_dot(&pf.toks, i + 3)
+                && let (Some(group), Some(member)) =
+                    (tok_ident(&pf.toks, i + 2), tok_ident(&pf.toks, i + 4))
+            {
+                let line = pf.lex.line_of_offset(pf.toks[i].offset);
+                add_sites(
+                    web_fns,
+                    rel_path,
+                    "<module>".into(),
+                    vec![(
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
+                        vec![],
+                    )],
+                );
+            }
             i += 1;
             continue;
         };
@@ -791,13 +893,17 @@ impl WebCtx<'_> {
                 .any(|scope| scope.contains_key("useRecallGate"))
             && tok_punct(toks, 1, b'(')
             && tok_punct(toks, 3, b')')
-            && (self.file.ends_with("/lib/recall.ts")
-                || self
-                    .imports
-                    .get("useRecallGate")
-                    .is_some_and(|(file, sym)| {
-                        file.ends_with("/lib/recall.ts") && sym == "useRecallGate"
-                    }))
+            && let Some(file) = self
+                .imports
+                .get("useRecallGate")
+                .map_or(Some(&self.file), |(file, sym)| {
+                    (sym == "useRecallGate").then_some(file)
+                })
+            && ["useRecallGate", "recallGate"].iter().all(|name| {
+                self.exports
+                    .recall_checks
+                    .contains(&(file.clone(), (*name).into()))
+            })
             && let Some(id) = str_lit(&toks[2..3])
         {
             return Some(WebVal::Gate(CapRef::Wire(id)));
@@ -956,16 +1062,30 @@ impl WebCtx<'_> {
                 self.scan_block_or_expr(rhs, false);
                 web_scope_assign(&mut self.scopes, name.into(), val);
                 i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
-            } else if let Some(group) = tok_ident(toks, i)
-                && is_prop_access(toks, i)
+            } else if let Some(receiver) = tok_ident(toks, i)
                 && is_member_dot(toks, i + 1)
                 && let Some(member) = tok_ident(toks, i + 2)
-                && call_open_after_callee(toks, i + 2).is_some()
+                && let Some(group) = if is_prop_access(toks, i) {
+                    Some(receiver.to_string())
+                } else if let Some(WebVal::ClientGroup(group)) = self.eval_web(&toks[i..i + 1]) {
+                    Some(group)
+                } else {
+                    None
+                }
             {
-                self.tr.emit(
-                    self.lex.line_of_offset(toks[i].offset),
-                    CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
-                );
+                let line = self.lex.line_of_offset(toks[i].offset);
+                let target =
+                    CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false);
+                if call_open_after_callee(toks, i + 2).is_some() {
+                    self.tr.emit(line, target);
+                } else {
+                    add_sites(
+                        self.fns,
+                        &self.file,
+                        format!("<detached@{}>", toks[i].offset),
+                        vec![(line, target, vec![])],
+                    );
+                }
                 i += 1;
             } else if let Some(ns) = tok_ident(toks, i)
                 && !is_prop_access(toks, i)
@@ -977,12 +1097,6 @@ impl WebCtx<'_> {
                 self.take_http_at(&toks[i + 2]);
                 let line = self.lex.line_of_offset(toks[i].offset);
                 self.emit_ns_web(line, ns, member);
-                if let Some(WebVal::ClientGroup(group)) = self.eval_web(&toks[i..i + 1]) {
-                    self.tr.emit(
-                        line,
-                        CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
-                    );
-                }
                 self.scan_block(&toks[open + 1..close], true);
                 i = close + 1;
             } else if let Some(name) = tok_ident(toks, i)

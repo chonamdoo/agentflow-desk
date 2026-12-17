@@ -217,3 +217,89 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn reused_child_thread_keeps_the_previous_item_stale() {
+    let server = TestServer::start("subagent-reuse").await;
+    let port = server.port();
+    let cli = server.root.join("fake-codex");
+    let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"root"}'
+if [ -f "$0.next" ]; then
+    printf '%s\n' '{"type":"item.completed","item":{"id":"new","type":"collab_agent_tool_call","tool":"spawn_agent","status":"completed","receiver_thread_ids":["reused"],"agents_states":{"reused":{"status":"running"}}}}'
+else
+    printf '%s\n' '{"type":"item.completed","item":{"id":"old","type":"collab_agent_tool_call","tool":"spawn_agent","status":"declined","receiver_thread_ids":["reused"]}}'
+fi
+printf '%s\n' '{"type":"item.completed","item":{"id":"end","type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    server.srv.set_test_provider_bin(Some(cli.clone()));
+    let owner = Some(TEST_TOKEN);
+    let id = create_parent(&server, json!({"text":"first"})).await;
+    let path = format!("/api/sessions/{id}/subagents/stop");
+    let settled = async |turns: usize| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let current = snapshot(port, &id).await;
+                if current["turns"].as_array().unwrap().len() == turns
+                    && current["session"]["status"] == "idle"
+                {
+                    return current;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("settled turns")
+    };
+    let previous = settled(1).await;
+    let old = child(&previous, "reused").unwrap();
+    assert_eq!(old["status"], "declined");
+    fs::write(cli.with_extension("next"), "").unwrap();
+    let (status, reply) = send_http(
+        port,
+        "POST",
+        &format!("/api/sessions/{id}/messages"),
+        owner,
+        Some(&json!({"text":"second"})),
+    )
+    .await;
+    assert!(status.is_success(), "{reply}");
+    let current = settled(2).await;
+    let thread = current["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "reused")
+        .unwrap();
+    let active = &thread["parentItemId"];
+    assert_ne!(*active, old["id"]);
+    assert!(
+        current["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["item"] == *old)
+    );
+    for (item, code) in [
+        (&old["id"], "subagent_stale"),
+        (active, "subagent_not_controllable"),
+    ] {
+        assert_eq!(
+            rejection(
+                port,
+                &path,
+                owner,
+                json!({"itemId":item, "controlId":"unissued"})
+            )
+            .await,
+            (409, code.to_owned())
+        );
+    }
+    let after = snapshot(port, &id).await;
+    assert_eq!(after["items"], current["items"]);
+    assert_eq!(after["threads"], current["threads"]);
+    server.stop().await;
+}

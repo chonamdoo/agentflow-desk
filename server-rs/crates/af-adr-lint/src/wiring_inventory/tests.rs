@@ -1968,6 +1968,17 @@ export function createHttpClient() {
 }"#;
     let hook = r#"
 import { skipToken, useQuery } from "@tanstack/react-query";
+export function recallGate(capabilities, id, connection) {
+  const state = capabilityState(capabilities, id);
+  if (state.state === "available") return { ok: true, capability: id };
+  return { ok: false, reason: state.reason };
+}
+export function useRecallGate(id) {
+  const snapshot = useOptionalSnapshotData();
+  const connection = useRecallConnection();
+  const gate = recallGate(snapshot.capabilities, id, connection);
+  return gate;
+}
 export function useNotes() {
   const gate = useRecallGate("notes.available");
   const on = gate.ok && client.notes !== undefined;
@@ -2000,6 +2011,34 @@ export function Page() {
         }
     };
     check(hook, ui, true, true);
+    for (before, after) in [
+        ("return gate;", "return { ok: true };"),
+        ("return gate;", "gate.ok = true; return gate;"),
+        ("function useRecallGate", "function unrelated"),
+        ("capabilities, id);", "capabilities, other);"),
+        ("===", "!=="),
+        ("snapshot.capabilities, id", "snapshot.capabilities, other"),
+    ] {
+        check(&hook.replace(before, after), ui, false, false);
+    }
+    check(
+        hook,
+        &format!("{ui} const send = client.notes.add; send();"),
+        true,
+        false,
+    );
+    for body in [
+        "const send = client.notes.add; send();",
+        "const notes = client.notes; const send = notes.add; send();",
+        "return client.notes.add;",
+    ] {
+        check(
+            hook,
+            &format!("{ui} function sibling() {{ {body} }}"),
+            true,
+            false,
+        );
+    }
     check(
         &hook.replace("skipToken }", "client.notes.list }"),
         ui,

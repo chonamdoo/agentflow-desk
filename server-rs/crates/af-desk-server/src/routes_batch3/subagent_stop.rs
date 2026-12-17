@@ -70,21 +70,24 @@ fn denial_on_db(
     {
         return Ok(INVALID);
     }
-    let running: Option<bool> = db.with_conn(|conn| {
+    let current_binding: Option<bool> = db.with_conn(|conn| {
         Ok(conn
             .query_row(
-                "SELECT i.status = 'in_progress'
-             FROM items i
-             JOIN threads child ON child.session_id = i.session_id
-               AND child.parent_thread_id = i.thread_id AND child.parent_item_id = i.id
-               AND child.id = json_extract(i.data, '$.childThreadId')
-             WHERE i.session_id = ?1 AND i.id = ?2 AND i.kind = 'subagent'",
+                "SELECT i.status = 'in_progress' AND EXISTS (
+                     SELECT 1 FROM threads child
+                     WHERE child.session_id = i.session_id
+                       AND child.id = json_extract(i.data, '$.childThreadId')
+                       AND child.parent_thread_id = i.thread_id
+                       AND child.parent_item_id = i.id
+                 )
+                 FROM items i
+                 WHERE i.session_id = ?1 AND i.id = ?2 AND i.kind = 'subagent'",
                 [parent, request.item_id.as_str()],
                 |row| row.get(0),
             )
             .optional()?)
     })?;
-    Ok(match running {
+    Ok(match current_binding {
         None => NOT_FOUND,
         Some(false) => (StatusCode::CONFLICT, "subagent_stale"),
         Some(true) => (StatusCode::CONFLICT, "subagent_not_controllable"),
