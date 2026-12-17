@@ -31,6 +31,12 @@ impl SlideSelection {
         self.0.get(&index).copied().unwrap_or_default()
     }
 
+    fn position_label(&self, index: usize, card: &PageCard) -> Option<String> {
+        let active = self.active(index);
+        (card.kind == "SlideDeck" && active < card.rows.len())
+            .then(|| format!("{} / {}", active + 1, card.rows.len()))
+    }
+
     fn step(&mut self, index: usize, cards: &[PageCard], forward: bool) {
         let Some(card) = cards
             .get(index)
@@ -160,7 +166,8 @@ impl BotsPane {
         card: &PageCard,
         p: &ThemePalette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
+        let label = view.slides.position_label(index, card)?;
         let serial = view.serial;
         let button = |id: &'static str, label: &'static str, forward, cx: &mut Context<Self>| {
             page_button((id, index), label, p)
@@ -174,19 +181,17 @@ impl BotsPane {
                     }
                 }))
         };
-        render_wrap_row_tight()
-            .items_center()
-            .when(card.rows.len() > 1, |row| {
-                row.child(button("slide-prev", "이전", false, cx))
-            })
-            .child(format!(
-                "{} / {}",
-                view.slides.active(index) + 1,
-                card.rows.len()
-            ))
-            .when(card.rows.len() > 1, |row| {
-                row.child(button("slide-next", "다음", true, cx))
-            })
+        Some(
+            render_wrap_row_tight()
+                .items_center()
+                .when(card.rows.len() > 1, |row| {
+                    row.child(button("slide-prev", "이전", false, cx))
+                })
+                .child(label)
+                .when(card.rows.len() > 1, |row| {
+                    row.child(button("slide-next", "다음", true, cx))
+                }),
+        )
     }
 
     pub(super) fn render_pages(
@@ -346,9 +351,7 @@ impl BotsPane {
                                 .children(group.iter().map(|card| {
                                     let card_index = index;
                                     index += 1;
-                                    let nav = (card.kind == "SlideDeck").then(|| {
-                                        Self::slide_navigation(view, card_index, card, p, cx)
-                                    });
+                                    let nav = Self::slide_navigation(view, card_index, card, p, cx);
                                     render_card(card, view.slides.visible(card_index, card), nav, p)
                                 })),
                         );
@@ -571,6 +574,24 @@ fn render_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slide_selection_omits_navigation_on_empty_decks() {
+        let mut cards = [PageCard {
+            kind: "SlideDeck".to_owned(),
+            title: String::new(),
+            rows: vec![],
+        }];
+        let mut slides = SlideSelection::default();
+        slides.step(0, &cards, false);
+        assert_eq!(slides.position_label(0, &cards[0]), None);
+        assert!(slides.visible(0, &cards[0]).is_empty());
+        cards[0].rows.push(vec!["개요".to_owned()]);
+        assert_eq!(
+            slides.position_label(0, &cards[0]).as_deref(),
+            Some("1 / 1")
+        );
+    }
 
     #[test]
     fn slide_selection_is_local_to_each_deck_and_leaves_other_cards_intact() {

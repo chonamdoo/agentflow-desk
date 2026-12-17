@@ -348,6 +348,11 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn slide_selection_rejects_empty_decks_before_rendering() {
+        assert!(parse_card(&json!({"kind":"SlideDeck","slides":[]}), &Value::Null).is_none());
+    }
+
+    #[test]
     fn renders_all_supported_card_types_and_limits_table_preview() {
         let snapshot = json!({"rows":[{"a":3},{"a":4}]});
         let card = parse_card(
