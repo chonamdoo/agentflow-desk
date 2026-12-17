@@ -51,6 +51,7 @@ final class RoomReadOrder {
 
     weak var store: RoomDetailStore?
     private var current = Ticket()
+    private var receivedUsage: Ticket?
 
     func start(_ effect: RoomDetailEffect) -> Ticket {
         switch effect {
@@ -65,10 +66,15 @@ final class RoomReadOrder {
 
     func acceptsDetail(_ ticket: Ticket) -> Bool { current.detail == ticket.detail }
 
+    func recordUsage(_ ticket: Ticket) {
+        if acceptsUsage(ticket) { receivedUsage = ticket }
+    }
+
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
-        guard acceptsDetail(ticket) else { return nil }
-        guard current.usage != ticket.usage, let completed = store?.state.room else { return incoming }
-        return incoming.preservingCompletion(from: completed)
+        guard acceptsDetail(ticket), store?.state.roomId == incoming.id else { return nil }
+        guard current.usage != ticket.usage else { return incoming }
+        guard let completed = store?.state.room else { return nil }
+        return incoming.preservingCompletion(from: completed, usageReceived: receivedUsage == current)
     }
 }
 
@@ -178,7 +184,7 @@ public final class AppStores {
         dispatch: @escaping @MainActor (RoomDetailIntent) -> Void
     ) async {
         do {
-            let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
+            let snapshot = try await roomRepo.loadRoom(roomId: roomId, isCompletionRefresh: true).room
             guard isCurrent() else { return }
             dispatch(.completedUsageLoaded(snapshot))
         } catch {
@@ -729,7 +735,10 @@ public final class AppStores {
                         roomRepo: roomRepo,
                         isCurrent: { connection == selfRoomConnection.current && roomReads.acceptsUsage(read) },
                         notifyIfUnauthorized: notifyIfUnauthorized,
-                        dispatch: dispatch
+                        dispatch: {
+                            roomReads.recordUsage(read)
+                            dispatch($0)
+                        }
                     )
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]

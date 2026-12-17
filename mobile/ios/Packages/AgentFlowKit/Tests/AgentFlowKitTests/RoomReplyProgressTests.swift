@@ -56,6 +56,67 @@ final class RoomReplyProgressTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testLateDetailFromAnotherChainCannotUndoCompletion() throws {
+        for turn in [1, 2] {
+            let initial = RoomSummary(id: "r", name: "old", mode: "normal", state: "ACTIVE", memberCount: 2, maxHops: 8, turnSeq: 1, activeChainId: "a")
+            let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: initial), reducer: RoomDetailReducer()) { _, _ in }
+            let order = RoomReadOrder()
+            order.store = store
+            let detail = order.start(.fetchRoom(roomId: "r"))
+            let event = DeskRoomEvent.roomCompleted(roomId: "r", chainId: "c", state: "COMPLETED", turnSeq: 2, hopCount: 2)
+            store.send(.realtimeEvent(event, receivedAt: Date()))
+            let usage = order.start(.fetchCompletedUsage(roomId: "r"))
+            var completed = try XCTUnwrap(store.state.room)
+            completed.replyProgress = try make(true, true)
+            store.send(.completedUsageLoaded(completed))
+            order.recordUsage(usage)
+            XCTAssertNil(order.resolve(initial.applying(RoomSummaryPatch(roomId: "r", turnSeq: turn)), for: detail))
+            XCTAssertEqual(store.state.room?.activeChainId, "c")
+            XCTAssertEqual(store.state.room?.replyProgress?.label, "답장 완료 4/4")
+            store.send(.resetForConnectionChange)
+            XCTAssertNil(order.resolve(completed, for: detail))
+        }
+    }
+
+    @MainActor
+    func testCurrentDetailSurvivesEventButCannotRestoreMissingPermission() throws {
+        var detail = RoomSummary(id: "r", name: "new", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8, turnSeq: 2, activeChainId: "c")
+        let completed = detail
+        detail.replyProgress = try make(true, true)
+        let store = RoomDetailStore(initialState: RoomDetailState(roomId: "r", room: completed), reducer: RoomDetailReducer()) { _, _ in }
+        let order = RoomReadOrder()
+        order.store = store
+        let ticket = order.start(.fetchRoom(roomId: "r"))
+        let usage = order.start(.fetchCompletedUsage(roomId: "r"))
+        XCTAssertEqual(order.resolve(detail, for: ticket)?.replyProgress?.label, "답장 완료 4/4")
+        order.recordUsage(usage)
+        store.send(.completedUsageLoaded(completed))
+        XCTAssertNil(try XCTUnwrap(order.resolve(detail, for: ticket)).replyProgress)
+    }
+
+    func testCompletionClearsActiveChainAndRejectsDifferentPinnedEvidence() throws {
+        var completed = RoomSummary(id: "r", name: "old", mode: "normal", state: "COMPLETED", memberCount: 2, maxHops: 8, turnSeq: 2)
+        let incoming = completed.applying(RoomSummaryPatch(roomId: "r", name: "new", activeChainId: "a"))
+        let merged = try XCTUnwrap(incoming.preservingCompletion(from: completed, usageReceived: false))
+        XCTAssertEqual(merged.name, "new")
+        XCTAssertNil(merged.activeChainId)
+        completed.replyProgress = try make(true, true)
+        XCTAssertNil(incoming.preservingCompletion(from: completed, usageReceived: true))
+        let state = RoomDetailState(roomId: "r", room: completed)
+        let old = DeskRoomEvent.roomCompleted(roomId: "r", chainId: "a", state: "COMPLETED", turnSeq: 2, hopCount: 2)
+        let reducer = RoomDetailReducer()
+        XCTAssertEqual(reducer.reduce(state: state, intent: .realtimeEvent(old, receivedAt: Date())).state, state)
+        XCTAssertEqual(reducer.reduce(state: state, intent: .completedUsageLoaded(incoming)).state, state)
+    }
+
+    func testMissingReplyIdFieldIsNotExplicitNull() throws {
+        let json = #"{"roomId":"r","name":"visible","replyProgress":{"chainId":"c","complete":false,"pairs":[{"originMessageId":"q","recipientId":"a","executed":true,"handedOff":false}]}}"#
+        let detail = try JSONDecoder().decode(RoomEnvelopeDTO.self, from: Data(json.utf8))
+        XCTAssertEqual(detail.room.name, "visible")
+        XCTAssertNil(detail.room.replyProgress)
+    }
+
     func testOnlyDistinctVerifiedRepliesCount() throws {
         let progress = try make(false, false)
         XCTAssertTrue(progress.matches("c"))

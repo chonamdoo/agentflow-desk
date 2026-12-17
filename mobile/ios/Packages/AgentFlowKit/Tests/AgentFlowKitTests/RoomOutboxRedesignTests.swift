@@ -380,6 +380,7 @@ final class RoomOutboxRedesignTests: XCTestCase {
             } else {
                 XCTAssertEqual(url.path, "/api/bots/rooms/\(room)/chains/c/reply-progress")
                 switch room {
+                case "offline": throw URLError(.timedOut)
                 case "expired":
                     status = 401
                     body = "{}"
@@ -393,7 +394,11 @@ final class RoomOutboxRedesignTests: XCTestCase {
             }
             return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)), Data(body.utf8))
         }
-        for id in ["ok", "denied", "other", "missing"] {
+        do {
+            _ = try await repo.loadRoom(roomId: "offline", isCompletionRefresh: true)
+            XCTFail("An interrupted refresh cannot invalidate previously verified evidence")
+        } catch DomainError.transportFailure {}
+        for id in ["ok", "denied", "other", "missing", "offline"] {
             let room = try await repo.loadRoom(roomId: id).room
             XCTAssertEqual(room.name, "readable")
             XCTAssertEqual(room.replyProgress?.label, id == "ok" ? "답장 완료 1/1" : nil)

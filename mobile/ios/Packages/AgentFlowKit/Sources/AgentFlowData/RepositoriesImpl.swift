@@ -256,7 +256,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         try await loadRoom(roomId: roomId).room
     }
 
-    public func loadRoom(roomId: String) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
+    public func loadRoom(
+        roomId: String, isCompletionRefresh: Bool = false
+    ) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
         let (profile, token) = try await profileStore.roomCredentials()
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
         let dto: RoomEnvelopeDTO = try await apiClient.get(
@@ -277,6 +279,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 )
             } catch DomainError.unauthorized {
                 throw DomainError.unauthorized
+            } catch let error as DomainError {
+                if isCompletionRefresh, case .transportFailure = error { throw error }
+                pinned = nil
             } catch {
                 pinned = nil
             }

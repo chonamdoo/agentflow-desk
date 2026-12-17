@@ -1255,7 +1255,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let taint: Int
     public let starterPrompt: String?
     public let haltReason: String?
-    public let activeChainId: String?
+    public private(set) var activeChainId: String?
     public let interruptRequested: Bool
     public let inRoomHandoff: Bool
     public let memberCount: Int
@@ -1379,14 +1379,24 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
     }
 
-    public func preservingCompletion(from newer: RoomSummary) -> RoomSummary {
-        guard id == newer.id, newer.isCompleted, turnSeq <= newer.turnSeq,
-              activeChainId == nil || activeChainId == newer.activeChainId else { return self }
+    var replyChainId: String? { activeChainId ?? replyProgress?.chainId }
+
+    public func preservingCompletion(from newer: RoomSummary, usageReceived: Bool) -> RoomSummary? {
+        guard id == newer.id, newer.isCompleted else { return nil }
+        guard turnSeq <= newer.turnSeq else { return self }
+        if let incoming = replyChainId, let completed = newer.replyChainId, incoming != completed {
+            return nil
+        }
         var merged = applying(RoomSummaryPatch(
             roomId: id, state: newer.state, turnSeq: newer.turnSeq,
             hopCount: newer.hopCount, activeChainId: newer.activeChainId
         ))
+        merged.activeChainId = newer.activeChainId
         merged.replyProgress = newer.replyProgress
+        if !usageReceived, merged.replyProgress == nil, isCompleted, turnSeq == newer.turnSeq,
+           let chain = newer.replyChainId, let evidence = replyProgress, evidence.matches(chain) {
+            merged.replyProgress = evidence
+        }
         merged.refreshCompletedUsage(from: newer)
         return merged
     }

@@ -358,6 +358,9 @@ public struct RoomDetailReducer: MviReducer {
 
         case .completedUsageLoaded(let snapshot):
             guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
+            if let current = next.room?.replyChainId, let incoming = snapshot.replyChainId, current != incoming {
+                return ReduceResult(state: next)
+            }
             if let current = next.room, current.turnSeq == snapshot.turnSeq, current.isCompleted,
                snapshot.isCompleted,
                current.activeChainId == snapshot.activeChainId ||
@@ -1211,7 +1214,7 @@ public struct RoomDetailReducer: MviReducer {
                 if let sequence, sequence < room.turnSeq {
                     return ReduceResult(state: next)
                 }
-                if let chainId, let current = room.activeChainId, chainId != current,
+                if let chainId, let current = room.replyChainId, chainId != current,
                    (sequence ?? room.turnSeq) <= room.turnSeq {
                     return ReduceResult(state: next)
                 }
