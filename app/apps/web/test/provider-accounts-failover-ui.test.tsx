@@ -186,6 +186,57 @@ function makeRawServerAccount(
 }
 
 describe("Provider accounts & quota failover Web UI", () => {
+  it("shows the highest priority enabled, unarchived account with matching status without reordering the list", async () => {
+    const factory = (id: string, priority: number) => {
+      const [row] = makeAccountsFixture();
+      if (!row) throw new Error("Missing provider account fixture");
+      row.account.id = id;
+      row.account.label = id;
+      row.status.accountId = id;
+      row.account.priority = priority;
+      return row;
+    };
+    const disabled = factory("비활성", 0);
+    disabled.account.enabled = false;
+    const archived = factory("보관", 1);
+    const mixed = factory("다른 상태", 2);
+    mixed.status.accountId = "A";
+    archived.account.archivedAt = archived.account.createdAt;
+    const blocked = factory("제외한 프로바이더", 0);
+    blocked.account.providerKind = "codex";
+    const accounts = [
+      disabled,
+      archived,
+      mixed,
+      blocked,
+      factory("후순위", 4),
+      factory("우선순위", 3),
+    ];
+    const client = createMockClient();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ClientProvider
+          client={{
+            ...client,
+            providerAccounts: {
+              ...client.providerAccounts,
+              list: async () => ({ accounts, hostKind: "local_mac" as const, isBOff: false }),
+            },
+          }}
+        >
+          <ProviderAccountsSettings disabledProviders={new Set(["codex"])} />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("Claude · 우선순위")).toBeTruthy();
+    expect(screen.queryByText("Claude · 다른 상태")).toBeNull();
+    expect(screen.queryByText("Codex · 제외한 프로바이더")).toBeNull();
+    expect(
+      screen.getByTestId("provider-accounts-list").firstElementChild?.getAttribute("data-testid"),
+    ).toBe("provider-account-row-비활성");
+  });
+
   it("lists accounts with isolated quota percentages and edits failover chain", async () => {
     const baseClient = createMockClient();
     const accounts = makeAccountsFixture();

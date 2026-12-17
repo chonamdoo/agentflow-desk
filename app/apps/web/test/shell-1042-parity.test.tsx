@@ -153,6 +153,8 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
 
     const footer = await screen.findByTestId("ambient-footer");
     expect(footer.getAttribute("data-idle")).toBe("true");
+    expect(footer.hidden).toBe(true);
+    expect(screen.queryByTestId("statusbar-connection")).toBeNull();
     const todayLink = screen.getByTestId("statusbar-today");
     expect(todayLink.getAttribute("href")).toBe("/reports");
     expect(todayLink.getAttribute("data-state")).toBe("idle");

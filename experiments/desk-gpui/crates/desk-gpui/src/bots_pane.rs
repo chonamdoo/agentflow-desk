@@ -47,6 +47,8 @@ use gpui::{
 use crate::backend::BotChatSettings;
 use crate::project_home_starters::{DraftConnectionScope, DraftTargetKey, ScopedDraftOwnerKey};
 
+#[path = "bot_pages_view.rs"]
+mod bot_pages_view;
 #[path = "bot_workflows_view.rs"]
 mod bot_workflows_view;
 use crate::bot_avatars::{
@@ -54,12 +56,13 @@ use crate::bot_avatars::{
     resolve_bot_avatar,
 };
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState, CursorBlink,
-    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
-    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
-    compose_prompt_with_attachments, compute_wrapped_caret, hit_test_wrapped_lines,
-    merge_prefill_text, paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
+    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
+    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
+    clipboard_item_images, compose_prompt_with_attachments, compute_wrapped_caret,
+    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_attachment_chips,
+    render_composer_card, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -94,7 +97,7 @@ use crate::selectable_text::{
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, space, spacing, status_badge,
-    status_pill, type_scale,
+    status_pill, stored_page_layout, type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -2763,6 +2766,7 @@ pub struct BotsPane {
     pending_scroll_to_bottom: bool,
     follow_submitted_scroll_bot_id: Option<String>,
     inspector_scroll: ScrollHandle,
+    composer_tools_open: bool,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
     composer_lines: Rc<Vec<WrappedLine>>,
@@ -2843,6 +2847,9 @@ pub struct BotsPane {
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<UpgradeBotInstructionsHandler>,
+    page_viewer: Option<bot_pages_view::Viewer>,
+    page_serial: u64,
+    pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
@@ -2957,6 +2964,7 @@ impl BotsPane {
             pending_scroll_to_bottom: false,
             follow_submitted_scroll_bot_id: None,
             inspector_scroll: ScrollHandle::new(),
+            composer_tools_open: false,
             composer_bounds: None,
             composer_caret_pos: None,
             composer_lines: Rc::new(Vec::new()),
@@ -3037,6 +3045,9 @@ impl BotsPane {
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
+            page_viewer: None,
+            page_serial: 0,
+            on_pages: None,
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
@@ -3063,8 +3074,10 @@ impl BotsPane {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
             self.usage = Default::default();
+            self.composer_tools_open = false;
             self.context_panel_for = None;
             self.connected = connected;
+            self.page_viewer = None;
             cx.notify();
         }
     }
@@ -4383,6 +4396,7 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         let prev_selected = self.selection.selected_bot_id_owned();
         let changed = self.selection.active_room_id().is_some()
             || self.selection.selected_bot_id() != Some(bot_id.as_str());
@@ -5135,6 +5149,7 @@ impl BotsPane {
     }
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.room_members_editor_open = false;
@@ -5296,6 +5311,9 @@ impl BotsPane {
     ) -> R {
         let previous = self.composer_owner();
         let out = mutate(&mut self.selection, &mut self.bots);
+        if self.composer_owner() != previous {
+            self.page_viewer = None;
+        }
         if self.composer.is_composing() && self.composer_owner() != previous {
             self.composer.unmark_text();
         }
@@ -5358,6 +5376,7 @@ impl BotsPane {
             &mut self.pending_attachments,
         );
         if reset {
+            self.page_viewer = None;
             self.usage = Default::default();
             self.context_panel_for = None;
             for bot in std::mem::take(&mut self.bots) {
@@ -6436,6 +6455,7 @@ impl BotsPane {
     }
 
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
+        self.page_viewer = None;
         self.inline_a2ui_submissions.release();
         self.busy = false;
         self.committing_room_card_ids.clear();
@@ -6561,6 +6581,7 @@ impl BotsPane {
     }
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         self.usage = Default::default();
         self.context_panel_for = None;
         self.room_deliveries.retain(|_, delivery| {
@@ -6779,6 +6800,7 @@ impl BotsPane {
     }
 
     fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         self.context_panel_for = None;
         if self.model_picker_open {
             self.model_picker_open = false;
@@ -7794,6 +7816,9 @@ impl BotsPane {
     }
 
     pub(crate) fn is_input_disabled(&self) -> bool {
+        if self.page_viewer.is_some() {
+            return true;
+        }
         match self.resolved_composer_target() {
             ResolvedBotsComposerTarget::Room(room) => {
                 self.scope_is_unverified()
@@ -7855,6 +7880,10 @@ impl BotsPane {
     }
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
+        if self.composer_tools_open {
+            self.composer_tools_open = false;
+            cx.notify();
+        }
         if self.is_input_disabled() {
             return;
         }
@@ -7927,6 +7956,7 @@ impl BotsPane {
     }
 
     pub(crate) fn trigger_submit(&mut self, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         if self.composer.is_composing() {
             return;
         }
@@ -8356,7 +8386,23 @@ impl BotsPane {
         })
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape"
+            && self.composer_tools_open
+            && self.context_panel_for.is_none()
+            && !self.room_reply_picker_open
+        {
+            self.composer_tools_open = false;
+            self.focus_handle.focus(window);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !self.focus_handle.is_focused(window)
+            && matches!(event.keystroke.key.as_str(), "enter" | "space")
+        {
+            return;
+        }
         let ks = &event.keystroke;
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             let in_search = self.search_open && self.search_focused;
@@ -8599,6 +8645,15 @@ impl BotsPane {
                 }
                 _ => {}
             }
+        }
+        if ks.key == "tab" && !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform) {
+            if ks.modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.stop_propagation();
+            return;
         }
         let active_id = self.selection.selected_bot_id_owned();
         match ks.key.as_str() {
@@ -9022,7 +9077,11 @@ impl gpui::Element for BotsComposerInputHook {
 
         self.pane.update(cx, |pane, cx| {
             let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            if old != crate::composer::ComposerLayout::from_input(Some(bounds))
+            let next = crate::composer::ComposerLayout::from_input(Some(bounds));
+            if old.full != next.full || old.inline_tools != next.inline_tools {
+                pane.composer_tools_open = false;
+            }
+            if old != next
                 || (pane.context_panel_for.is_some() && pane.composer_bounds != Some(bounds))
             {
                 cx.notify();
@@ -9326,8 +9385,54 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
     raw[..clamped].replace('\n', " ↵ ").len()
 }
 
+impl ComposerToolHost for BotsPane {
+    fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
+        self.close_model_picker(cx);
+        self.close_room_reply_picker(cx);
+        self.context_panel_for = None;
+        &mut self.composer_tools_open
+    }
+
+    fn choose_attachment(&mut self, cx: &mut Context<Self>) {
+        self.open_attachment_picker(cx);
+    }
+}
+
 impl Render for BotsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(viewer) = self.page_viewer.as_mut() {
+            viewer.expire();
+        }
+        if let Some(viewer) = self.page_viewer.as_ref() {
+            let width: f32 = window.viewport_size().width.into();
+            return div()
+                .id("bots-page-viewer")
+                .size_full()
+                .bg(rgb(ThemePalette::for_mode(self.theme_mode).bg))
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" && !(mods.control || mods.alt || mods.platform)
+                    {
+                        if mods.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
+                        this.page_viewer = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(self.render_pages(
+                    viewer,
+                    ThemePalette::for_mode(self.theme_mode),
+                    width > stored_page_layout::GRID_MIN,
+                    cx,
+                ));
+        }
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused;
@@ -10202,6 +10307,16 @@ impl BotsPane {
             .max_w_full()
             .gap(px(space::S2U))
             .flex_shrink_0()
+            .when(
+                self.on_pages.is_some() && self.connected && !self.scope_is_unverified(),
+                |bar| {
+                    bar.child(
+                        bot_pages_view::page_button("bot-pages", "자료", palette).on_click(
+                            cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
+                        ),
+                    )
+                },
+            )
             .when(outdated_template_count > 0, |bar| {
                 bar.child(
                     div()
@@ -13623,6 +13738,8 @@ impl BotsPane {
 
         let reply_target_active = self.effective_room_reply_target(room).is_some();
         let reply_pill_label = truncate_room_pill_label(&self.room_reply_target_label(room), 18);
+        let folded = !layout.inline_tools || is_running;
+        let mut usage = self.usage_button(layout, palette, cx);
         let pane_for_room_attach = cx.entity().clone();
         let reply_bounds_slot = self.room_reply_picker_trigger_bounds.clone();
         let reply_probe = self.layout_probe.clone();
@@ -13647,6 +13764,8 @@ impl BotsPane {
             .child(
                 div()
                     .id("room-reply-target-btn")
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .flex_shrink_0()
                     .max_w(px(space::S9U + space::S9U + space::S8U - space::S2U))
                     .overflow_hidden()
@@ -13747,10 +13866,11 @@ impl BotsPane {
                 "room-attach-btn",
                 layout,
                 palette,
-                disabled,
+                disabled && !folded,
+                folded.then_some(self.composer_tools_open),
                 move |_, cx| {
                     pane_for_room_attach.update(cx, |this, cx| {
-                        this.open_attachment_picker(cx);
+                        this.activate_composer_tools(folded, cx);
                     });
                 },
             ));
@@ -13812,7 +13932,7 @@ impl BotsPane {
             );
         }
 
-        right_actions = right_actions.children(self.usage_button(layout, palette, cx));
+        right_actions = right_actions.when(layout.full, |d| d.children(usage.take()));
         let show_room_stop = should_render_room_composer_stop(
             is_running,
             &current_text,
@@ -13961,6 +14081,228 @@ impl BotsPane {
                 composer_card = composer_card.child(row);
             }
         }
+        let mut hint_col = layout
+            .extras(folded)
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock()
+                        && children.len() >= 5
+                    {
+                        for (name, bounds) in ["room-steer", "room-queue", "room-stop-and-send"]
+                            .into_iter()
+                            .zip(&children[2..])
+                        {
+                            map.insert(name, *bounds);
+                        }
+                    }
+                })
+            })
+            .child(reply_pill);
+        let room_dd_id = room.room_id.clone();
+        let room_dd_active = self.room_deep_drill_enabled(&room_dd_id);
+        hint_col = hint_col.child(
+            div()
+                .id("room-deep-drill-toggle")
+                .tab_index(0)
+                .focus(|s| s.border_color(rgb(palette.ring)))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
+                .rounded(px(radius::PILL))
+                .bg(if room_dd_active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(if room_dd_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .flex()
+                .items_center()
+                .gap(px(space::legacy::PX5))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(if room_dd_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if room_dd_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg3)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_room_deep_drill(&room_dd_id, cx);
+                }))
+                .when(room_dd_active, |d| {
+                    d.child(
+                        div()
+                            .size(px(space::S1_5U))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(palette.ember)),
+                    )
+                })
+                .child(if room_dd_active {
+                    "딥 드릴 ON"
+                } else {
+                    "딥 드릴"
+                }),
+        );
+        if is_running {
+            let steer_room = room.clone();
+            let queue_room = room.clone();
+            let stop_send_room = room.clone();
+            hint_col = hint_col
+                .child(
+                    div()
+                        .id("room-send-mode-steer")
+                        .tab_index(0)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if steer_active {
+                            palette.tint_bg(palette.running)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if steer_active {
+                            palette.tint_border(palette.running)
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(if steer_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if steer_active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .tooltip(build_room_hint_tooltip(
+                            room_send_mode_tooltip_text(RoomSendMode::Steer),
+                            palette,
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_room_send_mode(&steer_room, RoomSendMode::Steer);
+                            cx.notify();
+                        }))
+                        .child("현재 턴 뒤 반영"),
+                )
+                .child(
+                    div()
+                        .id("room-send-mode-queue")
+                        .tab_index(0)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if queue_active {
+                            palette.tint_bg(palette.running)
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if queue_active {
+                            palette.tint_border(palette.running)
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(if queue_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if queue_active {
+                            rgb(palette.fg)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .tooltip(build_room_hint_tooltip(
+                            room_send_mode_tooltip_text(RoomSendMode::Queue),
+                            palette,
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_room_send_mode(&queue_room, RoomSendMode::Queue);
+                            cx.notify();
+                        }))
+                        .child("완료 후 대기"),
+                )
+                .child(
+                    div()
+                        .id("room-send-mode-stop-and-send")
+                        .tab_index(0)
+                        .focus(|s| s.border_color(rgb(palette.ring)))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::PILL))
+                        .bg(if stop_send_active {
+                            danger_bg
+                        } else {
+                            rgb(palette.s2)
+                        })
+                        .border_1()
+                        .border_color(if stop_send_active {
+                            danger_border
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(if stop_send_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if stop_send_active {
+                            danger_fg
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .cursor_pointer()
+                        .tooltip(build_room_hint_tooltip(
+                            room_send_mode_tooltip_text(RoomSendMode::StopAndSend),
+                            palette,
+                        ))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_room_send_mode(&stop_send_room, RoomSendMode::StopAndSend);
+                            cx.notify();
+                        }))
+                        .child("멈추고 새 지시"),
+                );
+        }
+
+        let (left, tray) = layout.tools(
+            attach_btn,
+            hint_col.children(usage),
+            folded,
+            self.composer_tools_open,
+            palette,
+            (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
+        );
         let composer_card = composer_card
             .child(
                 layout
@@ -13983,6 +14325,7 @@ impl BotsPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
+            .children(tray)
             .child(
                 layout
                     .toolbar()
@@ -13998,231 +14341,7 @@ impl BotsPane {
                             }
                         })
                     })
-                    .child({
-                        let mut hint_col = div()
-                            .flex_1()
-                            .min_w(px(dim::legacy::D160))
-                            .max_w_full()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(space::S1_5U))
-                            .when_some(self.layout_probe.clone(), |el, probe| {
-                                el.on_children_prepainted(move |children, _, _| {
-                                    if let Ok(mut map) = probe.lock()
-                                        && children.len() >= 6
-                                    {
-                                        for (name, bounds) in
-                                            ["room-steer", "room-queue", "room-stop-and-send"]
-                                                .into_iter()
-                                                .zip(&children[3..])
-                                        {
-                                            map.insert(name, *bounds);
-                                        }
-                                    }
-                                })
-                            })
-                            .child(attach_btn)
-                            .child(reply_pill);
-                        let room_dd_id = room.room_id.clone();
-                        let room_dd_active = self.room_deep_drill_enabled(&room_dd_id);
-                        hint_col = hint_col.child(
-                            div()
-                                .id("room-deep-drill-toggle")
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px(px(space::legacy::PX9))
-                                .py(px(space::S1U))
-                                .rounded(px(radius::PILL))
-                                .bg(if room_dd_active {
-                                    rgb(palette.s3)
-                                } else {
-                                    rgb(palette.s2)
-                                })
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(if room_dd_active {
-                                    palette.active_border()
-                                } else {
-                                    rgba(palette.line2)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(space::legacy::PX5))
-                                .text_size(px(type_scale::XS2))
-                                .line_height(px(type_scale::LH_XS2))
-                                .font_weight(if room_dd_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if room_dd_active {
-                                    rgb(palette.fg)
-                                } else {
-                                    rgb(palette.fg3)
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_room_deep_drill(&room_dd_id, cx);
-                                }))
-                                .when(room_dd_active, |d| {
-                                    d.child(
-                                        div()
-                                            .size(px(space::S1_5U))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(rgb(palette.ember)),
-                                    )
-                                })
-                                .child(if room_dd_active {
-                                    "딥 드릴 ON"
-                                } else {
-                                    "딥 드릴"
-                                }),
-                        );
-                        if is_running {
-                            let steer_room = room.clone();
-                            let queue_room = room.clone();
-                            let stop_send_room = room.clone();
-                            hint_col = hint_col
-                                .child(
-                                    div()
-                                        .id("room-send-mode-steer")
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(space::legacy::PX9))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::PILL))
-                                        .bg(if steer_active {
-                                            palette.tint_bg(palette.running)
-                                        } else {
-                                            rgb(palette.s2)
-                                        })
-                                        .border_1()
-                                        .border_color(if steer_active {
-                                            palette.tint_border(palette.running)
-                                        } else {
-                                            rgba(palette.line2)
-                                        })
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .font_weight(if steer_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if steer_active {
-                                            rgb(palette.fg)
-                                        } else {
-                                            rgb(palette.fg3)
-                                        })
-                                        .cursor_pointer()
-                                        .tooltip(build_room_hint_tooltip(
-                                            room_send_mode_tooltip_text(RoomSendMode::Steer),
-                                            palette,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_room_send_mode(
-                                                &steer_room,
-                                                RoomSendMode::Steer,
-                                            );
-                                            cx.notify();
-                                        }))
-                                        .child("현재 턴 뒤 반영"),
-                                )
-                                .child(
-                                    div()
-                                        .id("room-send-mode-queue")
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(space::legacy::PX9))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::PILL))
-                                        .bg(if queue_active {
-                                            palette.tint_bg(palette.running)
-                                        } else {
-                                            rgb(palette.s2)
-                                        })
-                                        .border_1()
-                                        .border_color(if queue_active {
-                                            palette.tint_border(palette.running)
-                                        } else {
-                                            rgba(palette.line2)
-                                        })
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .font_weight(if queue_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if queue_active {
-                                            rgb(palette.fg)
-                                        } else {
-                                            rgb(palette.fg3)
-                                        })
-                                        .cursor_pointer()
-                                        .tooltip(build_room_hint_tooltip(
-                                            room_send_mode_tooltip_text(RoomSendMode::Queue),
-                                            palette,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_room_send_mode(
-                                                &queue_room,
-                                                RoomSendMode::Queue,
-                                            );
-                                            cx.notify();
-                                        }))
-                                        .child("완료 후 대기"),
-                                )
-                                .child(
-                                    div()
-                                        .id("room-send-mode-stop-and-send")
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px(px(space::legacy::PX9))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::PILL))
-                                        .bg(if stop_send_active {
-                                            danger_bg
-                                        } else {
-                                            rgb(palette.s2)
-                                        })
-                                        .border_1()
-                                        .border_color(if stop_send_active {
-                                            danger_border
-                                        } else {
-                                            rgba(palette.line2)
-                                        })
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .font_weight(if stop_send_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if stop_send_active {
-                                            danger_fg
-                                        } else {
-                                            rgb(palette.fg3)
-                                        })
-                                        .cursor_pointer()
-                                        .tooltip(build_room_hint_tooltip(
-                                            room_send_mode_tooltip_text(RoomSendMode::StopAndSend),
-                                            palette,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_room_send_mode(
-                                                &stop_send_room,
-                                                RoomSendMode::StopAndSend,
-                                            );
-                                            cx.notify();
-                                        }))
-                                        .child("멈추고 새 지시"),
-                                );
-                        }
-                        hint_col
-                    })
+                    .child(left)
                     .child(right_actions),
             );
 
@@ -14434,30 +14553,29 @@ impl BotsPane {
 
         let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
-        let mut left_hints = div()
-            .flex_1()
-            .min_w(px(layout.button()))
-            .max_w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(render_attach_button(
-                "bots-attach-btn",
-                layout,
-                palette,
-                disabled,
-                move |_, cx| {
-                    pane_for_attach.update(cx, |this, cx| {
-                        this.open_attachment_picker(cx);
-                    });
-                },
-            ))
+        let folded = !layout.inline_tools;
+        let mut usage = self.usage_button(layout, palette, cx);
+        let attach_btn = render_attach_button(
+            "bots-attach-btn",
+            layout,
+            palette,
+            disabled && !folded,
+            folded.then_some(self.composer_tools_open),
+            move |_, cx| {
+                pane_for_attach.update(cx, |this, cx| {
+                    this.activate_composer_tools(folded, cx);
+                });
+            },
+        );
+        let mut left_hints = layout
+            .extras(folded)
             .child({
                 let bot_for_dd = bot.clone();
                 let dd_active = self.bot_deep_drill_enabled(bot);
                 div()
                     .id("bots-deep-drill-toggle")
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(space::S2U))
@@ -14516,6 +14634,8 @@ impl BotsPane {
                 let on_open_new_session = self.callbacks.on_open_new_session.clone();
                 div()
                     .id("bots-open-coding-session-btn")
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .px(px(space::S2U))
                     .py(px(space::legacy::PX3))
                     .rounded(px(radius::SM))
@@ -14544,6 +14664,8 @@ impl BotsPane {
             left_hints = left_hints.child(
                 div()
                     .id("bots-clear-prompt-btn")
+                    .tab_index(0)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
                     .px(px(space::legacy::PX7))
                     .py(px(space::legacy::PX3))
                     .rounded(px(radius::SM))
@@ -14581,6 +14703,15 @@ impl BotsPane {
             ));
         }
 
+        let extras = left_hints.when(!layout.full, |d| d.children(usage.take()));
+        let (left_hints, tray) = layout.tools(
+            attach_btn,
+            extras,
+            folded,
+            self.composer_tools_open,
+            palette,
+            (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
+        );
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_remove = cx.entity().clone();
@@ -14652,6 +14783,7 @@ impl BotsPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
+            .children(tray)
             .child(
                 layout
                     .toolbar()
@@ -14721,7 +14853,7 @@ impl BotsPane {
                                         ),
                                 )
                             })
-                            .children(self.usage_button(layout, palette, cx))
+                            .children(usage)
                             .child(
                                 if should_render_bot_composer_stop(
                                     self.is_active_bot_working_turn(bot),

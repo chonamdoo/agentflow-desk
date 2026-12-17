@@ -25,7 +25,19 @@ sealed interface WorkspaceEdit {
     data class Image(val engine: String) : WorkspaceEdit
 }
 
+data class CatalogTool(val id: String, val title: String, val summary: String, val publisher: String, val transport: String, val risk: String)
+data class InstalledTool(val id: String, val catalogId: String, val title: String, val enabled: Boolean, val tested: Boolean?, val botCount: Int)
+data class ChannelTicket(val provider: String, val expiresAt: String, val used: Boolean)
+
+data class BotFlow(val name: String, val description: String, val enabled: Boolean)
+
 interface Workspace {
+    suspend fun catalog(host: HostProfile): Result<List<CatalogTool>>
+    suspend fun installs(host: HostProfile): Result<List<InstalledTool>>
+    suspend fun connectors(host: HostProfile): Result<List<com.agentflow.mobile.core.model.ConnectorHealthSummary>>
+    suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>>
+    suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
+    suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>

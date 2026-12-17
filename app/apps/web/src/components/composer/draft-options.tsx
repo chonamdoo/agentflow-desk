@@ -49,7 +49,7 @@ export function DraftOptions({
   }
   return (
     <>
-      {workspace}
+      <div className="message-settings">{workspace}</div>
       <ModelPicker
         providers={providers}
         accounts={accounts}
@@ -63,30 +63,32 @@ export function DraftOptions({
         shortcut
         onChange={(next) => onChange(pickModel(choice, next))}
       />
-      <AutonomyPicker
-        value={resolved.autonomy}
-        heading={t("newSession.permissions")}
-        readOnlySupported={supportsReadOnly(provider)}
-        onChange={(autonomy) => onChange({ ...choice, autonomy })}
-      />
-      <PlanToggle
-        value={resolved.planMode}
-        unavailable={
-          provider.capabilities.planMode
-            ? undefined
-            : { provider: provider.displayName, wasOn: choice.planMode, canSwitch: true }
-        }
-        onChange={(planMode) => onChange({ ...choice, planMode })}
-      />
-      {checks.length > 0 && resolved.autonomy !== "read_only" && (
-        <ChecksToggle
-          checks={checks}
-          value={{ untilPass: resolved.untilChecksPass, maxRounds: resolved.checkRounds }}
-          onChange={(next) =>
-            onChange({ ...choice, untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-          }
+      <div className="message-settings">
+        <AutonomyPicker
+          value={resolved.autonomy}
+          heading={t("newSession.permissions")}
+          readOnlySupported={supportsReadOnly(provider)}
+          onChange={(autonomy) => onChange({ ...choice, autonomy })}
         />
-      )}
+        <PlanToggle
+          value={resolved.planMode}
+          unavailable={
+            provider.capabilities.planMode
+              ? undefined
+              : { provider: provider.displayName, wasOn: choice.planMode, canSwitch: true }
+          }
+          onChange={(planMode) => onChange({ ...choice, planMode })}
+        />
+        {checks.length > 0 && resolved.autonomy !== "read_only" && (
+          <ChecksToggle
+            checks={checks}
+            value={{ untilPass: resolved.untilChecksPass, maxRounds: resolved.checkRounds }}
+            onChange={(next) =>
+              onChange({ ...choice, untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+            }
+          />
+        )}
+      </div>
     </>
   );
 }

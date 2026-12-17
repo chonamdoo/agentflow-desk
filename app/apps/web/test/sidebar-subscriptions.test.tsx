@@ -51,6 +51,18 @@ describe("Sidebar subscription limits", () => {
     vi.unstubAllGlobals();
     useLocaleStore.setState({ language: "en" });
   });
+  it("shows an account bundle with remaining quota and opens the full list", async () => {
+    const { client, account, rows } = await fixture();
+    rows.push(account("editor", [reading("5h", 82)]), account("reader", [reading("5h", 3)]));
+    renderWithClient(<SubscriptionStrip bundle />, client, { withRouter: true });
+    const trigger = await screen.findByRole("button", { name: /Remaining subscription limits/ });
+    expect(trigger.textContent).toContain("18%");
+    expect(trigger.textContent).not.toContain("97%");
+    fireEvent.click(trigger);
+    const popup = await screen.findByRole("dialog");
+    expect(within(popup).getByText("reader")).toBeTruthy();
+    expect(within(popup).getByText("editor")).toBeTruthy();
+  });
   it("bounds unexpected percentages in both the strip and footer and hides non-finite values", async () => {
     const { client, account, rows } = await fixture();
     const windows = [
@@ -212,4 +224,62 @@ describe("Sidebar subscription limits", () => {
     expect(dialog.getByText("Sign in again.")).toBeTruthy();
     expect(dialog.getByText("Limit unavailable")).toBeTruthy();
   });
+  it.each(["2020-01-01T00:00:00Z", "invalid"])(
+    "discards reset %s and distinguishes zero without probes",
+    async (resetsAt) => {
+      const { client } = await fixture();
+      const accounts = vi.spyOn(client.providerAccounts, "list");
+      const entry = {
+        provider: "future",
+        accountId: "default:future",
+        displayName: "Future",
+        accountLabel: null,
+        source: "host" as const,
+        state: "available",
+        remainingPercent: 0,
+        windowId: "weekly",
+        observedAt: null,
+        resetsAt: null,
+      };
+      const limits = vi.spyOn(mockUsageApi, "limits").mockResolvedValue({
+        summary: {
+          refreshAfterSeconds: 60,
+          entries: [
+            entry,
+            {
+              ...entry,
+              provider: "local",
+              accountId: "local1",
+              displayName: "Local",
+              state: "unmetered",
+              remainingPercent: null,
+            },
+            {
+              ...entry,
+              provider: "older",
+              accountId: "older1",
+              displayName: "Older",
+              resetsAt,
+              remainingPercent: 42,
+            },
+          ],
+        },
+        windows: [],
+        warnPercent: 85,
+        billing: {},
+      });
+      renderWithClient(<SubscriptionStrip />, client, { withRouter: true });
+      expect(
+        await screen.findByRole("button", { name: /Future · Host connection · 0%/ }),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: /Local · Host connection · No subscription limit/ }),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: /Older · Host connection · Awaiting new reading/ }),
+      ).toBeTruthy();
+      expect(accounts).not.toHaveBeenCalled();
+      expect(limits).toHaveBeenCalledTimes(1);
+    },
+  );
 });

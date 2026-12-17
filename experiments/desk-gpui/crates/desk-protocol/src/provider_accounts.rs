@@ -103,7 +103,31 @@ pub struct RateLimitWindow {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubscriptionSummary {
+    pub refresh_after_seconds: u64,
+    pub entries: Vec<SubscriptionEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionEntry {
+    pub provider: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub account_label: Option<String>,
+    pub source: String,
+    pub state: String,
+    pub remaining_percent: Option<u8>,
+    pub observed_at: Option<String>,
+    pub resets_at: Option<String>,
+    pub window_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RateLimitsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SubscriptionSummary>,
     #[serde(default)]
     pub windows: Vec<RateLimitWindow>,
     #[serde(default)]

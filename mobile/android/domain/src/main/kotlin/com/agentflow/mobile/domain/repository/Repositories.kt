@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.core.model.SubscriptionLimit
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProfile
@@ -67,6 +68,7 @@ import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.flow.Flow
+import com.agentflow.mobile.domain.mvi.Loadable
 import kotlinx.coroutines.flow.StateFlow
 import com.agentflow.mobile.core.model.VpnTransportState
 
@@ -198,6 +200,7 @@ interface AfActionRepository {
 }
 
 interface UsageRepository {
+    fun subscriptionLimits(host: HostProfile): Flow<Loadable<List<SubscriptionLimit>?>>
     suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage>
     suspend fun load(): Result<UsageSnapshot>
 }

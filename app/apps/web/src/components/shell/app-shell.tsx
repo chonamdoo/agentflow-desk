@@ -96,9 +96,7 @@ export function AppShell() {
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
-    isSettingsRoute && shellChrome.bottomChrome === "desktop-footer"
-      ? "route-footer"
-      : shellChrome.bottomChrome;
+    isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
 
   return (
     <div
@@ -135,86 +133,98 @@ export function AppShell() {
         <div key="shell-sidebar-divider" className="w-px shrink-0 bg-sidebar-border" />
       )}
 
-      <main
-        key="shell-main"
-        className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-      >
-        <RemoteDisconnectBanner disconnect={remoteDisconnect} />
-        <div
-          inert={isDisconnected || undefined}
-          aria-disabled={isDisconnected || undefined}
-          data-testid={isDisconnected ? "remote-disconnected-surface" : undefined}
-          className={cn(
-            "flex min-h-0 flex-1 flex-col",
-            isDisconnected && "pointer-events-none opacity-60",
-          )}
+      <div className="flex min-h-0 min-w-0 flex-1">
+        <main
+          key="shell-main"
+          className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         >
-          {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
-          <HostDisconnectBanner />
-          <HostModeBanner />
-          <FirstRunAfBanner />
-          <UpdateBanner />
-          <AfHoldBanner globalOnly />
-          <AfUnregisteredScopesBanner />
-          <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            <Outlet />
-          </div>
-          {effectiveBottomChrome === "desktop-footer" ? (
-            <AmbientStatusFooter key="shell-desktop-footer" />
-          ) : effectiveBottomChrome === "phone-tabs" ? (
-            <MobileBottomNav
-              key="shell-mobile-bottom-nav"
-              activeTab={shellChrome.route.mobileTab}
-            />
-          ) : null}
-        </div>
-      </main>
-
-      {panel && useSheetPanel && (
-        <Sheet
-          open={layout.rightSheetOpen}
-          onOpenChange={(open) => layout.toggleRight(open, panel)}
-        >
-          <SheetContent
-            side="right"
-            showCloseButton={false}
-            className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
-            data-testid="right-sheet"
-          >
-            <SheetTitle className="sr-only">Session panel</SheetTitle>
-            <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
-            <div
-              inert={isDisconnected || undefined}
-              aria-disabled={isDisconnected || undefined}
-              className={cn(
-                "flex min-h-0 flex-1 flex-col",
-                isDisconnected && "pointer-events-none opacity-60",
-              )}
-            >
-              <RightPanel sessionId={panel} width="100%" />
-            </div>
-          </SheetContent>
-        </Sheet>
-      )}
-      {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
-        <>
-          <ResizeHandle
-            label="Resize panel"
-            value={rightPanelLayout.width}
-            direction={-1}
-            onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
-            onReset={() => layout.setRightWidth(Math.min(RIGHT.default, rightPanelLayout.maxWidth))}
-          />
+          <RemoteDisconnectBanner disconnect={remoteDisconnect} />
           <div
             inert={isDisconnected || undefined}
             aria-disabled={isDisconnected || undefined}
-            className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+            data-testid={isDisconnected ? "remote-disconnected-surface" : undefined}
+            className={cn(
+              "flex min-h-0 flex-1 flex-col",
+              isDisconnected && "pointer-events-none opacity-60",
+            )}
           >
-            <RightPanel sessionId={panel} width={rightPanelLayout.width} />
+            {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
+            <HostDisconnectBanner />
+            <HostModeBanner />
+            <FirstRunAfBanner />
+            <UpdateBanner />
+            <AfHoldBanner globalOnly />
+            <AfUnregisteredScopesBanner />
+            <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <Outlet />
+            </div>
+            {effectiveBottomChrome === "desktop-footer" ? (
+              <AmbientStatusFooter key="shell-desktop-footer" sessionActive={Boolean(sessionId)} />
+            ) : effectiveBottomChrome === "mobile-tabs" ? (
+              <MobileBottomNav
+                key="shell-mobile-bottom-nav"
+                activeTab={shellChrome.route.mobileTab}
+                showBots={!shellChrome.isPhone}
+              />
+            ) : null}
           </div>
-        </>
-      )}
+        </main>
 
+        {panel && useSheetPanel && (
+          <Sheet
+            open={layout.rightSheetOpen}
+            onOpenChange={(open) => layout.toggleRight(open, panel)}
+          >
+            <SheetContent
+              side="right"
+              showCloseButton={false}
+              className="gap-0 p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-none md:data-[side=right]:w-[min(42rem,85vw)]"
+              data-testid="right-sheet"
+            >
+              <SheetTitle className="sr-only">Session panel</SheetTitle>
+              <SheetDescription className="sr-only">Diff, files, browser and more</SheetDescription>
+              <div
+                inert={isDisconnected || undefined}
+                aria-disabled={isDisconnected || undefined}
+                className={cn(
+                  "flex min-h-0 flex-1 flex-col",
+                  isDisconnected && "pointer-events-none opacity-60",
+                )}
+              >
+                <RightPanel sessionId={panel} width="100%" />
+              </div>
+            </SheetContent>
+          </Sheet>
+        )}
+        {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
+          <>
+            <ResizeHandle
+              label="Resize panel"
+              value={rightPanelLayout.width}
+              direction={-1}
+              onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
+              onReset={() => layout.setRightWidth(null)}
+              className="-mr-[var(--shell-stroke)]"
+            />
+            <div
+              inert={isDisconnected || undefined}
+              aria-disabled={isDisconnected || undefined}
+              className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+              style={
+                layout.rightWidth === null
+                  ? {
+                      width: `${RIGHT.workspaceShare * 100}%`,
+                      minWidth: RIGHT.min,
+                      maxWidth: rightPanelLayout.maxWidth,
+                    }
+                  : { width: rightPanelLayout.width }
+              }
+            >
+              <RightPanel sessionId={panel} width={rightPanelLayout.width} />
+            </div>
+          </>
+        )}
+      </div>
       {!isDisconnected && (viewport.drawerNav || viewport.railNav) && <MobileNavDrawer />}
       {!isDisconnected && <CommandPalette />}
       {!isDisconnected && <AddProjectDialog />}

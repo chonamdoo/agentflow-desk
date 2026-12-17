@@ -1,4 +1,5 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
+import { Ellipsis } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -10,7 +11,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -158,6 +161,16 @@ export function ComposerBox({
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
+  const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
+  const more = expandedDraft === draftKey;
+  const observeToggle = useCallback((button: HTMLButtonElement | null) => {
+    if (!button || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!button.getClientRects().length) setExpandedDraft(null);
+    });
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, []);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
   useComposerBounds(box);
@@ -170,6 +183,36 @@ export function ComposerBox({
     }
   }, [focusToken, ref]);
 
+  const invoke = (key: "@" | "/") => {
+    const field = ref.current;
+    if (
+      !field ||
+      composingRef.current ||
+      epoch !== getComposerDraftAuthEpoch() ||
+      draftsLocked(useConnectionStore.getState())
+    )
+      return;
+    const text = field.value;
+    const before = text.trimEnd();
+    const next =
+      key === "/"
+        ? text.startsWith("/")
+          ? text
+          : text
+            ? `/ ${text}`
+            : "/"
+        : /(^|\s)@$/.test(text)
+          ? text
+          : `${text}${text && text === before ? " " : ""}@`;
+    const caret = key === "/" ? 1 : next.length;
+    flushSync(() => {
+      if (next !== text) setText(draftKey, next);
+      onCaret?.(caret);
+      onOpenSuggestions?.();
+    });
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(caret, caret);
+  };
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();
     if (files.length === 0 || draftsLocked(connection)) return;
@@ -281,7 +324,17 @@ export function ComposerBox({
             className="message-body keep"
           />
           <DictationStrip dictation={dictation} />
-          <ComposerToolbar>
+          <ComposerToolbar className="message-responsive" data-expanded={more}>
+            {onCaret && onOpenSuggestions && (
+              <div className="message-shortcuts">
+                <button type="button" onClick={() => invoke("@")}>
+                  <strong>@</strong> {t("composer.mention")}
+                </button>
+                <button type="button" onClick={() => invoke("/")}>
+                  <strong>/</strong> {t("composer.skillsGroup")}
+                </button>
+              </div>
+            )}
             <input
               ref={fileInput}
               type="file"
@@ -294,19 +347,32 @@ export function ComposerBox({
               }}
             />
             <ComposerAttachButton onClick={() => fileInput.current?.click()} />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              ref={expandedDraft !== null ? observeToggle : undefined}
+              className="message-more"
+              aria-label={t("thread.more")}
+              aria-expanded={more}
+              onClick={() => setExpandedDraft(more ? null : draftKey)}
+            >
+              <Ellipsis aria-hidden="true" />
+            </Button>
             {options}
             <div className="message-send">
-              {actions}
-              <VoiceButton dictation={dictation} />
+              {actions && <div className="message-actions">{actions}</div>}
+              <div
+                className="message-voice"
+                data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
+              >
+                <VoiceButton dictation={dictation} />
+              </div>
               {children}
             </div>
           </ComposerToolbar>
-          {footer && (
-            <div className="message-footer flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-              {footer}
-            </div>
-          )}
         </ComposerFrame>
+        {footer && <div className="message-footer">{footer}</div>}
       </div>
     </div>
   );

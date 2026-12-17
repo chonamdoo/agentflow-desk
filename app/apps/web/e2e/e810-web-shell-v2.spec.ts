@@ -46,7 +46,7 @@ async function ensureProject(page: Page): Promise<string> {
   return created.project.id;
 }
 
-test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport keyboard hide, and settings drawer", async ({
+test("e810 web shell v2: exact 360x740 & 390x844 3-tab geometry, short-viewport keyboard hide, and settings drawer", async ({
   page,
 }) => {
   await authenticateAndCompleteSetup(page);
@@ -87,18 +87,16 @@ test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport 
       };
     }),
   );
-  expect(slots360).toHaveLength(4);
+  expect(slots360).toHaveLength(3);
   expect(slots360.map((s) => s.testId)).toEqual([
     "mobile-tab-home",
     "mobile-tab-inbox",
     "mobile-tab-projects",
-    "mobile-tab-bots",
   ]);
   expect(slots360.map((s) => [s.x, s.y, s.w, s.h])).toEqual([
-    [20, 666, 80, 54],
-    [100, 666, 80, 54],
-    [180, 666, 80, 54],
-    [260, 666, 80, 54],
+    [20, 666, 106.7, 54],
+    [126.7, 666, 106.7, 54],
+    [233.3, 666, 106.7, 54],
   ]);
   expect(slots360[0]?.ariaCurrent).toBe("page");
   expect(slots360[0]?.radius).toBe("999px");
@@ -129,7 +127,11 @@ test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport 
   await expect(drawer).toBeHidden();
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots`);
+  await menu.click();
+  await drawer.getByRole("link", { name: "내 봇과 그룹" }).click();
+  await expect(page).toHaveURL(/\/bots$/);
+  await expect(drawer).toBeHidden();
+  await expect(page.getByTestId("mobile-tab-bots")).toHaveCount(0);
   await expect(pill).toBeVisible();
 
   const navBox390 = await requireBox(nav, "mobile-bottom-nav@390");
@@ -156,12 +158,13 @@ test("e810 web shell v2: exact 360x740 & 390x844 4-tab geometry, short-viewport 
     }),
   );
   expect(slots390.map((s) => [s.x, s.y, s.w, s.h])).toEqual([
-    [20, 770, 87.5, 54],
-    [107.5, 770, 87.5, 54],
-    [195, 770, 87.5, 54],
-    [282.5, 770, 87.5, 54],
+    [20, 770, 116.7, 54],
+    [136.7, 770, 116.7, 54],
+    [253.3, 770, 116.7, 54],
   ]);
-  expect(slots390[3]?.ariaCurrent).toBe("page");
+  expect(slots390.map((s) => s.ariaCurrent)).toEqual([null, null, null]);
+  await page.goBack();
+  await expect(page.getByTestId("mobile-tab-home")).toHaveAttribute("aria-current", "page");
 });
 
 test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM node, focus, draft, Korean IME, and mutually exclusive chrome", async ({
@@ -230,71 +233,103 @@ test("e810 web shell v2: 639/640/767/768px transitions preserve textarea DOM nod
   });
 });
 
-test("composer keeps the draft and its attachment when reopening shortcuts and resizing", async ({
-  page,
-}) => {
-  await authenticateAndCompleteSetup(page);
-  const projectId = await ensureProject(page);
-  const created = await api<{ sessionId: string }>(page, "POST", "/sessions", {
-    projectId,
-    role: "agent",
-    provider: "codex",
-    purpose: "입력창 초안 검증",
-    workKey: `task:composer-reopen-${Date.now()}`,
-  });
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
-  const box = page.locator(".message-box");
-  const input = box.locator("textarea.message-body");
-  const submit = box.locator("[data-composer-submit]");
-  await input.focus();
-  await expect(box).toHaveCSS("outline-style", "solid");
-  await expect(input).toHaveCSS("outline-style", "none");
-  await expect(input).toHaveCSS("border-top-width", "0px");
-  await expect(box).toHaveCSS("row-gap", "8px");
-  await input.fill("초안 그대로");
-  await box.locator('input[type="file"]').setInputFiles({
-    name: "notes.txt",
-    mimeType: "text/plain",
-    buffer: Buffer.from("유지"),
-  });
-  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-  await expect(submit).toBeEnabled();
-  const mention = box.getByRole("button", { name: /^@ / });
-  const skills = box.getByRole("button", { name: /^\/ / });
-  for (const [button, expected] of [
-    [mention, "초안 그대로 @"],
-    [skills, "/ 초안 그대로 @"],
-  ] as const) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await button.click();
-      await expect(input).toHaveAttribute("aria-expanded", "true");
-      await expect(input).toHaveValue(expected);
-      await input.press("Escape");
-      await expect(input).toHaveAttribute("aria-expanded", "false");
+const touchTest = test.extend({ hasTouch: true });
+
+touchTest(
+  "composer keeps the draft and its attachment when reopening shortcuts and resizing",
+  async ({ page }) => {
+    await authenticateAndCompleteSetup(page);
+    const projectId = await ensureProject(page);
+    const created = await api<{ sessionId: string }>(page, "POST", "/sessions", {
+      projectId,
+      role: "agent",
+      provider: "codex",
+      purpose: "입력창 초안 검증",
+      workKey: `task:composer-reopen-${Date.now()}`,
+    });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`);
+    const box = page.locator(".message-box");
+    const input = box.locator("textarea.message-body");
+    const submit = box.locator("[data-composer-submit]");
+    await input.focus();
+    await expect(box).toHaveCSS("outline-style", "solid");
+    await expect(input).toHaveCSS("outline-style", "none");
+    await expect(input).toHaveCSS("border-top-width", "0px");
+    await expect(box).toHaveCSS("row-gap", "8px");
+    await input.fill("초안 그대로");
+    await box.locator('input[type="file"]').setInputFiles({
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("유지"),
+    });
+    await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+    await expect(submit).toBeEnabled();
+    await input.focus();
+    await input.press("End");
+    await input.press("Space");
+    for (const [shortcut, expected] of [
+      ["@", "초안 그대로 @"],
+      ["/", "/초안 그대로 @"],
+    ] as const) {
+      if (shortcut === "/") await input.press("Home");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await input.pressSequentially(shortcut);
+        await expect(input).toHaveAttribute("aria-expanded", "true");
+        await expect(input).toHaveValue(expected);
+        await input.press("Escape");
+        await expect(input).toHaveAttribute("aria-expanded", "false");
+        if (attempt === 0) await input.press("Backspace");
+      }
     }
-  }
-  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-  const footer = box.locator(".message-footer");
-  const outer = await requireBox(box, "composer");
-  const strip = await requireBox(footer, "workspace");
-  expect(strip.y + strip.height).toBeCloseTo(outer.y + outer.height - 1, 1);
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(input).toHaveValue("/ 초안 그대로 @");
-  await expect(submit).toHaveCSS("width", "44px");
-  await expect(submit).toHaveCSS("height", "44px");
-  for (const [lines, height] of [
-    [2, 48],
-    [4, 96],
-    [5, 96],
-  ] as const) {
-    await input.fill(Array(lines).fill("초안").join("\n"));
-    await expect(input).toHaveCSS("height", `${height}px`);
-    expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 4);
-  }
-  await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath("composer-390.png") });
-});
+    await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+    const footer = page.locator(".message-footer");
+    const outer = await requireBox(box, "composer");
+    const strip = await requireBox(footer, "workspace");
+    expect(strip.y).toBeCloseTo(outer.y + outer.height, 1);
+    expect(strip.width).toBeCloseTo(outer.width, 1);
+    for (const name of [/^@ /, /^\/ /]) {
+      const invoke = box.getByRole("button", { name });
+      for (let i = 0; i < 2; i++) {
+        await invoke.click();
+        await expect(input).toBeFocused();
+        await expect(input).toHaveAttribute("aria-expanded", "true");
+        await expect(input).toHaveValue("/초안 그대로 @");
+        await input.press("Escape");
+      }
+    }
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(input).toHaveValue("/초안 그대로 @");
+    await expect(submit).toHaveCSS("width", "44px");
+    await expect(submit).toHaveCSS("height", "44px");
+    for (const width of [360, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const model = box.locator('button[data-composer-picker="model"]');
+      await expect(model).toBeVisible();
+      expect(
+        await model.evaluate((button) => {
+          const bounds = button.getBoundingClientRect();
+          return Array.from(button.children).every((child) => {
+            const rect = child.getBoundingClientRect();
+            return rect.width === 0 || (rect.left >= bounds.left && rect.right <= bounds.right);
+          });
+        }),
+      ).toBe(true);
+    }
+    for (const [lines, height] of [
+      [2, 48],
+      [4, 96],
+      [5, 120],
+      [6, 130],
+    ] as const) {
+      await input.fill(Array(lines).fill("초안").join("\n"));
+      await expect(input).toHaveCSS("height", `${height}px`);
+      expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 5);
+    }
+    await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("composer-390.png") });
+  },
+);
 
 test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update routes and all 6 desktop route titles", async ({
   page,
@@ -380,7 +415,7 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
   }
 
   const sidebarBox = await requireBox(page.getByTestId("app-sidebar"), "sidebar@1280");
-  expect(sidebarBox.width).toBeCloseTo(230.4, 1);
+  expect(sidebarBox.width).toBeCloseTo(243.1875, 2);
   const title = page.getByTestId("ambient-route-title");
   await expect(title).toHaveAttribute("title", purpose);
   expect(await title.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
@@ -406,3 +441,35 @@ test("e810 web shell v2: 0 bottom tabs on phone conversation/session/update rout
     await expect(status).toBeHidden();
   }
 });
+
+touchTest(
+  "phone and tablet navigation follows the viewport and preserves project history",
+  async ({ page }) => {
+    await authenticateAndCompleteSetup(page);
+    const id = await ensureProject(page);
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${id}`);
+    const pill = page.getByTestId("mobile-bottom-nav-pill");
+    const projects = page.getByTestId("mobile-tab-projects");
+    const bots = page.getByTestId("mobile-tab-bots");
+    await expect(pill.locator(">a,>button")).toHaveText(["홈", "확인", "프로젝트", "봇"]);
+    await expect(projects).toHaveAttribute("aria-current", "page");
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(0);
+    await bots.tap();
+    await expect(page).toHaveURL(/\/bots$/);
+    await expect(bots).toHaveAttribute("aria-current", "page");
+    await page.setViewportSize({ width: 767, height: 1024 });
+    await expect(pill.locator(">a,>button")).toHaveText(["홈", "확인", "프로젝트"]);
+    await expect(pill.locator('[aria-current="page"]')).toHaveCount(0);
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await expect(bots).toHaveAttribute("aria-current", "page");
+    await expect(bots).toBeInViewport({ ratio: 1 });
+    await page.goBack();
+    await expect(projects).toHaveAttribute("aria-current", "page");
+    await expect(projects).toHaveAttribute("href", `/projects/${id}`);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(pill).toHaveCount(0);
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
+    await expect(page.getByTestId("ambient-bar")).toBeVisible();
+  },
+);
