@@ -3304,11 +3304,15 @@ export function BotWorkspace({
   return (
     <div
       data-testid="bot-workspace"
-      className="grid shrink-0 grid-cols-1 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
+      className={
+        selectedView === "room"
+          ? "grid min-h-full shrink-0 grid-cols-1 lg:grid-cols-12"
+          : "grid shrink-0 grid-cols-1 rounded-[var(--r-xl)] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[var(--lift-1)] lg:grid-cols-12"
+      }
     >
       {pauseDialog}
       <div
-        className={`flex min-w-0 flex-col gap-3.5 p-4 ${inspectorOpen && activeBot ? "lg:col-span-8" : "lg:col-span-12"}`}
+        className={`flex min-w-0 flex-col gap-3.5 ${selectedView === "room" ? "" : "p-4"} ${inspectorOpen && activeBot ? "lg:col-span-8" : "lg:col-span-12"}`}
       >
         {selectedView === "empty" ? (
           <section
@@ -4882,8 +4886,7 @@ export function BotWorkspace({
               const responding =
                 composerMode === "send" &&
                 (phase === "TURN_ACTIVE" || phase === "ROUTING" || hasActiveRoomWorkingItem);
-              const disableIntervention =
-                estopActive || activeRoomSendBusy || activeRoom.turnSeq === undefined;
+              const disableIntervention = sendDisabled || activeRoom.turnSeq === undefined;
               const activeRoomStopHandler = onStopRoom
                 ? () => onStopRoom(activeRoom.roomId, activeRoom.turnSeq)
                 : onToggleBotState && hasActiveRoomWorkingItem
@@ -4896,9 +4899,12 @@ export function BotWorkspace({
                     }
                   : undefined;
               return (
-                <section data-testid="room-thread-view" className="flex flex-col gap-3">
-                  <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
-                    <div>
+                <section
+                  data-testid="room-thread-view"
+                  className="mx-auto flex w-full min-w-0 max-w-[47.5rem] flex-1 flex-col gap-3"
+                >
+                  <header className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 wrap-anywhere">
                       <h2 className="text-[15.5px] font-semibold text-foreground">
                         {activeRoom.name}
                       </h2>
@@ -4944,7 +4950,7 @@ export function BotWorkspace({
                     </div>
                   </header>
 
-                  <details className="group">
+                  <details className="group min-w-0 space-y-2">
                     <Button
                       asChild
                       variant="ghost"
@@ -4989,6 +4995,54 @@ export function BotWorkspace({
                           </span>
                         );
                       })}
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div
+                        data-testid="room-anti-loop-banner"
+                        className="rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                      >
+                        <p className="mb-2 text-[length:var(--t-3xs)] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+                          파이프라인 턴 전달 중단 조건
+                        </p>
+                        <dl className="kv text-[length:var(--t-2xs)]">
+                          {ANTI_LOOP_CONDITIONS.map((cond) => (
+                            <div key={cond.id} className="contents">
+                              <dt className="text-muted-foreground">{cond.label}</dt>
+                              <dd className="font-mono text-foreground">
+                                {cond.id === "max_hops" && activeRoom.pipelineMaxHops !== undefined
+                                  ? `${activeRoom.pipelineMaxHops}회 초과`
+                                  : cond.limit}
+                              </dd>
+                            </div>
+                          ))}
+                        </dl>
+                      </div>
+
+                      <details
+                        data-diagnostics-drawer="true"
+                        className="rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                      >
+                        <summary className="cursor-pointer select-none text-[length:var(--t-2xs)] font-semibold text-muted-foreground hover:text-foreground">
+                          체인 보안 원장 · 보안 실행 기록
+                        </summary>
+                        <dl className="kv mt-2 text-[length:var(--t-2xs)]">
+                          <dt className="text-muted-foreground">그룹 ID</dt>
+                          <dd className="truncate font-mono text-foreground">
+                            {activeRoom.roomId}
+                          </dd>
+                          <dt className="text-muted-foreground">권한 기준</dt>
+                          <dd className="text-foreground">사용자 승인 우선</dd>
+                          <dt className="text-muted-foreground">상태</dt>
+                          <dd className="text-foreground">{activeRoomMeta.label}</dd>
+                        </dl>
+                      </details>
+                    </div>
+
+                    <div
+                      className={`${AF_SURFACE_WELL} px-3 py-2 text-[length:var(--t-2xs)] text-muted-foreground`}
+                    >
+                      수신 봇은 송신 봇의 권한을 상속하지 않습니다 · 순차 전달 전용 · 사용자 메시지
+                      도착 시 현재 작업을 안전하게 넘깁니다
                     </div>
                   </details>
 
@@ -5297,7 +5351,30 @@ export function BotWorkspace({
                     )}
                   </div>
 
-                  <div className="flex flex-col gap-1.5">
+                  {afProjects.length > 0 ? (
+                    <div
+                      data-testid="room-af-delegation-link"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-foreground">
+                          연결된 프로젝트 · {afProjects[0]?.name}
+                        </div>
+                        <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
+                          승인과 병합은 해당 프로젝트 화면에서 진행합니다.
+                        </p>
+                      </div>
+                      <a
+                        href={`/projects/${encodeURIComponent(afProjects[0]?.id ?? "")}`}
+                        className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold underline underline-offset-2"
+                        style={{ color: TONE_VARS.human }}
+                      >
+                        프로젝트 열기
+                      </a>
+                    </div>
+                  ) : null}
+
+                  <div className="mt-auto flex min-w-0 flex-col gap-1.5 md:gap-1">
                     {disconnected && !promptLocked && (
                       <ComposerOfflineNotice
                         hasDraft={Boolean(activeRoomPrompt || activeRoomAttachments.length)}
@@ -5366,6 +5443,7 @@ export function BotWorkspace({
                         }}
                       />
                       <AttachmentStrip
+                        compact
                         items={activeRoomAttachments}
                         onRemove={(id) => {
                           if (!draftLocked) handleRemoveRoomAttachment(draftKey, id);
@@ -5744,7 +5822,7 @@ export function BotWorkspace({
                       <div
                         data-testid="room-workspace-footer"
                         title={activeRoom.workspacePath ?? resolvedWorkspaceLabel}
-                        className="flex min-w-0 items-center gap-1.5 px-1.5 text-[11px] text-muted-foreground"
+                        className="flex min-w-0 items-center justify-center gap-1.5 px-1.5 text-[length:var(--t-2xs)] text-muted-foreground md:leading-5"
                       >
                         <span aria-hidden="true" className="shrink-0">
                           📁
@@ -5752,74 +5830,6 @@ export function BotWorkspace({
                         <span className="min-w-0 truncate font-mono">{resolvedWorkspaceLabel}</span>
                       </div>
                     ) : null}
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div
-                      data-testid="room-anti-loop-banner"
-                      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
-                    >
-                      <p className="mb-2 text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
-                        파이프라인 턴 전달 중단 조건
-                      </p>
-                      <dl className="kv text-[11px]">
-                        {ANTI_LOOP_CONDITIONS.map((cond) => (
-                          <div key={cond.id} className="contents">
-                            <dt className="text-muted-foreground">{cond.label}</dt>
-                            <dd className="font-mono text-foreground">
-                              {cond.id === "max_hops" && activeRoom.pipelineMaxHops !== undefined
-                                ? `${activeRoom.pipelineMaxHops}회 초과`
-                                : cond.limit}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                    </div>
-
-                    <details
-                      data-diagnostics-drawer="true"
-                      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
-                    >
-                      <summary className="cursor-pointer select-none text-[11px] font-semibold text-muted-foreground hover:text-foreground">
-                        체인 보안 원장 · 보안 실행 기록
-                      </summary>
-                      <dl className="kv mt-2 text-[11px]">
-                        <dt className="text-muted-foreground">그룹 ID</dt>
-                        <dd className="truncate font-mono text-foreground">{activeRoom.roomId}</dd>
-                        <dt className="text-muted-foreground">권한 기준</dt>
-                        <dd className="text-foreground">사용자 승인 우선</dd>
-                        <dt className="text-muted-foreground">상태</dt>
-                        <dd className="text-foreground">{activeRoomMeta.label}</dd>
-                      </dl>
-                    </details>
-                  </div>
-
-                  {afProjects.length > 0 ? (
-                    <div
-                      data-testid="room-af-delegation-link"
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-2.5 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="font-semibold text-foreground">
-                          연결된 프로젝트 · {afProjects[0]?.name}
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-muted-foreground">
-                          승인과 병합은 해당 프로젝트 화면에서 진행합니다.
-                        </p>
-                      </div>
-                      <a
-                        href={`/projects/${encodeURIComponent(afProjects[0]?.id ?? "")}`}
-                        className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold underline underline-offset-2"
-                        style={{ color: TONE_VARS.human }}
-                      >
-                        프로젝트 열기
-                      </a>
-                    </div>
-                  ) : null}
-
-                  <div className={`${AF_SURFACE_WELL} px-3 py-2 text-[11px] text-muted-foreground`}>
-                    수신 봇은 송신 봇의 권한을 상속하지 않습니다 · 순차 전달 전용 · 사용자 메시지
-                    도착 시 현재 작업을 안전하게 넘깁니다
                   </div>
                 </section>
               );

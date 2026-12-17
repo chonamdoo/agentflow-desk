@@ -8,6 +8,8 @@ import {
   PREVIEW_BLOB_LRU_MAX_ENTRIES,
 } from "@codeden/contracts/bots";
 import { useEffect, useMemo, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import {
   AF_BTN_DANGER,
   AF_BTN_SECONDARY,
@@ -267,6 +269,7 @@ export function decodeDataUriToBlob(dataUri: string, mimeType: string): Blob | n
 export interface BotPagesViewerProps {
   bundle: CompiledPageBundle | PagePreview;
   blobApi?: BlobUrlApi;
+  onClose?: () => void;
   onShareRequest?: () => void;
   onRevokeShare?: () => void;
 }
@@ -274,9 +277,15 @@ export interface BotPagesViewerProps {
 export function BotPagesViewer({
   bundle,
   blobApi,
+  onClose,
   onShareRequest,
   onRevokeShare,
 }: BotPagesViewerProps) {
+  const { lang } = useI18n();
+  const ko = lang === "ko";
+  const hasTableBlock =
+    "blocks" in bundle && bundle.blocks.some((block) => block.kind === "DataTable");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -363,12 +372,39 @@ export function BotPagesViewer({
 
   return (
     <section
-      className={`p45-pages-viewer flex min-w-0 flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
+      className={`p45-pages-viewer mx-auto flex w-full min-w-0 max-w-[66.25rem] flex-col gap-4 border border-[var(--line)] p-3 sm:p-5 md:w-[calc(100%-var(--s4u))] ${AF_SURFACE_CARD}`}
       data-testid="bot-pages-viewer"
     >
       <header className="p45-pages-viewer-header flex flex-wrap items-center justify-between gap-2">
-        <h2 className="t-title min-w-0 text-foreground">{bundle.title}</h2>
-        <div className="p45-pages-viewer-actions flex items-center gap-2">
+        <h2 className="t-title min-w-0 wrap-anywhere text-foreground">{bundle.title}</h2>
+        <div className="p45-pages-viewer-actions flex min-w-0 flex-wrap items-center gap-2">
+          {hasTableBlock && bundle.dataSnapshot.columns.length > 0 && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-[var(--sz-control-lg)]"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((open) => !open)}
+            >
+              {ko ? "검색 및 정렬" : "Search and sort"}
+              {!filtersOpen && (searchText || dateFrom || dateTo)
+                ? ` · ${projected.totalMatched}${ko ? "건" : ""}`
+                : null}
+            </Button>
+          )}
+          {onClose && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="min-h-[var(--sz-control-lg)]"
+              data-testid="close-page-viewer-btn"
+              onClick={onClose}
+            >
+              {ko ? "미리보기 닫기" : "Close Page Viewer"}
+            </Button>
+          )}
           {onShareRequest ? (
             <button
               type="button"
@@ -414,64 +450,72 @@ export function BotPagesViewer({
         </div>
       ) : null}
 
-      {bundle.dataSnapshot.columns.length > 0 ? (
+      {bundle.dataSnapshot.columns.length > 0 && (!tableInContent || filtersOpen) ? (
         <div
           data-testid="host-filter-controls"
           className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3 text-xs`}
         >
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              aria-label="Filter rows"
-              type="text"
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Filter rows..."
-              className={`${AF_INPUT_CLASS} py-1`}
-            />
-            {bundle.dataSnapshot.dateColumn ? (
-              <>
-                <input
-                  aria-label="Date from"
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className={`${AF_INPUT_CLASS} py-1`}
-                />
-                <input
-                  aria-label="Date to"
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className={`${AF_INPUT_CLASS} py-1`}
-                />
-              </>
-            ) : null}
-            <select
-              aria-label="Sort column"
-              value={effectiveSortColumn ?? ""}
-              onChange={(e) => setSortColumn(e.target.value || null)}
-              className={`${AF_INPUT_CLASS} py-1`}
-            >
-              {bundle.dataSnapshot.columns.map((c) => (
-                <option key={c.key} value={c.key}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
-            >
-              Sort: {sortDir.toUpperCase()}
-            </button>
-            <span
-              data-testid="projected-row-count"
-              className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums"
-            >
-              Showing {projected.rows.length} of {projected.totalMatched}
-            </span>
-          </div>
+          {(!hasTableBlock || filtersOpen) && (
+            <div className="flex min-w-0 flex-wrap items-center gap-2 [&>*]:min-w-0 [&>*]:max-w-full">
+              <input
+                aria-label={ko ? "표에서 검색" : "Filter rows"}
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder={ko ? "표에서 검색" : "Filter rows..."}
+                className={`${AF_INPUT_CLASS} py-1`}
+              />
+              {bundle.dataSnapshot.dateColumn ? (
+                <>
+                  <input
+                    aria-label={ko ? "시작일" : "Date from"}
+                    type="date"
+                    value={dateFrom}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    className={`${AF_INPUT_CLASS} py-1`}
+                  />
+                  <input
+                    aria-label={ko ? "종료일" : "Date to"}
+                    type="date"
+                    value={dateTo}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    className={`${AF_INPUT_CLASS} py-1`}
+                  />
+                </>
+              ) : null}
+              <select
+                aria-label={ko ? "정렬 기준" : "Sort column"}
+                value={effectiveSortColumn ?? ""}
+                onChange={(e) => setSortColumn(e.target.value || null)}
+                className={`${AF_INPUT_CLASS} py-1`}
+              >
+                {bundle.dataSnapshot.columns.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+                className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
+              >
+                {ko
+                  ? sortDir === "asc"
+                    ? "오름차순"
+                    : "내림차순"
+                  : `Sort: ${sortDir.toUpperCase()}`}
+              </button>
+              <span
+                data-testid="projected-row-count"
+                className="ml-auto font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums"
+              >
+                {ko
+                  ? `${projected.totalMatched}건 중 ${projected.rows.length}건 표시`
+                  : `Showing ${projected.rows.length} of ${projected.totalMatched}`}
+              </span>
+            </div>
+          )}
           {!tableInContent && (
             <SnapshotTable
               title={bundle.title}

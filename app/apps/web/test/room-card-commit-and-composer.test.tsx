@@ -2380,6 +2380,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
           studios={[]}
           afProjects={[]}
           selectedRoomId="room-stop-unify"
+          onSendRoomMessage={vi.fn()}
           onStopRoom={onStopRoom}
           onToggleBotState={onToggleBotState}
           onDispatchTicket={vi.fn()}

@@ -12,6 +12,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type ProxyHttpHook, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
+import { captureLayout, layoutSizes } from "./support/web-layout";
 
 interface AckDropProxy {
   readonly url: string;
@@ -566,8 +567,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (!box || !action) throw new Error("Missing reconnect or draft");
           expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width + 1);
           expect(action.height).toBeGreaterThanOrEqual(44);
-          for (const screenWidth of width === 390 ? [320, width] : [width]) {
-            await page.setViewportSize({ width: screenWidth, height: 900 });
+          for (const [screenWidth, height] of [
+            ...(width === 390 ? layoutSizes(320) : []),
+            ...layoutSizes(width),
+          ]) {
+            await page.setViewportSize({ width: screenWidth, height });
             for (const theme of ["light", "dark"] as const) {
               await page.emulateMedia({ colorScheme: theme });
               await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
@@ -576,12 +580,24 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               await expect(page.getByTestId("room-composer-submit-btn")).toBeInViewport({
                 ratio: 1,
               });
-              await page.screenshot({
-                path: info.outputPath(`offline-draft-${screenWidth}-${theme}.png`),
-                animations: "disabled",
-              });
+              const form = await page.getByTestId("room-composer-form").boundingBox();
+              if (!form) throw new Error("Missing room composer");
+              expect(form.width).toBeCloseTo(Math.min(760, screenWidth - 28), 0);
+              expect(height - form.y - form.height).toBeLessThanOrEqual(72);
+              await captureLayout(
+                page.getByTestId("room-thread-view"),
+                info,
+                `offline-draft-${screenWidth}-${theme}`,
+              );
             }
           }
+          const status = page.getByText("상태 안내", { exact: true });
+          const limits = page.getByTestId("room-anti-loop-banner");
+          await expect(limits).toBeHidden();
+          await status.press("Enter");
+          await expect(limits).toBeVisible();
+          await status.press("Enter");
+          await expect(limits).toBeHidden();
           await page.context().setOffline(false);
           await expect(reconnect).toHaveCount(0);
           await expect(file).toBeVisible();
@@ -953,6 +969,32 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
           const replace = page.getByRole("button", { name: "답변 중단 후 보내기" });
           await expect(replace).toBeEnabled();
+          if (mode === "queue" || mode === "stop_and_send") {
+            const queue = page.getByRole("button", { name: "대기열에 추가" });
+            await expect(queue).toBeEnabled();
+            const writes: string[] = [];
+            page.on("request", (request) => {
+              if (request.method() === "POST" && request.url().includes(`/${room}/`))
+                writes.push(request.url());
+            });
+            await page.context().setOffline(true);
+            await expect(page.getByText("오프라인 · 초안 보관 중")).toBeVisible();
+            await replace.scrollIntoViewIfNeeded();
+            await page.screenshot({
+              path: info.outputPath(`offline-actions-${width}.png`),
+              animations: "disabled",
+            });
+            await expect(queue).toBeDisabled();
+            await expect(replace).toBeDisabled();
+            await input.press("Enter");
+            await expect(input).toHaveValue("두 번째 요청");
+            await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
+            expect(await countOutboxEntries(page)).toBe(0);
+            await page.context().setOffline(false);
+            await expect(queue).toBeEnabled();
+            await expect(replace).toBeEnabled();
+            expect(writes).toEqual([]);
+          }
           await replace.scrollIntoViewIfNeeded();
           const rect = await replace.boundingBox();
           expect(rect?.x).toBeGreaterThanOrEqual(0);

@@ -1926,7 +1926,7 @@ function ScopedBotsPage({
       ) : null}
       <div
         ref={pageScrollRef}
-        className="flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))] *:shrink-0"
+        className={`flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin *:shrink-0 ${selectedRoomId ? "px-[var(--s3_5u)] pt-[var(--s3_5u)] pb-[var(--s3u)] md:pb-0" : "p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))]"}`}
         data-testid="bots-content-scroll"
       >
         {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
@@ -2214,23 +2214,11 @@ function ScopedBotsPage({
           </div>
         ) : null}
         {activeBundle ? (
-          <div className="flex flex-col gap-(--s2u)">
-            <div className="flex justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="close-page-viewer-btn"
-                onClick={closePage}
-              >
-                {lang === "ko" ? "페이지 뷰어 닫기" : "Close Page Viewer"}
-              </Button>
-            </div>
-            <BotPagesViewer
-              key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
-              bundle={activeBundle}
-            />
-          </div>
+          <BotPagesViewer
+            key={`${activeBundle.botId}:${activeBundle.pageId}:${activeBundle.version}`}
+            bundle={activeBundle}
+            onClose={closePage}
+          />
         ) : null}
 
         {installPreview
