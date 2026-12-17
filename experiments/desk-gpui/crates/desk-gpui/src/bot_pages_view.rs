@@ -27,34 +27,35 @@ pub(super) struct Viewer {
 struct SlideSelection(HashMap<usize, usize>);
 
 impl SlideSelection {
-    fn active(&self, index: usize) -> usize {
-        self.0.get(&index).copied().unwrap_or_default()
+    fn active(&self, index: usize, card: &PageCard) -> Option<usize> {
+        if card.kind != "SlideDeck" {
+            return None;
+        }
+        let last = card.rows.len().checked_sub(1)?;
+        Some(self.0.get(&index).copied().unwrap_or_default().min(last))
     }
 
     fn position_label(&self, index: usize, card: &PageCard) -> Option<String> {
-        let active = self.active(index);
-        (card.kind == "SlideDeck" && active < card.rows.len())
-            .then(|| format!("{} / {}", active + 1, card.rows.len()))
+        let active = self.active(index, card)?;
+        Some(format!("{} / {}", active + 1, card.rows.len()))
     }
 
     fn step(&mut self, index: usize, cards: &[PageCard], forward: bool) {
-        let Some(card) = cards
-            .get(index)
-            .filter(|c| c.kind == "SlideDeck" && c.rows.len() > 1)
-        else {
+        let Some(card) = cards.get(index) else {
+            return;
+        };
+        let Some(active) = self.active(index, card) else {
             return;
         };
         let count = card.rows.len();
         let offset = if forward { 1 } else { count - 1 };
-        self.0.insert(index, (self.active(index) + offset) % count);
+        self.0.insert(index, (active + offset) % count);
     }
 
     fn visible<'a>(&self, index: usize, card: &'a PageCard) -> &'a [Vec<String>] {
-        if card.kind == "SlideDeck" {
-            let position = self.active(index);
-            card.rows.get(position..=position).unwrap_or_default()
-        } else {
-            &card.rows
+        match self.active(index, card) {
+            Some(position) => &card.rows[position..=position],
+            None => &card.rows,
         }
     }
 }
@@ -576,6 +577,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slide_selection_clamps_the_visible_row_label_and_both_directions_after_shrink() {
+        for (forward, expected) in [(true, 0), (false, 1)] {
+            let mut cards = [PageCard {
+                kind: "SlideDeck".to_owned(),
+                title: String::new(),
+                rows: (1..=5).map(|n| vec![n.to_string()]).collect(),
+            }];
+            let mut slides = SlideSelection::default();
+            slides.step(0, &cards, false);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("5 / 5")
+            );
+            cards[0].rows.truncate(3);
+            assert_eq!(slides.visible(0, &cards[0]), &cards[0].rows[2..]);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("3 / 3")
+            );
+            slides.step(0, &cards, forward);
+            assert_eq!(
+                slides.visible(0, &cards[0]),
+                &cards[0].rows[expected..=expected]
+            );
+            assert_eq!(
+                slides.position_label(0, &cards[0]),
+                Some(format!("{} / 3", expected + 1))
+            );
+            cards[0].rows.truncate(1);
+            assert_eq!(slides.visible(0, &cards[0]), cards[0].rows);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("1 / 1")
+            );
+            cards[0].rows.clear();
+            assert_eq!(slides.position_label(0, &cards[0]), None);
+            assert!(slides.visible(0, &cards[0]).is_empty());
+        }
+    }
+
+    #[test]
     fn slide_selection_omits_navigation_on_empty_decks() {
         let mut cards = [PageCard {
             kind: "SlideDeck".to_owned(),
@@ -614,9 +656,9 @@ mod tests {
         assert_eq!(slides.visible(0, &cards[0]), &cards[0].rows[1..]);
         assert_eq!(slides.visible(1, &cards[1]), &cards[1].rows[..1]);
         slides.step(0, &cards, true);
-        assert_eq!(slides.active(0), 0);
+        assert_eq!(slides.active(0, &cards[0]), Some(0));
         slides.step(0, &cards, false);
-        assert_eq!(slides.active(0), 1);
+        assert_eq!(slides.active(0, &cards[0]), Some(1));
         slides.step(2, &cards, true);
         assert_eq!(slides.visible(2, &cards[2]), cards[2].rows);
     }
