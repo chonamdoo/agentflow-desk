@@ -21,3 +21,4 @@ pub mod spacing_tokens;
 pub mod third_party_notices;
 pub mod token_codemod;
 pub mod ts_contracts;
+pub mod verify_change;
