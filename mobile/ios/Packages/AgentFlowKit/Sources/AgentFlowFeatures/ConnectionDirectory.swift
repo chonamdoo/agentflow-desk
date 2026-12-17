@@ -99,7 +99,7 @@ struct ConnectionDirectory: View {
     }
 }
 
-private enum ChannelDestination: String, CaseIterable, Identifiable {
+enum ChannelDestination: String, CaseIterable, Identifiable {
     case all = "연결 탐색"
     case installed = "사용 중인 연결"
     case tools = "MCP 도구"
@@ -109,6 +109,17 @@ private enum ChannelDestination: String, CaseIterable, Identifiable {
     case attention = "조치 필요"
 
     var id: Self { self }
+
+    var initialFilter: ChannelIndex {
+        switch self {
+        case .tools: ChannelIndex(group: .tools)
+        case .social: ChannelIndex(group: .social)
+        case .messaging: ChannelIndex(group: .mail)
+        case .installed: ChannelIndex(status: .active, source: .desk)
+        case .attention: ChannelIndex(status: .issue)
+        case .all, .manual: ChannelIndex()
+        }
+    }
 
     var button: String {
         switch self {
@@ -125,7 +136,7 @@ private enum ChannelDestination: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .all: "채널 검색 · 승인 티켓 · 외부 수신"
-        case .installed: "설치한 MCP 도구와 연결한 계정"
+        case .installed: "검사를 통과한 활성 MCP 도구와 연결된 계정"
         case .tools: "서버 설치와 봇별 권한"
         case .messaging: "수신과 답장 승인"
         case .social: "게시할 계정과 승인 범위"
@@ -243,6 +254,8 @@ struct ChannelIndex {
         }
     }
 
+    static var management: ChannelIndex { ChannelIndex(source: .desk) }
+
     var group = Group.all
     var status = Status.all
     var source = Source.all
@@ -313,28 +326,17 @@ private struct ChannelBrowser: View {
         }
         .onAppear {
             guard !seeded else { return }
-            applyInitialFilter()
+            filters = initial.initialFilter
             seeded = true
         }
         .task(id: revision) { await load() }
-    }
-
-    private func applyInitialFilter() {
-        switch initial {
-        case .tools: filters.group = .tools
-        case .social: filters.group = .social
-        case .messaging: filters.group = .mail
-        case .installed: filters.source = .desk
-        case .attention: filters.status = .issue
-        case .all, .manual: break
-        }
     }
 
     @ViewBuilder private var search: some View {
         let entries = filters.filter(rows)
         Text("연결 탐색").font(.title2.bold())
         HStack {
-            Button("연결 관리") { filters = ChannelIndex(source: .desk) }
+            Button("연결 관리") { filters = .management }
             NavigationLink("MCP 추가") { ChannelGuide.manual }
             Spacer()
             Button { revision += 1 } label: { Image(systemName: "arrow.clockwise").frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd) }

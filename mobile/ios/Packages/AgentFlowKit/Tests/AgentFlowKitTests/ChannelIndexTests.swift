@@ -14,6 +14,15 @@ final class ChannelIndexTests: XCTestCase {
         XCTAssertTrue(ChannelIndex(source: .desk, query: "slack").filter(entries).isEmpty)
     }
 
+    func testInUseEntryExcludesDisconnectedAndErroredAccountsButManagementKeepsThem() {
+        func gmail(_ state: String) -> ChannelIndex.Entry {
+            .channel(ConnectorHealthSummary(id: state, kind: "gmail", label: "Inbox", transportMode: "oauth_polling", state: state))
+        }
+        let rows = [gmail("disconnected"), gmail("error"), gmail("connected"), .service("Gmail")]
+        XCTAssertEqual(ChannelDestination.installed.initialFilter.filter(rows).map(\.id), ["channel-connected"])
+        XCTAssertEqual(ChannelIndex.management.filter(rows).map(\.id), ["channel-disconnected", "channel-error", "channel-connected"])
+    }
+
     func testInstalledDoesNotMeanHealthyOrAttached() {
         func tool(_ id: String, _ tested: Bool?) -> ChannelIndex.Entry {
             .installed(McpInstallSummary(installId: id, titleKo: "Tool", transport: "stdio", riskTier: "read_only", pinnedVersion: "1", enabled: true, targetBotIds: [], lastTestOk: tested))
