@@ -210,7 +210,11 @@ async fn same_build_rejects_crossed_sandbox_observations() {
             .request(Method::POST, "/api/bots", Some(body))
             .await
             .expect("environment: create bot");
-        assert_eq!(status, StatusCode::CREATED, "POST /api/bots");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "environment: seed POST /api/bots returned unexpected HTTP status"
+        );
     }
 
     async fn read(sb: &OutOfProcessSandbox) -> Vec<String> {
