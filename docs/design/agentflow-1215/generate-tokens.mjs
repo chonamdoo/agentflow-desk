@@ -107,7 +107,7 @@ const iosDepth = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/Agen
 const iosShell = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowShell.swift", import.meta.url);
 const mobileShell = read("mobile-shell");
 const shellKeys = [
-  "tabletMinWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
+  "tabletMinWidth", "projectSplitMinWidth", "projectListWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
   "composerHeight", "composerHorizontalInset", "composerTabGap", "iosStartCardHeight",
   "startHeadingSize", "startHeadingMax", "startHeadingWidthPermille", "startHeadingLinePercent",
   "statusDotSize", "statusDotBorder", "drawerShadowOffsetX", "drawerShadowBlur"
