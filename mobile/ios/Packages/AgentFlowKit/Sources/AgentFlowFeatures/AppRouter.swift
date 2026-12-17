@@ -10,7 +10,7 @@ public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
     case projectWork(projectId: String)
-    case projectSession(sessionId: String, projectName: String, initialTitle: String)
+    case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
     case roomDetail(roomId: String, roomName: String)
@@ -108,11 +108,20 @@ public final class AppRouter {
         if let projectDetailId, !ids.contains(projectDetailId) {
             self.projectDetailId = nil
         }
-        if let index = homePath.firstIndex(where: { route in
-            guard case .projectWork(let id) = route else { return false }
-            return !ids.contains(id)
-        }) {
-            homePath.removeSubrange(index...)
+        homePath = reconciled(homePath, available: ids)
+        projectsPath = reconciled(projectsPath, available: ids)
+    }
+
+    private func reconciled(_ path: [AppRoute], available ids: Set<String>) -> [AppRoute] {
+        var include = true
+        return path.filter { route in
+            switch route {
+            case .projectWork(let id), .newProjectSession(let id, _), .projectSession(let id, _, _, _):
+                include = ids.contains(id)
+            default:
+                break
+            }
+            return include
         }
     }
 
@@ -127,11 +136,26 @@ public final class AppRouter {
     }
 
     func pop() {
-        if !self[keyPath: selectedPath].isEmpty {
-            self[keyPath: selectedPath].removeLast()
-        } else if selectedTab == .bots {
-            selectedTab = botsOrigin
+        guard !self[keyPath: selectedPath].isEmpty else { return }
+        self[keyPath: selectedPath].removeLast()
+    }
+
+    func dismissal(for route: AppRoute) -> () -> Void {
+        let tab = selectedTab
+        let path = self[keyPath: selectedPath]
+        var pending = true
+        return { [weak self] in
+            guard pending else { return }
+            pending = false
+            guard let self, self.selectedTab == tab, path.last == route,
+                  self[keyPath: self.selectedPath] == path else { return }
+            self.pop()
         }
+    }
+
+    func leaveCompactBots() {
+        guard selectedTab == .bots, botsPath.isEmpty else { return }
+        selectedTab = botsOrigin
     }
 
     public func handleQaPushPayload(_ payload: QaPushNotificationPayload) {

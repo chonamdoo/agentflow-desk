@@ -288,7 +288,7 @@ final class HomeShellUiTests: XCTestCase {
             .schedules, .settings, .workflowSettings, .connectionSettings, .notifications,
             .usage, .healthStudio, .botCatalog, .approval(approvalId: "a"), .qaList,
             .botThread(botId: "b", botName: "봇", runId: nil), .roomDetail(roomId: "r", roomName: "방"),
-            .projectSession(sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
+            .projectSession(projectId: "p", sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
         ]
         for tab in AppTab.allCases {
             let router = AppRouter()
@@ -311,6 +311,38 @@ final class HomeShellUiTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedDismissalCannotLeaveBotsOrCloseAnotherScreen() {
+        for route in [AppRoute.hostModeResume, .appUpdates] {
+            let router = AppRouter()
+            router.selectedTab = .bots
+            router.push(route)
+            let dismiss = router.dismissal(for: route)
+            router.leaveCompactBots()
+            XCTAssertEqual(router.botsPath, [route])
+            dismiss()
+            dismiss()
+            router.pop()
+            XCTAssertEqual(router.selectedTab, .bots)
+            XCTAssertTrue(router.botsPath.isEmpty)
+            router.push(route)
+            dismiss()
+            XCTAssertEqual(router.botsPath, [route])
+            let delayed = router.dismissal(for: route)
+            router.pop()
+            router.push(.usage)
+            delayed()
+            XCTAssertEqual(router.botsPath, [.usage])
+            router.pop()
+            router.push(route)
+            let changedTab = router.dismissal(for: route)
+            router.selectedTab = .home
+            router.push(route)
+            changedTab()
+            XCTAssertEqual(router.homePath, [route])
+        }
+    }
+
+    @MainActor
     func testCompactBotsReturnToPresentingPathAfterChatAndResize() {
         let tablet = AgentFlowTabLayout(isTablet: true, width: 600)
         let compact = AgentFlowTabLayout(isTablet: true, width: 599)
@@ -329,7 +361,7 @@ final class HomeShellUiTests: XCTestCase {
                 XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .botsBack)
                 XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .botsBack)
             }
-            router.pop()
+            router.leaveCompactBots()
             XCTAssertEqual(router.selectedTab, origin)
             XCTAssertTrue(router.isShowingSettings)
             XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
@@ -341,7 +373,7 @@ final class HomeShellUiTests: XCTestCase {
     @MainActor
     func testSessionCreationReplacesOnlyVisibleFormAndCancelReturnsToOrigin() {
         let form = AppRoute.newProjectSession(projectId: "p", projectName: "프로젝트")
-        let chat = AppRoute.projectSession(sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
+        let chat = AppRoute.projectSession(projectId: "p", sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
         for tab in [AppTab.home, .projects] {
             let router = AppRouter()
             router.selectedTab = tab
@@ -435,6 +467,34 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertTrue(router.homePath.isEmpty)
         XCTAssertTrue(router.projectsPath.isEmpty)
         XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .tabs)
+    }
+
+    @MainActor
+    func testRemovingProjectWorkKeepsGlobalSearchSessionFromAnotherProject() {
+        let router = AppRouter()
+        let work = AppRoute.projectWork(projectId: "a")
+        let a = AppRoute.projectSession(projectId: "a", sessionId: "a-one", projectName: "동일", initialTitle: "대화")
+        let b = AppRoute.projectSession(projectId: "b", sessionId: "b-one", projectName: "동일", initialTitle: "대화")
+        router.homePath = [work, b]
+        router.reconcileProjects(["b"])
+        XCTAssertEqual(router.homePath, [b])
+        XCTAssertEqual(router.shellDepth, .task)
+        router.pop()
+        XCTAssertEqual(router.shellDepth, .root)
+        router.homePath = [work, a]
+        router.reconcileProjects(["b"])
+        XCTAssertTrue(router.homePath.isEmpty)
+        router.homePath = [work, b]
+        router.reconcileProjects(["a"])
+        XCTAssertEqual(router.homePath, [work])
+        router.homePath = [work, .newProjectSession(projectId: "a", projectName: "동일"), b, .settings]
+        router.projectsPath = [a, .runEvidence(cardId: "deleted"), b]
+        router.reconcileProjects(["b"])
+        XCTAssertEqual(router.homePath, [b, .settings])
+        XCTAssertEqual(router.projectsPath, [b])
+        router.reconcileProjects([])
+        XCTAssertTrue(router.homePath.isEmpty)
+        XCTAssertTrue(router.projectsPath.isEmpty)
     }
 
     @MainActor

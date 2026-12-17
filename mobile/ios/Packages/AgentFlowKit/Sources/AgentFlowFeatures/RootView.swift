@@ -17,6 +17,11 @@ private struct WindowControlsInset: UIViewRepresentable {
             measure()
         }
 
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            measure()
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
             measure()
@@ -82,7 +87,7 @@ public struct RootView: View {
     }
 
     private func botStack(visibility: RootShellVisibility) -> some View {
-        let back: (() -> Void)? = visibility == .botsBack ? { router.pop() } : nil
+        let back: (() -> Void)? = visibility == .botsBack ? { router.leaveCompactBots() } : nil
         return NavigationStack(path: $router.botsPath) {
             ThreadsView(
                 bots: stores.bots,
@@ -127,6 +132,7 @@ public struct RootView: View {
             onOpenSession: { session, project in
                 router.push(
                     .projectSession(
+                        projectId: project.id,
                         sessionId: session.id,
                         projectName: project.name,
                         initialTitle: session.title
@@ -192,6 +198,7 @@ public struct RootView: View {
                                 let session = project?.sessions.first { $0.id == sessionId }
                                 router.push(
                                     .projectSession(
+                                        projectId: projectId,
                                         sessionId: sessionId,
                                         projectName: projectName,
                                         initialTitle: session?.title ?? "\(projectName) PM"
@@ -460,10 +467,9 @@ public struct RootView: View {
                 ),
                 work: true
             )
-        case .projectSession(let sessionId, let projectName, let initialTitle):
+        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
-                .flatMap(\.sessions)
-                .first { $0.id == sessionId }
+                .first { $0.id == projectId }?.sessions.first { $0.id == sessionId }
             ProjectSessionView(
                 sessionId: sessionId,
                 projectName: projectName,
@@ -476,7 +482,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 hostId: stores.connection.state.activeProfile?.id,
-                projectId: cached?.projectId,
+                projectId: projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
@@ -498,6 +504,7 @@ public struct RootView: View {
                     router.replace(
                         .newProjectSession(projectId: projectId, projectName: projectName),
                         with: .projectSession(
+                            projectId: projectId,
                             sessionId: created.id,
                             projectName: projectName,
                             initialTitle: created.title
@@ -509,6 +516,7 @@ public struct RootView: View {
                     let session = project?.sessions.first { $0.id == sessionId }
                     router.push(
                         .projectSession(
+                            projectId: existingProjectId,
                             sessionId: sessionId,
                             projectName: existingProjectName,
                             initialTitle: session?.title ?? fallbackTitle ?? existingProjectName
@@ -765,7 +773,7 @@ public struct RootView: View {
                 qaNodeOnline: stores.qa.state.nodeOnline,
                 pendingApprovals: stores.inbox.state.approvals,
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
-                onDismiss: router.pop
+                onDismiss: router.dismissal(for: route)
             )
         case .stopHandoff(let runId, let exitCode):
             RemoteStopHandoffView(
@@ -804,7 +812,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
-                onDismissAfterDefer: router.pop
+                onDismissAfterDefer: router.dismissal(for: route)
             )
         case .designReference(let reference):
             switch reference {
