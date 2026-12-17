@@ -76,6 +76,12 @@ interface WorkspaceApi {
     @GET("/api/channels/tickets")
     suspend fun tickets(@Tag host: HostBinding): Response<TicketListDto>
 
+    @GET("/api/bots/workflows")
+    suspend fun flowRuns(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto>
+
+    @GET("/api/bots/{botId}/workflows")
+    suspend fun flows(@Tag host: HostBinding, @Path("botId") bot: String): Response<com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto>
+
     @GET("/api/images/engines")
     suspend fun imageEngines(@Tag host: HostBinding): Response<ImageEnginesDto>
 
