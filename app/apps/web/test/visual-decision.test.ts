@@ -1,6 +1,6 @@
 import type { BrowserServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
-import { runVisualDecision } from "@/components/workbench/browser/visual-decision";
+import { runBoxing, runVisualDecision } from "@/components/workbench/browser/visual-decision";
 import type { BrowserChannel } from "@/lib/api/feature-apis";
 
 const selection = {
@@ -21,7 +21,7 @@ const reply = {
   isFinal: true,
   content: '{"choice":"left"}',
 };
-function fixture() {
+function fixture(mode?: "local" | "plan") {
   const listeners = new Set<(msg: BrowserServerMessage) => void>();
   const emit = (msg: BrowserServerMessage) => {
     for (const listener of listeners) listener(msg);
@@ -45,12 +45,17 @@ function fixture() {
   };
   const cancel = new AbortController();
   const applied = vi.fn();
-  const result = runVisualDecision(
-    { openChannel: () => channel },
-    selection,
-    cancel.signal,
-    applied,
-  );
+  const result = mode
+    ? runBoxing(
+        { openChannel: () => channel },
+        selection,
+        mode === "plan"
+          ? { ...selection, model: { ...selection.model, provider: "agy", model: "gemini-4-neon" } }
+          : undefined,
+        cancel.signal,
+        applied,
+      )
+    : runVisualDecision({ openChannel: () => channel }, selection, cancel.signal, applied);
   const observe = async () => {
     emit({
       type: "state",
@@ -68,6 +73,7 @@ function fixture() {
       mediaType: "image/png",
       data: "AA==",
       validForMs: 15000,
+      ...(mode === "local" ? { prediction: "jab" as const } : {}),
     });
   };
   return { emit, observe, decision, applied, cancel, close, result };
@@ -97,7 +103,7 @@ it("uses only the matching terminal message and observation", async () => {
     [{ type: "decision.apply", observationId, answer: reply.content }],
   ]);
   f.emit({ type: "decision.applied", observationId, choice: "left", sent: true });
-  expect((await f.result).sent).toBe(true);
+  expect(await f.result).toMatchObject({ sent: true });
   expect(f.close).toHaveBeenCalledOnce();
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
@@ -141,4 +147,60 @@ it("does not take a screenshot of a native view", async () => {
   });
   await expect(f.result).rejects.toThrow("stale_observation");
   expect(f.decision).not.toHaveBeenCalled();
+});
+
+it("requires fresh local predictions and stops on cancellation between keys", async () => {
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  const f = fixture("local");
+  await f.observe();
+  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(2));
+  expect(f.decision.mock.calls[1]?.[0]).toEqual({
+    type: "decision.apply",
+    observationId,
+    answer: '{"choice":"jab"}',
+  });
+  f.emit({ type: "decision.applied", observationId, choice: "jab", sent: true });
+  await vi.waitFor(() => expect(f.applied).toHaveBeenCalledWith(1, 1, "jab"));
+  f.cancel.abort();
+  await expect(f.result).rejects.toMatchObject({ name: "AbortError" });
+  expect(f.decision).toHaveBeenCalledTimes(2);
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(f.close).toHaveBeenCalledOnce();
+});
+it.each([
+  '{"moves":["jab","Tab"]}',
+  '{"moves":[]}',
+  '{"choice":"left"}',
+  JSON.stringify({ moves: Array(9).fill("jab") }),
+])("rejects the entire invalid sequence %s", async (content) => {
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ assistantMessage: target }))
+      .mockResolvedValueOnce(Response.json({ items: [{ ...reply, content }] })),
+  );
+  const f = fixture("plan");
+  await f.observe();
+  await expect(f.result).rejects.toThrow();
+  expect(f.decision).toHaveBeenCalledOnce();
+  expect(f.close).toHaveBeenCalledOnce();
+});
+it("stops before sending any remaining moves", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ assistantMessage: target }))
+      .mockResolvedValueOnce(
+        Response.json({ items: [{ ...reply, content: '{"moves":["stop","jab"]}' }] }),
+      ),
+  );
+  const f = fixture("plan");
+  await f.observe();
+  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(2));
+  f.emit({ type: "decision.applied", observationId, choice: "stop", sent: false });
+  expect(await f.result).toBe(0);
+  expect(f.decision).toHaveBeenCalledTimes(2);
 });

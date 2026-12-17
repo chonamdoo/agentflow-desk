@@ -1,3 +1,4 @@
+pub(super) mod boxing;
 pub(super) mod decision;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;

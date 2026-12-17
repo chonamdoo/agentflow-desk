@@ -182,6 +182,7 @@ pub async fn try_handle_batch4_http(
 }
 
 pub struct Batch4WsParams<'a> {
+    pub owner: bool,
     pub parts: &'a http::request::Parts,
     pub decoded_path: &'a str,
     pub set_cookie: Option<&'a str>,
@@ -266,6 +267,7 @@ pub fn try_handle_batch4_ws(
     let raw_query = params.parts.uri.query().map(ToString::to_string);
     let data_dir = params.data_dir.map(Path::to_path_buf);
     let server_version = params.server_version.to_string();
+    let owner = params.owner;
     let fut: NativeWsFuture = Box::pin(async move {
         let Ok(upgraded) = on_upgrade.await else {
             return;
@@ -275,6 +277,7 @@ pub fn try_handle_batch4_ws(
         } else if path == "/ws/browser" {
             crate::features::browser_live::workbench_ws::serve_workbench_browser_ws(
                 upgraded,
+                owner,
                 db,
                 live_browser,
                 raw_query,

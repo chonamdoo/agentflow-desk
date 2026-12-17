@@ -1,3 +1,4 @@
+use super::boxing::{self, Move};
 use super::{
     CdpCommand, CdpConnection, LiveBrowserError, LiveBrowserResult, LiveCdpClient, Message,
     SharedCdpState, parse_ws_json,
@@ -22,8 +23,45 @@ pub(in crate::features::browser_live) struct Observation {
     session: String,
     started: Instant,
     digest: [u8; 32],
+    game: Option<String>,
+    prediction: Option<Move>,
 }
 
+#[derive(Default)]
+pub(in crate::features::browser_live) struct Round {
+    next_epoch: Option<u64>,
+    client: Weak<LiveCdpClient>,
+    steps: u8,
+}
+impl Round {
+    pub(in crate::features::browser_live) fn confirm(&mut self, result: &Value) {
+        if result["sent"] == true
+            && let Some(next) = self.next_epoch.as_mut()
+        {
+            *next += 1
+        }
+        if result["choice"] == "stop" {
+            self.steps = 8
+        }
+    }
+    fn advance(&mut self, client: &Arc<LiveCdpClient>, epoch: u64) -> LiveBrowserResult<()> {
+        let weak = Arc::downgrade(client);
+        if self.steps >= 8
+            || self
+                .next_epoch
+                .is_some_and(|expected| expected != epoch || !self.client.ptr_eq(&weak))
+        {
+            return Err(stale());
+        }
+        self.steps += 1;
+        self.next_epoch = Some(epoch + 1);
+        self.client = weak;
+        Ok(())
+    }
+}
+fn guard_game() -> Value {
+    json!({"expression":"document.readyState === 'complete' && !document.querySelector('input,textarea,select,iframe,[contenteditable]') && document.activeElement === document.body ? location.href : null","returnByValue":true})
+}
 fn stale() -> LiveBrowserError {
     LiveBrowserError::bad_request("stale_observation", "Observe the active tab again")
 }
@@ -33,10 +71,11 @@ impl Observation {
         if self.started.elapsed() >= VALID_FOR
             || self.epoch != state.decision_epoch
             || !state.dialogs.is_empty()
-            || !state
-                .tabs
-                .iter()
-                .any(|t| t.active && t.session_id == self.session)
+            || !state.tabs.iter().any(|t| {
+                t.active
+                    && t.session_id == self.session
+                    && self.game.as_ref().is_none_or(|url| t.url == *url)
+            })
         {
             return Err(stale());
         }
@@ -60,9 +99,15 @@ impl LiveCdpClient {
 
     pub(in crate::features::browser_live) async fn observe_decision(
         self: &Arc<Self>,
+        mode: Option<&str>,
+        previous: Option<Move>,
+        round: &mut Round,
     ) -> LiveBrowserResult<(Observation, Value)> {
         let mut observation = {
             let mut state = self.shared.lock().await;
+            if mode.is_some() {
+                round.advance(self, state.decision_epoch)?;
+            }
             state.decision_epoch += 1;
             let tab = state.tabs.iter().find(|t| t.active).ok_or_else(stale)?;
             Observation {
@@ -72,16 +117,46 @@ impl LiveCdpClient {
                 session: tab.session_id.clone(),
                 started: Instant::now(),
                 digest: [0; 32],
+                prediction: None,
+                game: match mode {
+                    Some("local" | "plan") if boxing::enabled(&tab.url) => Some(tab.url.clone()),
+                    None => None,
+                    _ => {
+                        return Err(LiveBrowserError::conflict(
+                            "game_unavailable",
+                            "Expected the configured loopback game",
+                        ));
+                    }
+                },
             }
         };
         self.check_decision_page().await?;
+        if let Some(game) = &observation.game {
+            let guard = self
+                .send(
+                    "Runtime.evaluate",
+                    guard_game(),
+                    Some(observation.session.clone()),
+                )
+                .await?;
+            if guard.pointer("/result/value").and_then(Value::as_str) != Some(game.as_str()) {
+                return Err(stale());
+            }
+        }
         let frame = self.capture_frame_png().await?;
         self.check_decision_page().await?;
         observation.check(&*self.shared.lock().await)?;
         observation.digest = Sha256::digest(frame.data.as_bytes()).into();
-        let result = json!({"type":"decision.observed","observationId":observation.id,
+        if mode == Some("local") {
+            observation.prediction = Some(boxing::infer(&frame.data, previous).await?);
+            observation.check(&*self.shared.lock().await)?;
+        }
+        let mut result = json!({"type":"decision.observed","observationId":observation.id,
             "tabId":frame.tab_id,"mediaType":frame.media_type,"data":frame.data,
             "validForMs":VALID_FOR.saturating_sub(observation.started.elapsed()).as_millis()});
+        if let Some(prediction) = observation.prediction {
+            result["prediction"] = json!(prediction);
+        }
         Ok((observation, result))
     }
 
@@ -94,27 +169,58 @@ impl LiveCdpClient {
             .filter(|o| msg["observationId"] == o.id && o.client.ptr_eq(&Arc::downgrade(self)))
             .ok_or_else(stale)?;
         ticket.check(&*self.shared.lock().await)?;
-        let choice = parse_choice(msg["answer"].as_str().unwrap_or_default()).ok_or_else(|| {
+        let raw = msg["answer"].as_str().unwrap_or_default();
+        let invalid = || {
             LiveBrowserError::bad_request("invalid_visual_decision", "Expected one complete answer")
-        })?;
-        let (key, code) = match choice {
-            Choice::Left => ("ArrowLeft", 37),
-            Choice::Right => ("ArrowRight", 39),
-            Choice::Wait | Choice::Stop => {
-                return Ok(
-                    json!({"type":"decision.applied","observationId":ticket.id,"sent":false,"choice":choice}),
-                );
-            }
+        };
+        let (choice, event) = if ticket.game.is_some() {
+            let action = boxing::parse(raw)
+                .filter(|m| ticket.prediction.is_none_or(|expected| expected == *m))
+                .ok_or_else(invalid)?;
+            (
+                json!(action),
+                match action {
+                    Move::Jab => Some(("a", "KeyA", 65)),
+                    Move::Cross => Some(("d", "KeyD", 68)),
+                    Move::Block => Some((" ", "Space", 32)),
+                    Move::Wait | Move::Stop => None,
+                },
+            )
+        } else {
+            let action = parse_choice(raw).ok_or_else(invalid)?;
+            (
+                json!(action),
+                match action {
+                    Choice::Left => Some(("ArrowLeft", "ArrowLeft", 37)),
+                    Choice::Right => Some(("ArrowRight", "ArrowRight", 39)),
+                    Choice::Wait | Choice::Stop => None,
+                },
+            )
+        };
+        let Some((key, physical, code)) = event else {
+            return Ok(
+                json!({"type":"decision.applied","observationId":ticket.id,"sent":false,"choice":choice}),
+            );
         };
         self.check_decision_page().await?;
+        let (method, params) = if ticket.game.is_some() {
+            ("Runtime.evaluate", guard_game())
+        } else {
+            ("Page.captureScreenshot", json!({"format":"png"}))
+        };
         let id = ticket.id.clone();
         let (reply, ack) = tokio::sync::oneshot::channel();
         self.commands
             .try_send(CdpCommand {
-                method: "Page.captureScreenshot",
-                params: json!({"format":"png"}),
+                method,
+                params,
                 session: Some(ticket.session.clone()),
-                decision: Some(KeyDecision { ticket, key, code }),
+                decision: Some(KeyDecision {
+                    ticket,
+                    key,
+                    physical,
+                    code,
+                }),
                 reply,
             })
             .map_err(|_| stale())?;
@@ -127,6 +233,7 @@ impl LiveCdpClient {
 pub(super) struct KeyDecision {
     ticket: Observation,
     key: &'static str,
+    physical: &'static str,
     code: u8,
 }
 
@@ -142,9 +249,19 @@ impl CdpConnection {
             return Ok(frame);
         };
         let ticket = &decision.ticket;
-        let data = frame["result"]["data"].as_str().ok_or_else(stale)?;
-        if <[u8; 32]>::from(Sha256::digest(data.as_bytes())) != ticket.digest {
-            return Err(stale());
+        if let Some(url) = &ticket.game {
+            if frame
+                .pointer("/result/result/value")
+                .and_then(Value::as_str)
+                != Some(url.as_str())
+            {
+                return Err(stale());
+            }
+        } else {
+            let data = frame["result"]["data"].as_str().ok_or_else(stale)?;
+            if <[u8; 32]>::from(Sha256::digest(data.as_bytes())) != ticket.digest {
+                return Err(stale());
+            }
         }
         {
             let mut state = self.shared.lock().await;
@@ -160,7 +277,7 @@ impl CdpConnection {
         let event = |id: u64, kind: &str| {
             let request = json!({
                 "id":id,"method":"Input.dispatchKeyEvent","sessionId":ticket.session,
-                "params":{"type":kind,"key":decision.key,"code":decision.key,
+                "params":{"type":kind,"key":decision.key,"code":decision.physical,
                     "windowsVirtualKeyCode":decision.code,"nativeVirtualKeyCode":decision.code}
             });
             Message::Text(request.to_string().into())

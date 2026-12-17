@@ -73,6 +73,7 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
         <VisualDecisionPanel
           key={`${sessionId.length}:${sessionId}${activeId}`}
           viewer={channel}
+          localPage={browser.activeTab?.url.startsWith("http://127.0.0.1:") ?? false}
           sessionId={sessionId}
           tabId={activeId}
           blocked={browser.connection !== "open" || browser.dialogs.length > 0}
