@@ -21,6 +21,7 @@ pub mod bot_guard;
 pub mod bot_pages;
 pub mod bots;
 pub mod client;
+mod live_game;
 pub mod computer;
 pub mod config;
 pub mod connectors;

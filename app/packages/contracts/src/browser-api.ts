@@ -152,7 +152,7 @@ export const BoxingPlan = z.object({ moves: z.array(BoxingMove).min(1).max(8) })
 export const BrowserDecisionCommand = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("decision.observe"),
-    game: z.enum(["plan", "local", "prepare"]).optional(),
+    game: z.enum(["plan", "local", "prepare", "live"]).optional(),
   }),
   z.object({ type: z.literal("decision.apply"), observationId: z.uuid(), answer: z.string() }),
 ]);
@@ -235,7 +235,8 @@ export const BrowserServerMessage = z.discriminatedUnion("type", [
     prediction: BoxingMove.optional(),
     observationId: z.uuid(),
     tabId: BrowserTabId,
-    mediaType: z.literal("image/png"),
+    mediaType: z.enum(["image/png", "image/jpeg"]),
+    video: z.object({ from: z.number(), to: z.number(), ageMs: z.int().nonnegative() }).optional(),
     data: z.string().min(1),
     validForMs: z.int().positive(),
   }),

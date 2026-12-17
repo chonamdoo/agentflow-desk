@@ -28,7 +28,8 @@ export function VisualDecisionPanel({
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState("direction");
   const game = localPage && mode !== "direction";
-  const local = game && mode === "local";
+  const live = game && mode === "live";
+  const local = game && (live || mode === "local");
   const [botId, setBot] = useState("");
   const [modelId, setModel] = useState("");
   const [effort, setEffort] = useState("");
@@ -95,11 +96,12 @@ export function VisualDecisionPanel({
           controller.signal,
           (step, sent, move) => {
             confirmed = sent;
-            viewer.watch();
+            if (!live) viewer.watch();
             setStatus(
               ko ? `${step}단계 · ${move} · 입력 ${sent}회` : `${step} · ${move} · ${sent} sent`,
             );
           },
+          live,
         );
         setStatus(ko ? `종료 · 입력 ${count}회 확인` : `Finished · ${count} sent`);
         return;
@@ -159,6 +161,10 @@ export function VisualDecisionPanel({
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
       if (game) {
+        if (reason === "video_unavailable") {
+          setStatus(ko ? "새 영상 프레임 대기 시간 초과" : "Fresh video frames unavailable");
+          return;
+        }
         if (reason === "game_inactive") {
           setStatus(
             ko
@@ -275,6 +281,7 @@ export function VisualDecisionPanel({
               <option value="plan">
                 {ko ? "복싱 · 구독 모델의 연속 동작" : "Boxing · subscription sequence"}
               </option>
+              <option value="live">{ko ? "복싱 · 실시간 영상 제어" : "Boxing · live video"}</option>
               <option value="local">
                 {ko ? "복싱 · 로컬 모델로 매번 판단" : "Boxing · local vision per step"}
               </option>
@@ -282,13 +289,17 @@ export function VisualDecisionPanel({
           )}
           {game ? (
             <p className="text-muted-foreground">
-              {local
+              {live
                 ? ko
-                  ? "지정한 게임 화면을 매번 로컬 모델에 보냅니다. 최대 8단계 동안 A·D·Space만 입력합니다."
-                  : "Send each game frame to local vision. Up to 8 steps using A, D or Space."
-                : ko
-                  ? "첫 화면을 봇 대화에 저장하고 모델에 보냅니다. 받은 순서대로 A·D·Space를 최대 8회 입력합니다."
-                  : "Save and send one frame to the bot. Play up to 8 planned A, D or Space keys."}
+                  ? "매 단계에서 연속된 두 장면을 로컬 모델에 보냅니다. 최대 8단계 동안 A·D·Space만 입력합니다."
+                  : "Send two successive frames per step to local vision. Up to 8 steps using A, D or Space."
+                : local
+                  ? ko
+                    ? "지정한 게임 화면을 매번 로컬 모델에 보냅니다. 최대 8단계 동안 A·D·Space만 입력합니다."
+                    : "Send each game frame to local vision. Up to 8 steps using A, D or Space."
+                  : ko
+                    ? "첫 화면을 봇 대화에 저장하고 모델에 보냅니다. 받은 순서대로 A·D·Space를 최대 8회 입력합니다."
+                    : "Save and send one frame to the bot. Play up to 8 planned A, D or Space keys."}
             </p>
           ) : (
             <p className="text-muted-foreground">

@@ -22,6 +22,7 @@ pub(in crate::features::browser_live) struct Observation {
     epoch: u64,
     session: String,
     started: Instant,
+    freshness: Duration,
     digest: [u8; 32],
     game: Option<String>,
     prediction: Option<Move>,
@@ -80,7 +81,7 @@ fn stale() -> LiveBrowserError {
 
 impl Observation {
     fn check(&self, state: &SharedCdpState) -> LiveBrowserResult<()> {
-        if self.started.elapsed() >= VALID_FOR
+        if self.started.elapsed() >= self.freshness
             || self.epoch != state.decision_epoch
             || !state.dialogs.is_empty()
             || !state.tabs.iter().any(|t| {
@@ -132,10 +133,11 @@ impl LiveCdpClient {
                 epoch: state.decision_epoch,
                 session: tab.session_id.clone(),
                 started: Instant::now(),
+                freshness: VALID_FOR,
                 digest: [0; 32],
                 prediction: None,
                 game: match mode {
-                    Some("local" | "plan" | "prepare") if boxing::enabled(&tab.url) => {
+                    Some("local" | "plan" | "prepare" | "live") if boxing::enabled(&tab.url) => {
                         Some(tab.url.clone())
                     }
                     None => None,
@@ -167,17 +169,38 @@ impl LiveCdpClient {
                 return Err(stale());
             }
         }
-        let frame = self.capture_frame_png().await?;
+        let (prior, frame) = if mode == Some("live") {
+            let tab = self
+                .shared
+                .lock()
+                .await
+                .tabs
+                .iter()
+                .find(|t| t.session_id == observation.session)
+                .map(|t| t.tab_id.clone())
+                .ok_or_else(stale)?;
+            let (first, last) = boxing::sample(self, &tab).await?;
+            let age = boxing::age(last.metadata.timestamp.ok_or_else(stale)?)?;
+            observation.started = Instant::now().checked_sub(age).ok_or_else(stale)?;
+            observation.freshness = Duration::from_millis(2200);
+            (Some(first), last)
+        } else {
+            (None, self.capture_frame_png().await?)
+        };
         self.check_decision_page().await?;
         observation.check(&*self.shared.lock().await)?;
         observation.digest = Sha256::digest(frame.data.as_bytes()).into();
-        if mode == Some("local") {
-            observation.prediction = Some(boxing::infer(&frame.data, previous).await?);
+        if matches!(mode, Some("local" | "live")) {
+            let images: Vec<_> = prior.iter().chain(std::iter::once(&frame)).collect();
+            observation.prediction = Some(boxing::infer(&images, previous).await?);
             observation.check(&*self.shared.lock().await)?;
         }
         let mut result = json!({"type":"decision.observed","observationId":observation.id,
             "tabId":frame.tab_id,"mediaType":frame.media_type,"data":frame.data,
-            "validForMs":VALID_FOR.saturating_sub(observation.started.elapsed()).as_millis()});
+            "validForMs":observation.freshness.saturating_sub(observation.started.elapsed()).as_millis()});
+        if let Some(first) = prior {
+            result["video"] = json!({"from":first.metadata.timestamp,"to":frame.metadata.timestamp,"ageMs":observation.started.elapsed().as_millis()});
+        }
         if let Some(prediction) = observation.prediction {
             result["prediction"] = json!(prediction);
         }

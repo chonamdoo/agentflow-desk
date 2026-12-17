@@ -64,6 +64,9 @@ pub struct Args {
     pub session_id: Option<String>,
 
     #[arg(long)]
+    pub live_boxing: bool,
+
+    #[arg(long)]
     pub pty_id: Option<String>,
 
     #[arg(long)]
