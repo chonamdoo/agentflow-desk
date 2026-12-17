@@ -2,6 +2,7 @@ use crate::completion_report::{
     CommandOutput, CommandRunner, CommandSpec, ProcessCommandRunner, ReportOptions,
     ensure_clean_working_tree, generate_scoped_report, run_git_raw, run_git_trimmed,
 };
+use af_journey_runner::schema::{JourneyTier, StepTier, parse_and_validate_journey};
 use af_review_gate::{
     git_io::{load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha},
     manifest::{DiffIntegrity, ManifestBuildInput, ReviewManifest, build_manifest},
@@ -68,18 +69,21 @@ fn regressions(root: &Path, sha: &str) -> Result<BTreeSet<String>, String> {
 
 fn checked_output(root: &Path, path: &str, out: &str) -> Result<(), String> {
     let invalid = || format!("missing_or_mismatched_steps: {path}");
-    let raw = fs::read(root.join(path)).map_err(|_| invalid())?;
-    let spec: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    let raw = fs::read_to_string(root.join(path)).map_err(|_| invalid())?;
+    let spec = parse_and_validate_journey(&raw).map_err(|_| invalid())?;
+    let expected = spec
+        .steps
+        .iter()
+        .filter(|step| step.tier != StepTier::T1)
+        .count();
     let result: Value = serde_json::from_str(out).map_err(|_| invalid())?;
     let reports = result["reports"].as_array().ok_or_else(invalid)?;
-    let id = spec["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    if result["t0"] != "pass"
+    if !spec.tiers.contains(&JourneyTier::T0Fake)
+        || expected == 0
+        || result["t0"] != "pass"
         || reports.len() != 1
-        || reports[0]["id"] != id
-        || reports[0]["stepsExecuted"].as_u64().unwrap_or_default() == 0
+        || reports[0]["id"] != spec.id
+        || reports[0]["stepsExecuted"].as_u64() != Some(expected as u64)
     {
         return Err(invalid());
     }
@@ -277,13 +281,53 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 mod tests {
     use super::*;
 
+    fn journey(tiers: &[&str]) -> String {
+        let steps = tiers
+            .iter()
+            .enumerate()
+            .map(|(i, tier)| {
+                json!({
+                    "id":format!("s{i}"), "tier":tier, "actor":"clientA", "intent":"read",
+                    "api":{"method":"GET","path":"/api/snapshot","expectStatus":200}
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"schemaVersion":1,"id":"smoke","title":"run", "category":"regression",
+            "ciBucket":"ci2","clients":["clientA"],"tiers":["T0_fake","T1_live"],"steps":steps})
+        .to_string()
+    }
+
+    #[test]
+    fn only_exact_nonempty_fake_step_counts_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |tiers: &[&str], count: usize| {
+            fs::write(dir.path().join("spec"), journey(tiers)).unwrap();
+            let out = json!({"t0":"pass","reports":[{"id":"smoke","stepsExecuted":count}]});
+            checked_output(dir.path(), "spec", &out.to_string()).is_ok()
+        };
+        let mixed = ["T0", "both", "T1"];
+        let accepted: Vec<_> = (0..=3).filter(|n| check(&mixed, *n)).collect();
+        assert_eq!(accepted, vec![2]);
+        assert!(!check(&["T1"], 1));
+        assert!(!check(&["unknown"], 1));
+        assert!(!check(&[], 1));
+    }
+
     struct Fixture(&'static str);
     impl CommandRunner for Fixture {
         fn run(&mut self, spec: &CommandSpec) -> Result<CommandOutput, String> {
             if self.0 == "dirty" && spec.id.starts_with("journey:") {
                 fs::write(spec.cwd.join("untracked"), b"changed").unwrap();
             }
-            let stdout=json!({"t0":"pass","reports":[{"id":if self.0=="wrong"{"other"}else{"smoke"},"stepsExecuted":usize::from(self.0!="empty")}]}).to_string();
+            let count = match self.0 {
+                "empty" => 0,
+                "partial" => 1,
+                "extra" => 3,
+                _ => 2,
+            };
+            let id = if self.0 == "wrong" { "other" } else { "smoke" };
+            let stdout =
+                json!({"t0":"pass","reports":[{"id":id,"stepsExecuted":count}]}).to_string();
             Ok(CommandOutput {
                 stdout,
                 stderr: String::new(),
@@ -307,7 +351,7 @@ mod tests {
         fs::create_dir_all(root.join("tools")).unwrap();
         fs::write(
             root.join("tests/journeys/regression/test.journey.json"),
-            r#"{"id":"smoke"}"#,
+            journey(&["T0", "both", "T1"]),
         )
         .unwrap();
         fs::write(root.join("tools/ci-unrun-tests-pending.txt"), "").unwrap();
@@ -360,7 +404,14 @@ mod tests {
         };
         let target = Target::new("desk", "r", &head).unwrap();
         let path = target.path(&dir);
-        for mode in ["build_server_and_runner", "empty", "wrong", "dirty"] {
+        for mode in [
+            "build_server_and_runner",
+            "empty",
+            "wrong",
+            "partial",
+            "extra",
+            "dirty",
+        ] {
             assert_eq!(check("success").unwrap()["regressions"], 1);
             let bytes = fs::read(&path).unwrap();
             assert!(target.accepts(&bytes));
