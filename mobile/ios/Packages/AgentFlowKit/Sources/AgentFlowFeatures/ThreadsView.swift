@@ -1342,6 +1342,7 @@ public struct BotLiveRunView: View {
                 UnifiedChatComposer(
                     text: $draft,
                     placeholder: "\(botName)에게 말하기",
+                    compactPlaceholder: "봇과 대화",
                     isSending: sending,
                     canSend: canSend,
                     isInputDisabled: !canCompose,

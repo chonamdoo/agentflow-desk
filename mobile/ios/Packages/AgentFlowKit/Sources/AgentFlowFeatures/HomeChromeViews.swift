@@ -17,39 +17,23 @@ struct HomeTopChrome: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
         let pillTint = palette.color(for: pillState.tone)
-        let pillTextColor = pillState.tone == .idle
-            ? palette.fg2
-            : palette.badgeTextColor(for: pillState.tone, isDark: isDark)
-
         HStack(spacing: AgentFlowSpace.u2) {
             Button(action: onOpenDrawer) {
                 ZStack(alignment: .topTrailing) {
-                    Circle()
-                        .fill(palette.s1)
-                        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                        .frame(width: 44, height: 44)
-                        .overlay {
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 15, height: 1.8)
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 11, height: 1.8)
-                            }
-                        }
+                    ShellActionSymbol("line.3.horizontal", size: AgentFlowComponentSize.iconMd)
+                        .foregroundStyle(palette.fg)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
                     if hasAttentionDot || estopActive {
                         Circle()
                             .fill(estopActive ? palette.failed : palette.needs)
-                            .frame(width: 8, height: 8)
+                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
                             .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
-                            .offset(x: -1, y: 1)
+                            .offset(x: -AgentFlowBorder.hairline, y: AgentFlowBorder.hairline)
                     }
                 }
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
                 .contentShape(Circle())
             }
             .buttonStyle(TactilePillButtonStyle())
@@ -60,12 +44,14 @@ struct HomeTopChrome: View {
                 Button(action: onChooseProject) {
                     HStack(spacing: AgentFlowSpace.u1) {
                         Text(title)
+                            .font(AgentFlowFont.ui.weight(.semibold))
                             .lineLimit(1)
-                            .truncationMode(.tail)
+                            .truncationMode(.middle)
                         Image(systemName: "chevron.down")
                             .font(AgentFlowFont.xxs)
+                            .accessibilityHidden(true)
                     }
-                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
                     .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                     .contentShape(Rectangle())
                 }
@@ -85,47 +71,30 @@ struct HomeTopChrome: View {
             }
 
             Button(action: onTapPill) {
-                HStack(spacing: AgentFlowSpace.u1_5) {
-                    Circle()
-                        .fill(estopActive ? palette.failed : pillTint)
-                        .frame(width: 7, height: 7)
-                    Text(pillState.title)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(pillTextColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: 36)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            pillState.tone == .needs
-                                ? pillTint.opacity(0.14)
-                                : palette.s2.opacity(isDark ? 0.92 : 0.96)
-                        )
-                )
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
-                            lineWidth: AgentFlowBorder.hairline
-                        )
-                )
-                .frame(minHeight: 44)
-                .contentShape(Capsule(style: .continuous))
+                ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
+                    .foregroundStyle(palette.fg)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .background(palette.s2, in: Circle())
+                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                    .overlay {
+                        Circle()
+                            .fill(estopActive ? palette.failed : pillTint)
+                            .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
+                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
+                            .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
+                    }
+                    .contentShape(Circle())
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel(pillState.accessibilityLabel)
             .accessibilityIdentifier("home-status-pill")
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u1)
         .background(
             LinearGradient(
-                colors: [palette.bg.opacity(0.92), palette.bg.opacity(0)],
+                colors: [palette.homeCanvas.opacity(0.92), palette.homeCanvas.opacity(0)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -135,48 +104,52 @@ struct HomeTopChrome: View {
 }
 
 struct HomeStartSection: View {
+    @ScaledMetric(relativeTo: .title) private var scaledTitle = AgentFlowTypeSize.title
     @Environment(\.colorScheme) private var colorScheme
     let items: [HomeStarterItem]
     let showStarters: Bool
     let idlePill: HomeConnectionPillState?
     let onTapPill: (HomeConnectionPillAction) -> Void
     let onSelectStarter: (HomeStarterItem) -> Void
+    var width: CGFloat = 0
     var compactHeight = false
+    var onOpenBots: (() -> Void)?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
 
+        let heading = AgentFlowFont.startHeading(width: width, scaledTitle: scaledTitle)
         let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
         VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
             VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .fill(palette.s2)
-                    .frame(width: emblem, height: emblem)
-                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .overlay {
-                        BrandLogoView(size: compactHeight ? AgentFlowComponentSize.iconLg : 28, showTile: false)
-                    }
+                BrandLogoView(size: emblem)
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
-                    .font(AgentFlowFont.display)
+                    .font(heading.font)
+                    .lineSpacing(heading.lineSpacing)
+                    .frame(minHeight: heading.lineHeight)
                     .foregroundStyle(palette.fg)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home-start-title")
-                Text(HomeStartCopy.subtitle)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("home-start-subtitle")
+                if let onOpenBots {
+                    Button(action: onOpenBots) {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            Label(AppTab.bots.navigationTitle, systemImage: "bubble.left.and.bubble.right")
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.accentTintInk)
+                        .frame(minHeight: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("home-bots-directory")
+                }
             }
             .frame(maxWidth: .infinity)
 
@@ -223,59 +196,43 @@ struct HomeStartSection: View {
             }
 
             if showStarters {
-                VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let iconTint = starterTintColor(for: item.iconTone, palette: palette)
-                            Button {
-                                onSelectStarter(item)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm + 2, style: .continuous)
-                                        .fill(iconTint.opacity(isDark ? 0.14 : 0.12))
-                                        .frame(width: 36, height: 36)
-                                        .overlay {
-                                            Image(systemName: item.systemImage)
-                                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                                                .foregroundStyle(iconTint)
-                                        }
-                                        .accessibilityHidden(true)
-                                    Text(item.title)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                        .multilineTextAlignment(.leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Spacer(minLength: AgentFlowSpace.u2)
-                                    Image(systemName: item.trailingSystemImage)
-                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                                        .foregroundStyle(palette.fg3)
-                                        .accessibilityHidden(true)
-                                }
-                                .padding(.horizontal, AgentFlowSpace.u4)
-                                .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-                                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                                .contentShape(Rectangle())
+                VStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(items) { item in
+                        let iconTint = starterTintColor(for: item.iconTone, palette: palette)
+                        Button {
+                            onSelectStarter(item)
+                        } label: {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .fill(iconTint.opacity(isDark ? 0.14 : 0.12))
+                                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
+                                    .overlay {
+                                        Image(systemName: item.systemImage)
+                                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                                            .foregroundStyle(iconTint)
+                                    }
+                                    .accessibilityHidden(true)
+                                Text(item.title)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: AgentFlowSpace.u2)
+                                Image(systemName: item.trailingSystemImage)
+                                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                                    .foregroundStyle(palette.fg3)
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(TactileCardButtonStyle())
-                            .accessibilityIdentifier("home-starter-\(item.id)")
-
-                            if index < items.count - 1 {
-                                Rectangle()
-                                    .fill(palette.line)
-                                    .frame(height: 1)
-                            }
+                            .padding(.horizontal, AgentFlowSpace.u4)
+                            .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight, alignment: .leading)
+                            .background(containerShape.fill(palette.s1))
+                            .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .contentShape(containerShape)
                         }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .accessibilityIdentifier("home-starter-\(item.id)")
                     }
-                    .background(containerShape.fill(palette.s1))
-                    .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                    .clipShape(containerShape)
-
-                    Text(HomeStartCopy.editBeforeSendHint)
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("home-starter-hint")
                 }
                 .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .contain)
@@ -780,6 +737,8 @@ struct HomeQuickAccessSheet: View {
     var workspaceAvailable = false
     @State private var query = ""
 
+    @State private var expanded = false
+
     private var matchingItems: [HomeQuickAccessItem] {
         items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
     }
@@ -793,7 +752,8 @@ struct HomeQuickAccessSheet: View {
         let matches = ProjectDirectory.matches(projects, query: query)
         GeometryReader { bounds in
             ZStack(alignment: .leading) {
-                Color.black.opacity(AgentFlowOpacity.scrim)
+                Color.clear
+                    .contentShape(Rectangle())
                     .ignoresSafeArea()
                     .onTapGesture(perform: onClose)
                     .accessibilityHidden(true)
@@ -818,28 +778,36 @@ struct HomeQuickAccessSheet: View {
                                     Button { onSelect(.compose) } label: {
                                         Label("새 대화", systemImage: "square.and.pencil")
                                             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                            .foregroundStyle(palette.accentTintInk)
+                                            .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
                                     }
                                     Button { onSelect(.search) } label: {
                                         Image(systemName: "magnifyingglass")
                                             .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                            .foregroundStyle(palette.accentTintInk)
+                                            .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
                                     }
                                     .accessibilityLabel("전체 검색")
                                     .keyboardShortcut("k")
                                 }
                             }
-                            WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
-                                if matches.count == 1, let match = matches.first { onTarget?(match) }
-                            }
-                            ForEach(matchingItems.filter { $0.id != .settings && $0.id != .usage }) { item in
-                                if item.id == .schedules && query.isEmpty {
-                                    Divider()
-                                    SectionHeading(text: "작업 도구")
-                                }
+                            ForEach(matchingItems.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
                                 entry(item, palette: palette)
                             }
-                            if let onOpenAppUpdates, showsUpdates {
+                            Divider().padding(.vertical, AgentFlowSpace.u2)
+                            SectionHeading(text: "작업 도구")
+                            ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                entry(item, palette: palette)
+                            }
+                            if expanded {
+                                WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
+                                    if matches.count == 1, let match = matches.first { onTarget?(match) }
+                                }
+                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                    entry(item, palette: palette)
+                                }
+                            }
+                            if let onOpenAppUpdates, showsUpdates, expanded || availableUpdateVersion != nil {
                                 Button(action: onOpenAppUpdates) {
                                     HStack {
                                         Label("앱 업데이트", systemImage: "arrow.down.to.line")
@@ -867,7 +835,7 @@ struct HomeQuickAccessSheet: View {
                                 }
                                 .accessibilityIdentifier("quick-access-app-updates")
                             }
-                            if let onTarget, !matches.isEmpty {
+                            if let onTarget, expanded, !matches.isEmpty {
                                 SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
                                 ForEach(matches) { project in
                                     Button { onTarget(project) } label: {
@@ -877,7 +845,7 @@ struct HomeQuickAccessSheet: View {
                                             .contentShape(Rectangle())
                                     }
                                 }
-                            } else if !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
+                            } else if expanded && !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
                                 Text("검색 결과가 없습니다.")
                             }
                         }
@@ -885,7 +853,18 @@ struct HomeQuickAccessSheet: View {
                     .scrollDismissesKeyboard(.interactively)
                     Divider()
                     if let settings = items.first(where: { $0.id == .settings }) {
-                        entry(settings, palette: palette)
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            entry(settings, palette: palette)
+                            Button {
+                                expanded.toggle()
+                                if !expanded { query = "" }
+                            } label: {
+                                Image(systemName: expanded ? "chevron.up" : "chevron.right")
+                                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(expanded ? "추가 메뉴 접기" : "추가 메뉴와 프로젝트 검색")
+                        }
                     }
                     HStack(spacing: AgentFlowSpace.u2) {
                         MobileSubscriptionServices(selected: selectedAccount, compact: true)
@@ -904,11 +883,12 @@ struct HomeQuickAccessSheet: View {
                 .font(AgentFlowFont.ui)
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.fg)
-                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u3)
                 .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
                 .frame(maxHeight: .infinity)
                 .background(
-                    palette.bg.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
+                    palette.drawerSurface.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
+                        .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
                         .ignoresSafeArea()
                 )
                 .accessibilityAction(.escape, onClose)
@@ -929,13 +909,14 @@ struct HomeQuickAccessSheet: View {
                         .foregroundStyle(palette.badgeTextColor(for: item.badgeTone ?? .idle, isDark: colorScheme == .dark))
                 } else if item.id == .pair, let activeHostLabel {
                     Text(activeHostLabel).lineLimit(1).foregroundStyle(palette.fg2)
-                } else if item.id == .settings || item.id == .usage {
+                } else if item.id == .usage {
                     Image(systemName: "chevron.right").foregroundStyle(palette.fg2)
                 }
             }
             .frame(minHeight: AgentFlowComponentSize.composerButton)
             .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("home-drawer-\(item.id.rawValue)")
         .accessibilityHint(item.subtitle)
     }
 }

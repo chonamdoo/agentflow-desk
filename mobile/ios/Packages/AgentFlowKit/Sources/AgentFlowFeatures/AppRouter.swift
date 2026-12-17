@@ -21,6 +21,8 @@ public enum AppRoute: Hashable, Sendable {
     case stopHandoff(runId: String, exitCode: Int?)
     case notifications
     case settings
+    case workflowSettings
+    case connectionSettings
     case appUpdates
     case usage
     case incidents
