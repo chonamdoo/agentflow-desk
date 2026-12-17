@@ -203,3 +203,35 @@ fn incident_rate_requires_comparable_evidence_and_separate_review() {
         !reviewed.mutates_ledger && !reviewed.mutates_run_input && !reviewed.mutates_eval_criteria
     );
 }
+
+#[test]
+fn regression_review_needs_distinct_eligible_runs_for_the_same_pair() {
+    let mut input = cohort();
+    input.deployed_sample_run_ids = None;
+    for (i, run) in ["r1", "r1", "r2", "r3", "r4", "r5", "r6"]
+        .iter()
+        .enumerate()
+    {
+        let mut event = report(&format!("i{i}"), run, "approve-X", Some("stale-card"));
+        event.linked_issue_id = Some(if i == 3 { "other" } else { "card" }.into());
+        if i == 4 {
+            event.linked_regression_test_id = Some("other".into());
+        }
+        input.incidents.push(event);
+    }
+    input.started_runs[4].verify_error = 1;
+    input.started_runs[5].status = "active".into();
+    let review = |data: &IncidentCohortLinkageInput| {
+        link_incident_cohort(data).unwrap()["regressionReview"].clone()
+    };
+    let result = review(&input);
+    assert_eq!(result["excludedConfirmedIncidents"], 2);
+    assert_eq!(
+        result["candidates"],
+        json!([{"issueId":"card","regressionTestId":"confirm-live","distinctTerminalRuns":2,"inDeployedSample":0,"outsideDeployedSample":2}])
+    );
+    input.incidents.reverse();
+    assert_eq!(review(&input), result);
+    input.incidents.retain(|i| i.run_id != "r2");
+    assert_eq!(review(&input)["candidates"], json!([]));
+}
