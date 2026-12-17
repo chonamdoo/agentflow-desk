@@ -137,6 +137,7 @@ final class SettingsModelLoader {
 }
 
 private struct SettingsCloseAction: ToolbarContent {
+    @Environment(\.pixelLength) private var pixelLength
     let close: () -> Void
 
     var body: some ToolbarContent {
@@ -154,6 +155,7 @@ private struct SettingsCloseAction: ToolbarContent {
                     systemName: "xmark",
                     accessibilityLabel: "설정 닫기",
                     accessibilityIdentifier: "settings-close",
+                    hitPadding: pixelLength,
                     action: close
                 )
                 .keyboardShortcut("w", modifiers: .command)

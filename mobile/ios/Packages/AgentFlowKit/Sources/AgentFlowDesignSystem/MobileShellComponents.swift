@@ -5,17 +5,20 @@ public struct AgentFlowCircleIconButton: View {
     private let systemName: String
     private let accessibilityLabelText: String
     private let accessibilityIdentifierText: String?
+    private let hitPadding: CGFloat
     private let action: () -> Void
 
     public init(
         systemName: String,
         accessibilityLabel: String,
         accessibilityIdentifier: String? = nil,
+        hitPadding: CGFloat = 0,
         action: @escaping () -> Void
     ) {
         self.systemName = systemName
         self.accessibilityLabelText = accessibilityLabel
         self.accessibilityIdentifierText = accessibilityIdentifier
+        self.hitPadding = hitPadding
         self.action = action
     }
 
@@ -28,6 +31,7 @@ public struct AgentFlowCircleIconButton: View {
                 .frame(width: 44, height: 44)
                 .background(Circle().fill(palette.s1))
                 .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                .padding(hitPadding)
                 .contentShape(Circle())
         }
         .buttonStyle(TactilePillButtonStyle())

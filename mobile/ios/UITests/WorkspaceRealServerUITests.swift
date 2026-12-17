@@ -17,10 +17,23 @@ extension XCUIApplication {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         }
         XCTAssertEqual(descendants(matching: .any).matching(identifier: "settings-close").count, 1)
+        print("Settings close bounds", detail, close.frame)
         XCTAssertTrue(close.isHittable)
         XCTAssertGreaterThanOrEqual(close.frame.width, 44)
         XCTAssertGreaterThanOrEqual(close.frame.height, 44)
         XCTAssertEqual(controls.count, detail ? 2 : 1)
+        let window = windows.firstMatch.frame
+        let closeBounds = close.frame
+        XCTAssertTrue(window.contains(closeBounds))
+        if detail {
+            let back = settingsBack
+            XCTAssertTrue(back.isHittable)
+            let backBounds = back.frame
+            print("Settings back bounds", backBounds)
+            XCTAssertFalse(backBounds.isEmpty)
+            XCTAssertTrue(window.contains(backBounds))
+            XCTAssertFalse(backBounds.intersects(closeBounds))
+        }
         XCTAssertFalse(buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).firstMatch.exists)
     }
 
