@@ -683,6 +683,29 @@ impl DeskDb {
         patch: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        if patch.get("personalAssist").is_some() {
+            if !is_owner {
+                return Err(DbError::Forbidden {
+                    code: "owner_required",
+                    message: "Only the installation owner can change reply style settings.".into(),
+                });
+            }
+            if patch == &json!({"personalAssist":{"replyStyleEnabled":true}}) {
+                return Err(DbError::Conflict {
+                    code: "reply_style_unavailable",
+                    message: "Reply style is not available in this release.".into(),
+                });
+            }
+            if patch != &json!({"personalAssist":{"replyStyleEnabled":false}}) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
+                });
+            }
+            let mut view = try_read_settings_json(data_dir)?;
+            view["personalAssist"] = json!({"replyStyleEnabled": false});
+            return Ok(view);
+        }
         if !is_owner
             && patch
                 .get("providers")

@@ -399,6 +399,26 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
+        if body.get("personalAssist").is_some() && !crate::personal_access::is_install_owner(ctx) {
+            return Some(json_error_opts(
+                StatusCode::FORBIDDEN,
+                "owner_required",
+                "Only the installation owner can change reply style settings.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if body.get("personalAssist").is_some()
+            && body.as_object().is_some_and(|fields| fields.len() != 1)
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings_patch",
+                "Change reply style separately.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let modifies_owner_provider_policy = match body.get("providers") {
             None => false,
             Some(Value::Object(p)) => {

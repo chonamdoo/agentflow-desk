@@ -1816,6 +1816,56 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
 }
 
 #[tokio::test]
+async fn reply_style_settings_require_an_owner_and_cannot_enable_before_release() {
+    let enable = json!({"personalAssist":{"replyStyleEnabled":true}});
+    let disable = json!({"personalAssist":{"replyStyleEnabled":false}});
+    let fx = ProviderPolicyFx::start_with_settings(DEFAULT_FAKE_SCRIPT, Some(enable.clone())).await;
+    let mobile = pair_mobile_token(&fx, "reply-style-device").await;
+    let path = "/api/settings";
+    let settings_file = fx.root.join("data/settings.json");
+    let before = fs::read(&settings_file).expect("settings");
+    let (status, initial) = fx.req(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(initial["personalAssist"]["replyStyleEnabled"], true);
+    for body in [enable.clone(), disable.clone()] {
+        for (token, expected) in [
+            ("", StatusCode::UNAUTHORIZED),
+            (mobile.as_str(), StatusCode::FORBIDDEN),
+        ] {
+            let (status, _) = fx
+                .req_with_token(Method::PATCH, path, Some(body.clone()), token)
+                .await;
+            assert_eq!(status, expected);
+        }
+    }
+    for body in [
+        json!({"personalAssist":null}),
+        json!({"personalAssist":{}}),
+        json!({"personalAssist":{"replyStyleEnabled":"false"}}),
+        json!({"personalAssist":{"replyStyleEnabled":false,"other":true}}),
+        json!({"personalAssist":{"replyStyleEnabled":true},"theme":"dark"}),
+    ] {
+        let (status, _) = fx.req(Method::PATCH, path, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    for _ in 0..2 {
+        let (status, _) = fx.req(Method::PATCH, path, Some(enable.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, off) = fx.req(Method::PATCH, path, Some(disable.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(off["personalAssist"]["replyStyleEnabled"], false);
+    }
+    assert_eq!(fs::read(&settings_file).unwrap(), before);
+    let (status, context) = fx
+        .req(Method::GET, "/api/personal-assist/context", None)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(context["error"]["code"], "capability_unavailable");
+    assert!(fx.invocation_lines().is_empty());
+    fx.shutdown().await;
+}
+
+#[tokio::test]
 async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refused() {
     let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
     let mobile_token = pair_mobile_token(&fx, "hosts-mobile-device").await;
