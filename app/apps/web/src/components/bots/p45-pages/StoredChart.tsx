@@ -15,7 +15,7 @@ export function StoredChart({ chart }: { chart: Chart }) {
   const coords = values.map((value, i) => ({ x: (i + 0.5) * step, y: y(value) }));
   const displayWidth =
     chartType === "bar" && points.length <= 6 && width >= 2 * height
-      ? Math.min(width, (width / height) * 72)
+      ? Math.min(width, Math.max(points.length * 40, (width / height) * 72))
       : width;
   const barWidth = Math.min(step * 0.65, width / 10);
   return (
@@ -56,7 +56,7 @@ export function StoredChart({ chart }: { chart: Chart }) {
         )}
       </svg>
       <ul
-        className="mx-auto mt-2 flex flex-wrap justify-center gap-y-2 text-center text-xs tabular-nums"
+        className="mx-auto mt-2 flex flex-wrap justify-center gap-x-1 gap-y-2 wrap-anywhere text-center text-xs tabular-nums"
         style={{ maxWidth: displayWidth }}
       >
         {points.map((point, i) => (

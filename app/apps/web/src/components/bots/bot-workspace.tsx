@@ -4886,7 +4886,7 @@ export function BotWorkspace({
               const responding =
                 composerMode === "send" &&
                 (phase === "TURN_ACTIVE" || phase === "ROUTING" || hasActiveRoomWorkingItem);
-              const disableIntervention = sendDisabled || activeRoom.turnSeq === undefined;
+              const disableSendIntervention = sendDisabled || activeRoom.turnSeq === undefined;
               const activeRoomStopHandler = onStopRoom
                 ? () => onStopRoom(activeRoom.roomId, activeRoom.turnSeq)
                 : onToggleBotState && hasActiveRoomWorkingItem
@@ -5573,7 +5573,7 @@ export function BotWorkspace({
                           <button
                             type="button"
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={disableIntervention}
+                            disabled={disableSendIntervention}
                             onClick={() => void handleSendRoomMessage(activeRoom, "queue")}
                           >
                             대기열에 추가
@@ -5581,7 +5581,7 @@ export function BotWorkspace({
                           <button
                             type="button"
                             className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            disabled={disableIntervention}
+                            disabled={disableSendIntervention}
                             onClick={() => void handleSendRoomMessage(activeRoom, "stop_and_send")}
                           >
                             답변 중단 후 보내기
