@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Home,
   Link2,
+  type LucideIcon,
   MessagesSquare,
   Search,
   Sparkles,
@@ -75,6 +76,23 @@ export function SidebarFilter({
   );
 }
 
+function WorkspaceIcon({
+  icon: Icon,
+  settings,
+  "data-testid": testId,
+}: {
+  icon: LucideIcon;
+  settings: boolean;
+  "data-testid"?: string;
+}) {
+  return (
+    <Icon
+      className="size-[var(--sz-icon-md)] shrink-0 text-muted-foreground"
+      data-testid={settings ? undefined : testId}
+    />
+  );
+}
+
 export function WorkspaceLinks({
   totalConfirmCount = 0,
   filter = "",
@@ -87,22 +105,45 @@ export function WorkspaceLinks({
   const { t, lang } = useI18n();
   const work = lang === "ko" ? "작업 흐름" : "Workflows";
   const entries = [
-    { to: "/", Icon: Home, label: t("nav.home"), id: "sidebar-home" },
-    { to: "/inbox", Icon: CheckCircle2, label: t("nav.inbox"), id: "sidebar-inbox" },
-    { to: "/channels", Icon: Link2, label: t("nav.channels") },
-    { to: "/settings", Icon: MessagesSquare, label: work, id: "sidebar-workflows" },
-    { to: "/schedules", Icon: Calendar, label: t("nav.schedules"), id: "sidebar-schedules" },
+    {
+      to: "/",
+      icon: <WorkspaceIcon icon={Home} settings={settings} data-testid="sidebar-home" />,
+      label: t("nav.home"),
+    },
+    {
+      to: "/inbox",
+      icon: <WorkspaceIcon icon={CheckCircle2} settings={settings} data-testid="sidebar-inbox" />,
+      label: t("nav.inbox"),
+    },
+    {
+      to: "/channels",
+      icon: <WorkspaceIcon icon={Link2} settings={settings} />,
+      label: t("nav.channels"),
+    },
+    {
+      to: "/settings",
+      icon: (
+        <WorkspaceIcon icon={MessagesSquare} settings={settings} data-testid="sidebar-workflows" />
+      ),
+      label: work,
+    },
+    {
+      to: "/schedules",
+      icon: <WorkspaceIcon icon={Calendar} settings={settings} data-testid="sidebar-schedules" />,
+      label: t("nav.schedules"),
+    },
     {
       to: "/health-studio",
-      Icon: Sparkles,
+      icon: (
+        <WorkspaceIcon icon={Sparkles} settings={settings} data-testid="sidebar-health-studio" />
+      ),
       label: t("nav.healthStudio"),
-      id: "sidebar-health-studio",
     },
   ] as const;
   const query = filter.trim().normalize().toLowerCase();
   return entries
     .filter(({ label }) => label.normalize().toLowerCase().includes(query))
-    .map(({ to, Icon, label, ...rest }) => (
+    .map(({ to, icon, label }) => (
       <NavRow
         key={to}
         href={to === "/settings" ? "/settings#af-workflow" : to}
@@ -117,10 +158,7 @@ export function WorkspaceLinks({
             : { to }
         }
       >
-        <Icon
-          className="size-[var(--sz-icon-md)] shrink-0 text-muted-foreground"
-          data-testid={!settings && "id" in rest ? rest.id : undefined}
-        />
+        {icon}
         <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
         {to === "/inbox" && totalConfirmCount > 0 && (
           <span
