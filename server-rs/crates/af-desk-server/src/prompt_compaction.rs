@@ -1144,29 +1144,32 @@ fn enforce_section_caps(cp: &mut StructuredCheckpoint) {
     }
 }
 
-fn checkpoint_seq(line: &str, prefix: &str) -> Option<i64> {
-    line.strip_prefix(prefix)?.split_once("] ")?.0.parse().ok()
+fn correction_seq(line: &str) -> Option<i64> {
+    let (seq, text) = line.strip_prefix("[user #")?.split_once("] ")?;
+    let marker = text.split([' ', '.', ':', '!', '。', '：', ',']).next()?;
+    if matches!(marker, "정정" | "정정할게" | "정정할게요" | "정정합니다")
+        || text.to_ascii_lowercase().starts_with("correction:")
+    {
+        return seq.parse().ok();
+    }
+    None
 }
 
 fn evict_older_decision(cp: &mut StructuredCheckpoint) -> bool {
-    let latest = cp
+    let Some(latest) = cp
         .current_state_and_evidence
         .iter()
-        .chain(&cp.goal)
-        .chain(&cp.constraints_and_decisions)
-        .chain(&cp.open_risks_and_next_steps)
-        .filter_map(|line| {
-            checkpoint_seq(line, "[user #").or_else(|| checkpoint_seq(line, "[user-open #"))
-        })
-        .max();
-    let Some(latest) = latest else {
+        .filter_map(|line| correction_seq(line))
+        .max()
+    else {
         return false;
     };
-    let Some(index) = cp
-        .constraints_and_decisions
-        .iter()
-        .position(|line| checkpoint_seq(line, "[decision #").is_some_and(|seq| seq < latest))
-    else {
+    let Some(index) = cp.constraints_and_decisions.iter().position(|line| {
+        line.strip_prefix("[decision #")
+            .and_then(|rest| rest.split_once("] "))
+            .and_then(|(seq, _)| seq.parse::<i64>().ok())
+            .is_some_and(|seq| seq < latest)
+    }) else {
         return false;
     };
     cp.constraints_and_decisions.remove(index);
@@ -1192,6 +1195,14 @@ fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
         .position(|anchor| !looks_like_file_line_anchor(anchor))
     {
         cp.file_and_identifier_anchors.remove(pos);
+        return true;
+    }
+    if let Some(pos) = cp
+        .current_state_and_evidence
+        .iter()
+        .position(|line| !line.starts_with("[failure #") && correction_seq(line).is_none())
+    {
+        cp.current_state_and_evidence.remove(pos);
         return true;
     }
     if evict_older_decision(cp) {

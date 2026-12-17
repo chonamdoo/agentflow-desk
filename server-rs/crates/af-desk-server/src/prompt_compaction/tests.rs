@@ -1650,7 +1650,7 @@ fn compaction_priority_never_confuses_user_constraints_or_later_decisions_with_o
     ]);
     checkpoint
         .current_state_and_evidence
-        .push("[user #10] 두 번째 표야".to_string());
+        .push("[user #10] 정정: 두 번째 표야".to_string());
     assert!(super::evict_older_decision(&mut checkpoint));
     assert!(!super::evict_older_decision(&mut checkpoint));
     assert_eq!(
@@ -1660,4 +1660,18 @@ fn compaction_priority_never_confuses_user_constraints_or_later_decisions_with_o
             "[decision #11] updated after correction",
         ]
     );
+}
+
+#[test]
+fn mere_acknowledgement_keeps_the_decision_and_its_reason() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.goal.push("[user #1] 보고서의 표를 고쳐 줘".to_string());
+    let reason = "[decision #2] keep table A because it includes the baseline";
+    cp.constraints_and_decisions.push(reason.to_string());
+    cp.current_state_and_evidence
+        .push("[user #3] 좋아 진행해".to_string());
+    let budget = cp.render_bounded(8192).len() - 1;
+    let compacted = cp.render_bounded(budget);
+    assert!(compacted.contains(reason), "{compacted}");
+    assert!(compacted.len() <= budget);
 }
