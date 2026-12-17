@@ -80,6 +80,7 @@ class ShellNavigationTest {
             stack.dispatchShell(ShellAction.Back)
         }
         close.performClick()
+        compose.runOnIdle { assertEquals(AppDestination.Approvals, stack.single()) }
         close.assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(AppDestination.Approvals, stack.single()) }
     }
