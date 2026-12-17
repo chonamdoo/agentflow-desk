@@ -929,6 +929,27 @@ data class RateLimitWindowDto(
 @Serializable
 data class RateLimitsDto(
     val windows: List<RateLimitWindowDto> = emptyList(),
+    val summary: SubscriptionSummaryDto? = null,
+)
+
+@Serializable
+data class SubscriptionSummaryDto(
+    val refreshAfterSeconds: Int,
+    val entries: List<SubscriptionLimitDto>,
+)
+
+@Serializable
+data class SubscriptionLimitDto(
+    val provider: String,
+    val accountId: String,
+    val displayName: String,
+    val accountLabel: String? = null,
+    val source: String,
+    val state: String,
+    val remainingPercent: Int? = null,
+    val observedAt: String? = null,
+    val resetsAt: String? = null,
+    val windowId: String? = null,
 )
 
 @Serializable
@@ -1252,6 +1273,7 @@ data class QaApproveRequestDto(
 @Serializable
 data class McpInstallDto(
     val installId: String,
+    val catalogId: String = "",
     val titleKo: String = "",
     val name: String = "",
     val transport: String = "stdio",

@@ -341,6 +341,11 @@ public struct SettingsView: View {
                         clientOverride: recallClient
                     )
                 }
+                if page == .flow, let controls {
+                    WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
+                        controls.onSelectPage?(.connectors)
+                    }.id(DirectoryScope(connection.state))
+                }
                 if page == nil || page == .flow {
                     SettingsBrowseSectionView(
                         hasQa: onOpenQa != nil,
@@ -350,7 +355,15 @@ public struct SettingsView: View {
                     .equatable()
                     .id("settings-browse")
                 }
-                if page == nil || page == .connectors {
+                if page == .connectors {
+                    ConnectionDirectory(
+                        connection: connection,
+                        projects: projects?.state.projects ?? [],
+                        bots: bots?.state.bots ?? [],
+                        pair: onPair,
+                        device: { controls?.onSelectPage?(.device) }
+                    )
+                } else if page == nil {
                     SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
                     SettingsConnectorsContainer(
                         bots: bots,

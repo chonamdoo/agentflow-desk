@@ -55,7 +55,17 @@ for (const [width, height] of [
           let section = null;
           if (touch) {
             await page.goto(`${origin}/settings`);
-            const native = page.getByTestId("settings-section-picker");
+            await page.getByTestId("settings-mobile-back-btn").tap();
+            const sections = page.getByTestId("settings-section-picker");
+            await sections.locator('[data-section="github"]').press("Enter");
+            await expect(page.getByTestId("settings-section-heading")).toHaveText("GitHub");
+            await page.getByTestId("settings-mobile-back-btn").tap();
+            await sections.locator('[data-section="providers"]').tap();
+            await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+            await page.getByRole("button", { name: "계정 추가", exact: true }).tap();
+            const native = page
+              .getByTestId("add-account-dialog")
+              .getByRole("combobox", { name: "프로바이더", exact: true });
             await expect(native).toBeVisible();
             await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
             await expect(native).toHaveCSS("background-image", /svg/);
@@ -73,10 +83,10 @@ for (const [width, height] of [
             await native.focus();
             await expect(native).toBeFocused();
             await native.press("g");
-            await expect(native).toHaveValue("github");
-            await expect(page.getByTestId("settings-section-heading")).toHaveText("GitHub");
-            await native.selectOption("providers");
-            await expect(page.getByTestId("settings-section-heading")).toHaveText("프로바이더");
+            await expect(native).toHaveValue("gemini");
+            await native.selectOption("codex");
+            await expect(native).toHaveValue("codex");
+            await page.keyboard.press("Escape");
           }
           await page.goto(`${origin}/health-studio`);
           await page.getByTestId("health-studio-tab-hill-climb").click();

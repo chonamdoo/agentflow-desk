@@ -1,0 +1,789 @@
+use super::*;
+use crate::ui_components::{
+    choice_menu::{ChoiceMenu, Entry},
+    render_secondary_button, render_toolbar_icon_button,
+};
+use desk_protocol::bot_pages::{PageCard, PageView};
+
+pub(super) fn page_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    p: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    render_secondary_button(id, label, p)
+        .focusable()
+        .tab_stop(true)
+        .focus(|s| s.border_color(rgb(p.running)))
+}
+
+pub(super) type PageHandler = Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>;
+
+pub(super) struct Viewer {
+    pub(super) serial: u64,
+    pub(super) page_id: Option<String>,
+    pub(super) result: Option<PageView>,
+    timer: Option<gpui::Task<()>>,
+    slides: SlideSelection,
+}
+
+#[derive(Default)]
+struct SlideSelection(HashMap<usize, usize>);
+
+impl SlideSelection {
+    fn active(&self, index: usize, card: &PageCard) -> Option<usize> {
+        if card.kind != "SlideDeck" {
+            return None;
+        }
+        let last = card.rows.len().checked_sub(1)?;
+        Some(self.0.get(&index).copied().unwrap_or_default().min(last))
+    }
+
+    fn position_label(&self, index: usize, card: &PageCard) -> Option<String> {
+        let active = self.active(index, card)?;
+        Some(format!("{} / {}", active + 1, card.rows.len()))
+    }
+
+    fn step(&mut self, index: usize, cards: &[PageCard], forward: bool) {
+        let Some(card) = cards.get(index) else {
+            return;
+        };
+        let Some(active) = self.active(index, card) else {
+            return;
+        };
+        let count = card.rows.len();
+        let offset = if forward { 1 } else { count - 1 };
+        self.0.insert(index, (active + offset) % count);
+    }
+
+    fn actions(&self, cards: &[PageCard]) -> Vec<(usize, bool, String)> {
+        let mut actions = Vec::new();
+        let multiple = cards
+            .iter()
+            .filter(|c| c.kind == "SlideDeck" && c.rows.len() > 1)
+            .nth(1)
+            .is_some();
+        for (index, card) in cards.iter().enumerate() {
+            if card.rows.len() < 2 {
+                continue;
+            }
+            if let Some(position) = self.position_label(index, card) {
+                let target = if multiple {
+                    format!("{}번째 블록 · {position} · {}", index + 1, card.title)
+                } else {
+                    position
+                };
+                for (forward, direction) in [(false, "이전"), (true, "다음")] {
+                    actions.push((index, forward, format!("{direction} 슬라이드 · {target}")));
+                }
+            }
+        }
+        actions
+    }
+
+    fn visible<'a>(&self, index: usize, card: &'a PageCard) -> &'a [Vec<String>] {
+        match self.active(index, card) {
+            Some(position) => &card.rows[position..=position],
+            None => &card.rows,
+        }
+    }
+}
+
+impl Viewer {
+    fn remaining(&self) -> Option<Duration> {
+        match &self.result {
+            Some(PageView::Preview(data)) => data.remaining(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn expire(&mut self) {
+        if self.remaining() == Some(Duration::ZERO) {
+            self.result = Some(PageView::Expired);
+            self.timer = None;
+        }
+    }
+}
+
+impl BotsPane {
+    pub(crate) fn viewing_pages(&self) -> bool {
+        self.page_viewer.is_some()
+    }
+
+    pub(super) fn open_pages(
+        &mut self,
+        page_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
+            return;
+        };
+        if self.active_room_id().is_some() || self.scope_is_unverified() || !self.connected {
+            return;
+        }
+        let Some(load) = self.on_pages.as_ref() else {
+            return;
+        };
+        window.focus(&self.focus_handle);
+        self.page_serial = self.page_serial.wrapping_add(1);
+        self.page_viewer = Some(Viewer {
+            serial: self.page_serial,
+            page_id: page_id.clone(),
+            result: None,
+            timer: None,
+            slides: SlideSelection::default(),
+        });
+        load(bot, page_id, self.page_serial);
+        cx.notify();
+    }
+
+    pub(crate) fn receive_pages(
+        &mut self,
+        bot: &str,
+        serial: u64,
+        result: PageView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_bot_id() != Some(bot)
+            || self.active_room_id().is_some()
+            || self.scope_is_unverified()
+            || !self.connected
+        {
+            return;
+        }
+        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+            return;
+        };
+        viewer.result = Some(result);
+        viewer.expire();
+        if let Some(mut remaining) = viewer.remaining() {
+            viewer.timer = Some(cx.spawn(async move |pane, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(remaining.min(Duration::from_secs(1)))
+                        .await;
+                    let next = pane
+                        .update(cx, |pane, cx| {
+                            let current =
+                                pane.page_viewer.as_mut().filter(|v| v.serial == serial)?;
+                            current.expire();
+                            cx.notify();
+                            current.remaining()
+                        })
+                        .ok()
+                        .flatten();
+                    match next {
+                        Some(n) if !n.is_zero() => remaining = n,
+                        _ => break,
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    fn step_slide(&mut self, serial: u64, index: usize, forward: bool, cx: &mut Context<Self>) {
+        let Some(view) = self.page_viewer.as_mut().filter(|v| v.serial == serial) else {
+            return;
+        };
+        view.expire();
+        if let Some(PageView::Preview(preview)) = &view.result {
+            view.slides.step(index, &preview.cards, forward);
+        }
+        cx.notify();
+    }
+
+    fn slide_navigation(view: &Viewer, index: usize, card: &PageCard) -> Option<gpui::Div> {
+        let label = view.slides.position_label(index, card)?;
+        let title = view.slides.visible(index, card).first()?.first()?;
+        Some(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{label} · {title}")),
+        )
+    }
+
+    fn page_actions(
+        view: &Viewer,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> ChoiceMenu {
+        let serial = view.serial;
+        let pane = cx.weak_entity();
+        let mut items = vec![Entry {
+            label: "자료 목록".into(),
+            action: std::rc::Rc::new(move |window, cx| {
+                let _ = pane.update(cx, |this, cx| {
+                    if this
+                        .page_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.serial == serial)
+                    {
+                        this.open_pages(None, window, cx);
+                    }
+                });
+            }),
+        }];
+        if let Some(PageView::Preview(preview)) = &view.result {
+            for (index, forward, label) in view.slides.actions(&preview.cards) {
+                let pane = cx.weak_entity();
+                items.push(Entry {
+                    label,
+                    action: std::rc::Rc::new(move |_, cx| {
+                        let _ =
+                            pane.update(cx, |this, cx| this.step_slide(serial, index, forward, cx));
+                    }),
+                });
+            }
+        }
+        ChoiceMenu {
+            id: "pages-more-menu",
+            trigger: render_toolbar_icon_button(
+                "pages-more",
+                crate::icons::IconName::Dots,
+                "자료 더보기",
+                palette,
+            ),
+            items,
+            current: None,
+            palette,
+        }
+    }
+
+    pub(super) fn render_pages(
+        &self,
+        view: &Viewer,
+        p: &'static ThemePalette,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U))
+            .p(px(space::S5U))
+            .rounded(px(radius::LG))
+            .bg(rgb(p.surface_card))
+            .border_1()
+            .border_color(rgba(p.line))
+            .text_size(px(type_scale::BODY))
+            .text_color(rgb(p.fg));
+        let mut heading = "저장 자료";
+        let mut badge = None;
+        let mut badge_color = p.running;
+        let close = page_button("pages-close", "미리보기 닫기", p).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.page_viewer = None;
+                cx.notify();
+            },
+        ));
+        let mut actions = render_wrap_row().w_auto().max_w_full();
+        if view.page_id.is_some() {
+            actions = actions.child(Self::page_actions(view, p, cx));
+        }
+        if matches!(&view.result, Some(PageView::Preview(_))) && view.remaining().is_some() {
+            actions = actions.child(page_badge("로컬 만료 감시".to_owned(), p.done, p));
+        }
+        actions = actions.child(close);
+        match &view.result {
+            None => {
+                heading = "불러오는 중";
+                badge = Some("loading".to_owned());
+                body = body.child("저장된 미리보기를 확인하는 중…").child(actions);
+            }
+            Some(PageView::Library(items)) => {
+                body = body.child(actions);
+                if items.is_empty() {
+                    body = body.child("아직 표시할 내용이 없습니다.");
+                }
+                for (i, (id, label)) in items.iter().enumerate() {
+                    let id = id.to_owned();
+                    body = body.child(
+                        page_button(("pages-item", i), label.clone(), p)
+                            .whitespace_normal()
+                            .justify_start()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_pages(Some(id.clone()), window, cx)
+                            })),
+                    );
+                }
+            }
+            Some(PageView::Expired | PageView::Failed(_)) => {
+                let expired = matches!(view.result, Some(PageView::Expired));
+                let text = match &view.result {
+                    Some(PageView::Expired) => "표시 유효 시간이 지났습니다.".to_owned(),
+                    Some(PageView::Failed(Some(410))) => {
+                        "자료가 만료되거나 철회되었습니다 (HTTP 410).".to_owned()
+                    }
+                    Some(PageView::Failed(Some(status))) => {
+                        format!("미리보기를 열 수 없습니다 (HTTP {status}).")
+                    }
+                    _ => "자료 내용과 연결 상태를 확인해 주세요.".to_owned(),
+                };
+                heading = if expired {
+                    "미리보기 만료"
+                } else {
+                    "표시 차단 · 오류"
+                };
+                let id = view.page_id.clone();
+                let color = if expired { p.needs } else { p.failed };
+                badge_color = color;
+                badge = Some(if expired {
+                    "expired".to_owned()
+                } else {
+                    "error".to_owned()
+                });
+                body =
+                    body.child(
+                        div()
+                            .bg(p.tint_bg(color))
+                            .rounded(px(radius::LG))
+                            .p(px(space::S3U))
+                            .text_color(rgb(color))
+                            .child(text),
+                    )
+                    .child(actions.child(
+                        page_button("pages-retry", "다시 시도", p).on_click(cx.listener(
+                            move |this, _, window, cx| this.open_pages(id.clone(), window, cx),
+                        )),
+                    ));
+            }
+            Some(PageView::Preview(preview)) => {
+                heading = "StoredPage · 저장 대시보드 블록 뷰";
+                badge = Some(preview.source_kind.clone());
+                let mut meta = format!(
+                    "{} · 버전 v{} · 읽기 전용",
+                    self.active_bot_title().unwrap_or_default(),
+                    preview.version
+                );
+                if let Some(remaining) = preview.remaining() {
+                    let secs = remaining.as_secs();
+                    meta.push_str(&format!(" · 잔여 유효 {}분 {}초", secs / 60, secs % 60));
+                }
+                body = body.child(
+                    render_wrap_row_between()
+                        .child(
+                            render_fill_column_sm()
+                                .gap(px(space::S0_5U))
+                                .min_w(px(stored_page_layout::TITLE_MIN_WIDTH))
+                                .max_w_full()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::TITLE))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(preview.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .text_color(rgb(p.fg2))
+                                        .child(meta),
+                                ),
+                        )
+                        .child(actions),
+                );
+                if !preview.content.is_empty() {
+                    body = body.child(preview.content.clone());
+                }
+                if preview.cards.is_empty() && preview.content.is_empty() {
+                    body = body.child("아직 표시할 내용이 없습니다.");
+                }
+                let mut index = 0;
+                for pair in preview
+                    .cards
+                    .chunk_by(|a, b| a.kind != "DataTable" && b.kind != "DataTable")
+                {
+                    for group in pair.chunks(if wide && pair[0].kind != "DataTable" {
+                        2
+                    } else {
+                        1
+                    }) {
+                        body = body.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_shrink_0()
+                                .gap(px(space::S3U))
+                                .children(group.iter().map(|card| {
+                                    let card_index = index;
+                                    index += 1;
+                                    let nav = Self::slide_navigation(view, card_index, card);
+                                    render_card(card, view.slides.visible(card_index, card), nav, p)
+                                })),
+                        );
+                    }
+                }
+            }
+        }
+        let title = render_wrap_row_between()
+            .text_size(px(type_scale::H2))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(p.fg))
+            .child(heading)
+            .when_some(badge, |d, t| d.child(page_badge(t, badge_color, p)));
+        div().size_full().child(
+            div()
+                .id(("pages-scroll", view.serial as usize))
+                .size_full()
+                .overflow_y_scroll()
+                .child(crate::ui_components::render_workspace_content(
+                    crate::theme::workspace_content::REPORT,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::workspace_content::REPORT_HEADER_GAP))
+                        .child(title)
+                        .child(body),
+                )),
+        )
+    }
+}
+
+fn page_badge(label: String, color: u32, p: &ThemePalette) -> gpui::Div {
+    div()
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .rounded_full()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .text_color(rgb(color))
+        .bg(p.tint_bg(color))
+        .child(label)
+}
+
+fn render_card(
+    card: &PageCard,
+    rows: &[Vec<String>],
+    nav: Option<gpui::Div>,
+    p: &ThemePalette,
+) -> gpui::Div {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(space::S1_5U))
+        .py(px(space::S2_5U))
+        .when(
+            matches!(card.kind.as_str(), "SvgChart" | "SlideDeck"),
+            |card| {
+                card.pb(px(space::S4U))
+                    .gap(px(space::S2U + crate::theme::border::HAIRLINE))
+            },
+        )
+        .px(px(space::S3_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(p.bg))
+        .border_1()
+        .border_color(rgba(p.line))
+        .child(
+            render_wrap_row_between()
+                .font_weight(FontWeight::BOLD)
+                .child(card.title.clone())
+                .child(page_badge(card.kind.clone(), p.fg2, p)),
+        );
+    match card.kind.as_str() {
+        "SvgChart" => {
+            let max = card
+                .rows
+                .iter()
+                .filter_map(|r| r[1].parse::<f64>().ok())
+                .map(f64::abs)
+                .fold(0.0, f64::max);
+            let mut bars = render_wrap_row()
+                .justify_center()
+                .items_end()
+                .min_h(px(stored_page_layout::PREVIEW_FRAME_MIN))
+                .p(px(space::S3U))
+                .border_1()
+                .border_color(rgba(p.line))
+                .bg(rgb(p.s1))
+                .rounded(px(radius::LG));
+            for (idx, item) in card.rows.iter().enumerate() {
+                let value = item[1].parse::<f64>().unwrap_or_default();
+                let relative = if max > 0.0 {
+                    (value.abs() / max) as f32
+                } else {
+                    0.0
+                };
+                let color = if value < 0.0 {
+                    rgb(p.failed).into()
+                } else {
+                    match card.rows.len() - idx {
+                        1 => rgb(p.done).into(),
+                        2 => rgb(p.running).into(),
+                        3 => p.selected_surface(),
+                        _ => rgb(p.s2).into(),
+                    }
+                };
+                bars = bars.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .max_w_full()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .rounded(px(radius::XS))
+                                .bg(color)
+                                .w(px(space::S7U + space::S1U))
+                                .h(px(relative * stored_page_layout::CHART_MAX_HEIGHT)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .child(format!("{} {}", item[0], item[1])),
+                        ),
+                );
+            }
+            panel.child(bars)
+        }
+        "KpiGrid" => {
+            let mut group = render_wrap_row();
+            for item in &card.rows {
+                group = group.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
+                        .gap(px(space::S0_5U))
+                        .px(px(space::S3U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(p.s1))
+                        .border_1()
+                        .border_color(rgba(p.line))
+                        .max_w_full()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(p.fg2))
+                                .child(item[0].clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::H2))
+                                .font_weight(FontWeight::BOLD)
+                                .child(item[1].clone()),
+                        ),
+                );
+            }
+            panel.child(group)
+        }
+        "Callout" => panel.gap(px(stored_page_layout::CALLOUT_HEADER_GAP)).child(
+            div()
+                .rounded(px(radius::LG))
+                .bg(p.selected_surface())
+                .text_color(p.selected_ink())
+                .border(px(crate::theme::border::HAIRLINE))
+                .border_color(p.tint_border(p.running))
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
+                .line_height(px(type_scale::LH_BODY))
+                .child(card.rows[0][0].clone()),
+        ),
+        "DataTable" => {
+            let mut table = div()
+                .flex()
+                .flex_col()
+                .rounded(px(radius::MD))
+                .border_1()
+                .border_color(rgba(p.line));
+            for (n, row) in card.rows.iter().enumerate() {
+                table = table.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .when(n + 1 < card.rows.len(), |r| {
+                            r.border_b_1().border_color(rgba(p.line))
+                        })
+                        .px(px(space::S2U))
+                        .py(px(space::S2U - crate::theme::border::HAIRLINE))
+                        .text_size(px(type_scale::UI))
+                        .bg(rgb(p.s1))
+                        .when(n == 0, |d| {
+                            d.rounded_t(px(radius::MD - crate::theme::border::HAIRLINE))
+                                .bg(rgb(p.s2))
+                                .font_weight(FontWeight::BOLD)
+                        })
+                        .when(n + 1 == card.rows.len(), |d| {
+                            d.rounded_b(px(radius::MD - crate::theme::border::HAIRLINE))
+                        })
+                        .children(row.iter().map(|cell| {
+                            div()
+                                .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
+                                .max_w_full()
+                                .flex_1()
+                                .child(cell.clone())
+                        })),
+                );
+            }
+            panel.child(table)
+        }
+        _ => {
+            let mut nav = nav;
+            for (n, row) in rows.iter().enumerate() {
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .p(px(space::S3U))
+                    .when(nav.is_some(), |d| {
+                        d.pt(px(space::S1_5U))
+                            .min_h(px(stored_page_layout::PREVIEW_FRAME_MIN))
+                    })
+                    .border_1()
+                    .border_color(rgba(p.line))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(p.s1))
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .child(nav.take().unwrap_or_else(|| {
+                        div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                            "{} / {} · {}",
+                            n + 1,
+                            rows.len(),
+                            row[0]
+                        ))
+                    }))
+                    .child(row[1].clone());
+                if let Some(caption) = row.get(2).filter(|s| !s.is_empty()) {
+                    entry = entry.child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(p.fg2))
+                            .child(caption.clone()),
+                    );
+                }
+                panel = panel.child(entry);
+            }
+            panel
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slide_selection_clamps_the_visible_row_label_and_both_directions_after_shrink() {
+        for (forward, expected) in [(true, 0), (false, 1)] {
+            let mut cards = [PageCard {
+                kind: "SlideDeck".to_owned(),
+                title: String::new(),
+                rows: (1..=5).map(|n| vec![n.to_string()]).collect(),
+            }];
+            let mut slides = SlideSelection::default();
+            slides.step(0, &cards, false);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("5 / 5")
+            );
+            cards[0].rows.truncate(3);
+            assert_eq!(slides.visible(0, &cards[0]), &cards[0].rows[2..]);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("3 / 3")
+            );
+            slides.step(0, &cards, forward);
+            assert_eq!(
+                slides.visible(0, &cards[0]),
+                &cards[0].rows[expected..=expected]
+            );
+            assert_eq!(
+                slides.position_label(0, &cards[0]),
+                Some(format!("{} / 3", expected + 1))
+            );
+            cards[0].rows.truncate(1);
+            assert_eq!(slides.visible(0, &cards[0]), cards[0].rows);
+            assert_eq!(
+                slides.position_label(0, &cards[0]).as_deref(),
+                Some("1 / 1")
+            );
+            cards[0].rows.clear();
+            assert_eq!(slides.position_label(0, &cards[0]), None);
+            assert!(slides.visible(0, &cards[0]).is_empty());
+        }
+    }
+
+    #[test]
+    fn slide_selection_omits_navigation_on_empty_decks() {
+        let mut cards = [PageCard {
+            kind: "SlideDeck".to_owned(),
+            title: String::new(),
+            rows: vec![],
+        }];
+        let mut slides = SlideSelection::default();
+        slides.step(0, &cards, false);
+        assert_eq!(slides.position_label(0, &cards[0]), None);
+        assert!(slides.visible(0, &cards[0]).is_empty());
+        cards[0].rows.push(vec!["개요".to_owned()]);
+        assert_eq!(
+            slides.position_label(0, &cards[0]).as_deref(),
+            Some("1 / 1")
+        );
+    }
+
+    #[test]
+    fn slide_selection_menu_separates_equal_titles_and_ignores_static_cards() {
+        let mut deck = PageCard {
+            kind: "SlideDeck".into(),
+            title: "공유".into(),
+            rows: vec![vec!["첫 장".into()], vec!["둘째 장".into()]],
+        };
+        let mut cards = vec![
+            deck.clone(),
+            PageCard {
+                kind: "DataTable".into(),
+                ..deck.clone()
+            },
+            deck.clone(),
+        ];
+        deck.rows.truncate(1);
+        cards.push(deck.clone());
+        deck.rows.clear();
+        cards.push(deck);
+        let mut slides = SlideSelection::default();
+        let entries = slides.actions(&cards);
+        assert_eq!(entries.len(), 4);
+        assert_ne!(entries[0].2, entries[2].2);
+        let (index, forward, _) = entries[3];
+        slides.step(index, &cards, forward);
+        assert_eq!(slides.active(0, &cards[0]), Some(0));
+        assert_eq!(slides.active(2, &cards[2]), Some(1));
+        assert!(slides.actions(&cards)[3].2.contains("2 / 2"));
+    }
+
+    #[test]
+    fn slide_selection_is_local_to_each_deck_and_leaves_other_cards_intact() {
+        let deck = PageCard {
+            kind: "SlideDeck".to_owned(),
+            title: String::new(),
+            rows: vec![vec!["첫 장".to_owned()], vec!["둘째 장".to_owned()]],
+        };
+        let cards = [
+            deck.clone(),
+            deck.clone(),
+            PageCard {
+                kind: "TabsCssOnly".to_owned(),
+                ..deck
+            },
+        ];
+        let mut slides = SlideSelection::default();
+        assert_eq!(slides.visible(0, &cards[0]), &cards[0].rows[..1]);
+        slides.step(0, &cards, true);
+        assert_eq!(slides.visible(0, &cards[0]), &cards[0].rows[1..]);
+        assert_eq!(slides.visible(1, &cards[1]), &cards[1].rows[..1]);
+        slides.step(0, &cards, true);
+        assert_eq!(slides.active(0, &cards[0]), Some(0));
+        slides.step(0, &cards, false);
+        assert_eq!(slides.active(0, &cards[0]), Some(1));
+        slides.step(2, &cards, true);
+        assert_eq!(slides.visible(2, &cards[2]), cards[2].rows);
+    }
+}

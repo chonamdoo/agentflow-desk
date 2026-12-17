@@ -129,7 +129,9 @@ describe("Settings > About on a phone (#296)", () => {
     const update = await screen.findByRole("button", { name: "Update now" });
     const about = screen.getByRole("heading", { name: "About" }).closest("section");
     // The logo had a column of its own beside the text, which squeezed the text on a phone.
-    expect(stacksOnPhones(about?.querySelector("svg")?.parentElement)).toBe(true);
+    expect(stacksOnPhones(about?.querySelector('[data-slot="brand-logo"]')?.parentElement)).toBe(
+      true,
+    );
     // "Check now" wrapped to a line of its own, indented by its padding: the buttons wrap as one
     // group, which starts with the filled "Update now" in line with the text.
     const check = screen.getByRole("button", { name: /Check now/ });

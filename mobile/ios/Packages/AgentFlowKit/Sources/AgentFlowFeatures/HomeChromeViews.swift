@@ -871,8 +871,8 @@ struct HomeQuickAccessSheet: View {
                         }
                     }
                     HStack(spacing: AgentFlowSpace.u2) {
-                        MobileSubscriptionServices(selected: selectedAccount, compact: true)
-                        Spacer(minLength: 0)
+                        MobileSubscriptionServices(selected: selectedAccount, compact: true, onReport: { onSelect(.usage) })
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Button { onSelect(.usage) } label: {
                             HStack(spacing: AgentFlowSpace.u1) {
                                 Text("내 사용량")

@@ -1,6 +1,7 @@
 import { Bot, Box, File, Folder, Lock, SquareSlash } from "lucide-react";
-import { useEffect, useMemo, useRef } from "react";
+import { useMemo } from "react";
 import { useI18n } from "@/lib/i18n";
+import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
 import type { Trigger } from "./trigger";
 
@@ -104,12 +105,7 @@ export function SuggestionMenu({
   const commandsHeading = commandGroupLabel ?? t("composer.commandsGroup");
   const skillsHeading = skillGroupLabel ?? t("composer.skillsGroup");
   const orderedItems = useMemo(() => orderSuggestions(items), [items]);
-  const listRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    listRef.current
-      ?.querySelector(`[data-index="${active}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [active]);
+  const { viewportRef, selectedRef } = useVisibleSelection<HTMLDivElement>();
 
   return (
     <div className="absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
@@ -120,7 +116,7 @@ export function SuggestionMenu({
         {title}
       </div>
       <div
-        ref={listRef}
+        ref={viewportRef}
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
@@ -157,6 +153,7 @@ export function SuggestionMenu({
                 <div
                   key={`${s.icon}:${s.id}`}
                   id={optionId}
+                  ref={i === active ? selectedRef : undefined}
                   role="option"
                   tabIndex={-1}
                   aria-selected={i === active}
@@ -217,6 +214,7 @@ export function SuggestionMenu({
               <div
                 key={`${s.icon}:${s.id}`}
                 id={optionId}
+                ref={i === active ? selectedRef : undefined}
                 role="option"
                 tabIndex={-1}
                 aria-selected={i === active}

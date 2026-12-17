@@ -96,9 +96,7 @@ export function AppShell() {
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
-    isSettingsRoute && shellChrome.bottomChrome === "desktop-footer"
-      ? "route-footer"
-      : shellChrome.bottomChrome;
+    isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
 
   return (
     <div
@@ -161,11 +159,12 @@ export function AppShell() {
               <Outlet />
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
-              <AmbientStatusFooter key="shell-desktop-footer" />
-            ) : effectiveBottomChrome === "phone-tabs" ? (
+              <AmbientStatusFooter key="shell-desktop-footer" sessionActive={Boolean(sessionId)} />
+            ) : effectiveBottomChrome === "mobile-tabs" ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"
                 activeTab={shellChrome.route.mobileTab}
+                showBots={!shellChrome.isPhone}
               />
             ) : null}
           </div>

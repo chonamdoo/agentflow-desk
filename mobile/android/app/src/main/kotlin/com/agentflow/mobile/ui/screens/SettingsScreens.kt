@@ -84,7 +84,7 @@ import java.time.LocalTime
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
-import com.agentflow.mobile.viewmodel.ConnectorsUiState
+import com.agentflow.mobile.core.model.BotSummary
 
 @Composable
 fun SettingsScreen(
@@ -117,7 +117,7 @@ fun SettingsScreen(
     onRegisterBiometric: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    connectorsState: ConnectorsUiState = ConnectorsUiState(),
+    bots: List<BotSummary> = emptyList(),
     accountFailoverState: () -> AccountFailoverUiState = { AccountFailoverUiState() },
     onLoadAccountFailover: () -> Unit = {},
     onToggleAccountFailover: (AccountFailoverProvider, Boolean) -> Unit = { _, _ -> },
@@ -157,6 +157,7 @@ fun SettingsScreen(
     var account by remember(host?.id) { mutableStateOf(false) }
     var images by remember(host?.id) { mutableStateOf(false) }
     var accountCreated by remember(host?.id) { mutableStateOf(false) }
+    var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
     val configuration = LocalConfiguration.current
     val current = page
     if (current == null) {
@@ -171,6 +172,23 @@ fun SettingsScreen(
         return
     }
     BackHandler { page = null }
+    if (current == SettingsPage.CHANNELS && host != null) {
+        androidx.compose.runtime.key(host) {
+            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier)
+        }
+        return
+    }
+    if (host != null && current == SettingsPage.FLOW && workspacePage != null) {
+        BackHandler { workspacePage = null }
+        androidx.compose.runtime.key(host) {
+            if (workspacePage == "구성") {
+                AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier)
+            } else {
+                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier)
+            }
+        }
+        return
+    }
     if (current == SettingsPage.REVIEW) {
         CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier)
         return
@@ -344,44 +362,17 @@ fun SettingsScreen(
                 )
             }
         }
-        if (host != null && current == SettingsPage.CHANNELS) {
-            item { SectionLabel("연결 상태") }
-            item {
-                NoticeBox(
-                    title = "연결 추가·수정은 데스크톱에서만",
-                    body = "Slack · Telegram · Discord · Gmail · 소셜 계정 연결 및 토큰 입력은 데스크톱에서만 진행합니다.",
-                    icon = DsIcons.Lock,
-                    emphasized = false,
-                )
-            }
-            if (connectorsState.isLoading && connectorsState.connectors.isEmpty()) {
-                item {
-                    Text(
-                        "연결 상태를 불러오는 중입니다.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
-            } else if (connectorsState.connectors.isEmpty()) {
-                item {
-                    NoticeBox(
-                        title = "연결된 외부 채널이 없습니다",
-                        body = connectorsState.errorMessage ?: "데스크톱에서 메신저·이메일·소셜 계정을 연결하면 상태가 여기에 표시됩니다.",
-                        emphasized = false,
-                    )
-                }
-            } else {
-                items(connectorsState.connectors.size, key = { "conn-${connectorsState.connectors[it].id}" }) { idx ->
-                    ConnectorHealthCard(connector = connectorsState.connectors[idx])
-                }
-            }
-        }
         if (current == SettingsPage.FLOW) {
         item {
+            SectionLabel("프로젝트 작업")
+            if (host == null) SettingsRow("기기 연결", onClick = onOpenPairing)
+            else {
+                SettingsRow("코딩 작업 흐름", subtitle = "작업 단계와 순서, 봇과 실행 기록", onClick = { workspacePage = "흐름" })
+                SettingsRow("에이전트 구성", subtitle = "프로젝트 지침, MCP 서버, 권한, 훅, 스킬", onClick = { workspacePage = "구성" })
+            }
+            SettingsRow("연결 · 채널", subtitle = "외부 수신과 허용 범위", onClick = { page = SettingsPage.CHANNELS })
+            SettingsRow("예약 작업", subtitle = "봇별 일정과 자동화", onClick = onSchedules)
             SettingsRow("프로젝트 작업과 PR", onClick = onProjects)
-            SettingsRow("에이전트 구성", leading = DsIcons.Controller, locked = true)
-            SettingsRow("연결 · 채널", onClick = { page = SettingsPage.CHANNELS })
-            SettingsRow("예약 작업", onClick = onSchedules)
         }
         item { SectionLabel("읽기 전용 화면") }
         item {
@@ -809,7 +800,7 @@ private fun IncidentCard(row: IncidentDraftRow) {
 }
 
 @Composable
-private fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
+internal fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
     val tokens = AgentFlowTokens.colors
     DsCard {
         Row(

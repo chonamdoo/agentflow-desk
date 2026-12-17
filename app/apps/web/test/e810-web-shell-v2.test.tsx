@@ -314,7 +314,7 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     expect(textarea.getAttribute("data-composing")).toBe("false");
   });
 
-  it("renders 0 bottom tabs on phone conversation/session/update routes and 4 unselected tabs on search", async () => {
+  it("renders 0 bottom tabs on phone conversation/session/update routes and 3 unselected tabs on search", async () => {
     createMatchMediaController(360);
     const session = makeSession({
       id: "s-route-title",
@@ -392,13 +392,9 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
       await router.navigate({ to: "/search" });
     });
     const pill = await screen.findByTestId("mobile-bottom-nav-pill");
-    expect(pill.children.length).toBe(4);
-    for (const id of [
-      "mobile-tab-home",
-      "mobile-tab-inbox",
-      "mobile-tab-projects",
-      "mobile-tab-bots",
-    ]) {
+    expect(pill.children.length).toBe(3);
+    expect(screen.queryByTestId("mobile-tab-bots")).toBeNull();
+    for (const id of ["mobile-tab-home", "mobile-tab-inbox", "mobile-tab-projects"]) {
       expect(screen.getByTestId(id).getAttribute("aria-current")).toBeNull();
       expect(screen.getByTestId(id).getAttribute("data-active")).toBe("false");
     }

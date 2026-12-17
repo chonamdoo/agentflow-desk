@@ -1,6 +1,7 @@
 import {
   isAgentEnvelope,
   type ProviderFailoverPayload,
+  type RateLimitsResponse,
   type RateLimitWindow,
   type UiLanguage,
   type UsageCostStatus,
@@ -37,7 +38,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
+import { useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
   money,
@@ -236,6 +237,11 @@ export function AmbientTopBar({
                   </span>
                 </div>
                 <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
+                <TodayUsageLink
+                  enabled
+                  testId="connection-today"
+                  onSelect={() => setConnectionOpen(false)}
+                />
                 <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
                   <Link
                     to="/settings/$section"
@@ -415,10 +421,40 @@ interface QuotaSummary {
 }
 
 function summarizeProviderQuotas(
-  windows: readonly RateLimitWindow[],
+  data: RateLimitsResponse | undefined,
   lang: UiLanguage,
   now: number,
 ): QuotaSummary[] {
+  const windows = data?.windows ?? [];
+  if (data?.summary) {
+    return data.summary.entries.flatMap((entry): QuotaSummary[] => {
+      if (
+        entry.state !== "available" ||
+        entry.remainingPercent === null ||
+        (entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now))
+      )
+        return [];
+      const w = windows.find(
+        (w) =>
+          w.provider === entry.provider &&
+          w.accountId === entry.accountId &&
+          w.windowId === entry.windowId,
+      );
+      return [
+        {
+          accountKey: entry.accountId,
+          accountId: entry.accountId,
+          provider: entry.provider,
+          label: entry.accountLabel ?? entry.displayName,
+          remainingPercent: entry.remainingPercent,
+          usedPercent: 100 - entry.remainingPercent,
+          status: w?.status ?? "ok",
+          windowLabel: w ? quotaPeriod(w, lang) : (entry.windowId ?? ""),
+          resetsAt: entry.resetsAt,
+        },
+      ];
+    });
+  }
   const byAccount = new Map<string, RateLimitWindow>();
   for (const w of windows) {
     if (!currentLimit(w, now)) continue;
@@ -515,10 +551,75 @@ export function msUntilNextLocalMidnight(now: Date = new Date()): number {
   return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
 }
 
-export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
+function TodayUsageLink({
+  enabled,
+  date,
+  testId,
+  onSelect,
+}: {
+  enabled: boolean;
+  date?: { day: string; tzOffsetMinutes: number };
+  testId: string;
+  onSelect?: () => void;
+}) {
+  const { t } = useI18n();
+  const now = new Date();
+  const todayWindow = date ?? {
+    day: localIsoDate(now),
+    tzOffsetMinutes: localTzOffsetMinutes(now),
+  };
+  const todayUsage = useUsageReport(
+    enabled
+      ? {
+          from: todayWindow.day,
+          to: todayWindow.day,
+          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
+        }
+      : null,
+  );
+  const todayState = !enabled
+    ? "idle"
+    : todayUsage.isError
+      ? "error"
+      : todayUsage.data
+        ? "ready"
+        : "loading";
+  const todayFormatted =
+    todayState === "ready" && todayUsage.data
+      ? formatTodayUsageCost(todayUsage.data.totals, t)
+      : null;
+  const todayLabel =
+    todayFormatted && todayUsage.data
+      ? t("ambient.todayCompact", {
+          count: todayUsage.data.totals.turns,
+          cost: todayFormatted.costText,
+        })
+      : t("ambient.todayUnavailable");
+
+  return (
+    <Link
+      to="/reports"
+      data-testid={testId}
+      onClick={onSelect}
+      data-state={todayState}
+      data-cost-status={todayFormatted?.costStatus}
+      title={todayState === "error" ? t("ambient.todayError") : undefined}
+      className="sb text-fg4 transition-colors hover:text-fg2"
+    >
+      <span className="tabular-nums">{todayLabel}</span>
+    </Link>
+  );
+}
+
+export function AmbientStatusFooter({
+  enableLiveQuota,
+  sessionActive = false,
+}: {
+  enableLiveQuota?: boolean;
+  sessionActive?: boolean;
+} = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
-  const usageApi = useUsageApi();
   const { data: snapshot } = useSnapshot();
   const { t, lang } = useI18n();
   const nowMs = useNow();
@@ -580,7 +681,6 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       }
       if (env.type === "provider.failover") {
         setLastFailover(env.payload);
-        void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
         return;
       }
       if (env.type === "session.updated" || env.type === "automation_run.updated") {
@@ -605,45 +705,11 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const shouldFetchQuota =
     enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
 
-  const rateLimits = useQuery({
-    queryKey: usageKeys.limits,
-    queryFn: () => usageApi.limits(),
-    enabled: shouldFetchQuota,
-    staleTime: 60_000,
-    retry: false,
-  });
-
-  const todayUsage = useUsageReport(
-    shouldFetchQuota
-      ? {
-          from: todayWindow.day,
-          to: todayWindow.day,
-          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
-        }
-      : null,
-  );
-  const todayState = !shouldFetchQuota
-    ? "idle"
-    : todayUsage.isError
-      ? "error"
-      : todayUsage.data
-        ? "ready"
-        : "loading";
-  const todayFormatted =
-    todayState === "ready" && todayUsage.data
-      ? formatTodayUsageCost(todayUsage.data.totals, t)
-      : null;
-  const todayLabel =
-    todayFormatted && todayUsage.data
-      ? t("ambient.todayCompact", {
-          count: todayUsage.data.totals.turns,
-          cost: todayFormatted.costText,
-        })
-      : t("ambient.todayUnavailable");
+  const rateLimits = useRateLimits(shouldFetchQuota);
 
   const quotas = useMemo(
-    () => summarizeProviderQuotas(rateLimits.data?.windows ?? [], lang, nowMs),
-    [rateLimits.data?.windows, lang, nowMs],
+    () => (rateLimits.isError ? [] : summarizeProviderQuotas(rateLimits.data, lang, nowMs)),
+    [rateLimits.data, rateLimits.isError, lang, nowMs],
   );
 
   const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;
@@ -663,14 +729,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const limitedGrade =
     scopeGrades.find((g) => g === "C" || g === "D") ?? snapshot?.af?.scope?.grade ?? null;
 
-  const dotColor =
-    socket === "open" ? "var(--done)" : socket === "connecting" ? "var(--needs)" : "var(--failed)";
-  const connectionLabel =
-    socket === "open"
-      ? t("ambient.ready")
-      : socket === "connecting"
-        ? t("ambient.connecting")
-        : t("ambient.offline");
+  const dotColor = socket === "connecting" ? "var(--needs)" : "var(--failed)";
+  const connectionLabel = socket === "connecting" ? t("ambient.connecting") : t("ambient.offline");
 
   const hasActionableStatus =
     socket !== "open" ||
@@ -681,16 +741,20 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     activeRuns > 0 ||
     Boolean(snapshot?.af?.hold);
 
+  const visible = sessionActive || hasActionableStatus;
   return (
     <footer
       data-testid="ambient-footer"
       data-idle={hasActionableStatus ? undefined : "true"}
-      className="statusbar hidden h-[30px] shrink-0 tabular-nums md:flex"
+      className={cn("statusbar hidden shrink-0 tabular-nums", visible && "md:flex")}
+      hidden={!visible}
     >
-      <span className="sb" data-testid="statusbar-connection">
-        <span className="dot" style={{ background: dotColor }} />
-        <span>{connectionLabel}</span>
-      </span>
+      {socket !== "open" && (
+        <span className="sb" data-testid="statusbar-connection">
+          <span className="dot" style={{ background: dotColor }} />
+          <span>{connectionLabel}</span>
+        </span>
+      )}
 
       {limitedGrade && (
         <span className="sb" data-testid="statusbar-grade" title={t("ambient.gradeTitle")}>
@@ -810,16 +874,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
 
       <span className="flex-1" />
 
-      <Link
-        to="/reports"
-        data-testid="statusbar-today"
-        data-state={todayState}
-        data-cost-status={todayFormatted?.costStatus}
-        title={todayState === "error" ? t("ambient.todayError") : undefined}
-        className="sb text-fg4 transition-colors hover:text-fg2"
-      >
-        <span className="tabular-nums">{todayLabel}</span>
-      </Link>
+      <TodayUsageLink enabled={shouldFetchQuota} date={todayWindow} testId="statusbar-today" />
 
       <Link
         to="/inbox"

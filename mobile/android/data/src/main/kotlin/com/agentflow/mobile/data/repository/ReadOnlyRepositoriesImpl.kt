@@ -138,6 +138,9 @@ class UsageRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
     private val registry: ActiveHostRegistry,
 ) : UsageRepository {
+    private val limits = SubscriptionReader(hostRepository, api, registry)
+
+    override fun subscriptionLimits(host: HostProfile) = limits.observe(host)
 
     override suspend fun sessionUsage(host: HostProfile, id: String): Result<ComposerUsage> = runSuspendCatching {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
