@@ -49,6 +49,7 @@ import {
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import { runnerStatusText } from "@/lib/runner-status";
@@ -72,6 +73,11 @@ async function fetchShellBotsStatus(): Promise<BotsStatusPayload | null> {
   }
 }
 
+function useDisplayedSocket() {
+  const socket = useConnectionStore((s) => s.socket);
+  return useClientDisconnected() ? "closed" : socket;
+}
+
 export function AmbientTopBar({
   enableLiveEstopStatus = !isMockMode && import.meta.env.MODE !== "test",
 }: {
@@ -82,7 +88,7 @@ export function AmbientTopBar({
   const routeSession = useSession(params.sessionId);
   const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
-  const socket = useConnectionStore((s) => s.socket);
+  const socket = useDisplayedSocket();
   const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -618,7 +624,7 @@ export function AmbientStatusFooter({
   enableLiveQuota?: boolean;
   sessionActive?: boolean;
 } = {}) {
-  const socket = useConnectionStore((s) => s.socket);
+  const socket = useDisplayedSocket();
   const client = useClient();
   const { data: snapshot } = useSnapshot();
   const { t, lang } = useI18n();

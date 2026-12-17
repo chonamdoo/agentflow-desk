@@ -1,5 +1,6 @@
 package com.agentflow.mobile.domain.mvi
 
+import com.agentflow.mobile.domain.repository.HeldExecutionState
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -38,6 +39,7 @@ data class RoomComposerDraft(
 
 @Immutable
 data class RoomThreadUiState(
+    val heldExecutions: ImmutableMap<String, HeldExecutionState> = persistentMapOf(),
     val delivery: RoomDeliveryContext? = null,
     val pending: PendingRoomDelivery? = null,
     val roomId: String? = null,

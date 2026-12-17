@@ -2204,7 +2204,7 @@ fn render_provider_accounts_settings_observed_internal(
                         .text_size(px(type_scale::legacy::T13_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
-                        .child("프로바이더 계정 자동 전환"),
+                        .child("한도 소진 시 계정 자동 전환"),
                 )
                 .child(
                     div()
@@ -2282,7 +2282,7 @@ fn render_provider_accounts_settings_observed_internal(
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.text_primary))
-                                    .child(provider_name),
+                                    .child(provider_name.clone()),
                             )
                             .child(
                                 div()
@@ -2296,17 +2296,14 @@ fn render_provider_accounts_settings_observed_internal(
                         let next = !policy.auto_switch_on_limit;
                         let toggle_id: SharedString =
                             format!("failover-toggle-{provider_id}").into();
-                        let toggle_label = if policy.auto_switch_on_limit {
-                            "자동 전환 켜짐"
-                        } else {
-                            "자동 전환 꺼짐"
-                        };
-                        hdr.child(toggle_chip(
-                            palette,
-                            toggle_id,
-                            toggle_label,
-                            policy.auto_switch_on_limit,
-                            move || {
+                        hdr.child(
+                            crate::ui_components::render_settings_switch(
+                                toggle_id,
+                                &format!("{provider_name} 자동 전환"),
+                                policy.auto_switch_on_limit,
+                                palette,
+                            )
+                            .on_click(move |_, _, _| {
                                 cb(ProviderSettingsAction::PatchFailoverSettings(
                                     AccountFailoverSettings::patch_for_provider(
                                         provider_id,
@@ -2314,8 +2311,8 @@ fn render_provider_accounts_settings_observed_internal(
                                         None,
                                     ),
                                 ))
-                            },
-                        ))
+                            }),
+                        )
                     }),
             );
 
@@ -2478,82 +2475,45 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = crate::ui_components::render_section_stack()
+    let mut providers_card = div()
+        .w_full()
+        .flex()
+        .flex_col()
         .flex_shrink_0()
         .pt(px(crate::theme::SHELL_METRICS.settings.section_inset()))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(space::legacy::PX3))
-                .child(crate::ui_components::render_settings_section("설치된 프로바이더", palette))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child("새 작업과 자동 선택에 사용할 프로바이더를 켜거나 끕니다. 이미 실행 중인 대화는 계속 유지됩니다."),
-                ),
-        );
+        .child(crate::ui_components::render_settings_section(
+            "설치된 프로바이더",
+            palette,
+        ));
 
     for (idx, item) in state.provider_toggle_rows().into_iter().enumerate() {
-        let mut row = div()
-            .id(("provider-toggle-row", idx))
-            .w_full()
-            .min_w_0()
-            .py(px(space::S2_5U))
-            .border_b_1()
-            .border_color(rgba(palette.line))
+        let availability = if item.is_disabled {
+            "꺼짐"
+        } else if item.needs_login {
+            "재로그인 필요"
+        } else {
+            "사용 가능"
+        };
+        let cli_status = visible_provider_cli_update(state, &item.id);
+        let hint = if item.model_count > 0 {
+            format!("모델 {}개 · {availability}", item.model_count)
+        } else if cli_status.is_some() {
+            format!("CLI · {availability}")
+        } else {
+            availability.to_owned()
+        };
+        let title = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .min_w(px(dim::legacy::D160))
-                    .max_w_full()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S1_5U))
-                    .child(crate::icons::provider_mark(
-                        &item.id,
-                        crate::theme::component_size::ICON_MD,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if item.is_disabled {
-                                palette.text_disabled
-                            } else {
-                                palette.text_primary
-                            }))
-                            .child(item.display_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .px(px(space::S1_5U))
-                            .py(px(space::legacy::PX1_5))
-                            .rounded(px(radius::SM))
-                            .bg(rgb(palette.s3))
-                            .text_size(px(type_scale::XS3))
-                            .text_color(rgb(palette.text_secondary))
-                            .child(if item.model_count > 0 {
-                                format!("{} · 모델 {}개", item.id, item.model_count)
-                            } else {
-                                item.id.clone()
-                            }),
-                    )
-                    .child(if item.is_disabled {
-                        status_pill(palette, "○", "꺼짐", StatusTone::Idle)
-                    } else if item.needs_login {
-                        status_pill(palette, "●", "재로그인 필요", StatusTone::Needs)
-                    } else {
-                        status_pill(palette, "●", "사용 가능", StatusTone::Done)
-                    }),
-            );
+            .gap(px(space::S1_5U))
+            .child(crate::icons::provider_mark(
+                &item.id,
+                crate::theme::component_size::ICON_MD,
+            ))
+            .child(item.display_name.clone());
+        let mut row = crate::ui_components::render_settings_detail_with_title(title, hint, palette)
+            .id(("provider-toggle-row", idx))
+            .min_w_0();
         if !item.is_disabled && item.needs_login {
             let cb = on_action.clone();
             let account_id = item.reauth_account_id.clone();
@@ -2570,6 +2530,41 @@ fn render_provider_accounts_settings_observed_internal(
                 },
             ));
         }
+        let inline_update = cli_status.filter(|status| {
+            !state.show_accounts()
+                && status.state == ProviderCliUpdateState::Idle
+                && status.last_update.is_none()
+                && !status.af_reinstall_needed
+                && !state.cli_update_errors.contains_key(&item.id)
+                && status.current_version.is_some()
+                && status.latest_version.is_some()
+        });
+        if let Some(status) = inline_update {
+            let cb = on_action.clone();
+            let pid = item.id.clone();
+            row = row.child(
+                crate::ui_components::render_secondary_button(
+                    ("provider-cli-update-btn", idx),
+                    "CLI 업데이트",
+                    palette,
+                )
+                .tab_index(0)
+                .focus(|style| style.border_color(palette.active_border()))
+                .tooltip(crate::ui_components::build_room_hint_tooltip(
+                    format!(
+                        "현재 {} · 최신 {}",
+                        status.current_version.as_deref().unwrap_or_default(),
+                        status.latest_version.as_deref().unwrap_or_default()
+                    ),
+                    palette,
+                ))
+                .on_click(move |_, _, _| {
+                    cb(ProviderSettingsAction::TriggerProviderCliUpdate(
+                        pid.clone(),
+                    ))
+                }),
+            );
+        }
         if item.can_toggle {
             let cb = on_action.clone();
             let pid = item.id.clone();
@@ -2577,7 +2572,7 @@ fn render_provider_accounts_settings_observed_internal(
             row = row.child(
                 crate::ui_components::render_settings_switch(
                     ("provider-toggle-btn", idx),
-                    &item.display_name,
+                    &format!("{} · 새 작업과 자동 선택에 사용", item.display_name),
                     !item.is_disabled,
                     palette,
                 )
@@ -2590,7 +2585,7 @@ fn render_provider_accounts_settings_observed_internal(
             );
         }
         providers_card = providers_card.child(row);
-        if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
+        if let Some(cli_status) = cli_status.filter(|_| inline_update.is_none()) {
             providers_card = providers_card.child(render_provider_cli_update_row(
                 idx,
                 &item.id,
@@ -2609,9 +2604,10 @@ fn render_provider_accounts_settings_observed_internal(
         .flex()
         .flex_col()
         .gap(px(space::S3_5U))
-        .when(state.show_accounts(), |d| d.child(accounts_card))
+        .when(state.show_accounts(), |d| {
+            d.child(accounts_card).child(failover_card)
+        })
         .child(providers_card)
-        .child(failover_card)
 }
 
 pub fn visible_provider_cli_update<'a>(
@@ -2852,44 +2848,6 @@ fn small_btn(
         .cursor_pointer()
         .on_click(move |_, _, _| on_click())
         .child(label.to_string())
-}
-
-fn toggle_chip(
-    palette: &'static ThemePalette,
-    id: impl Into<gpui::ElementId>,
-    label: &str,
-    active: bool,
-    on_click: impl Fn() + 'static,
-) -> Stateful<Div> {
-    let (bg, border, text) = if active {
-        (
-            palette.tint_bg(palette.done),
-            palette.tint_border(palette.done),
-            rgb(palette.done),
-        )
-    } else {
-        (
-            rgb(palette.s2),
-            rgba(palette.line2),
-            rgb(palette.text_tertiary),
-        )
-    };
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px(px(space::legacy::PX9))
-        .py(px(space::S1U))
-        .rounded(px(radius::PILL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_size(px(type_scale::legacy::T10_5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(text)
-        .cursor_pointer()
-        .on_click(move |_, _, _| on_click())
-        .child(format!("{} {}", if active { "●" } else { "○" }, label))
 }
 
 #[cfg(test)]

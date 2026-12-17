@@ -64,6 +64,26 @@ impl Session {
         }
     }
 
+    pub(crate) fn matches_scope(&self, scope: Option<&str>) -> bool {
+        !self.scope.is_empty() && scope == Some(self.scope.as_str())
+    }
+
+    pub(crate) async fn check_execution(
+        &self,
+        client: &DeskClient,
+        room_id: &str,
+        client_id: &str,
+        token: Option<&str>,
+    ) -> Option<desk_protocol::rooms::RoomExecutionStatus> {
+        if !self.matches(&Self::new(client, self.scope.clone(), self.generation)) || !self.online {
+            return None;
+        }
+        client
+            .room_execution_status(room_id, &self.scope, client_id, token)
+            .await
+            .ok()
+    }
+
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.scope == other.scope && self.binding.as_ref() == other.binding.as_ref()
     }

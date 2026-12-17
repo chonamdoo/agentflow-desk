@@ -4159,6 +4159,7 @@ impl DeskApp {
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
             let backend_for_room_page = backend.clone();
+            let backend_for_hold = backend.clone();
             let backend_for_tool_blob = backend.clone();
             let backend_for_bot_instructions_upgrade = backend.clone();
             let backend_for_room_summarize_chain = backend.clone();
@@ -4230,6 +4231,9 @@ impl DeskApp {
                     req.limit,
                     req.request_generation,
                 );
+            }));
+            pane.on_hold = Some(Arc::new(move |req| {
+                backend_for_hold.check_room_execution(req)
             }));
             pane.on_load_room_messages_page = Some(Arc::new(move |room_id, before_seq, limit| {
                 backend_for_room_page.load_room_messages_page(room_id, before_seq, limit);
@@ -9977,6 +9981,14 @@ impl DeskApp {
                     });
                     self.sync_sidebar_selection(cx);
                     cx.notify();
+                }
+            }
+            BackendMsg::RoomHoldResult(req, result) => {
+                if let Some(room_id) = self
+                    .bots_pane
+                    .update(cx, |pane, cx| pane.finish_hold(req, result, cx))
+                {
+                    self.backend.load_room(room_id);
                 }
             }
             BackendMsg::RoomDelivery {

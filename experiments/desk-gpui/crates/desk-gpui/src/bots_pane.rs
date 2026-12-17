@@ -51,6 +51,8 @@ use crate::project_home_starters::{DraftConnectionScope, DraftTargetKey, ScopedD
 mod bot_pages_view;
 #[path = "bot_workflows_view.rs"]
 mod bot_workflows_view;
+#[path = "room_execution_hold.rs"]
+pub(crate) mod room_execution_hold;
 use crate::bot_avatars::{
     ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar,
     resolve_bot_avatar,
@@ -2606,6 +2608,7 @@ type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
 #[derive(Default)]
 struct RoomDelivery {
+    holds: HashMap<String, room_execution_hold::Hold>,
     session: Option<crate::room_outbox::Session>,
     suspended: bool,
     sending: bool,
@@ -2844,6 +2847,7 @@ pub struct BotsPane {
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
+    pub(crate) on_hold: Option<Arc<dyn Fn(room_execution_hold::Request) + Send + Sync>>,
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<UpgradeBotInstructionsHandler>,
@@ -3042,6 +3046,7 @@ impl BotsPane {
             on_halt_room_bot: None,
             on_commit_room_card: None,
             on_load_bot_messages_page: None,
+            on_hold: None,
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
@@ -3077,6 +3082,9 @@ impl BotsPane {
             self.composer_tools_open = false;
             self.context_panel_for = None;
             self.connected = connected;
+            if !connected {
+                self.clear_hold_actions();
+            }
             self.page_viewer = None;
             cx.notify();
         }
@@ -5312,6 +5320,7 @@ impl BotsPane {
         let previous = self.composer_owner();
         let out = mutate(&mut self.selection, &mut self.bots);
         if self.composer_owner() != previous {
+            self.clear_hold_actions();
             self.page_viewer = None;
         }
         if self.composer.is_composing() && self.composer_owner() != previous {
@@ -6580,11 +6589,20 @@ impl BotsPane {
         }
     }
 
+    fn clear_hold_actions(&mut self) {
+        for delivery in self.room_deliveries.values_mut() {
+            delivery
+                .holds
+                .retain(|_, state| matches!(state, room_execution_hold::Hold::Accepted));
+        }
+    }
+
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
         self.composer_tools_open = false;
         self.usage = Default::default();
         self.context_panel_for = None;
         self.room_deliveries.retain(|_, delivery| {
+            delivery.holds.clear();
             delivery.suspended = true;
             delivery.pending = None;
             delivery.error = None;
@@ -12064,7 +12082,10 @@ impl BotsPane {
             "봇".to_string()
         };
 
-        if msg.is_pass() && !self.expanded_pass_messages.contains(&msg.message_id) {
+        if msg.held_client_message_id.is_none()
+            && msg.is_pass()
+            && !self.expanded_pass_messages.contains(&msg.message_id)
+        {
             let trimmed_content = msg.content.trim();
             let reason = trimmed_content
                 .strip_prefix("(pass)")
@@ -12488,7 +12509,7 @@ impl BotsPane {
             &msg.tool_events,
         ) {
             let blob_id_owned = blob_id.clone();
-            let pane_for_blob = pane_entity;
+            let pane_for_blob = pane_entity.clone();
             room_card = room_card.child(render_tool_output_blob_card(
                 ("room-tool-blob", ix),
                 &preview_text,
@@ -12502,7 +12523,7 @@ impl BotsPane {
                 },
             ));
         }
-        room_card
+        room_card.children(self.render_execution_hold(room, msg, ix, palette, pane_entity))
     }
 
     fn render_room_tail_section(

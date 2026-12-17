@@ -176,7 +176,7 @@ class BriefingHomeGuideRealServerE2eTest {
         writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.md")
 
         val example1 = "순서 정하기"
-        val example2 = "다음 할 일 정리하기"
+        val example2 = "다음 할 일 정리"
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
         lateinit var beforeExamples: ServerLedgerState
@@ -225,10 +225,10 @@ class BriefingHomeGuideRealServerE2eTest {
             composeRule.waitForIdle()
 
             waitForText("로그인 오류 확인", timeoutMs = 10_000L)
-            waitForText("글 다듬기", timeoutMs = 25_000L)
+            waitForText("첫 문단 다듬기", timeoutMs = 25_000L)
             writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.csv")
             waitForText("자료 요약하기", timeoutMs = 40_000L)
-            composeRule.onAllNodesWithText("글 다듬기").assertCountEquals(0)
+            composeRule.onAllNodesWithText("첫 문단 다듬기").assertCountEquals(0)
             composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
             composeRule.onAllNodesWithText("다른 프로젝트 최신 대화").assertCountEquals(0)
 

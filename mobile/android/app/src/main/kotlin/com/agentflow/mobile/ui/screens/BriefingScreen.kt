@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.expandVertically
@@ -190,7 +191,7 @@ fun BriefingScreen(
     onChoiceSelected: (String) -> Unit = {},
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
-    onReadMaterialKind: suspend (HostProfile, String) -> String? = { _, _ -> null },
+    onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -407,7 +408,7 @@ fun BriefingScreen(
                     onRecentSessionLogin = onRecentSessionLogin,
                     canReadMaterials = home.snapshot?.projectMaterialsAvailable == true,
                     snapshotTime = home.snapshot?.generatedAt,
-                    onReadMaterialKind = onReadMaterialKind,
+                    onReadMaterial = onReadMaterial,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -834,7 +835,7 @@ private fun HomeIdleCanvas(
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
     canReadMaterials: Boolean,
     snapshotTime: String?,
-    onReadMaterialKind: suspend (HostProfile, String) -> String?,
+    onReadMaterial: suspend (HostProfile, String) -> RecentProjectMaterial?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -1075,12 +1076,12 @@ private fun HomeIdleCanvas(
                 val itemsState = remember(activeHost, projectId, canReadMaterials, snapshotTime) {
                     mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
                 }
-                val latestOnReadMaterialKind by rememberUpdatedState(onReadMaterialKind)
+                val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
                 LaunchedEffect(itemsState) {
                     if (activeHost != null && projectId != null && canReadMaterials) {
-                        val kind = latestOnReadMaterialKind(activeHost, projectId)
+                        val material = latestOnReadMaterial(activeHost, projectId)
                         ensureActive()
-                        itemsState.value = HomeBriefingHelpers.homeStartItems(selectedProject, kind)
+                        itemsState.value = HomeBriefingHelpers.homeStartItems(selectedProject, material)
                     }
                 }
                 val items = itemsState.value
@@ -1121,6 +1122,8 @@ private fun HomeStarterList(
                 }
                 val rowFocus = remember { FocusRequester() }
                 val iconVector = when (item.icon) {
+                    HomeStarterIcon.HEADLINE -> DsIcons.Bookmark
+                    HomeStarterIcon.IDEAS -> DsIcons.Lightbulb
                     HomeStarterIcon.EDIT -> DsIcons.EditNote
                     HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
                     HomeStarterIcon.FOLDER -> DsIcons.Folder
@@ -1138,15 +1141,15 @@ private fun HomeStarterList(
                 AgentFlowStartCard(
                     label = item.label,
                     icon = iconVector,
-                    iconBackground = when (item.icon) {
-                        HomeStarterIcon.EDIT -> tokens.accentTint
-                        HomeStarterIcon.CHECKLIST -> tokens.mintSoft
-                        HomeStarterIcon.FOLDER -> tokens.s2
+                    iconBackground = when (index) {
+                        0 -> tokens.accentTint
+                        1 -> tokens.mintSoft
+                        else -> tokens.s2
                     },
-                    iconTint = when (item.icon) {
-                        HomeStarterIcon.EDIT -> tokens.accentTintInk
-                        HomeStarterIcon.CHECKLIST -> tokens.mintInk
-                        HomeStarterIcon.FOLDER -> tokens.fg2
+                    iconTint = when (index) {
+                        0 -> tokens.accentTintInk
+                        1 -> tokens.mintInk
+                        else -> tokens.fg2
                     },
                     trailingIcon = trailingIcon,
                     actionLabel = actionLabel,

@@ -284,6 +284,35 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         (try? await deliveryKey(context)) != nil
     }
 
+    public func checkHeldExecution(_ context: RoomDeliveryContext, id: String, resumeToken: String?) async throws -> HeldExecutionState {
+        struct Reply: Decodable, Sendable {
+            let status: String
+            let resumeToken: String?
+        }
+        let (profile, token) = try await profileStore.roomCredentials()
+        let key = try RoomDeliveryKey(profile: profile, token: token, roomId: context.roomId, scope: context.scope)
+        guard key.context == context, profile.scope != .readonly else { throw DomainError.unauthorized }
+        let encodedRoom = try encodedSegment(context.roomId, field: "roomId")
+        let action = resumeToken == nil ? "delivery-status" : "resume-delivery"
+        var body = ["roomSendScope": context.scope, "clientMessageId": id]
+        body["resumeToken"] = resumeToken
+        let reply: Reply = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)/\(action)",
+            body: body,
+            bearerToken: token
+        )
+        guard await isCurrentDelivery(context) else { throw DomainError.noActiveProfile }
+        switch reply.status {
+        case "accepted": return .accepted
+        case "reserved": return .waiting
+        case "resumable" where resumeToken == nil:
+            guard let value = reply.resumeToken, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unknown }
+            return .resumable(value)
+        default: return .unknown
+        }
+    }
+
     public func pendingRoomMessage(_ context: RoomDeliveryContext) async throws -> PendingRoomDelivery? {
         let key = try await deliveryKey(context)
         let pending = try await profileStore.roomOutbox.pending(key)

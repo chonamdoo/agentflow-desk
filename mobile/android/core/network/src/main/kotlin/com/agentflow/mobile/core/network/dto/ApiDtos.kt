@@ -495,7 +495,7 @@ data class CapabilityEntryDto(
 data class ProjectMaterialKindsDto(val projectId: String, val items: List<ProjectMaterialKindDto>)
 
 @Serializable
-data class ProjectMaterialKindDto(val projectId: String, val kind: String)
+data class ProjectMaterialKindDto(val projectId: String, val kind: String, val title: String = "")
 
 @Serializable
 data class CapabilitiesSnapshotDto(
@@ -600,6 +600,9 @@ object BotToolEventListSerializer : KSerializer<List<BotToolEventDto>> {
 }
 
 @Serializable
+data class ExecutionHoldDto(val reason: String? = null, val clientMessageId: String? = null)
+
+@Serializable
 data class RoomMessageDto(
     val messageId: String = "",
     val msgId: String = "",
@@ -628,6 +631,7 @@ data class RoomMessageDto(
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)
     val toolCalls: List<BotToolEventDto> = emptyList(),
+    val executionHold: ExecutionHoldDto? = null,
 )
 
 @Serializable

@@ -26,7 +26,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 import {
@@ -36,6 +35,7 @@ import {
   ComposerToolbar,
 } from "@/components/composer/composer-frame";
 import { ComposerContext } from "@/components/composer/context-window";
+import { ComposerOfflineNotice } from "@/components/composer/offline-notice";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -70,7 +70,11 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-starters";
-import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
+import {
+  isClientDisconnected,
+  offlineActionErrorMessage,
+  useClientDisconnected,
+} from "@/lib/offline-guard";
 import {
   type BlockedMaterialSend,
   classifyMaterialApiError,
@@ -181,6 +185,7 @@ import {
 } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
+import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
 import { RoutineEditor } from "./routine-editor";
@@ -617,17 +622,6 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
   },
 ];
 
-function subscribeBotConnectivity(notify: () => void) {
-  const unsubscribe = useConnectionStore.subscribe(notify);
-  window.addEventListener("online", notify);
-  window.addEventListener("offline", notify);
-  return () => {
-    unsubscribe();
-    window.removeEventListener("online", notify);
-    window.removeEventListener("offline", notify);
-  };
-}
-
 const uploadRequests = new WeakMap<
   readonly ComposerAttachment[],
   { key: string; clientMessageId: string }
@@ -997,6 +991,18 @@ export function resolveRoomWorkspaceLabel(
   return parts[parts.length - 1] ?? null;
 }
 
+function roomHasExecutionHold(room: BotRoomSummary, clientMessageId: string | undefined) {
+  return Boolean(
+    room.roomSendScope &&
+      clientMessageId &&
+      room.messages?.some(
+        (message) =>
+          message.roomId === room.roomId &&
+          message.executionHold?.clientMessageId === clientMessageId,
+      ),
+  );
+}
+
 function isUserRoomMessage(msg: Pick<BotRoomMessageRow, "senderRole">): boolean {
   const normalized = msg.senderRole.trim().toLowerCase();
   return normalized === "user" || normalized === "owner";
@@ -1238,11 +1244,7 @@ export function BotWorkspace({
   const draftEpoch = useComposerDraftAuthEpoch();
   const authLocked = useConnectionStore(draftsLocked);
   const botSendLocked = authLocked || storeHostMode !== "normal" || snapshotHostMode !== "normal";
-  const disconnected = useSyncExternalStore(
-    subscribeBotConnectivity,
-    isClientDisconnected,
-    isClientDisconnected,
-  );
+  const disconnected = useClientDisconnected();
   const [promptEpoch, setPromptEpoch] = useState(draftEpoch);
   const promptLocked = authLocked || promptEpoch !== draftEpoch;
   const [pendingStarter, setPendingStarter] = useState<string | null>(null);
@@ -2146,7 +2148,12 @@ export function BotWorkspace({
       return;
     const draftKey = room.roomSendScope ?? room.roomId;
     const pending = roomOutbox.getPending(draftKey);
-    if (pending && pending.deliveryState !== "retryable") return;
+    if (
+      pending &&
+      (pending.deliveryState !== "retryable" ||
+        roomHasExecutionHold(room, pending.payload.clientMessageId))
+    )
+      return;
     const attachedRoomMaterial = roomMaterialRef;
     const expectedWireMaterial = attachedRoomMaterial
       ? toWireMaterialRef(attachedRoomMaterial)
@@ -2324,6 +2331,27 @@ export function BotWorkspace({
     };
   }, [deliveryOwner]);
 
+  const clearDeliveredDraft = (draftKey: string, payload: PostBotRoomMessagePayload) => {
+    const prompt = roomPromptByRoomId[draftKey] ?? "";
+    const attachments = roomAttachmentsByRoomId[draftKey];
+    if (
+      roomPromptRef.current?.value === prompt &&
+      prompt.trim() === payload.content &&
+      roomAttachmentsRef.current[draftKey] === attachments &&
+      matchesRoomAttachments(attachments ?? [], payload.attachments ?? [])
+    ) {
+      setRoomPromptByRoomId((prev) =>
+        prev[draftKey] === prompt ? { ...prev, [draftKey]: "" } : prev,
+      );
+      setRoomAttachmentsByRoomId((prev) => {
+        if (prev[draftKey] !== attachments) return prev;
+        const nextMap = { ...prev, [draftKey]: [] };
+        roomAttachmentsRef.current = nextMap;
+        return nextMap;
+      });
+    }
+  };
+
   const handleRecheckBlockedRoomDelivery = async (
     room: BotRoomSummary,
     pending: PendingRoomRetry,
@@ -2385,25 +2413,7 @@ export function BotWorkspace({
       );
       if (!outcome || !current()) return;
       if (outcome.status === "accepted") {
-        const prompt = roomPromptByRoomId[draftKey] ?? "";
-        const attachments = roomAttachmentsByRoomId[draftKey];
-        if (
-          roomPromptRevision.current === promptRevision &&
-          roomPromptRef.current?.value === prompt &&
-          prompt.trim() === payload.content &&
-          roomAttachmentsRef.current[draftKey] === attachments &&
-          matchesRoomAttachments(attachments ?? [], payload.attachments ?? [])
-        ) {
-          setRoomPromptByRoomId((prev) =>
-            prev[draftKey] === prompt ? { ...prev, [draftKey]: "" } : prev,
-          );
-          setRoomAttachmentsByRoomId((prev) => {
-            if (prev[draftKey] !== attachments) return prev;
-            const nextMap = { ...prev, [draftKey]: [] };
-            roomAttachmentsRef.current = nextMap;
-            return nextMap;
-          });
-        }
+        if (roomPromptRevision.current === promptRevision) clearDeliveredDraft(draftKey, payload);
         toast.success("요청이 접수됐어요. 답변은 이 대화에 표시됩니다.");
         onRefreshRoom?.(room.roomId);
         onRefreshWorkspace?.();
@@ -4383,6 +4393,9 @@ export function BotWorkspace({
                   </div>
                 </div>
               ) : null}
+              {disconnected && !promptLocked && (
+                <ComposerOfflineNotice hasDraft={Boolean(runPrompt || botFiles?.length)} />
+              )}
               <ComposerFrame aria-label={t("bots.workspace.toBot", { name: activeBot.name })}>
                 <input
                   key={activeHandle?.editGen}
@@ -4777,6 +4790,7 @@ export function BotWorkspace({
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);
               const pendingRetry = promptLocked ? null : roomOutbox.getPending(draftKey);
               const retry = pendingRetry?.payload;
+              const heldRetry = roomHasExecutionHold(activeRoom, retry?.clientMessageId);
               const retryBlockedByLaunchState =
                 pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
               const canResumeDelivery =
@@ -4796,6 +4810,7 @@ export function BotWorkspace({
                 (!scope && !onSendRoomMessage) ||
                 estopActive ||
                 activeRoomSendBusy ||
+                heldRetry ||
                 retryBlockedByLaunchState ||
                 (!retry && !activeRoomPrompt.trim() && activeRoomAttachments.length === 0);
               const activeRoomSendError = promptLocked
@@ -5219,6 +5234,33 @@ export function BotWorkspace({
                             <div className="text-foreground/95">
                               <Markdown>{msg.content}</Markdown>
                             </div>
+                            {msg.executionHold &&
+                              msg.roomId === activeRoom.roomId &&
+                              scope &&
+                              !promptLocked && (
+                                <RoomExecutionHoldNotice
+                                  key={JSON.stringify([
+                                    draftEpoch,
+                                    activeRoom.roomId,
+                                    scope,
+                                    msg.executionHold.clientMessageId,
+                                  ])}
+                                  hold={msg.executionHold}
+                                  roomId={activeRoom.roomId}
+                                  scope={scope}
+                                  locked={deliveryLocked || composerMode === "blocked"}
+                                  busy={
+                                    activeRoomSendBusy || roomOutbox.restoring || checkingDelivery
+                                  }
+                                  promptRevision={roomPromptRevision}
+                                  outbox={roomOutbox}
+                                  onAccepted={(payload) => {
+                                    if (payload) clearDeliveredDraft(scope, payload);
+                                    onRefreshRoom?.(activeRoom.roomId);
+                                    onRefreshWorkspace?.();
+                                  }}
+                                />
+                              )}
                           </article>
                         );
                       })
@@ -5226,6 +5268,11 @@ export function BotWorkspace({
                   </div>
 
                   <div className="flex flex-col gap-1.5">
+                    {disconnected && !promptLocked && (
+                      <ComposerOfflineNotice
+                        hasDraft={Boolean(activeRoomPrompt || activeRoomAttachments.length)}
+                      />
+                    )}
                     <ComposerForm
                       ref={roomOutbox.composerFormRef}
                       data-testid="room-composer-form"
@@ -5354,7 +5401,7 @@ export function BotWorkspace({
                           </p>
                         ) : null}
                       </div>
-                      {pendingRetry ? (
+                      {pendingRetry && !heldRetry ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
                           <span role="status">
                             {checkingDelivery
@@ -5613,7 +5660,7 @@ export function BotWorkspace({
                           >
                             <Square className="size-3 fill-current" />
                           </button>
-                        ) : pendingRetry && retryBlockedByLaunchState ? (
+                        ) : heldRetry ? null : pendingRetry && retryBlockedByLaunchState ? (
                           <button
                             type="button"
                             data-testid="room-composer-recheck-btn"
