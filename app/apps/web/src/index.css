@@ -3427,7 +3427,9 @@
   --shell-inset: calc(var(--s1u) - var(--shell-stroke));
   --shell-filter-control: calc(var(--sz-control-md) + var(--s0_5u));
   --set-font: -apple-system, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;
-  --set-heading-leading: 1.4;
+  --interface-leading: 1.4;
+  --composer-shortcut-tracking: -0.02em;
+  --set-heading-leading: var(--interface-leading);
   --set-text-leading: 1.55;
   --set-hint-leading: 1.6;
   --set-subtitle-leading: 1.65;
@@ -3596,6 +3598,8 @@
 
   .message-footer {
     display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1_5u);
     min-height: var(--sz-composer-button);
     align-items: center;
     color: var(--fg3);
@@ -3629,8 +3633,11 @@
     gap: var(--s1_5u);
     padding: var(--s1u) var(--s2u);
     min-height: calc(var(--sz-composer-button) - var(--s0_5u));
-    font: 550 var(--t-body) / 1.4 system-ui, sans-serif;
-    letter-spacing: -0.02em;
+    font-family: var(--font-sans);
+    font-size: var(--t-body);
+    font-weight: 550;
+    line-height: var(--interface-leading);
+    letter-spacing: var(--composer-shortcut-tracking);
     border-radius: var(--r-md);
     color: var(--fg2);
   }
@@ -3645,8 +3652,8 @@
     color: var(--fg);
   }
 
-  @container entry (width <= 620px) {
-    .message-shortcuts {
+  @container entry (width <= 38.75rem) {
+    .message-tools:has(.message-options, .home-target) .message-shortcuts {
       flex-basis: 100%;
       gap: var(--s2u);
     }
@@ -3655,6 +3662,18 @@
   @media (pointer: coarse) {
     .message-shortcuts button {
       min-height: var(--sz-control-lg);
+    }
+  }
+
+  @variant short-phone {
+    .message-box:has(.message-body[aria-expanded="true"]) + .message-footer {
+      min-height: var(--lh-ui);
+    }
+
+    .message-box:has(.message-body[aria-expanded="true"])
+      .message-tools:has(.message-options)
+      .message-shortcuts {
+      display: none;
     }
   }
 
@@ -3720,7 +3739,8 @@
   }
 
   @media (pointer: coarse) {
-    .message-box {
+    .message-box,
+    .message-box:has(.message-shortcuts) {
       --composer-control: var(--sz-control-lg);
     }
   }
@@ -3807,6 +3827,13 @@
     border-width: 0;
   }
 
+  @media (pointer: coarse) {
+    .message-tools button[data-composer-picker="context"] {
+      min-width: var(--sz-control-lg);
+      min-height: var(--sz-control-lg);
+    }
+  }
+
   .message-tools button[data-composer-picker="model"] {
     max-width: min(240px, 100%);
     gap: calc(var(--s2u) - var(--box-stroke));
@@ -3832,6 +3859,12 @@
     flex-wrap: nowrap;
     justify-content: flex-end;
     min-width: 0;
+  }
+
+  @container role-model (width >= 155px) {
+    .message-tools button[data-composer-picker="model"] {
+      justify-content: flex-end;
+    }
   }
 
   @container role-model (width < 24rem) {
