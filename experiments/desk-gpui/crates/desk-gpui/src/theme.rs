@@ -97,6 +97,7 @@ pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
     });
 
 struct ShellColors {
+    switch_off: u32,
     sidebar: u32,
     canvas: u32,
 }
@@ -116,6 +117,7 @@ static SHELL_COLORS: std::sync::LazyLock<(ShellColors, ShellColors)> =
                 u32::from_str_radix(value, 16).expect("invalid shell RGB")
             };
             ShellColors {
+                switch_off: color("switchOff"),
                 sidebar: color("sidebar"),
                 canvas: color("canvas"),
             }
@@ -540,6 +542,10 @@ pub mod workspace_content {
 }
 
 pub mod settings_layout {
+    pub const SWITCH_KNOB: f32 = super::component_size::ICON_MD;
+    pub const SWITCH_INSET: f32 = super::space::legacy::PX3;
+    pub const SWITCH_HEIGHT: f32 = SWITCH_KNOB + super::space::both_sides(SWITCH_INSET);
+    pub const SWITCH_WIDTH: f32 = SWITCH_HEIGHT + SWITCH_KNOB;
     pub const ROLE_BUTTON_WIDTH: f32 = super::dim::legacy::D124;
     pub const MENU_WIDTH: f32 = super::dim::legacy::D240;
     pub const MENU_HEIGHT: f32 = super::dim::legacy::D280;
@@ -1221,6 +1227,14 @@ impl ThemePalette {
             ThemeMode::Dark => &SHELL_COLORS.0,
             ThemeMode::Light => &SHELL_COLORS.1,
         }
+    }
+
+    pub fn switch_track(&self, enabled: bool) -> Rgba {
+        rgb(if enabled {
+            self.action_bg
+        } else {
+            self.shell().switch_off
+        })
     }
 
     pub fn sidebar_bg(&self) -> Rgba {

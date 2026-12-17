@@ -132,6 +132,34 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(headings.filter({ hasText: "음성 입력" })).toHaveCount(1);
   });
 
+  test("shares the server quota summary between the rail and account details", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    const responses: string[] = [];
+    page.on("response", (response) => {
+      if (new URL(response.url()).pathname === "/api/usage/limits") responses.push(response.url());
+    });
+    const reading = page.waitForResponse(
+      (response) => new URL(response.url()).pathname === "/api/usage/limits" && response.ok(),
+    );
+    await page.goto(`${server.url}/settings/providers`);
+    const payload = await (await reading).json();
+    const entry = payload.summary.entries.find(
+      (item: { accountId: string }) => item.accountId === "desk-priority",
+    );
+    expect(entry.accountLabel).toBe("검증 계정");
+    const rail = page.getByTestId("settings-rail");
+    await expect(rail.getByRole("button", { name: /검증 계정/ })).toBeVisible();
+    await page
+      .getByTestId("provider-accounts-section")
+      .getByRole("button", { name: /서비스별 남은 한도/ })
+      .click();
+    await expect(
+      page.getByRole("dialog").getByText(entry.accountLabel, { exact: true }),
+    ).toBeVisible();
+    expect(responses).toHaveLength(1);
+  });
+
   test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
     page,
   }) => {
@@ -153,7 +181,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
     const section = page.getByTestId("provider-accounts-section");
     await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
-    const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+    const bundle = section.getByRole("button", { name: /서비스별 남은 한도/ });
     const summary = rail.getByRole("button", { name: /검증 계정/ });
     await expect(summary).toBeInViewport();
     await expect(links.getByRole("link")).toHaveCount(6);
@@ -244,7 +272,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       await back.press("Enter");
       await picker.locator('[data-section="providers"]').click();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
-      const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+      const bundle = section.getByRole("button", { name: /서비스별 남은 한도/ });
       await bundle.click();
       await expect(page.getByRole("dialog").last()).toBeVisible();
       await page.keyboard.press("Escape");

@@ -3,8 +3,10 @@ use crate::ui_components::{
     render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped,
     render_wrap_row_tight,
 };
+use desk_protocol::provider_accounts::{SubscriptionEntry, SubscriptionSummary};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, CapabilityId, HostDeploymentKind,
@@ -281,6 +283,9 @@ pub struct ProviderAccountsViewState {
     pub host_kind: HostDeploymentKind,
     pub is_b_off: bool,
     pub windows: Vec<RateLimitWindow>,
+    pub subscription_summary: Option<SubscriptionSummary>,
+    pub usage_refresh_at: Option<Instant>,
+    pub usage_failed: bool,
     pub account_failover: AccountFailoverSettings,
     pub busy: bool,
     pub error_message: Option<String>,
@@ -307,6 +312,9 @@ impl Default for ProviderAccountsViewState {
             host_kind: HostDeploymentKind::LocalOther,
             is_b_off: false,
             windows: Vec::new(),
+            subscription_summary: None,
+            usage_refresh_at: None,
+            usage_failed: false,
             account_failover: AccountFailoverSettings::default(),
             busy: false,
             error_message: None,
@@ -856,6 +864,64 @@ impl ProviderAccountsViewState {
         by_account
     }
 
+    pub(crate) fn apply_limits(
+        &mut self,
+        result: Result<desk_protocol::RateLimitsResponse, String>,
+        now: Instant,
+    ) {
+        self.usage_failed = result.is_err();
+        match result {
+            Ok(limits) => {
+                self.subscription_summary = limits.summary;
+                self.windows = limits.windows;
+            }
+            Err(_) => self.windows.clear(),
+        }
+        let ttl = self
+            .subscription_summary
+            .as_ref()
+            .map(|s| s.refresh_after_seconds)
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(60);
+        self.usage_refresh_at = now
+            .checked_add(Duration::from_secs(ttl))
+            .or_else(|| now.checked_add(Duration::from_secs(60)));
+    }
+
+    pub(crate) fn take_due_refresh(&mut self, now: Instant) -> bool {
+        self.usage_refresh_at.take_if(|at| *at <= now).is_some()
+    }
+
+    pub(crate) fn summary_entry(&self, meter: &StatusBarQuotaMeter) -> Option<&SubscriptionEntry> {
+        self.subscription_summary
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.provider == meter.provider_kind && entry.account_id == meter.account_key
+            })
+    }
+
+    pub(crate) fn append_subscription_windows(&self, meter: &mut StatusBarQuotaMeter) {
+        if meter.primary_window.is_none() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        for window in &self.windows {
+            if window.account_id.as_deref() == Some(&meter.account_key)
+                && window.provider == meter.provider_kind
+                && !window_expired(window, now)
+                && !meter.windows.iter().any(|w| {
+                    quota_period_name(&w.window_id) == quota_period_name(&window.window_id)
+                })
+            {
+                meter
+                    .windows
+                    .push(build_status_bar_window(window, now, None));
+            }
+        }
+    }
+
     pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
         self.status_bar_meters_at(chrono::Utc::now().timestamp(), None)
     }
@@ -869,6 +935,10 @@ impl ProviderAccountsViewState {
         let mut meters = Vec::new();
         for item in &self.accounts {
             let a = &item.account;
+            if self.subscription_summary.is_some() && a.auth_mode != ProviderAccountAuthMode::ApiKey
+            {
+                continue;
+            }
             let raw = by_account
                 .remove(&(a.provider_kind.as_str(), Cow::Borrowed(a.id.as_str())))
                 .unwrap_or_default();
@@ -910,6 +980,23 @@ impl ProviderAccountsViewState {
                 fallback,
                 warning,
             ));
+        }
+        if let Some(summary) = &self.subscription_summary {
+            for entry in &summary.entries {
+                if entry.account_id.trim().is_empty()
+                    || entry.provider.trim().is_empty()
+                    || self.is_provider_disabled(&entry.provider)
+                    || self.accounts.iter().any(|item| {
+                        item.account.id == entry.account_id
+                            && item.account.provider_kind == entry.provider
+                            && (!item.account.enabled || item.account.archived_at.is_some())
+                    })
+                {
+                    continue;
+                }
+                meters.push(subscription_meter(entry, self.usage_failed, now, offset));
+            }
+            return meters;
         }
         for ((provider, account), raw) in by_account {
             if !self.is_provider_disabled(provider) && raw.iter().any(|w| !window_expired(w, now)) {
@@ -1024,6 +1111,71 @@ pub fn display_provider_name(registry: &ProviderRegistry, kind: &str) -> String 
         return account_only.to_string();
     }
     kind.trim().to_string()
+}
+
+fn subscription_meter(
+    entry: &SubscriptionEntry,
+    failed: bool,
+    now: i64,
+    offset: Option<chrono::FixedOffset>,
+) -> StatusBarQuotaMeter {
+    let name = entry.display_name.trim();
+    let name = if name.is_empty() {
+        entry.provider.as_str()
+    } else {
+        name
+    };
+    let label = entry
+        .account_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != name)
+        .map_or_else(|| name.to_owned(), |s| format!("{name} · {s}"));
+    let state = if failed {
+        "failed"
+    } else if quota_reset_passed(entry.resets_at.as_deref(), now) {
+        "expired"
+    } else {
+        entry.state.as_str()
+    };
+    let remaining_percent = entry
+        .remaining_percent
+        .filter(|p| state == "available" && *p <= 100);
+    let is_limited = remaining_percent == Some(0);
+    let primary_window = remaining_percent.map(|p| {
+        let window_id = entry.window_id.clone().unwrap_or_else(|| "account".into());
+        StatusBarQuotaWindow {
+            window_label_ko: format!("{} 남음", quota_period_name(&window_id).1),
+            window_id,
+            remaining_percent: Some(p),
+            resets_at_short: entry
+                .resets_at
+                .as_deref()
+                .and_then(|raw| quota_reset_label(raw, offset)),
+            is_limited,
+            ..Default::default()
+        }
+    });
+    StatusBarQuotaMeter {
+        account_key: entry.account_id.clone(),
+        provider_kind: entry.provider.clone(),
+        label,
+        remaining_percent,
+        status_label_ko: remaining_percent.is_none().then(|| {
+            match state {
+                "unmetered" => "한도 미적용",
+                "expired" => "초기화 후 미확인",
+                "stale" => "이전 관측값",
+                "failed" => "한도 조회 실패",
+                _ => "한도 미확인",
+            }
+            .to_owned()
+        }),
+        is_limited,
+        windows: primary_window.iter().cloned().collect(),
+        primary_window,
+        ..Default::default()
+    }
 }
 
 fn window_expired(w: &RateLimitWindow, now: i64) -> bool {
@@ -2422,19 +2574,20 @@ fn render_provider_accounts_settings_observed_internal(
             let cb = on_action.clone();
             let pid = item.id.clone();
             let next_enabled = item.is_disabled;
-            let toggle_label = if item.is_disabled { "OFF" } else { "ON" };
-            row = row.child(toggle_chip(
-                palette,
-                ("provider-toggle-btn", idx),
-                toggle_label,
-                !item.is_disabled,
-                move || {
+            row = row.child(
+                crate::ui_components::render_settings_switch(
+                    ("provider-toggle-btn", idx),
+                    &item.display_name,
+                    !item.is_disabled,
+                    palette,
+                )
+                .on_click(move |_, _, _| {
                     cb(ProviderSettingsAction::ToggleProviderEnabled {
                         id: pid.clone(),
                         enabled: next_enabled,
                     });
-                },
-            ));
+                }),
+            );
         }
         providers_card = providers_card.child(row);
         if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
@@ -2816,6 +2969,80 @@ mod tests {
             make("agy", "Antigravity", &["antigravity"]),
             make("gemini", "Gemini", &[]),
         ])
+    }
+
+    #[test]
+    fn subscription_rail_reads_host_without_registration_and_keeps_account_boundaries() {
+        let mut state = ProviderAccountsViewState::default();
+        let limits = serde_json::from_value(json!({
+            "windows": [
+                {"provider":"future","accountId":"host:future","windowId":"5h","observedAt":"2026-12-17T00:00:00Z","status":"ok","usedPercent":11},
+                {"provider":"future","accountId":"other","windowId":"5h","observedAt":"2026-12-17T00:00:00Z","status":"ok","usedPercent":23}
+            ],
+            "summary":{"refreshAfterSeconds": 90, "entries":[
+                {"provider":"future","accountId":"host:future","displayName":"Future Tool","source":"host","state":"available","remainingPercent":0,"windowId":"weekly"},
+                {"provider":"future","accountId":"other","displayName":"Future Tool","source":"account","state":"unknown","accountLabel":"업무"}
+            ]}
+        })).unwrap();
+        let now = Instant::now();
+        state.apply_limits(Ok(limits), now);
+        assert!(!state.take_due_refresh(now + Duration::from_secs(89)));
+        assert!(state.take_due_refresh(now + Duration::from_secs(90)));
+        assert!(!state.take_due_refresh(now + Duration::from_secs(91)));
+        let mut meters = state.status_bar_meters();
+        let groups = crate::subscription_rail::groups(&state, &mut meters, None);
+        assert!(meters.is_empty());
+        assert_eq!(groups.len(), 1);
+        let accounts = &groups[0].accounts;
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].label, "Future Tool");
+        assert_eq!(accounts[0].remaining_percent, Some(0));
+        assert_eq!(accounts[0].windows[1].remaining_percent, Some(89));
+        assert_eq!(
+            groups[0]
+                .display_window(&state)
+                .and_then(|w| w.remaining_percent),
+            Some(0)
+        );
+        assert_eq!(accounts[1].label, "Future Tool · 업무");
+        assert!(accounts[1].windows.is_empty());
+        assert_eq!(accounts[1].status_label_ko.as_deref(), Some("한도 미확인"));
+        state.apply_limits(Err("offline".into()), now);
+        let failed = state.status_bar_meters();
+        assert_eq!(failed[0].remaining_percent, None);
+        assert_eq!(failed[0].status_label_ko.as_deref(), Some("한도 조회 실패"));
+        let legacy = serde_json::from_value(json!({"windows":[]})).unwrap();
+        state.apply_limits(Ok(legacy), now);
+        assert!(state.status_bar_meters().is_empty());
+    }
+
+    #[test]
+    fn subscription_rail_ignores_obsolete_percentages_and_nonmetered_accounts() {
+        let mut entry: SubscriptionEntry = serde_json::from_value(json!({
+            "provider":"future","accountId":"a","displayName":"Future","source":"account","state":"available",
+            "remainingPercent":34, "resetsAt":"2026-12-17T00:00:00Z"
+        })).unwrap();
+        let reset = chrono::DateTime::parse_from_rfc3339(entry.resets_at.as_deref().unwrap())
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            subscription_meter(&entry, false, reset - 1, None).remaining_percent,
+            Some(34)
+        );
+        assert_eq!(
+            subscription_meter(&entry, false, reset, None).remaining_percent,
+            None
+        );
+        for (state, caption) in [
+            ("unmetered", "한도 미적용"),
+            ("stale", "이전 관측값"),
+            ("expired", "초기화 후 미확인"),
+        ] {
+            entry.state = state.to_string();
+            let meter = subscription_meter(&entry, false, reset - 1, None);
+            assert_eq!(meter.status_label_ko.as_deref(), Some(caption));
+            assert_eq!(meter.remaining_percent, None);
+        }
     }
 
     #[test]

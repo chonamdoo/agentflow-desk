@@ -2004,6 +2004,53 @@ pub(crate) fn render_settings_button(
         .focus(|style| style.border_color(palette.active_border()))
 }
 
+pub(crate) fn render_settings_switch(
+    id: impl Into<gpui::ElementId>,
+    title: &str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    use crate::theme::settings_layout::{SWITCH_HEIGHT, SWITCH_INSET, SWITCH_KNOB, SWITCH_WIDTH};
+    let action = if enabled { "끄기" } else { "켜기" };
+    div()
+        .id(id)
+        .focusable()
+        .tab_index(0)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(SWITCH_WIDTH))
+        .h(px(component_size::CONTROL_MD))
+        .cursor_pointer()
+        .rounded(px(radius::MD))
+        .focus(|s| {
+            s.bg(rgb(palette.surface_card))
+                .shadow(palette.settings_outline(rgb(palette.ring).into()))
+        })
+        .tooltip(build_room_hint_tooltip(
+            format!("{title} {action}"),
+            palette,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .when(enabled, |d| d.justify_end())
+                .w(px(SWITCH_WIDTH))
+                .h(px(SWITCH_HEIGHT))
+                .px(px(SWITCH_INSET))
+                .rounded_full()
+                .bg(palette.switch_track(enabled))
+                .child(
+                    div()
+                        .rounded_full()
+                        .size(px(SWITCH_KNOB))
+                        .bg(rgb(palette.action_fg)),
+                ),
+        )
+}
+
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {
     div()
         .flex()

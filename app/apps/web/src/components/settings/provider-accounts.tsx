@@ -22,13 +22,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import { usageKeys } from "@/components/usage/api";
 import { PROVIDER_NAMES } from "@/components/usage/format";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
   failoverSettingsKey,
   providerAccountsKey,
-  providerUsageLimitsKey,
   useProviderAccountsList,
   useProviderUsageLimits,
 } from "@/lib/api/provider-accounts-api";
@@ -225,7 +225,7 @@ export function ProviderAccountsSettings({
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
     void queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
-    void queryClient.invalidateQueries({ queryKey: providerUsageLimitsKey });
+    void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
   };
 
   const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {
