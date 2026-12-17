@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::agy_account::{REVIEW_APP_DATA_DIR, REVIEW_HOME_DIR};
 use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
     is_any_routing_tool_call,
@@ -64,8 +65,6 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
-const REVIEW_HOME_DIR: &str = "agy-gated";
-const REVIEW_APP_DATA_DIR: &str = "review";
 const REVIEW_SETTINGS_FILE: &str = "settings.json";
 const REVIEW_SETTINGS_JSON: &str = "{\"toolPermission\":\"request-review\"}";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
@@ -3958,17 +3957,30 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
     )
 }
 
-fn prepare_review_home(data_dir: &Path) -> std::io::Result<PathBuf> {
+fn prepare_review_home(data_dir: &Path, profile: Option<&Path>) -> std::io::Result<PathBuf> {
     if !data_dir.is_absolute() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "server data dir must be an absolute path",
         ));
     }
-    let home = data_dir.join(REVIEW_HOME_DIR);
+    let base = data_dir.join(REVIEW_HOME_DIR);
+    let isolated = profile
+        .map(|path| {
+            crate::agy_account::isolated_acp_home(path)
+                .filter(|home| home.parent() == Some(base.as_path()))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid isolated profile",
+                    )
+                })
+        })
+        .transpose()?;
+    let home = isolated.as_ref().unwrap_or(&base);
     let app_dir = home.join(REVIEW_APP_DATA_DIR);
     std::fs::create_dir_all(data_dir)?;
-    for dir in [&home, &app_dir] {
+    for dir in std::iter::once(&base).chain(&isolated).chain([&app_dir]) {
         match std::fs::create_dir(dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -3991,7 +4003,7 @@ fn prepare_review_home(data_dir: &Path) -> std::io::Result<PathBuf> {
         let _ = std::fs::remove_file(&staged);
         return Err(err);
     }
-    std::fs::canonicalize(&home)
+    std::fs::canonicalize(home)
 }
 
 fn filter_sandbox_work_items_mcp(
@@ -4049,6 +4061,23 @@ where
         })?),
         None => None,
     };
+    let profile = crate::agy_account::isolated_home(&command)
+        .map_err(|err| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, err))?;
+    if let Some(profile) = profile.as_deref() {
+        let data_dir = request
+            .sandbox_host
+            .and_then(|host| host.data_dir.as_deref());
+        let args = data_dir
+            .filter(|root| crate::agy_account::valid_isolated_agy_profile(root, profile))
+            .and_then(|_| crate::agy_account::isolated_acp_args(profile))
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    "격리 계정의 실행 경로를 확인할 수 없습니다",
+                )
+            })?;
+        command.args(args);
+    }
     let sandbox_session = if crate::providers::is_read_only_or_unattended_permission(
         request.plan.tool_profile,
         request.plan.permission_policy,
@@ -4132,6 +4161,9 @@ where
     } else {
         None
     };
+    if let Some(profile) = &profile {
+        command.env("HOME", profile);
+    }
     if sandbox_session.is_none() && needs_server_review_home(request.plan.permission_policy) {
         let review_home = request
             .sandbox_host
@@ -4143,18 +4175,20 @@ where
                 )
             })
             .and_then(|data_dir| {
-                prepare_review_home(data_dir).map_err(|err| {
+                prepare_review_home(data_dir, profile.as_deref()).map_err(|err| {
                     CliTurnError::new(
                         crate::providers::CAPABILITY_UNAVAILABLE_CODE,
                         format!("AGY 승인 관문 설정을 준비하지 못했습니다: {err}"),
                     )
                 })
             })?;
-        command
-            .arg(GEMINI_DIR_FLAG)
-            .arg(&review_home)
-            .arg(APP_DATA_DIR_FLAG)
-            .arg(REVIEW_APP_DATA_DIR);
+        if profile.is_none() {
+            command
+                .arg(GEMINI_DIR_FLAG)
+                .arg(&review_home)
+                .arg(APP_DATA_DIR_FLAG)
+                .arg(REVIEW_APP_DATA_DIR);
+        }
     }
     command
         .stdin(Stdio::piped())
@@ -5985,8 +6019,8 @@ done
 
     #[test]
     fn review_home_rejects_relative_data_dir_and_redirected_folders() {
-        assert!(prepare_review_home(Path::new("")).is_err());
-        assert!(prepare_review_home(Path::new("relative/data")).is_err());
+        assert!(prepare_review_home(Path::new(""), None).is_err());
+        assert!(prepare_review_home(Path::new("relative/data"), None).is_err());
 
         let root =
             std::env::temp_dir().join(format!("af-acp-review-guard-{}", uuid::Uuid::new_v4()));
@@ -5996,7 +6030,7 @@ done
         std::fs::create_dir_all(&redirected_home).expect("data dir");
         std::os::unix::fs::symlink(&outside, redirected_home.join(REVIEW_HOME_DIR))
             .expect("symlink home");
-        assert!(prepare_review_home(&redirected_home).is_err());
+        assert!(prepare_review_home(&redirected_home, None).is_err());
 
         let redirected_app = root.join("data-app");
         std::fs::create_dir_all(redirected_app.join(REVIEW_HOME_DIR)).expect("home dir");
@@ -6007,7 +6041,7 @@ done
                 .join(REVIEW_APP_DATA_DIR),
         )
         .expect("symlink app dir");
-        assert!(prepare_review_home(&redirected_app).is_err());
+        assert!(prepare_review_home(&redirected_app, None).is_err());
         assert!(
             std::fs::read_dir(&outside)
                 .expect("outside")
@@ -6018,7 +6052,7 @@ done
 
         let real = root.join("data-real");
         std::fs::create_dir_all(&real).expect("real data dir");
-        let home = prepare_review_home(&real).expect("real review home");
+        let home = prepare_review_home(&real, None).expect("real review home");
         assert!(home.is_absolute());
         assert_eq!(
             home,

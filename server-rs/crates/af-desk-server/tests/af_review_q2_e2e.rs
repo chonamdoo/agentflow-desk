@@ -725,7 +725,11 @@ async fn start_rejects_a_regular_file_before_running_af() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request");
-    assert!(h.read_af_log().iter().all(|line| !line.starts_with("start ")));
+    assert!(
+        h.read_af_log()
+            .iter()
+            .all(|line| !line.starts_with("start "))
+    );
 }
 
 #[tokio::test]
@@ -2182,6 +2186,19 @@ mod policy_v9_e2e {
             .to_string();
 
         h.write_kit(&["afdesk/1", "afdesk/6", "afdesk/9"], &["claude", "codex"]);
+
+        h.write_show(&json!({"revision": "rev-before-setup"}));
+        let (st, unconfigured) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/af/review/status?projectId={pid}&refresh=1"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(unconfigured["revision"], json!("rev-before-setup"));
+        assert_eq!(unconfigured["hasExtendedPolicy"], json!(false));
+        assert_eq!(unconfigured["policyParseError"], Value::Null);
 
         h.write_show(&json!({
             "units": [

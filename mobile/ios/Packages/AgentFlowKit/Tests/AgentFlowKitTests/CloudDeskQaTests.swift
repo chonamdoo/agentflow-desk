@@ -626,6 +626,27 @@ final class CloudDeskQaTests: XCTestCase {
         XCTAssertEqual(QaOverallStatus.unknown.labelKo, "실행 미확인")
     }
 
+    func testBotDetailShowsOnlyRelatedRequestErrorsAndListFailures() {
+        let reducer = QaReducer()
+        let request = makeRequest()
+        let state = QaState(requests: [request])
+        let related = state.requests(forBotId: "bot", runId: request.afRun)
+        let empty = state.requests(forBotId: "other", runId: nil)
+        let missing = reducer.reduce(
+            state: state, intent: .loadFailed(code: "qa_request_not_found", message: "missing", requestId: "stale")
+        ).state
+        XCTAssertNotNil(missing.errorMessage)
+        XCTAssertNil(missing.errorMessage(for: empty))
+        XCTAssertNil(missing.errorMessage(for: related))
+        let failure = reducer.reduce(
+            state: state, intent: .mutationFailed(code: nil, message: "refused", requestId: request.requestId)
+        ).state
+        XCTAssertEqual(failure.errorMessage(for: related), "refused")
+        XCTAssertNil(failure.errorMessage(for: empty))
+        let offline = reducer.reduce(state: failure, intent: .loadFailed(code: nil, message: "offline")).state
+        XCTAssertEqual(offline.errorMessage(for: empty), "offline")
+    }
+
     func testQaDiscardStateTransitionAndReadonlyGating() {
         let reducer = QaReducer()
         let draft = makeRequest(requestId: "req-d", state: .draft)

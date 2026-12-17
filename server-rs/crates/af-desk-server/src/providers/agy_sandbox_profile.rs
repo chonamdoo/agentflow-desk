@@ -1436,7 +1436,14 @@ pub fn collect_default_read_policy_for(
             .iter()
             .any(|desk_dir| is_direct_profile_leaf_ci(&resolved, desk_dir))
     {
-        push_checked_allowed_subpath(&mut allowed_read_subpaths, &resolved, &denied_read_paths);
+        let resolved = if force_file_token_storage {
+            crate::agy_account::isolated_acp_home(&resolved)
+        } else {
+            Some(resolved)
+        };
+        if let Some(allowed) = resolved {
+            push_checked_allowed_subpath(&mut allowed_read_subpaths, &allowed, &denied_read_paths);
+        }
     }
 
     if let Some(resolved_cwd) = resolve_default_allowed_read_subpath(&abs_cwd)
@@ -2106,6 +2113,7 @@ mod tests {
             &my_bot_att,
             &my_skill_mcp,
             &active_profile_dir,
+            &crate::agy_account::isolated_acp_home(&active_profile_dir).unwrap(),
         ] {
             fs::create_dir_all(dir).expect("mkdir");
         }
@@ -2253,8 +2261,10 @@ mod tests {
             resolve_default_allowed_read_subpath(&my_bot_att).expect("canon bot att");
         let canon_skill_mcp =
             resolve_default_allowed_read_subpath(&my_skill_mcp).expect("canon skill mcp");
-        let canon_profile =
-            resolve_default_allowed_read_subpath(&active_profile_dir).expect("canon profile");
+        let canon_profile = resolve_default_allowed_read_subpath(
+            &crate::agy_account::isolated_acp_home(&active_profile_dir).unwrap(),
+        )
+        .expect("canon profile");
         let canon_clone = resolve_default_allowed_read_subpath(&clone_ws).expect("canon clone");
         assert!(
             policy

@@ -917,6 +917,17 @@ public struct BotLiveRunView: View {
         return currentDraft
     }
 
+    nonisolated static func headerState(
+        isPaused: Bool,
+        hasInterrupt: Bool,
+        isRunning: Bool
+    ) -> (character: BotCharacterState, card: CardState) {
+        if isPaused { return (.paused, .paused) }
+        if hasInterrupt { return (.needsYou, .needsYou) }
+        if isRunning { return (.working, .working) }
+        return (.idle, .idle)
+    }
+
     public nonisolated static func shouldAnchorToBottom(
         persistedCount: Int,
         streamCount: Int,
@@ -930,12 +941,17 @@ public struct BotLiveRunView: View {
         let state = viewModel.sessionState
         let canCompose = sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
         let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
-        ScrollView {
+        let header = Self.headerState(
+            isPaused: botSummary?.state == .paused,
+            hasInterrupt: state.activeInterrupt != nil,
+            isRunning: state.isRunning
+        )
+        let transcript = ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u3) {
                     BotCharacterView(
                         seed: botId,
-                        state: state.activeInterrupt != nil ? .needsYou : (state.isRunning ? .working : .idle),
+                        state: header.character,
                         size: 38,
                         groundColor: palette.bg
                     )
@@ -946,7 +962,7 @@ public struct BotLiveRunView: View {
                             .foregroundStyle(palette.fg3)
                     }
                     Spacer(minLength: 0)
-                    CardStateBadge(state: state.activeInterrupt != nil ? .needsYou : (state.isRunning ? .working : .idle))
+                    CardStateBadge(state: header.card)
                 }
 
                 if let botSummary {
@@ -1313,7 +1329,9 @@ public struct BotLiveRunView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+
+        VStack(spacing: AgentFlowSpace.u2) {
+            transcript
             VStack(spacing: AgentFlowSpace.u2) {
                 if let attachmentError {
                     RefusalNoticeBanner(title: "첨부할 수 없습니다", detail: attachmentError)
@@ -1381,6 +1399,7 @@ public struct BotLiveRunView: View {
                 )
             }
         }
+        .screenBackground(palette)
         .onChange(of: botId) { _, nextBotId in
             syncedDraftBotId = nextBotId
             draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text

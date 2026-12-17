@@ -95,6 +95,25 @@ const VALID_PAYLOADS = {
     bundleSha256: VALID_SHA256,
     updatedAt: NOW_ISO,
   },
+  "bot.memory.changed": {
+    botId: "bot-research-1",
+    noteId: "note-1",
+    action: "append",
+    rev: 1,
+    memoryGeneration: 1,
+  },
+  "bot.memory.forgotten": {
+    botId: "bot-research-1",
+    noteId: "note-1",
+    rev: 2,
+    forgottenAt: 1764057600000,
+    memoryGeneration: 2,
+  },
+  "bot.memory.expired": {
+    botId: "bot-research-1",
+    expiredNoteIds: ["note-2", "note-3"],
+    memoryGeneration: 3,
+  },
   "bot.genui_block": {
     blockId: "blk-1",
     botId: "bot-research-1",
@@ -160,7 +179,7 @@ const VALID_PAYLOADS = {
 } as const;
 
 describe("Bot Platform realtime WS event contracts", () => {
-  it("validates all 14 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
+  it("validates all 17 bot event types across payloads, BotRealtimeEvent, EventEnvelope, and WS messages", () => {
     expect(BOT_EVENT_TYPES).toEqual([
       "bot.updated",
       "bot.status_changed",
@@ -170,6 +189,9 @@ describe("Bot Platform realtime WS event contracts", () => {
       "bot.deliverable_sealed",
       "bot.workflow_updated",
       "bot.page_updated",
+      "bot.memory.changed",
+      "bot.memory.forgotten",
+      "bot.memory.expired",
       "bot.genui_block",
       "bot.chat.delta",
       "bot.chat.done",
@@ -206,6 +228,22 @@ describe("Bot Platform realtime WS event contracts", () => {
       expect(ServerToClientMessage.parse(wsMsg)).toEqual(wsMsg);
       expect(UiServerMessage.parse(wsMsg)).toEqual(wsMsg);
     }
+  });
+
+  it("accepts proposals without a generation and approvals with server provenance", () => {
+    const note = { botId: "bot-research-1", noteId: "note-1", rev: 1 };
+    const schema = BOT_EVENT_PAYLOADS["bot.memory.changed"];
+    expect(schema.safeParse({ ...note, action: "propose", status: "pending" }).success).toBe(true);
+    expect(
+      schema.safeParse({
+        ...note,
+        action: "approve",
+        provenance: "verified",
+        rev: 2,
+        memoryGeneration: 1,
+      }).success,
+    ).toBe(true);
+    expect(schema.safeParse({ ...note, action: "update" }).success).toBe(false);
   });
 
   it("rejects unknown fields on every bot event payload to prevent secret leakage", () => {

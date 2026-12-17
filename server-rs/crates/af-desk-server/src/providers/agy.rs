@@ -646,9 +646,17 @@ async fn run_agy_probe_command(
     let child_env = build_agy_probe_child_env(&parent_env, search_path, home, account_env);
 
     let mut cmd = crate::git_env::command_tokio_without_git_env(bin);
-    cmd.env_clear()
-        .envs(&child_env)
-        .args(subcommand.args())
+    cmd.env_clear().envs(&child_env);
+    if let Err(message) = crate::agy_account::bind_isolated_home(&mut cmd) {
+        return CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(message.to_string()),
+        };
+    }
+    cmd.args(subcommand.args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1134,6 +1142,7 @@ async fn discover_agy_models_cli(
         cmd.process_group(0);
     }
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
+    crate::agy_account::bind_isolated_home(&mut cmd)?;
 
     let mut child = cmd.spawn().map_err(|err| {
         sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))
@@ -1342,6 +1351,12 @@ async fn discover_agy_models_via_promptless_acp(
         cmd.process_group(0);
     }
     apply_agy_discovery_env(&mut cmd, child_env, extra_env);
+    if let Some(profile) = crate::agy_account::bind_isolated_home(&mut cmd)? {
+        cmd.args(
+            crate::agy_account::isolated_acp_args(&profile)
+                .ok_or("격리 계정의 실행 경로를 확인할 수 없습니다")?,
+        );
+    }
 
     let mut child = cmd.spawn().map_err(|err| {
         sanitize_discovery_error(&format!("Failed to spawn {}: {err}", bin_path.display()))

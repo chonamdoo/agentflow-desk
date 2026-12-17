@@ -36,7 +36,7 @@ import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
-import { SidebarFooter } from "./sidebar-footer";
+import { SidebarFooter, SidebarHistory } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
 import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
@@ -577,21 +577,27 @@ export function Sidebar({
 
       <SidebarUpdateNotice />
 
-      <div className="flex flex-col gap-[var(--s0_5u)] border-t border-[var(--line,var(--sidebar-border))] px-[var(--s3u)] py-[var(--s2u)]">
+      <div className="flex shrink-0 items-center gap-[var(--s1u)] border-t border-line px-[var(--s3u)] py-[var(--s2u)] has-[+fieldset]:pt-[var(--s1u)] has-[+fieldset]:pb-[var(--s0_5u)]">
         <NavRow
           href="/settings"
+          className="flex-1 gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2"
           exact={false}
           link={{ to: "/settings/$section", params: { section: "general" } }}
         >
           <Settings
-            className="size-4 shrink-0 text-muted-foreground"
+            className="size-[calc(var(--sz-icon-lg)-var(--shell-stroke))] shrink-0"
             data-testid="sidebar-settings-link"
           />
           <span className="min-w-0 flex-1 truncate">{t("footer.settings")}</span>
         </NavRow>
+        {!onClose && (
+          <>
+            <SidebarHistory />
+            <SidebarFooter desktop />
+          </>
+        )}
       </div>
-
-      <SidebarFooter />
+      {onClose && <SidebarFooter />}
       <SubscriptionStrip activeId={selectedSession?.accountId} />
       {botCtxMenu && (
         <DsContextMenu

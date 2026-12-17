@@ -461,6 +461,7 @@ public struct RootView: View {
             let sessionScope = stores.connection.state.activeProfile?.scope
             let bot = stores.bots.state.bots.first { $0.id == botId }
             let currentRunId = bot?.activeRunId ?? stores.bots.state.queuedRunIds[botId] ?? runId
+            let qaRequests = stores.qa.state.requests(forBotId: botId, runId: currentRunId)
             let canToggleMcp = sessionScope == .standard
             BotLiveRunView(
                 botId: botId,
@@ -552,10 +553,10 @@ public struct RootView: View {
                 handoffsByRunId: stores.bots.state.handoffsByRunId,
                 workflowBusyRunIds: stores.bots.state.workflowBusyRunIds,
                 workflowError: stores.bots.state.workflowError,
-                qaRequests: stores.qa.state.requests(forBotId: botId, runId: currentRunId),
+                qaRequests: qaRequests,
                 qaNodeOnline: stores.qa.state.nodeOnline,
                 qaSubmitting: stores.qa.state.isSubmitting,
-                qaError: stores.qa.state.errorMessage,
+                qaError: stores.qa.state.errorMessage(for: qaRequests),
                 onApproveQa: { stores.qa.send(.approve($0)) },
                 onDiscardQa: { stores.qa.send(.discard($0)) },
                 onRerunQaPlatform: { req, platform in

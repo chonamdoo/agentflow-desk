@@ -268,7 +268,7 @@ fn candidate_indices(rows: &[Value], overview: bool) -> Vec<usize> {
         .collect()
 }
 
-fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
+pub(super) fn review_stats(palette: &ThemePalette, stats: &Value, rows: &[Value]) -> Div {
     let remaining = rows.iter().filter(|r| needs_review(r)).count();
     let counts = [
         (
