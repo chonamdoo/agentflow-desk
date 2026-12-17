@@ -24,7 +24,7 @@ for (const surface of ["wide", "touch"]) {
           env: (base, env) => ({
             ...env,
             AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
-            AFDESK_TEST_PROVIDER_BIN: providerBin(base, provider, log),
+            AFDESK_TEST_PROVIDER_BIN: providerBin(base, provider, log, "protocol"),
           }),
         });
         try {
@@ -136,7 +136,7 @@ for (const surface of ["wide", "touch"]) {
           ]);
           for (const key of ["issue", "quoteRefs", "excludeMemoryIds"])
             expect(starts[0]).not.toHaveProperty(key);
-          expect(calls()).toHaveLength(1);
+          expect(calls()).toEqual([provider]);
           await capture("sent");
         } finally {
           await server.stop();

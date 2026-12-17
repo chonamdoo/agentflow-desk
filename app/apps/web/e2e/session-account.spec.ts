@@ -91,7 +91,7 @@ for (const provider of ["claude", "codex", "agy"]) {
       expect((await restricted()).status).toBe(401);
       expect((await detail()).session.accountId).toBe(second);
       await page.goto(`${server.url}${path}`);
-      const trigger = page.getByRole("button", { name: /Provider and model:/ });
+      const trigger = page.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ });
       const select = page.getByLabel("프로바이더 계정 선택");
       await trigger.click();
       await expect(select).toHaveValue(second);
