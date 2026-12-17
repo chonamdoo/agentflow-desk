@@ -2,7 +2,7 @@ import type { AccountLoginCommandResponse, ProviderAccountWithStatus } from "@co
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, KeyRound, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import { PROVIDER_NAMES } from "@/components/usage/format";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
@@ -169,10 +170,43 @@ function ModelSettingsRow() {
   );
 }
 
-export function ProviderAccountsSettings() {
+function PriorityAccount({ items }: { items: ProviderAccountWithStatus[] }) {
+  const { lang } = useI18n();
+  const first = items
+    .filter(
+      ({ account, status }) =>
+        account.enabled && !account.archivedAt && account.id === status.accountId,
+    )
+    .sort((a, b) => a.account.priority - b.account.priority)[0];
+  if (!first) return null;
+  const { account } = first;
+  const name = PROVIDER_NAMES[account.providerKind] ?? account.providerKind;
+  const method =
+    account.authMode === "subscription_cli"
+      ? lang === "ko"
+        ? "구독"
+        : "Subscription"
+      : authModeLabel(account.authMode);
+  return (
+    <SettingRow
+      label={`${name} · ${account.label}`}
+      help={
+        lang === "ko"
+          ? "계정 목록에서 우선순위가 가장 높습니다."
+          : "Highest priority in the account list."
+      }
+    >
+      <span className="inline-flex rounded-[var(--r-sm)] border border-line bg-s1 px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]">
+        {method}
+      </span>
+    </SettingRow>
+  );
+}
+
+export function ProviderAccountsSettings({ children }: { children?: ReactNode }) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { data, isLoading } = useProviderAccountsList();
+  const { data, isLoading, isError } = useProviderAccountsList();
   const { data: usageLimits } = useProviderUsageLimits();
   const [addOpen, setAddOpen] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -248,18 +282,25 @@ export function ProviderAccountsSettings() {
   const formattedLoginCommand = loginInfo ? formatIsolatedLoginCommand(loginInfo) : "";
 
   return (
-    <>
-      <SettingsSection testId="provider-accounts-section" title="계정">
+    <div data-testid="provider-accounts-section">
+      <SettingsSection rows title="계정">
+        {!isBOff && !isError && <PriorityAccount items={accounts} />}
         <SubscriptionStrip bundle />
         <ModelSettingsRow />
-        <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
-          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-            <div className="min-w-0 flex-1">
-              <div className="t-ui font-medium text-foreground">계정 관리</div>
-              <div className="t-2xs ink3 mt-[var(--s1u)]">
-                {isLoading ? "불러오는 중" : `계정 ${accounts.length}개 · 사용량, 별칭과 자동 전환`}
-              </div>
-            </div>
+        <SettingRow
+          label="계정 관리"
+          help={
+            isLoading
+              ? "불러오는 중"
+              : isError
+                ? "계정 목록을 불러오지 못했습니다."
+                : `계정 ${accounts.length}개 · 사용량, 별칭과 자동 전환`
+          }
+        >
+          <div
+            className="flex items-center flex-wrap gap-[var(--s2u)]"
+            data-testid="settings-account-actions"
+          >
             <Button asChild variant="outline" size="sm">
               <Link to="/reports">내 사용량</Link>
             </Button>
@@ -273,12 +314,19 @@ export function ProviderAccountsSettings() {
               <Plus className="mr-[var(--s1u)] size-[var(--sz-icon-sm)]" /> 계정 추가
             </Button>
           </div>
+        </SettingRow>
+      </SettingsSection>
+      {children}
+      <SettingsSection title="계정 세부 설정">
+        <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
           <p className="text-xs text-muted-foreground">
             {hostKind === "cloud_vm"
               ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
               : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
           </p>
-          {isLoading ? (
+          {isError ? (
+            <p role="alert">계정 목록을 불러오지 못했습니다.</p>
+          ) : isLoading ? (
             <p className="text-xs text-muted-foreground">계정 목록 불러오는 중…</p>
           ) : accounts.length === 0 ? (
             <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
@@ -481,6 +529,6 @@ export function ProviderAccountsSettings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

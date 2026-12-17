@@ -311,7 +311,7 @@ const roles: { role: Exclude<Role, "worker">; label: string; help: string }[] = 
 
 const roleCopy = {
   orchestrator: ["총괄", "홈에서 여러 프로젝트의 요청을 조율합니다."],
-  pm: ["프로젝트 매니저", "프로젝트별로 업무를 맡습니다."],
+  pm: ["프로젝트 매니저", "프로젝트별로 계획과 작업을 맡습니다."],
   agent: ["에이전트", "새 코딩 대화에서 사용할 모델입니다."],
 } as const;
 
@@ -331,121 +331,136 @@ export function ProviderSettings() {
   };
   // The same checks as the setup checklist, so the two screens never disagree.
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
+  const roleRow = ({ role, label, help }: (typeof roles)[number]) => {
+    const current = settings.providers[role];
+    const auto = current.provider === "auto";
+    return (
+      <SettingRow
+        key={role}
+        label={ko ? roleCopy[role][0] : label}
+        help={ko ? roleCopy[role][1] : help}
+      >
+        <div className="set-model">
+          <ModelPicker
+            providers={enabledProviders}
+            align="end"
+            placeholder={ko ? "기본 모델" : "Auto"}
+            value={
+              auto
+                ? null
+                : { provider: current.provider, model: current.model, effort: current.effort }
+            }
+            onChange={(next) => update({ providers: { [role]: next } })}
+            footer={(close) => (
+              <>
+                {role !== "agent" && (
+                  <p className="text-xs text-muted-foreground px-[var(--s2u)]">
+                    {ko
+                      ? "프로바이더를 바꾸면 다음 메시지부터 새 대화가 시작됩니다."
+                      : "Changing providers starts a new conversation with your next message."}
+                  </p>
+                )}
+                <PickerFooterChoice
+                  active={auto}
+                  onClick={() => {
+                    update({
+                      providers: { [role]: { provider: "auto", model: null, effort: null } },
+                    });
+                    close();
+                  }}
+                >
+                  {ko
+                    ? "사용 가능한 첫 프로바이더의 기본 모델"
+                    : "Auto: the first ready provider and its default model"}
+                </PickerFooterChoice>
+              </>
+            )}
+          />
+        </div>
+      </SettingRow>
+    );
+  };
+
   return (
     <>
       <SettingsSection
+        rows
+        testId="settings-default-roles"
         title={ko ? "역할별 기본 모델" : "Defaults per role"}
-        description={
-          ko
-            ? "총괄이나 프로젝트 매니저의 프로바이더를 바꾸면 다음 메시지부터 새 대화가 시작됩니다."
-            : "Each role can run on any provider. Changing the provider of the orchestrator or of project managers starts a fresh conversation for them on their next message."
-        }
       >
-        {roles.map(({ role, label, help }) => {
-          const current = settings.providers[role];
-          const auto = current.provider === "auto";
-          return (
-            <SettingRow
-              key={role}
-              label={ko ? roleCopy[role][0] : label}
-              help={ko ? roleCopy[role][1] : help}
-            >
-              <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
-                <ModelPicker
-                  providers={enabledProviders}
-                  align="end"
-                  placeholder={ko ? "기본 모델" : "Auto"}
-                  value={
-                    auto
-                      ? null
-                      : { provider: current.provider, model: current.model, effort: current.effort }
-                  }
-                  onChange={(next) => update({ providers: { [role]: next } })}
-                  footer={(close) => (
-                    <PickerFooterChoice
-                      active={auto}
-                      onClick={() => {
-                        update({
-                          providers: { [role]: { provider: "auto", model: null, effort: null } },
-                        });
-                        close();
-                      }}
-                    >
-                      {ko
-                        ? "사용 가능한 첫 프로바이더의 기본 모델"
-                        : "Auto: the first ready provider and its default model"}
-                    </PickerFooterChoice>
-                  )}
-                />
-              </div>
-            </SettingRow>
-          );
-        })}
+        {roles.filter((item) => item.role !== "agent").map(roleRow)}
       </SettingsSection>
-      <ProviderAccountsSettings />
-      <SettingsSection
-        title={ko ? "설치된 프로바이더" : "Installed providers"}
-        description={
-          ko
-            ? "비활성화한 프로바이더는 새 대화와 자동 전환에 사용하지 않습니다."
-            : "Detected on this machine and reused with their own logins. Disable any provider you don't want offered or auto-selected."
-        }
-      >
-        {providers.map((p) => {
-          const availability = providerAvailability(p.id, checks);
-          const disabled = disabledSet.has(p.id);
-          return (
-            <SettingRow
-              key={p.id}
-              label={p.displayName}
-              help={
-                disabled
-                  ? ko
-                    ? "새 대화와 자동 전환에서 제외됩니다."
-                    : "Disabled for new sessions, auto-selection and fallbacks."
-                  : availability.ready
+      <ProviderAccountsSettings>
+        <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
+          {providers.map((p) => {
+            const availability = providerAvailability(p.id, checks);
+            const disabled = disabledSet.has(p.id);
+            return (
+              <SettingRow
+                key={p.id}
+                label={p.displayName}
+                help={
+                  disabled
                     ? ko
-                      ? `모델 ${p.models.length}개 · 사용 가능`
-                      : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
-                    : (availability.detail ?? undefined)
-              }
-            >
-              <div className="flex items-center gap-2.5">
-                <span
-                  className="mk shrink-0"
-                  data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
-                  aria-hidden="true"
-                >
+                      ? "새 대화와 자동 전환에서 제외됩니다."
+                      : "Disabled for new sessions, auto-selection and fallbacks."
+                    : availability.ready
+                      ? ko
+                        ? `모델 ${p.models.length}개 · 사용 가능`
+                        : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
+                      : (availability.detail ?? undefined)
+                }
+              >
+                <div className="flex items-center gap-[var(--s2_5u)]">
+                  <span
+                    className="mk shrink-0"
+                    data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
+                    aria-hidden="true"
+                  >
+                    {disabled ? (
+                      <CircleMinus className="size-[var(--s3_5u)]" />
+                    ) : availability.ready ? (
+                      <CheckCircle2 className="size-[var(--s3_5u)]" />
+                    ) : (
+                      <AlertTriangle className="size-[var(--s3_5u)]" />
+                    )}
+                  </span>
+                  <ProviderMark
+                    provider={p.id}
+                    className={cn(
+                      "size-[var(--sz-icon-lg)]",
+                      disabled && "opacity-[var(--op-muted)]",
+                    )}
+                  />
                   {disabled ? (
-                    <CircleMinus className="size-3.5" />
+                    <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
                   ) : availability.ready ? (
-                    <CheckCircle2 className="size-3.5" />
+                    <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
+                      {ko ? "사용 가능" : "Ready"}
+                    </span>
                   ) : (
-                    <AlertTriangle className="size-3.5" />
+                    <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
+                      {availability.reason}
+                    </span>
                   )}
-                </span>
-                <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
-                {disabled ? (
-                  <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
-                ) : availability.ready ? (
-                  <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
-                    {ko ? "사용 가능" : "Ready"}
-                  </span>
-                ) : (
-                  <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
-                    {availability.reason}
-                  </span>
-                )}
-                <Switch
-                  checked={!disabled}
-                  onCheckedChange={(checked) => toggleProvider(p.id, checked)}
-                  aria-label={ko ? `${p.displayName} 사용` : `Enable ${p.displayName}`}
-                  data-testid={`provider-toggle-${p.id}`}
-                />
-              </div>
-            </SettingRow>
-          );
-        })}
+                  <Switch
+                    checked={!disabled}
+                    onCheckedChange={(checked) => toggleProvider(p.id, checked)}
+                    aria-label={ko ? `${p.displayName} 사용` : `Enable ${p.displayName}`}
+                    data-testid={`provider-toggle-${p.id}`}
+                  />
+                </div>
+              </SettingRow>
+            );
+          })}
+        </SettingsSection>
+      </ProviderAccountsSettings>
+      <SettingsSection
+        rows
+        testId="settings-agent-default"
+        title={ko ? "코딩 대화" : "Coding sessions"}
+      >
+        {roles.filter((item) => item.role === "agent").map(roleRow)}
       </SettingsSection>
       <SettingsSection title={ko ? "자동 전환" : "Automatic switching"}>
         <SettingRow

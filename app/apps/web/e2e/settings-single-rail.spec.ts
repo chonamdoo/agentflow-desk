@@ -24,7 +24,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await server?.stop();
   });
 
-  test("renders single 270px rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
+  test("renders shared workspace rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -70,10 +70,10 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     });
 
     expect(layout.visibleAsideCount).toBe(1);
-    expect(layout.railWidth).toBe(270);
+    expect(layout.railWidth).toBe(243);
     expect(layout.railHeight).toBe(800);
     expect(layout.headHeight).toBe(56);
-    expect(layout.h1X).toBe(385);
+    expect(layout.h1X).toBe(372);
     expect(layout.h1Width).toBe(780);
     expect(layout.h1FontSize).toBe("27px");
     expect(layout.overflowX).toBe(0);
@@ -100,6 +100,60 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
     await expect(page.getByTestId("statusbar-connection")).toHaveCount(0);
     expect(pageErrors).toEqual([]);
+  });
+
+  test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
+    page,
+  }) => {
+    const account = await page.request.post(`${server.url}/api/provider-accounts`, {
+      headers: { authorization: `Bearer ${server.token}` },
+      data: {
+        id: "desk-priority",
+        label: "검증 계정",
+        providerKind: "codex",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        profileDir: "profiles/desk-priority",
+        enabled: true,
+      },
+    });
+    expect(account.ok()).toBeTruthy();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const rail = page.getByTestId("settings-rail");
+    const links = rail.getByRole("navigation");
+    const defaults = page.getByTestId("settings-default-roles");
+    const picker = 'button[data-composer-picker="model"]';
+    await expect(defaults.locator(picker)).toHaveCount(2);
+    await expect(page.getByTestId("settings-agent-default").locator(picker)).toHaveCount(1);
+    await expect(defaults.locator(".card")).toHaveCount(0);
+    await expect(defaults.locator(picker).first()).toHaveCSS("height", "40px");
+    const section = page.getByTestId("provider-accounts-section");
+    await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
+    const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+    const summary = rail.getByRole("button", { name: /검증 계정/ });
+    await expect(summary).toBeInViewport();
+    await expect(links.getByRole("link")).toHaveCount(6);
+    await expect(rail.getByTestId("sidebar-search-btn")).toHaveCSS("height", "36px");
+    const top = await links.boundingBox();
+    await rail.locator('[data-section="about"]').scrollIntoViewIfNeeded();
+    expect(await links.boundingBox()).toEqual(top);
+    await expect(summary).toBeInViewport();
+    for (const opener of [summary, bundle]) {
+      await opener.click();
+      await expect(page.getByRole("dialog").last()).toContainText("검증 계정");
+      await page.keyboard.press("Escape");
+      await expect(opener).toBeFocused();
+    }
+    await rail.getByTestId("sidebar-filter-input").fill("일정");
+    await expect(links.getByRole("link")).toHaveCount(1);
+    await expect(links.getByRole("link")).toHaveAttribute("href", "/schedules");
+    await page.setViewportSize({ width: 820, height: 460 });
+    await rail.locator('[data-section="about"]').click();
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
+    await rail.getByTestId("settings-exit-btn").click();
+    await page.waitForURL((u) => u.pathname === "/");
   });
 
   test("keeps >=44px coarse touch targets and single-tap exit at 360x740", async ({ browser }) => {
