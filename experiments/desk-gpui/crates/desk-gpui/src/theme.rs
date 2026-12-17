@@ -1080,6 +1080,14 @@ impl ThemePalette {
         rgb(self.agents[index % self.agents.len()])
     }
 
+    pub fn selected_ink(&self) -> Rgba {
+        rgb(self.brand_amber)
+    }
+
+    pub fn selected_surface(&self) -> Rgba {
+        rgb(self.brand_tile_bg)
+    }
+
     pub fn sidebar_active_bg(&self) -> Rgba {
         match self.mode {
             ThemeMode::Dark => rgb(self.s2),
@@ -2010,6 +2018,15 @@ mod tests {
                 assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
             }
             assert_ne!(p.surface_elevated, p.surface_popover);
+        }
+    }
+
+    #[test]
+    fn subscription_rail_selection_and_headings_keep_contrast_in_both_modes() {
+        for palette in [DARK_PALETTE, LIGHT_PALETTE] {
+            for background in [palette.selected_surface(), rgb(palette.bg)] {
+                assert!(contrast_ratio(palette.selected_ink(), background) >= 4.5);
+            }
         }
     }
 

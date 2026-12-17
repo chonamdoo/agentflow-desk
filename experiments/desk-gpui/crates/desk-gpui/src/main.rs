@@ -18330,13 +18330,10 @@ impl DeskApp {
                     .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .text_size(px(type_scale::BODY))
-                    .text_color(rgb(if page == link.page {
-                        palette.action_bg
-                    } else {
-                        palette.fg
-                    }))
+                    .text_color(rgb(palette.fg))
                     .when(page == link.page, |d| {
-                        d.bg(palette.tint_bg(palette.action_bg))
+                        d.bg(palette.selected_surface())
+                            .text_color(palette.selected_ink())
                     })
                     .when(page != link.page, |d| d.hover(|s| s.bg(rgb(palette.s2))))
                     .focus(|s| s.border_1().border_color(palette.active_border()))
@@ -18510,7 +18507,7 @@ impl DeskApp {
                         div()
                             .pt(px(space::S3U))
                             .text_size(px(type_scale::BODY))
-                            .text_color(rgb(palette.action_bg))
+                            .text_color(palette.selected_ink())
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("계정"),
                     )
