@@ -178,6 +178,71 @@ class StateJourneyRealServerAvdTest {
     }
 
     @Test
+    fun botPauseRequiresConfirmationAndPreservesOtherBots() {
+        val args = InstrumentationRegistry.getArguments()
+        val server = requireNotNull(args.getString("afdesk_server_url")).trimEnd('/')
+        val owner = requireNotNull(args.getString("afdesk_owner_token"))
+        require(Uri.parse(server).host == "127.0.0.1" && owner.isNotBlank())
+        val nonce = UUID.randomUUID().toString().take(8)
+        val selected = "확인 $nonce"
+        fun create(name: String): String {
+            val response = rawCall(
+                server,
+                owner,
+                "POST",
+                "/api/bots",
+                """{"displayName":"$name","kind":"assistant","role":"ops","autonomyLevel":1}""",
+            )
+            require(response.status in 200..201) { "Create bot failed: ${response.status}" }
+            val root = json.parseToJsonElement(response.body).jsonObject
+            return ((root["bot"] as? JsonObject) ?: root).getValue("botId").jsonPrimitive.content
+        }
+        fun states(): Map<String, String> {
+            val response = rawCall(server, owner, "GET", "/api/bots")
+            assertEquals(200, response.status)
+            val rows = json.parseToJsonElement(response.body).jsonObject.getValue("bots") as JsonArray
+            return rows.associate { row ->
+                val bot = row.jsonObject
+                bot.getValue("botId").jsonPrimitive.content to bot.getValue("state").jsonPrimitive.content
+            }
+        }
+
+        val control = create("대조 $nonce")
+        val target = create(selected)
+        val before = states()
+        assertTrue(target != control)
+        assertEquals("active", before[control])
+        assertEquals("active", before[target])
+        val pair = issuePairUri(server, owner, MobileScope.MOBILE_STANDARD.wire)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
+        composeRule.withRealServerMainActivity(intent) {
+            completeInitialPairing(skipOptionalPermissions = true)
+            composeRule.openBotsFromDrawer()
+            waitForScrollableText(selected, 15_000L)
+            scrollToAndClick(selected)
+            val notice = "${selected}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다."
+            fun openConfirmation() {
+                waitForText("이 봇 멈추기", 10_000L)
+                scrollToAndClick("이 봇 멈추기")
+                waitForText(notice, 5_000L)
+                assertEquals(before, states())
+            }
+            openConfirmation()
+            scrollToAndClick("취소")
+            composeRule.waitUntil(timeoutMillis = 5_000L) { !hasAnyNodeWithText(notice) }
+            assertEquals(before, states())
+            openConfirmation()
+            scrollToAndClick("멈추기")
+            waitForText("다시 켜기", 10_000L)
+            assertEquals(before + (target to "paused"), states())
+            scrollToAndClick("다시 켜기")
+            waitForText("이 봇 멈추기", 10_000L)
+            assertEquals(before, states())
+        }
+    }
+
+    @Test
     fun t1_realAppRotationProcessRestorePermissionDenialAndDeepLinkConvergence() {
         val args = readArgs()
         val context = ApplicationProvider.getApplicationContext<Context>()
