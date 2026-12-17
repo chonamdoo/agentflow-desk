@@ -203,9 +203,11 @@ async function collect(plan, from, folder, previous, reserve) {
 }
 
 function readHistory(stateFile,key,number) {
-  const history = existsSync(stateFile) ? read(stateFile) : null
-  check(!history || authentic(history,key),'invalid_history_signature')
-  const record = history ? JSON.parse(history.payload) : { number, attempts:[] }
+  if (!existsSync(stateFile)) return {number,attempts:[]}
+  const history = read(stateFile)
+  check(typeof history?.payload==='string' && typeof history.signature==='string' &&
+    authentic(history,key),'invalid_history_signature')
+  const record = JSON.parse(history.payload)
   check(record.number===number && Array.isArray(record.attempts),'invalid_history')
   return record
 }

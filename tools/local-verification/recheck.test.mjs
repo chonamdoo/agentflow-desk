@@ -14,7 +14,7 @@ function setup(t) {
   t.after(()=>rmSync(home,{recursive:true,force:true}))
   const cwd=join(home,'repo')
   mkdirSync(cwd)
-  const options={cwd,encoding:'utf8',timeout:10000,env:{HOME:home,PATH:home+':/usr/bin:/bin'}}
+  const options={cwd,encoding:'utf8',timeout:10000,env:{HOME:home,GIT_ALLOW_PROTOCOL:'file',PATH:home+':/usr/bin:/bin'}}
   const git=(...args)=>execFileSync('git',args,options).trim()
   const repo='example/project', branch='main', project='fixture'
   git('init','-q')
@@ -32,6 +32,7 @@ function setup(t) {
 case "$*" in
   "api repos/example/project/pulls/7") printf "%s" "$SNAPSHOT" ;;
   "api repos/example/project/branches/main") printf "%s" "$BRANCH" ;;
+  "api --method POST repos/example/project/statuses/"*) exit 0 ;;
   *) exit 2 ;;
 esac
 `,{mode:0o700})
@@ -50,7 +51,7 @@ esac
   const attempt={head,round:1,outcome:'passed',receiptDigest:digest(envelope.payload)}
   const record=extra=>save(history,seal({number:7,attempts:[{...attempt,...extra}]},privateKey))
   record({})
-  const check=()=>spawnSync(process.execPath,[join(home,'verify.mjs'),'check','7'],options)
+  const check=(args=['check','7'])=>spawnSync(process.execPath,[join(home,'verify.mjs'),...args],options)
   return {check,record,history,proof,source,git,env:options.env}
 }
 
@@ -92,4 +93,17 @@ test('check rejects superseded success and unauthenticated history',t=>{
   assert.match(check().stderr,/invalid_history_signature/)
   rmSync(history)
   assert.match(check().stderr,/not_current/)
+})
+
+test('invalid history cannot start a new attempt or pass recheck',t=>{
+  const {check,history}=setup(t)
+  for (const value of [null,false,0,'',{}]) {
+    save(history,value)
+    const before=readFileSync(history,'utf8')
+    for (const result of [check(),check(['7'])]) {
+      assert.equal(result.status,1)
+      assert.match(result.stderr,/invalid_history_signature/)
+    }
+    assert.equal(readFileSync(history,'utf8'),before)
+  }
 })
