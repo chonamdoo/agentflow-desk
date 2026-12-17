@@ -41,8 +41,9 @@ CREATE TRIGGER p4_room_reply_chain_created AFTER INSERT ON p4_room_chains BEGIN
     INSERT INTO p4_room_reply_chains(room_id,chain_id) VALUES(NEW.room_id,NEW.chain_id);
 END;
 CREATE TRIGGER p4_room_reply_chain_state AFTER UPDATE OF state ON p4_rooms BEGIN
-    UPDATE p4_room_reply_chains SET completed=(NEW.state='COMPLETED')
-    WHERE room_id=NEW.room_id AND chain_id=NEW.active_chain_id;
+    UPDATE p4_room_reply_chains SET completed=1
+    WHERE NEW.state='COMPLETED' AND room_id=NEW.room_id
+      AND chain_id=COALESCE(NEW.active_chain_id,OLD.active_chain_id);
 END;
 CREATE TRIGGER p4_room_reply_message_deleted AFTER DELETE ON p4_room_messages BEGIN
     UPDATE p4_room_reply_chains SET invalidated=1

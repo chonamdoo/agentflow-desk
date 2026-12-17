@@ -1466,7 +1466,7 @@ pub async fn run_journey_t0_classified(
                             .as_str()
                             .filter(|s| !s.is_empty())
                             .ok_or_else(|| step_precondition("missing messageId".into()))?;
-                        sb.wait_for_room_replies(rid, chain, origin)
+                        sb.wait_for_room_replies(rid, chain, origin, &api.expected_recipients)
                             .await
                             .map_err(|e| map_check(&step.id, is_last_step, e))?;
                     }

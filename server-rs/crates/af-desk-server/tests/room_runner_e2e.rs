@@ -6592,44 +6592,53 @@ async fn room_reply_progress_distinguishes_reverse_duplicate_and_stale_answers()
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let (_, issued) = fixture
-        .request(
-            Method::POST,
-            "/api/network/mobile-pair",
-            json!({"allowLoopback":true,"scope":"mobile:standard"}),
-        )
-        .await;
-    let (status,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
-        "code":issued["code"],"env":issued["environmentId"],"deviceId":"reply-progress","deviceName":"reply-progress","platform":"ios"
-    })).await;
-    assert_eq!(status, StatusCode::OK);
-    let token = session["sessionToken"].as_str().unwrap();
-    assert_eq!(
-        fixture
-            .response(token, Method::GET, &url, Value::Null)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    let id = session["sessionId"].as_str().unwrap();
-    assert_eq!(
-        fixture
+    for scope in ["mobile:standard", "mobile:readonly"] {
+        let (_, issued) = fixture
             .request(
-                Method::DELETE,
-                &format!("/api/mobile/devices/{id}"),
-                Value::Null
+                Method::POST,
+                "/api/network/mobile-pair",
+                json!({"allowLoopback":true,"scope":scope}),
             )
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        fixture
-            .response(token, Method::GET, &url, Value::Null)
-            .await
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+            .await;
+        let (status,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+        "code":issued["code"],"env":issued["environmentId"],"deviceId":format!("reply-progress-{}",scope.split_once(':').unwrap().1),"deviceName":"reply-progress","platform":"ios"
+    })).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session["sessionToken"].as_str().unwrap();
+        assert_eq!(
+            fixture
+                .response(token, Method::GET, &url, Value::Null)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (_, detail) = fixture
+            .request_as(token, Method::GET, &path, Value::Null)
+            .await;
+        let (_, progress) = fixture
+            .request_as(token, Method::GET, &url, Value::Null)
+            .await;
+        assert_eq!(detail.get("replyProgress"), progress.get("replyProgress"));
+        let id = session["sessionId"].as_str().unwrap();
+        assert_eq!(
+            fixture
+                .request(
+                    Method::DELETE,
+                    &format!("/api/mobile/devices/{id}"),
+                    Value::Null
+                )
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            fixture
+                .response(token, Method::GET, &url, Value::Null)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     assert_eq!(fixture.call_count(), 0);
     drop(reopened);
     fixture.finish().await;
@@ -6724,6 +6733,34 @@ async fn room_reply_progress_does_not_rebuild_deleted_or_incomplete_evidence() {
 }
 
 #[tokio::test]
+async fn room_reply_progress_does_not_bind_a_late_request_after_halt() {
+    use af_desk_db::rooms::reply::ReplyAttempt;
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let db = fixture.open_db();
+    let room = "halted-route";
+    db.create_or_upsert_p4_room(
+        &json!({"roomId":room,"mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+    )
+    .unwrap();
+    let (chain, _) = reply_origin(&db, room, "Q1");
+    let sent = db
+        .send_p4_room_message(room, &json!({"content":"Q2","sendMode":"steer"}))
+        .unwrap();
+    let origin = sent["message"]["messageId"].as_str().unwrap();
+    db.halt_p4_room(room, &json!({})).unwrap();
+    let attempt = ReplyAttempt::new(room, &chain, origin, "bot-a", &["bot-a".to_owned()]);
+    attempt.prepare(&db).unwrap();
+    attempt.started(&db).unwrap();
+    assert_eq!(
+        db.room_reply_progress(room, &chain).unwrap().unwrap(),
+        json!({"chainId":chain})
+    );
+    drop(db);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn room_reply_progress_omits_pending_routing_and_freezes_the_first_resolution() {
     use af_desk_db::rooms::reply::ReplyAttempt;
     let fixture = Fixture::start().await;
@@ -6753,9 +6790,15 @@ async fn room_reply_progress_omits_pending_routing_and_freezes_the_first_resolut
             .is_none()
     );
     for bot in ["bot-b", "bot-a"] {
-        ReplyAttempt::new(room, &chain, q2, bot, &[bot.to_owned()])
-            .prepare(&db)
-            .unwrap();
+        ReplyAttempt::new(
+            room,
+            &chain,
+            q2,
+            bot,
+            &[format!(" {bot} "), String::new(), bot.to_owned()],
+        )
+        .prepare(&db)
+        .unwrap();
     }
     let (_, body) = fixture.request(Method::GET, &url, Value::Null).await;
     let pairs = body["replyProgress"]["pairs"].as_array().unwrap();

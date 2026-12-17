@@ -1134,12 +1134,13 @@ impl OutOfProcessSandbox {
         room_id: &str,
         chain_id: &str,
         origin_id: &str,
+        expected: &[String],
     ) -> Result<(), CheckError> {
         let path = format!("/api/bots/rooms/{room_id}/chains/{chain_id}/reply-progress");
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let payload = self.poll_get_ok(&path, "room replies").await?;
-            if all_replies_match(&payload, chain_id, origin_id) {
+            if all_replies_match(&payload, chain_id, origin_id, expected) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1698,20 +1699,27 @@ pub fn resolve_default_paths(
     })
 }
 
-fn all_replies_match(payload: &Value, chain: &str, origin: &str) -> bool {
+fn all_replies_match(payload: &Value, chain: &str, origin: &str, expected: &[String]) -> bool {
     let progress = &payload["replyProgress"];
-    payload["chainId"] == chain
+    let mut pending: std::collections::HashSet<_> = expected.iter().map(|s| s.as_str()).collect();
+    !pending.is_empty()
+        && pending.len() == expected.len()
+        && !pending.contains("")
+        && payload["chainId"] == chain
         && progress["chainId"] == chain
         && progress["complete"] == true
         && progress["pairs"].as_array().is_some_and(|pairs| {
             let mut ids = std::collections::HashSet::new();
-            pairs.iter().any(|pair| pair["originMessageId"] == origin)
-                && pairs.iter().all(|pair| {
-                    pair["executed"] == true
-                        && pair["replyMessageId"]
-                            .as_str()
-                            .is_some_and(|id| !id.is_empty() && ids.insert(id))
-                })
+            pairs.iter().all(|pair| {
+                pair["originMessageId"] == origin
+                    && pair["executed"] == true
+                    && pair["recipientId"]
+                        .as_str()
+                        .is_some_and(|id| pending.remove(id))
+                    && pair["replyMessageId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && ids.insert(id))
+            }) && pending.is_empty()
         })
 }
 
@@ -1720,14 +1728,29 @@ mod tests {
     #[test]
     fn room_replies_require_the_sent_chain_and_each_unique_answer() {
         let mut value = serde_json::json!({"chainId":"c","replyProgress":{"chainId":"c","complete":true,"pairs":[
-            {"originMessageId":"q1","executed":true,"replyMessageId":"a"},
-            {"originMessageId":"q2","executed":true,"replyMessageId":"b"}
+            {"originMessageId":"q2","recipientId":"bot1","executed":true,"replyMessageId":"a"},
+            {"originMessageId":"q2","recipientId":"bot2","executed":true,"replyMessageId":"b"}
         ]}});
-        assert!(super::all_replies_match(&value, "c", "q2"));
-        assert!(!super::all_replies_match(&value, "other", "q2"));
-        assert!(!super::all_replies_match(&value, "c", "other"));
+        let expected = ["bot1".to_string(), "bot2".to_string()];
+        assert!(super::all_replies_match(&value, "c", "q2", &expected));
+        let mut missing = value.clone();
+        missing["replyProgress"]["pairs"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(!super::all_replies_match(&missing, "c", "q2", &expected));
+        assert!(!super::all_replies_match(&value, "other", "q2", &expected));
+        assert!(!super::all_replies_match(&value, "c", "other", &expected));
         for (target, mutation) in [
             ("/replyProgress/complete", serde_json::json!(false)),
+            (
+                "/replyProgress/pairs/1/recipientId",
+                serde_json::json!("bot1"),
+            ),
+            (
+                "/replyProgress/pairs/1/originMessageId",
+                serde_json::json!("q1"),
+            ),
             ("/replyProgress/chainId", serde_json::json!("other")),
             (
                 "/replyProgress/pairs/0/replyMessageId",
@@ -1741,7 +1764,7 @@ mod tests {
         ] {
             let field = value.pointer_mut(target).unwrap();
             let previous = std::mem::replace(field, mutation);
-            assert!(!super::all_replies_match(&value, "c", "q2"));
+            assert!(!super::all_replies_match(&value, "c", "q2", &expected));
             *value.pointer_mut(target).unwrap() = previous;
         }
     }

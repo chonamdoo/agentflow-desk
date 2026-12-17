@@ -79,6 +79,8 @@ pub struct ApiStep {
     pub body: Option<Value>,
     pub expect_status: u16,
     pub wait_terminal: Option<String>,
+    #[serde(default)]
+    pub expected_recipients: Vec<String>,
     pub expect_terminal_status: Option<String>,
     pub wait_invocations: Option<usize>,
     pub wait_poll_ms: Option<u64>,

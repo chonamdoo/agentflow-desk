@@ -374,9 +374,9 @@ function ScopedBotsPage({
     };
     const unsubscribe = useConnectionStore.subscribe((current, previous) => {
       if (
-        current.auth === "unauthorized" ||
-        current.disconnected ||
-        current.checkingDrafts ||
+        (current.auth === "unauthorized" && previous.auth !== "unauthorized") ||
+        (current.disconnected && !previous.disconnected) ||
+        (current.checkingDrafts && !previous.checkingDrafts) ||
         current.hostInstanceId !== previous.hostInstanceId ||
         current.accountScope !== previous.accountScope ||
         (previous.draftScope &&

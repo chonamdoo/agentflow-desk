@@ -34,7 +34,7 @@ pub(super) fn register(
             .collect(),
         _ => return Ok(()),
     };
-    freeze(tx, room, chain, origin, &targets)
+    freeze(tx, room, chain, origin, &targets, false)
 }
 
 fn freeze(
@@ -43,12 +43,21 @@ fn freeze(
     chain: &str,
     origin: &str,
     targets: &[String],
+    running: bool,
 ) -> Result<(), DbError> {
+    let mut seen = std::collections::HashSet::new();
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|s| s.trim())
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
     if targets.is_empty() || tx.execute(
         "UPDATE p4_room_reply_origins SET recipient_count=json_array_length(?4), recipients=?4
          WHERE room_id=?1 AND chain_id=?2 AND origin_message_id=?3 AND recipient_count IS NULL
-         AND EXISTS (SELECT 1 FROM p4_room_reply_chains WHERE chain_id=?2 AND room_id=?1 AND NOT invalidated)",
-        params![room, chain, origin, serde_json::to_string(targets)?],
+         AND EXISTS (SELECT 1 FROM p4_room_reply_chains WHERE chain_id=?2 AND room_id=?1 AND NOT invalidated AND NOT completed)
+         AND (NOT ?5 OR EXISTS (SELECT 1 FROM p4_rooms WHERE room_id=?1 AND active_chain_id=?2
+             AND state IN ('TURN_ACTIVE','ROUTING')))",
+        params![room, chain, origin, serde_json::to_string(&targets)?,running],
     )? == 0 {
         return Ok(());
     }
@@ -99,7 +108,7 @@ impl ReplyAttempt {
     fn update(&self, db: &DeskDb, started: bool) -> Result<(), DbError> {
         db.with_write_tx(|tx| {
             let origin = self.origin(tx)?;
-            freeze(tx, &self.room, &self.chain, &origin, &self.targets)?;
+            freeze(tx, &self.room, &self.chain, &origin, &self.targets, true)?;
             let binding=params![self.room,self.chain,origin,self.recipient,self.generation];
             if started {
                 tx.execute(

@@ -4523,7 +4523,7 @@ async fn execute_room_chain(
             chain_deep_drill_used = true;
         }
 
-        let attempt = expected_chain_id
+        let mut attempt = expected_chain_id
             .as_deref()
             .zip(trigger_message_id.as_deref())
             .map(|(chain, origin)| {
@@ -4543,7 +4543,7 @@ async fn execute_room_chain(
             && let Err(error) = run_db(&runtime.db, move |db| binding.prepare(db)).await
         {
             eprintln!("room reply target confirmation failed: {error}");
-            return;
+            attempt = None;
         }
         let turn_started = std::time::Instant::now();
         match execute_single_room_bot_cli(
