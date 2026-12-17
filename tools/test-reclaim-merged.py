@@ -399,6 +399,92 @@ class Probes(unittest.TestCase):
 
 
 class TmpEntries(Base):
+    def test_in_place_overwrite_after_copy_is_kept(self):
+        self.tree("overwrite", "MERGED", 76)
+        path = self.tmp / "af-76.log"
+        path.write_text("old")
+        copy = API["shutil"].copy2
+
+        def overwrite(src, dest, **kwargs):
+            result = copy(src, dest, **kwargs)
+            if src == path:
+                src.write_text("new contents")
+            return result
+
+        with patch.object(API["shutil"], "copy2", side_effect=overwrite):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertEqual(path.read_text(), "new contents")
+
+    def test_unlinked_file_stays_pinned_until_replacement_is_rejected(self):
+        self.tree("tmp-reuse", "MERGED", 73)
+        path = self.tmp / "af-73-evidence.log"
+        path.write_text("old")
+        original = path.stat()
+        opened = []
+        real_open = os.open
+        copy = API["shutil"].copy2
+
+        def capture(name, *args, **kwargs):
+            fd = real_open(name, *args, **kwargs)
+            if Path(name) == path:
+                opened.append(fd)
+            return fd
+
+        def replace(src, dest, **kwargs):
+            result = copy(src, dest, **kwargs)
+            if src == path:
+                path.unlink()
+                path.write_text("new")
+                self.assertTrue(opened)
+                self.assertTrue(os.path.samestat(original, os.fstat(opened[0])))
+                self.assertFalse(os.path.samestat(original, path.stat()))
+            return result
+
+        with patch.object(os, "open", side_effect=capture), patch.object(API["shutil"], "copy2", side_effect=replace):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertEqual(path.read_text(), "new")
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
+    def test_recreated_tmp_directory_and_links_are_not_moved(self):
+        self.tree("tmp-recreate", "MERGED", 74)
+        path = self.tmp / "af-74-run"
+        path.mkdir()
+        original = path.stat()
+        link = self.tmp / "af-74-other"
+        link.symlink_to(path, target_is_directory=True)
+
+        def replace():
+            self.after_first_fetch = None
+            path.rmdir()
+            path.mkdir()
+            self.assertFalse(os.path.samestat(original, path.stat()))
+
+        self.after_first_fetch = replace
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertEqual(rows[str(link)]["decision"], "keep")
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(path.is_dir())
+
+    def test_failed_tmp_open_keeps_item(self):
+        self.tree("pin-failure", "MERGED", 75)
+        path = self.tmp / "af-75.log"
+        path.write_text("keep")
+        real_open = os.open
+
+        def refuse(name, *args, **kwargs):
+            if Path(name) == path:
+                raise PermissionError()
+            return real_open(name, *args, **kwargs)
+
+        with patch.object(os, "open", side_effect=refuse):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertEqual(path.read_text(), "keep")
+
     def test_replacement_at_same_tmp_path_is_not_moved(self):
         self.tree("owner-switch", "MERGED", 70)
         entry = self.tmp / "af-70-evidence.log"

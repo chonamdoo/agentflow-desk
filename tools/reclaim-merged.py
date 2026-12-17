@@ -1,4 +1,5 @@
 import argparse
+from contextlib import ExitStack
 import fnmatch
 import json
 import os
@@ -95,7 +96,7 @@ def gh_issue_state(repo):
 
 def probe_processes():
     names = []
-    done = subprocess.run(["lsof", "-n", "-Fn"], capture_output=True, text=True)
+    done = subprocess.run(["lsof", "-n", "-Fn", "-p", f"^{os.getpid()}"], capture_output=True, text=True)
     if done.returncode != 0 or not done.stdout:
         raise ProbeError(f"lsof rc={done.returncode}")
     names.extend(line[1:] for line in done.stdout.splitlines() if line.startswith("n/"))
@@ -273,12 +274,34 @@ def judge(entry, ctx):
             "evidence": pick(ignored, path, EVIDENCE_GLOBS), "ignored_secrets": pick(ignored, path, SECRET_GLOBS)}
 
 
-def file_identity(path):
+def identity(info):
+    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode),
+            info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+def pin_tmp(path, pins, stack):
     info = os.lstat(path)
-    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        return None
+    if stack is None:
+        return identity(info)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    pinned = identity(os.fstat(fd))
+    if pinned != identity(info):
+        return None
+    pins[str(path)] = fd
+    return pinned
 
 
-def judge_tmp(child, ctx):
+def tmp_matches(row, pins):
+    fd = pins.get(row["path"])
+    return fd is not None and row["identity"] == identity(os.fstat(fd)) == identity(os.lstat(row["path"]))
+
+
+def judge_tmp(child, ctx, pins=None, stack=None):
     match = re.match(r"^af-(\d+)(?:[-._].*)?$", child.name)
     if not match:
         return None
@@ -288,10 +311,6 @@ def judge_tmp(child, ctx):
         return None
     row = {"kind": "tmp", "path": str(child), "pr": owner["number"], "state": owner["state"],
            "merge_sha": (owner.get("mergeCommit") or {}).get("oid"), "pr_head": owner["headRefOid"]}
-    try:
-        row["identity"] = file_identity(child)
-    except OSError:
-        return {**row, "decision": "keep", "reason": "missing"}
     rchild = real(child)
     if child.name.endswith(".lock"):
         return {**row, "decision": "keep", "reason": "lock-file"}
@@ -309,6 +328,14 @@ def judge_tmp(child, ctx):
         return {**row, "decision": "keep", "reason": "probe-failed"}
     if in_use(child, ctx["names"]):
         return {**row, "decision": "keep", "reason": "in-use"}
+    try:
+        row["identity"] = pin_tmp(child, pins, stack)
+    except FileNotFoundError:
+        return {**row, "decision": "keep", "reason": "missing"}
+    except OSError:
+        return {**row, "decision": "keep", "reason": "inspection-failed"}
+    if row["identity"] is None:
+        return {**row, "decision": "keep", "reason": "unverified-entry"}
     return {**row, "decision": "reclaim", "reason": "merged-owner-unused", "evidence": tmp_evidence(child)}
 
 
@@ -339,7 +366,7 @@ def build_ctx(args, repo, fetch_prs, probe, issue_state):
     }
 
 
-def plan(ctx):
+def plan(ctx, pins, stack):
     rows = []
     for entry in ctx["trees"]:
         rows.append(judge(entry, ctx))
@@ -348,7 +375,7 @@ def plan(ctx):
         if not base.is_dir():
             continue
         for child in sorted(base.iterdir()):
-            row = judge_tmp(child, ctx)
+            row = judge_tmp(child, ctx, pins, stack)
             if row:
                 rows.append(row)
     return rows
@@ -456,7 +483,13 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
     except (RuntimeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
         print(f"reclaim-merged: {err}", file=sys.stderr)
         return 2
-    rows = plan(ctx)
+    with ExitStack() as stack:
+        return execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack)
+
+
+def execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack):
+    pins = {}
+    rows = plan(ctx, pins, stack if args.apply else None)
     for r in rows:
         if r["decision"] == "reclaim":
             r["size_kb"] = size_kb(r["path"])
@@ -473,6 +506,8 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
                 continue
             try:
                 changed = recheck(r, args, repo, fetch_prs, probe, issue_state)
+                if not changed and r["kind"] == "tmp" and not tmp_matches(r, pins):
+                    changed = "changed-before-move"
             except (RuntimeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
                 changed = f"recheck-failed:{err}"
             if changed:
@@ -491,7 +526,7 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
             try:
                 unchanged = (
                     unchanged_worktree(r, repo) if r["kind"] == "worktree"
-                    else file_identity(r["path"]) == r["identity"]
+                    else tmp_matches(r, pins)
                 )
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 unchanged = False
