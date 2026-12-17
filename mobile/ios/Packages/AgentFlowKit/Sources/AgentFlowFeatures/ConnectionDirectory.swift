@@ -446,6 +446,10 @@ private struct ChannelBrowser: View {
         if !loading && errors.isEmpty && entries.isEmpty {
             EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
         }
+        if !loading && !entries.isEmpty {
+            let label = errors.isEmpty && entries.count == rows.count ? "전체 연결" : "검색 결과"
+            SectionHeading(text: "\(label) · \(entries.count)")
+        }
         ForEach(entries) { item in
             NavigationLink {
                 ChannelDetails(scope: scope, entry: item, projects: directory.projects, bots: directory.bots)
