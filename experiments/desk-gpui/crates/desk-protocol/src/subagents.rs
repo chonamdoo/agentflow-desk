@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::transcript::{Item, ItemStatus, SessionSnapshot, SubagentStats, Thread};
 use crate::types::LiveStreamSupport;
@@ -142,7 +143,8 @@ impl SubagentChildProjection {
         let Some(control_session_id) = self.control.control_session_id() else {
             return Err(SubagentStopDenial::ObservationOnly);
         };
-        if control_session_id.trim().is_empty() {
+        let control_session_id = control_session_id.trim();
+        if control_session_id.is_empty() || control_session_id == self.session_id.trim() {
             return Err(SubagentStopDenial::ObservationOnly);
         }
         Ok(SubagentStopPlan {
@@ -206,10 +208,13 @@ fn resolve_non_cyclic_parent(
     let mut visited = HashSet::new();
     visited.insert(child_thread_id);
     let mut cursor = candidate;
-    while let Some(thread) = threads_by_id.get(cursor) {
+    loop {
         if !visited.insert(cursor) {
             return fallback_parent.to_string();
         }
+        let Some(thread) = threads_by_id.get(cursor) else {
+            break;
+        };
         match thread
             .parent_thread_id
             .as_deref()
@@ -380,6 +385,30 @@ impl SubagentParentProjection {
             parent_final_result,
             children,
         }
+        .validated_controls()
+    }
+
+    fn validated_controls(mut self) -> Self {
+        let mut targets = HashMap::new();
+        for target in self
+            .children
+            .iter()
+            .filter_map(|c| c.control.control_session_id())
+        {
+            *targets.entry(target.trim().to_owned()).or_insert(0usize) += 1;
+        }
+        for child in &mut self.children {
+            if let Some(target) = child.control.control_session_id() {
+                let target = target.trim();
+                if target.is_empty()
+                    || target == self.session_id.trim()
+                    || targets.get(target) != Some(&1)
+                {
+                    child.control = SubagentControlCapability::ObservationOnly;
+                }
+            }
+        }
+        self
     }
 
     pub fn child(&self, child_thread_id: &str) -> Option<&SubagentChildProjection> {
@@ -400,7 +429,7 @@ impl SubagentParentProjection {
 pub struct SubagentControlCoordinator {
     projection: SubagentParentProjection,
     active_child_thread_id: Option<String>,
-    pending_stop_children: HashSet<String>,
+    pending_stop_children: HashMap<String, Arc<SubagentStopPlan>>,
     side_effect_count: usize,
     connected: bool,
 }
@@ -418,7 +447,7 @@ impl SubagentControlCoordinator {
                 parent_autonomy,
             ),
             active_child_thread_id: None,
-            pending_stop_children: HashSet::new(),
+            pending_stop_children: HashMap::new(),
             side_effect_count: 0,
             connected: true,
         }
@@ -426,9 +455,9 @@ impl SubagentControlCoordinator {
 
     pub fn from_projection(projection: SubagentParentProjection) -> Self {
         Self {
-            projection,
+            projection: projection.validated_controls(),
             active_child_thread_id: None,
-            pending_stop_children: HashSet::new(),
+            pending_stop_children: HashMap::new(),
             side_effect_count: 0,
             connected: true,
         }
@@ -440,6 +469,9 @@ impl SubagentControlCoordinator {
 
     pub fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+        if !connected {
+            self.pending_stop_children.clear();
+        }
     }
 
     pub fn projection(&self) -> &SubagentParentProjection {
@@ -451,7 +483,7 @@ impl SubagentControlCoordinator {
     }
 
     pub fn is_stopping(&self, child_thread_id: &str) -> bool {
-        self.pending_stop_children.contains(child_thread_id)
+        self.pending_stop_children.contains_key(child_thread_id)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -490,25 +522,36 @@ impl SubagentControlCoordinator {
         &mut self,
         child_thread_id: &str,
         ctx: &SubagentStopContext,
-    ) -> Result<SubagentStopPlan, SubagentStopDenial> {
+    ) -> Result<Arc<SubagentStopPlan>, SubagentStopDenial> {
         if !self.connected || !ctx.connected {
             return Err(SubagentStopDenial::Offline);
         }
-        if self.pending_stop_children.contains(child_thread_id) {
+        if self.pending_stop_children.contains_key(child_thread_id) {
             return Err(SubagentStopDenial::AlreadyStopping);
         }
         let Some(child) = self.projection.child(child_thread_id) else {
             return Err(SubagentStopDenial::ChildNotFound);
         };
-        let plan = child.evaluate_stop(ctx)?;
+        let plan = Arc::new(child.evaluate_stop(ctx)?);
         self.pending_stop_children
-            .insert(plan.child_thread_id.clone());
+            .insert(plan.child_thread_id.clone(), plan.clone());
         self.side_effect_count = self.side_effect_count.saturating_add(1);
         Ok(plan)
     }
 
+    pub fn stop_failed(&mut self, plan: &Arc<SubagentStopPlan>) -> bool {
+        let Some(current) = self.pending_stop_children.get(&plan.child_thread_id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, plan) {
+            return false;
+        }
+        self.pending_stop_children.remove(&plan.child_thread_id);
+        true
+    }
+
     pub fn on_disconnected(&mut self) {
-        self.connected = false;
+        self.set_connected(false);
     }
 
     pub fn reconcile_snapshot(
@@ -525,14 +568,22 @@ impl SubagentControlCoordinator {
     }
 
     pub fn reconcile_projection(&mut self, next: SubagentParentProjection) {
+        let next = next.validated_controls();
         let prev_session = self.projection.session_id.clone();
         if next.session_id != prev_session {
             self.active_child_thread_id = None;
             self.pending_stop_children.clear();
         } else {
-            self.pending_stop_children.retain(|cid| {
-                next.child(cid)
-                    .is_some_and(|c| c.status == ItemStatus::InProgress)
+            self.pending_stop_children.retain(|cid, plan| {
+                next.child(cid).is_some_and(|c| {
+                    c.status == ItemStatus::InProgress
+                        && c.parent_thread_id == plan.parent_thread_id
+                        && c.control.control_session_id() == Some(plan.target_session_id.as_str())
+                        && self
+                            .projection
+                            .child(cid)
+                            .is_some_and(|old| old.item_id == c.item_id)
+                })
             });
             if let Some(active_cid) = self.active_child_thread_id.as_deref()
                 && next.child(active_cid).is_none()
@@ -559,6 +610,7 @@ impl SubagentControlCoordinator {
         provider_support: LiveStreamSupport,
         parent_autonomy: SubagentAutonomyLevel,
     ) {
+        self.pending_stop_children.clear();
         self.connected = true;
         self.reconcile_snapshot(snapshot, provider_support, parent_autonomy);
     }
@@ -712,6 +764,98 @@ mod tests {
             auth_revoked: false,
             connected: true,
         }
+    }
+
+    #[test]
+    fn subagent_parent_and_ambiguous_stop_targets_are_observation_only() {
+        let snapshot = SessionSnapshot {
+            seq: 1,
+            session: make_session("parent", "부모"),
+            project_archived: false,
+            threads: vec![make_thread("parent", "root", None, "부모")],
+            turns: Vec::new(),
+            items: [
+                ("a", " parent "),
+                ("b", "shared"),
+                ("c", " shared "),
+                ("d", "child-d"),
+                ("e", "child-e"),
+            ]
+            .into_iter()
+            .map(|(child, target)| {
+                make_subagent_record(
+                    "parent",
+                    "root",
+                    child,
+                    "in_progress",
+                    child,
+                    None,
+                    Some(target),
+                )
+            })
+            .collect(),
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        let mut coord = SubagentControlCoordinator::from_snapshot(
+            &snapshot,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let ctx = base_ctx("parent", "root");
+        for id in ["a", "b", "c"] {
+            assert!(
+                coord
+                    .projection()
+                    .child(id)
+                    .unwrap()
+                    .control
+                    .is_observation_only()
+            );
+            assert_eq!(
+                coord.request_stop_child(id, &ctx),
+                Err(SubagentStopDenial::ObservationOnly)
+            );
+        }
+        assert_eq!(coord.side_effect_count(), 0);
+        let d = coord.request_stop_child("d", &ctx).unwrap();
+        let e = coord.request_stop_child("e", &ctx).unwrap();
+        assert!(coord.stop_failed(&d));
+        assert!(coord.is_stopping("e"));
+        let retry = coord.request_stop_child("d", &ctx).unwrap();
+        assert!(!coord.stop_failed(&d));
+        assert!(coord.is_stopping("d"));
+        assert!(coord.stop_failed(&retry));
+        assert!(coord.stop_failed(&e));
+        let old = coord.request_stop_child("e", &ctx).unwrap();
+        coord.on_disconnected();
+        assert!(!coord.is_stopping("e"));
+        coord.on_reconnected(
+            &snapshot,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let pending = coord.request_stop_child("e", &ctx).unwrap();
+        assert!(!coord.stop_failed(&old));
+        coord.close_and_reopen(
+            &snapshot,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        assert!(!coord.stop_failed(&pending));
+        assert!(coord.request_stop_child("e", &ctx).is_ok());
+    }
+
+    #[test]
+    fn subagent_parent_cycle_is_detected_without_child_metadata() {
+        let parent = make_thread("parent", "peer", Some("missing"), "형제");
+        let threads = HashMap::from([("peer", &parent)]);
+        assert_eq!(
+            resolve_non_cyclic_parent("missing", Some("peer"), "root", &threads),
+            "root"
+        );
     }
 
     #[test]

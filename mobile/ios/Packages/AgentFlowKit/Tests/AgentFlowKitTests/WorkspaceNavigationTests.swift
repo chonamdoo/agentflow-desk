@@ -176,6 +176,11 @@ final class WorkspaceNavigationTests: XCTestCase {
             sessions: [ProjectSessionSummary(id: "same", projectId: "b", title: "정산", status: "done")]
         )
         let directory = [first, second]
+        let recent = WorkspaceMatches.recentConversations(directory)
+        XCTAssertEqual(Set(recent.map(\.id)), [
+            WorkspaceMatches.Conversation.ID(project: "a", session: "same"),
+            WorkspaceMatches.Conversation.ID(project: "b", session: "same")
+        ])
         let combined = WorkspaceMatches(directory, query: "  정산  api ")
         XCTAssertTrue(combined.projects.isEmpty)
         XCTAssertEqual(combined.conversations.map(\.project.id), ["a"])

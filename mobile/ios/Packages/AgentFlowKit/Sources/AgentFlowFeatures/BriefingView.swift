@@ -402,7 +402,10 @@ public struct BriefingView: View {
         .modifier(WorkspaceDrawer(
             quickAccessPresented: $quickAccessPresented,
             searching: $searching,
-            onTarget: { target($0) },
+            onTarget: { project in
+                target(project)
+                composerFocused = false
+            },
             orchestrator: orchestrator,
             connection: connection,
             projects: projects,

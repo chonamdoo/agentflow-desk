@@ -786,6 +786,9 @@ describe("CodeIntelPanel", () => {
     expect(first.getAttribute("tabindex")).toBe("0");
     expect(screen.getByRole("tab", { name: "이동" }).getAttribute("tabindex")).toBe("-1");
     first.focus();
+    expect(fireEvent.keyDown(first, { key: "ArrowLeft", altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(first, { key: "ArrowRight", metaKey: true })).toBe(true);
+    expect(document.activeElement).toBe(first);
     fireEvent.keyDown(first, { key: "ArrowRight" });
     const second = screen.getByRole("tab", { name: "이동" });
     expect(second.getAttribute("aria-selected")).toBe("true");

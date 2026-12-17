@@ -64,6 +64,26 @@ private final class ParityStubSigner: BiometricSigner, @unchecked Sendable {
 }
 
 final class BotParityTests: XCTestCase {
+    func testLegacyCalendarPreservesUpcomingAndDistinguishesEmptyWindow() throws {
+        let payload = """
+        {"upcoming":[
+          {"routineId":"scheduled","botId":"a","status":"upcoming","scheduledAtMs":1000},
+          {"routineId":"running","botId":"b","status":"running","scheduledAtMs":2000}
+        ]}
+        """
+        func mapped(_ json: String) throws -> ScheduleCalendarSnapshot {
+            let dto = try JSONDecoder().decode(ScheduleCalendarResponseDTO.self, from: Data(json.utf8))
+            return DtoMapper.mapScheduleCalendar(dto)
+        }
+        let legacy = try mapped(payload)
+        XCTAssertNil(legacy.calendarOccurrences)
+        XCTAssertEqual(legacy.upcomingRows.map(\.routineId), ["scheduled", "running"])
+        let empty = try mapped(payload.replacingOccurrences(of: "{\"upcoming\":", with: "{\"occurrences\":[],\"upcoming\":"))
+        XCTAssertEqual(empty.calendarOccurrences, [])
+        XCTAssertEqual(empty.upcomingRows.map(\.routineId), ["running"])
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: legacy.upcoming).upcomingRows, legacy.upcoming)
+    }
+
     private func makeRepo(scope: MobileScope = .standard) async throws -> LiveAgentFlowRepository {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ParityMockURLProtocol.self]
@@ -771,6 +791,8 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
         XCTAssertEqual(cal.routines.last?.deepDrill, false)
         XCTAssertEqual(cal.upcoming.count, 1)
+        XCTAssertNil(cal.calendarOccurrences)
+        XCTAssertEqual(cal.upcomingRows, cal.upcoming)
 
         let parsed = try await repo.parseNaturalLanguageSchedule(text: "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", tzOffsetMinutes: 540)
         XCTAssertTrue(parsed.deepDrill)

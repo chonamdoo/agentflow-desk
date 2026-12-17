@@ -159,6 +159,8 @@ public struct RootView: View {
             projects: stores.projects,
             connection: stores.connection,
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
+            estopActive: stores.halt.state.estop.active,
+            unreadCount: stores.notifications.state.unreadCount,
             onOpen: open,
             onOpenSession: { session, project in
                 router.push(

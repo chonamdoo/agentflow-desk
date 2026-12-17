@@ -93,6 +93,55 @@ class Base(unittest.TestCase):
 
 
 class Apply(Base):
+    def test_sensitive_names_are_never_archived_as_evidence(self):
+        path = self.tree("private", "MERGED", 56)
+        (path / ".env.production.log").write_text("private")
+        tmp = self.tmp / "af-56-logs"
+        tmp.mkdir()
+        (tmp / "evidence.key").write_text("private")
+        (tmp / "normal.log").write_text("public")
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["evidence"], [])
+        self.assertEqual(rows[str(tmp)]["evidence"], ["normal.log"])
+        self.assertEqual([p.name for p in self.ledger.rglob("*") if p.name in {"evidence.key", ".env.production.log"}], [])
+
+    def test_fork_pr_referencing_closed_issue_keeps_tmp(self):
+        self.tree("tmp-owner", "MERGED", 58, closes=(920,))
+        self.issues[920] = "CLOSED"
+        self.pr(59, "OPEN", "tmp-owner", "0" * 40, title="Refs #920", fork=True)
+        folder = self.tmp / "af-920-build"
+        folder.mkdir()
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(folder)]["reason"], "issue-has-open-pr")
+        self.assertTrue(folder.exists())
+
+    def test_issue_lookup_rechecks_reopened_issue(self):
+        lookup = API["gh_issue_state"](self.repo)
+        replies = [subprocess.CompletedProcess([], 0, json.dumps({"state": state})) for state in ("CLOSED", "OPEN")]
+        with patch.object(subprocess, "run", side_effect=replies):
+            self.assertEqual(lookup(920), "CLOSED")
+            self.assertEqual(lookup(920), "OPEN")
+
+    def test_new_evidence_is_included_at_recheck(self):
+        path = self.tree("new-log", "MERGED", 60)
+        self.after_first_fetch = lambda: (path / "late.log").write_text("late")
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual((Path(rows[str(path)]["evidence_dir"]) / "late.log").read_text(), "late")
+
+    def test_committing_during_inspection_blocks_reclaim(self):
+        path = self.tree("advanced", "MERGED", 61)
+        self.after_first_fetch = lambda: sh(["git", "commit", "--allow-empty", "-qm", "later"], path)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertTrue(path.exists())
+
+    def test_switching_branch_at_same_commit_blocks_reclaim(self):
+        path = self.tree("old", "MERGED", 62)
+        self.after_first_fetch = lambda: sh(["git", "switch", "-qc", "other"], path)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertTrue(path.exists())
+
     def test_merged_clean_tree_goes_to_trash_with_evidence_and_record(self):
         path = self.tree("done", "MERGED", 10)
         (path / "run.log").write_text("evidence\n")
@@ -350,6 +399,45 @@ class Probes(unittest.TestCase):
 
 
 class TmpEntries(Base):
+    def test_vanished_temporary_file_is_skipped(self):
+        self.tree("disappearing", "MERGED", 63)
+        tmp = self.tmp / "af-63-run.log"
+        tmp.write_text("temporary")
+        self.after_first_fetch = lambda: tmp.unlink(missing_ok=True)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(tmp)]["reason"], "changed-before-move:missing")
+        self.assertTrue(list(self.ledger.glob("*/record.md")))
+
+    def test_failed_recheck_is_recorded(self):
+        path = self.tree("transient", "MERGED", 64)
+
+        def fail():
+            raise subprocess.CalledProcessError(1, ["gh", "pr", "list"])
+
+        self.after_first_fetch = fail
+        rows, _ = self.run_tool("--apply")
+        self.assertTrue(rows[str(path)]["reason"].startswith("recheck-failed:"))
+        self.assertTrue(path.exists())
+        self.assertTrue(list(self.ledger.glob("*/record.json")))
+
+    def test_disappearing_evidence_blocks_move(self):
+        path = self.tree("missing-proof", "MERGED", 65)
+        (path / "proof.log").write_text("evidence")
+        with patch.object(API["shutil"], "copy2", side_effect=FileNotFoundError()):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "evidence-copy-failed")
+        self.assertTrue(path.exists())
+
+    def test_existing_dangling_link_is_not_replaced(self):
+        src = self.tmp / "copy.log"
+        src.write_text("test")
+        self.trash.mkdir()
+        dest = self.trash / src.name
+        dest.symlink_to(self.base / "missing")
+        target = API["move_to_trash"](src, self.trash)
+        self.assertTrue(dest.is_symlink())
+        self.assertEqual(Path(target).read_text(), "test")
+
     def test_closed_issue_owner_moves_with_evidence(self):
         self.tree("owner", "MERGED", 40, closes=(884,))
         self.issues[884] = "CLOSED"

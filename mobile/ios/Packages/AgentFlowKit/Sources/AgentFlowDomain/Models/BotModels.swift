@@ -1027,18 +1027,30 @@ public struct ScheduleCalendarSnapshot: Codable, Sendable, Equatable {
     public let timezone: String
     public let routines: [BotRoutineSummary]
     public let upcoming: [ScheduleUpcomingItem]
-    public let occurrences: [ScheduleCalendarOccurrence]
+    public let calendarOccurrences: [ScheduleCalendarOccurrence]?
+
+    private enum CodingKeys: String, CodingKey {
+        case timezone, routines, upcoming
+        case calendarOccurrences = "occurrences"
+    }
+
+    public var occurrences: [ScheduleCalendarOccurrence] { calendarOccurrences ?? [] }
+
+    public var upcomingRows: [ScheduleUpcomingItem] {
+        guard calendarOccurrences != nil else { return upcoming }
+        return upcoming.filter { $0.status.lowercased() == "running" }
+    }
 
     public init(
         timezone: String = "Asia/Seoul",
         routines: [BotRoutineSummary] = [],
         upcoming: [ScheduleUpcomingItem] = [],
-        occurrences: [ScheduleCalendarOccurrence] = []
+        occurrences: [ScheduleCalendarOccurrence]? = nil
     ) {
         self.timezone = timezone
         self.routines = routines
         self.upcoming = upcoming
-        self.occurrences = occurrences
+        self.calendarOccurrences = occurrences
     }
 }
 

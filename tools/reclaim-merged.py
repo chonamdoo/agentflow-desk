@@ -19,7 +19,7 @@ ALIASES = (("/tmp", "/private/tmp"), ("/var", "/private/var"))
 PROTECTED_PART = ".codex-attachments"
 PROTECTED_PAIR = ("server-rs", "target")
 EVIDENCE_GLOBS = ("*.log", "*.jsonl", "*receipt*", "*evidence*")
-SECRET_GLOBS = (".env", ".env.*", "local.properties", "*.pem", "*.key", "*.p12", "*.keystore")
+SECRET_GLOBS = (".env*", "local.properties", "*.pem", "*.key", "*.p12", "*.keystore")
 EVIDENCE_SKIP_DIRS = {"target", "node_modules", ".build", "build", ".gradle", "dist", ".git"}
 EVIDENCE_CAP_BYTES = 200 * 1024 * 1024
 PR_FIELDS = "number,state,headRefName,headRefOid,mergeCommit,closingIssuesReferences,title,isCrossRepository"
@@ -84,14 +84,10 @@ def gh_prs(repo):
 
 
 def gh_issue_state(repo):
-    cache = {}
-
     def state(number):
-        if number not in cache:
-            done = subprocess.run(["gh", "issue", "view", str(number), "--json", "state"],
-                                  cwd=repo, capture_output=True, text=True)
-            cache[number] = json.loads(done.stdout)["state"] if done.returncode == 0 else "UNKNOWN"
-        return cache[number]
+        done = subprocess.run(["gh", "issue", "view", str(number), "--json", "state"],
+                              cwd=repo, capture_output=True, text=True)
+        return json.loads(done.stdout)["state"] if done.returncode == 0 else "UNKNOWN"
 
     return state
 
@@ -175,7 +171,7 @@ def contains(repo, ancestor, tip, pr_number, fetch):
 
 
 def safe_file(full, root):
-    return full.is_file() and under(real(full), real(root))
+    return not full.is_symlink() and full.is_file() and under(real(full), real(root))
 
 
 def ignored_files(path):
@@ -189,13 +185,20 @@ def ignored_files(path):
     return files
 
 
+def sensitive(path):
+    return any(fnmatch.fnmatchcase(part.lower(), pattern) for part in Path(path).parts for pattern in SECRET_GLOBS)
+
+
 def pick(rel_paths, root, globs):
     picked = []
     for rel in rel_paths:
         parts = Path(rel).parts
         if not parts or any(part in EVIDENCE_SKIP_DIRS for part in parts):
             continue
-        if any(fnmatch.fnmatch(parts[-1], g) for g in globs) and safe_file(Path(root) / rel, root):
+        matches = sensitive(rel) if globs == SECRET_GLOBS else (
+            not sensitive(rel) and any(fnmatch.fnmatch(parts[-1], g) for g in globs)
+        )
+        if matches and safe_file(Path(root) / rel, root):
             picked.append(rel)
     return picked
 
@@ -211,7 +214,7 @@ def walk_files(root):
 
 def tmp_evidence(path):
     p = Path(path)
-    if p.is_symlink():
+    if p.is_symlink() or sensitive(p.name):
         return []
     if p.is_file():
         return [""] if any(fnmatch.fnmatch(p.name, g) for g in EVIDENCE_GLOBS) else []
@@ -279,6 +282,8 @@ def judge_tmp(child, ctx):
         return None
     row = {"kind": "tmp", "path": str(child), "pr": owner["number"], "state": owner["state"],
            "merge_sha": (owner.get("mergeCommit") or {}).get("oid"), "pr_head": owner["headRefOid"]}
+    if not os.path.lexists(child):
+        return {**row, "decision": "keep", "reason": "missing"}
     rchild = real(child)
     if child.name.endswith(".lock"):
         return {**row, "decision": "keep", "reason": "lock-file"}
@@ -310,12 +315,11 @@ def build_ctx(args, repo, fetch_prs, probe, issue_state):
     except (ProbeError, OSError):
         names = None
     guards = {real(repo), real(os.getcwd())} | ({real(trees[0]["path"])} if trees else set())
-    open_mentions, tmp_owners = set(), {}
+    open_mentions = {n for pr in prs if pr["state"] == "OPEN" for n in mentioned(pr)}
+    tmp_owners = {}
     for items in by_branch.values():
         for pr in items:
-            if pr["state"] == "OPEN":
-                open_mentions |= mentioned(pr)
-            elif pr["state"] == "MERGED" and (not only or pr["number"] in only):
+            if pr["state"] == "MERGED" and (not only or pr["number"] in only):
                 for num in {pr["number"]} | closing_issues(pr):
                     tmp_owners.setdefault(num, pr)
     return {
@@ -353,18 +357,35 @@ def recheck(row, args, repo, fetch_prs, probe, issue_state):
         fresh = judge_tmp(Path(row["path"]), ctx)
     if not fresh or fresh["decision"] != "reclaim":
         return f"changed-before-move:{fresh['reason'] if fresh else 'unowned'}"
+    if any(fresh.get(k) != row.get(k) for k in ("pr", "pr_head", "state", "branch", "merge_sha")):
+        return "changed-before-move"
+    row.update(fresh)
     return None
+
+
+def unchanged_worktree(row, repo):
+    path = row["path"]
+    status = git(["status", "--porcelain", "-z", "--untracked-files=all"], path, check=False)
+    if status.returncode or status.stdout:
+        return False
+    return any(
+        entry["path"] == path and entry.get("head") == row["local_head"]
+        and entry.get("branch") == row["branch"] and not entry.get("locked")
+        for entry in worktrees(repo)
+    )
 
 
 def preserve(row, idx, record_dir):
     files = row.get("evidence") or []
     root = Path(row["path"])
     sources = [root / rel if rel else root for rel in files]
-    total = sum(s.stat().st_size for s in sources)
+    total = sum(s.lstat().st_size for s in sources)
     if total > EVIDENCE_CAP_BYTES:
         return f"evidence-over-cap-{total}"
     slot = record_dir / "evidence" / f"{idx:03d}-{root.name}"
     for rel, src in zip(files, sources):
+        if sensitive(rel or root.name) or not safe_file(src, root):
+            return "evidence-changed"
         dest = slot / (rel or root.name)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest, follow_symlinks=False)
@@ -376,7 +397,7 @@ def move_to_trash(path, bucket):
     bucket.mkdir(parents=True, exist_ok=True)
     dest = bucket / Path(path).name
     n = 1
-    while dest.exists():
+    while os.path.lexists(dest):
         dest = bucket / f"{Path(path).name}-{n}"
         n += 1
     shutil.move(str(path), str(dest))
@@ -424,7 +445,7 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
     mover = mover or move_to_trash
     try:
         ctx = build_ctx(args, repo, fetch_prs, probe, issue_state)
-    except RuntimeError as err:
+    except (RuntimeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
         print(f"reclaim-merged: {err}", file=sys.stderr)
         return 2
     rows = plan(ctx)
@@ -444,19 +465,32 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
                 continue
             try:
                 changed = recheck(r, args, repo, fetch_prs, probe, issue_state)
-            except RuntimeError as err:
+            except (RuntimeError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
                 changed = f"recheck-failed:{err}"
             if changed:
                 r.update({"decision": "keep", "reason": changed})
                 append(journal, "skipped", r)
                 continue
-            blocked = preserve(r, idx, record_dir)
+            try:
+                blocked = preserve(r, idx, record_dir)
+            except OSError:
+                blocked = "evidence-copy-failed"
+            if not blocked:
+                if r["kind"] == "worktree" and not unchanged_worktree(r, repo):
+                    blocked = "changed-before-move"
+                elif not os.path.lexists(r["path"]):
+                    blocked = "changed-before-move:missing"
             if blocked:
                 r.update({"decision": "keep", "reason": blocked})
                 append(journal, "skipped", r)
                 continue
             append(journal, "before-move", r)
-            r["trash_path"] = mover(r["path"], bucket)
+            try:
+                r["trash_path"] = mover(r["path"], bucket)
+            except FileNotFoundError:
+                r.update({"decision": "keep", "reason": "changed-before-move:missing"})
+                append(journal, "skipped", r)
+                continue
             r["decision"] = "trashed"
             if r["kind"] == "worktree":
                 git(["worktree", "remove", "--force", r["path"]], repo, check=False)

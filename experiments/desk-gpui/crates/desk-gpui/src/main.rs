@@ -3718,8 +3718,10 @@ impl DeskApp {
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
             }));
-            pane.set_on_stop_subagent(Arc::new(move |target_session_id| {
-                backend_for_subagent_stop.interrupt_session(target_session_id);
+            let subagent_connection = model_connection.clone();
+            let subagent_auth = backend_for_subagent_stop.clone();
+            pane.set_on_stop_subagent(Arc::new(move || subagent_auth.is_session_revoked()), Arc::new(move |plan| {
+                backend_for_subagent_stop.interrupt_subagent(subagent_connection.load(Ordering::Acquire), plan)
             }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
@@ -7230,7 +7232,9 @@ impl DeskApp {
             self.status_bar_session_usage_cache.clear();
             self.status_bar_last_session_usage_fetch = None;
             self.bots_last_usage_fetch = None;
+            self.live_subagent_support.clear();
             self.thread_pane.update(cx, |pane, cx| {
+                pane.reset_subagents();
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -7595,6 +7599,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_subagents_connected(matches!(conn_state, ConnectionState::Open));
+                    cx.notify();
+                });
                 match conn_state {
                     ConnectionState::Open => {
                         #[cfg(all(unix, feature = "test-support"))]
@@ -9060,6 +9068,12 @@ impl DeskApp {
                             .insert(session_id, HashSet::new());
                     }
                 }
+            }
+            BackendMsg::SubagentStopFailed(plan) => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.subagent_stop_failed(&plan);
+                    cx.notify();
+                });
             }
             BackendMsg::ThreadLoaded {
                 session_id,
@@ -14185,6 +14199,16 @@ impl DeskApp {
             overrides.retain(|sid| {
                 self.sessions_meta.contains_key(sid) || pending_override_sids.contains(sid)
             });
+        }
+        if let Some(coord) = self.thread_pane.read(cx).subagent_coordinator() {
+            let sid = coord.projection().session_id.clone();
+            if let Some(provider) = session_providers.get(&sid) {
+                let support = self.live_subagent_support_for(provider);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.refresh_subagent_support(&sid, support);
+                    cx.notify();
+                });
+            }
         }
         *self
             .session_providers_slot

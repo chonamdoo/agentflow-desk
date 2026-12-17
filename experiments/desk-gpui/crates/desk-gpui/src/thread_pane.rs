@@ -1665,6 +1665,8 @@ pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 pub type UpdateSessionCompactionHandler = Arc<dyn Fn(String, UpdateSessionRequest) + Send + Sync>;
 
+type StopSubagentHandler = Arc<dyn Fn(Arc<desk_protocol::SubagentStopPlan>) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadExportFormat {
     Markdown,
@@ -2001,7 +2003,9 @@ pub struct ThreadPane {
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
     pub(crate) subagent_scroll_handle: ScrollHandle,
-    on_stop_subagent: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_stop_subagent: Option<StopSubagentHandler>,
+    subagents_connected: bool,
+    subagent_auth_revoked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub work_items: Vec<SessionWorkItem>,
     work_items_session_id: Option<String>,
     work_items_order: HashMap<String, WorkItemsOrderMarker>,
@@ -2103,6 +2107,8 @@ impl ThreadPane {
             subagents: None,
             subagent_scroll_handle: ScrollHandle::new(),
             on_stop_subagent: None,
+            subagents_connected: false,
+            subagent_auth_revoked: None,
             unread_message_id: None,
             composer_tools_open: false,
             composer_bounds: None,
@@ -3257,7 +3263,12 @@ impl ThreadPane {
         self.on_update_compaction_policy = Some(handler);
     }
 
-    pub fn set_on_stop_subagent(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+    pub fn set_on_stop_subagent(
+        &mut self,
+        auth_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
+        handler: StopSubagentHandler,
+    ) {
+        self.subagent_auth_revoked = Some(auth_revoked);
         self.on_stop_subagent = Some(handler);
     }
 
@@ -3267,7 +3278,7 @@ impl ThreadPane {
         projection: SubagentParentProjection,
         provider_support: desk_protocol::LiveStreamSupport,
     ) {
-        if projection.children.is_empty() {
+        if projection.session_id != session_id || projection.children.is_empty() {
             self.subagents = None;
             return;
         }
@@ -3281,11 +3292,30 @@ impl ThreadPane {
             }
         }
         if let Some(coord) = self.subagents.as_mut() {
+            coord.set_connected(self.subagents_connected);
             coord.set_provider_support(provider_support);
         }
     }
 
+    pub fn reset_subagents(&mut self) {
+        self.subagents_connected = false;
+        self.subagents = None;
+    }
+
+    pub fn refresh_subagent_support(
+        &mut self,
+        session_id: &str,
+        support: desk_protocol::LiveStreamSupport,
+    ) {
+        if let Some(coord) = self.subagents.as_mut()
+            && coord.projection().session_id == session_id
+        {
+            coord.set_provider_support(support);
+        }
+    }
+
     pub fn set_subagents_connected(&mut self, connected: bool) {
+        self.subagents_connected = connected;
         if let Some(coord) = self.subagents.as_mut() {
             coord.set_connected(connected);
         }
@@ -3322,7 +3352,10 @@ impl ThreadPane {
             parent_thread_id: projection.root_thread_id.clone(),
             parent_autonomy: projection.parent_autonomy,
             is_read_only_client: self.is_session_archived(),
-            auth_revoked: false,
+            auth_revoked: self
+                .subagent_auth_revoked
+                .as_ref()
+                .is_none_or(|revoked| revoked()),
             connected: coord.is_connected(),
         }
     }
@@ -3339,8 +3372,19 @@ impl ThreadPane {
         }
     }
 
+    pub fn subagent_stop_failed(&mut self, plan: &Arc<desk_protocol::SubagentStopPlan>) {
+        if self
+            .subagents
+            .as_mut()
+            .is_some_and(|coord| coord.stop_failed(plan))
+        {
+            self.error_message =
+                Some("하위 작업을 멈추지 못했습니다. 다시 시도해 주세요.".to_string());
+        }
+    }
+
     pub fn request_stop_subagent(&mut self, child_thread_id: &str) {
-        let Some(coord) = self.subagents.as_ref() else {
+        let Some(coord) = self.visible_subagents() else {
             return;
         };
         let ctx = self.subagent_stop_context(coord);
@@ -3349,8 +3393,12 @@ impl ThreadPane {
         };
         match coord.request_stop_child(child_thread_id, &ctx) {
             Ok(plan) => {
-                if let Some(handler) = self.on_stop_subagent.clone() {
-                    handler(plan.target_session_id);
+                if self
+                    .on_stop_subagent
+                    .as_ref()
+                    .is_none_or(|handler| !handler(plan.clone()))
+                {
+                    self.subagent_stop_failed(&plan);
                 }
             }
             Err(denial) => {

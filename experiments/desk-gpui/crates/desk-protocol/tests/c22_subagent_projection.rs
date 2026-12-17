@@ -82,16 +82,14 @@ fn spawn_guarded_server(
     root: &Path,
     token_file: &Path,
     migrations_dir: &Path,
-    port: u16,
 ) -> (String, ChildGuard) {
-    let port_str = port.to_string();
     let mut cmd = Command::new(server_bin);
     cmd.current_dir(root.join("project"))
         .args([
             "--host",
             "127.0.0.1",
             "--port",
-            &port_str,
+            "0",
             "--version",
             "0.1.0-c22-e2e",
         ])
@@ -115,7 +113,7 @@ fn spawn_guarded_server(
         .env_remove("AGY_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
 
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("server stdout");
@@ -136,6 +134,7 @@ fn spawn_guarded_server(
                         && let Some(u) = v["url"].as_str()
                     {
                         let _ = tx.send(Ok(u.to_string()));
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
                         break;
                     }
                 }
@@ -273,12 +272,7 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"ou
         .expect("chmod token");
 
     let (base_url, child_guard) =
-        spawn_guarded_server(&server_bin, &root, &token_file, &migrations_dir, 0);
-    let bound_port: u16 = base_url
-        .rsplit(':')
-        .next()
-        .and_then(|s| s.trim_end_matches('/').parse().ok())
-        .expect("parse port");
+        spawn_guarded_server(&server_bin, &root, &token_file, &migrations_dir);
     let client =
         DeskClient::new(DeskConfig::new(&base_url, token).expect("desk config")).expect("client");
 
@@ -431,7 +425,7 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"ou
 
     drop(child_guard);
     let (restarted_url, _restarted_guard) =
-        spawn_guarded_server(&server_bin, &root, &token_file, &migrations_dir, bound_port);
+        spawn_guarded_server(&server_bin, &root, &token_file, &migrations_dir);
     let restarted_client =
         DeskClient::new(DeskConfig::new(&restarted_url, token).expect("restarted config"))
             .expect("restarted client");
@@ -454,7 +448,7 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"ou
     );
     assert_eq!(coord.side_effect_count(), 0);
 
-    let codex_outcome = client
+    let codex_outcome = restarted_client
         .start_session_with_input(
             &StartSessionRequest {
                 provider: Some("codex".to_string()),
@@ -476,7 +470,7 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":80,\"ou
     };
     let codex_deadline = Instant::now() + Duration::from_secs(15);
     let codex_snap = loop {
-        let s = client
+        let s = restarted_client
             .get_session_snapshot(&codex_sid, None)
             .await
             .expect("get codex snapshot");

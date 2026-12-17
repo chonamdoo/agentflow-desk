@@ -117,26 +117,28 @@ public struct SchedulesView: View {
                     quickAddCard(palette: palette)
                 }
 
-                ScheduleCalendarSection(
-                    window: calendarWindow,
-                    calendar: .current,
-                    timezone: snapshot.timezone,
-                    occurrences: snapshot.occurrences,
-                    isLoading: isLoading,
-                    today: Date(),
-                    onChangeWindow: { calendarWindow = $0 },
-                    onReload: { Task { await reload() } },
-                    onOpenOccurrence: { item in
-                        if let bot = bots.first(where: { $0.id == item.botId }) {
-                            onOpenBot(bot)
+                if let occurrences = snapshot.calendarOccurrences {
+                    ScheduleCalendarSection(
+                        window: calendarWindow,
+                        calendar: .current,
+                        timezone: snapshot.timezone,
+                        occurrences: occurrences,
+                        isLoading: isLoading,
+                        today: Date(),
+                        onChangeWindow: { calendarWindow = $0 },
+                        onReload: { Task { await reload() } },
+                        onOpenOccurrence: { item in
+                            if let bot = bots.first(where: { $0.id == item.botId }) {
+                                onOpenBot(bot)
+                            }
                         }
-                    }
-                )
+                    )
+                }
 
-                let running = snapshot.upcoming.filter { $0.status.lowercased() == "running" }
-                if !running.isEmpty {
-                    SectionHeading(text: "실행 중")
-                    ForEach(running) { item in
+                let rows = snapshot.upcomingRows
+                if !rows.isEmpty {
+                    SectionHeading(text: snapshot.calendarOccurrences == nil ? "예정된 실행" : "실행 중")
+                    ForEach(rows) { item in
                         upcomingRow(item, palette: palette)
                     }
                 }

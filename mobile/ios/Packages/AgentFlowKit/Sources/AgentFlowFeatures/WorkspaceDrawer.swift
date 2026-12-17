@@ -87,12 +87,12 @@ struct WorkspaceDrawer: ViewModifier {
             .sheet(isPresented: $showingRecent) {
                 if let projects {
                     NavigationStack {
-                        let recent = projects.state.projects.flatMap { project in
-                            project.sessions.filter { !$0.isArchived && $0.projectId == project.id }.map { ($0, project) }
-                        }.sorted { ($0.0.updatedAt ?? .distantPast) > ($1.0.updatedAt ?? .distantPast) }
+                        let recent = WorkspaceMatches.recentConversations(projects.state.projects)
                         List {
                             if recent.isEmpty { Text("최근 대화가 없습니다.") }
-                            ForEach(recent, id: \.0.id) { session, project in
+                            ForEach(recent) { conversation in
+                                let project = conversation.project
+                                let session = conversation.session
                                 Button {
                                     showingRecent = false
                                     onOpenProjectSession(project.id, project.name, session.id)

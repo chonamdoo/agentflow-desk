@@ -13,6 +13,8 @@ public struct EvidenceListView: View {
     private let projects: ProjectsStore?
     private let connection: ConnectionStore
     private let qaPendingCount: Int
+    private let estopActive: Bool
+    private let unreadCount: Int
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
@@ -37,6 +39,8 @@ public struct EvidenceListView: View {
         projects: ProjectsStore? = nil,
         connection: ConnectionStore,
         qaPendingCount: Int = 0,
+        estopActive: Bool = false,
+        unreadCount: Int = 0,
         onOpen: @escaping (BoardCard) -> Void,
         onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
         onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
@@ -53,6 +57,8 @@ public struct EvidenceListView: View {
         self.projects = projects
         self.connection = connection
         self.qaPendingCount = qaPendingCount
+        self.estopActive = estopActive
+        self.unreadCount = unreadCount
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
         self.onAttachMaterialToHome = onAttachMaterialToHome
@@ -139,7 +145,7 @@ public struct EvidenceListView: View {
             if projectListWidth == nil || activeSelection == nil {
                 if activeSelection == nil, !work, let onOpenDrawer {
                     HStack(spacing: AgentFlowSpace.u2) {
-                        WorkspaceMenuButton(hasAttentionDot: qaPendingCount > 0, estopActive: false) {
+                        WorkspaceMenuButton(hasAttentionDot: unreadCount > 0 || qaPendingCount > 0, estopActive: estopActive) {
                             searchFocused = false
                             onOpenDrawer()
                         }
@@ -221,7 +227,7 @@ public struct EvidenceListView: View {
                                 Image(systemName: "list.bullet")
                                     .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                                     .foregroundStyle(palette.fg3)
-                                TextField("프로젝트 또는 대화 제목", text: $searchQuery)
+                                TextField(onOpenSession == nil ? "프로젝트 이름" : "프로젝트 또는 대화 제목", text: $searchQuery)
                                     .font(AgentFlowFont.body)
                                     .textFieldStyle(.plain)
                                     .autocorrectionDisabled()
@@ -279,7 +285,7 @@ public struct EvidenceListView: View {
                                 if matches.projects.isEmpty && (onOpenSession == nil || matches.conversations.isEmpty) {
                                     EmptyStateCard(
                                         title: "검색 결과가 없습니다",
-                                        detail: "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
+                                        detail: onOpenSession == nil ? "다른 프로젝트 이름으로 검색해 보세요." : "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
                                         actionTitle: "검색어 지우기",
                                         action: { searchQuery = ""; searchFocused = true }
                                     )

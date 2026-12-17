@@ -582,6 +582,24 @@ pub fn run() {
 
                 journey.stop_server();
                 let base_url_after = start_isolated_server(&journey, host_token);
+                let (marker_status, marker) = http_json(
+                    &base_url_after,
+                    "POST",
+                    "/api/sessions",
+                    host_token,
+                    Some(&json!({
+                        "projectId": project_id,
+                        "provider": "claude",
+                        "model": "claude-sonnet-4-6",
+                        "role": "worker",
+                        "title": "C22 재시작 확인",
+                        "cwd": repo_dir.display().to_string(),
+                    })),
+                );
+                assert!(matches!(marker_status, 200 | 201), "{marker}");
+                let marker_sid = marker["sessionId"].as_str()
+                    .or_else(|| marker["session"]["id"].as_str()).expect("restart session");
+                assert_ne!(marker_sid, sid);
                 let gen_before = backend.connection_generation();
                 backend.connect_client(
                     DeskClient::new(DeskConfig::new(&base_url_after, host_token).expect("cfg"))
@@ -594,12 +612,24 @@ pub fn run() {
                     |cx| {
                         backend.connection_generation() > gen_before
                             && app_entity
-                                .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid))
+                                .read_with(cx, |app, _| app.quota_connection_generation.load(Ordering::Acquire) == backend.connection_generation()
+                                    && app.sessions_meta.contains_key(marker_sid)
+                                    && app.sessions_meta.contains_key(&sid))
                                 .unwrap_or(false)
                     },
                 )
                 .await;
-                let _ = ui_tx.try_send(BackendMsg::SelectSession(sid.clone()));
+                app_entity.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        if let Some(coord) = pane.subagent_coordinator() {
+                            let mut empty = coord.projection().clone();
+                            empty.children.clear();
+                            pane.set_subagents(&sid, empty, LiveStreamSupport::Unknown);
+                        }
+                        assert!(pane.subagent_coordinator().is_none());
+                    });
+                }).unwrap();
+                ui_tx.try_send(BackendMsg::SelectSession(sid.clone())).expect("select restarted session");
                 wait_for(
                     cx,
                     "subagents after restart",
@@ -622,6 +652,37 @@ pub fn run() {
 
                 verify_short_window(cx, window, &app_entity, &sid).await;
                 eprintln!("C22_STEP4_SHORT_WINDOW_WITH_PENDING_APPROVALS_VERIFIED");
+                app_entity.update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, _| {
+                        let mut projection = pane.subagent_coordinator().unwrap().projection().clone();
+                        projection.parent_autonomy = desk_protocol::SubagentAutonomyLevel::Supervised;
+                        let child = &mut projection.children[0];
+                        let child_id = child.child_thread_id.clone();
+                        child.status = ItemStatus::InProgress;
+                        child.control = desk_protocol::SubagentControlCapability::IndividuallyControllable {
+                            control_session_id: "missing-test-child".to_string(),
+                        };
+                        pane.reset_subagents();
+                        pane.set_subagents_connected(false);
+                        pane.set_subagents(&sid, projection, LiveStreamSupport::Unknown);
+                        assert!(!pane.subagent_coordinator().unwrap().is_connected());
+                        pane.request_stop_subagent(&child_id);
+                        assert_eq!(pane.subagent_coordinator().unwrap().side_effect_count(), 0);
+                        pane.refresh_subagent_support(&sid, LiveStreamSupport::Supported);
+                        assert_eq!(pane.subagent_coordinator().unwrap().projection().provider_support, LiveStreamSupport::Supported);
+                        pane.set_subagents_connected(true);
+                        let revoked = Arc::new(AtomicBool::new(true));
+                        let revoked_check = revoked.clone();
+                        pane.set_on_stop_subagent(Arc::new(move || revoked_check.load(Ordering::Acquire)), Arc::new(|_| false));
+                        pane.request_stop_subagent(&child_id);
+                        assert_eq!(pane.subagent_coordinator().unwrap().side_effect_count(), 0);
+                        revoked.store(false, Ordering::Release);
+                        pane.request_stop_subagent(&child_id);
+                        assert_eq!(pane.subagent_coordinator().unwrap().side_effect_count(), 1);
+                        assert!(!pane.subagent_coordinator().unwrap().is_stopping(&child_id));
+                    });
+                }).unwrap();
+                eprintln!("C22_STEP5_DISCONNECT_REVOKED_AND_RETRY_VERIFIED");
 
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);

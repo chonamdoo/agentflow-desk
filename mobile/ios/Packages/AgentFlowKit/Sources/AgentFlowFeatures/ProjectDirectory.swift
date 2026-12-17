@@ -52,6 +52,21 @@ struct WorkspaceMatches {
     let projects: [ProjectSummary]
     let conversations: [Conversation]
 
+    private static func activeConversations(_ directory: [ProjectSummary]) -> [Conversation] {
+        directory.flatMap { project in
+            project.sessions.compactMap { session -> Conversation? in
+                guard session.projectId == project.id, !session.isArchived else { return nil }
+                return Conversation(project: project, session: session)
+            }
+        }
+    }
+
+    static func recentConversations(_ directory: [ProjectSummary]) -> [Conversation] {
+        activeConversations(directory).sorted {
+            ($0.session.updatedAt ?? .distantPast) > ($1.session.updatedAt ?? .distantPast)
+        }
+    }
+
     init(_ directory: [ProjectSummary], query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let terms = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -64,12 +79,8 @@ struct WorkspaceMatches {
             terms.allSatisfy { value.localizedStandardContains($0) }
         }
         projects = directory.filter { matches($0.name) }
-        let candidates = directory.flatMap { project in
-            project.sessions.compactMap { session -> Conversation? in
-                guard session.projectId == project.id, !session.isArchived,
-                      matches(project.name + " " + session.title) else { return nil }
-                return Conversation(project: project, session: session)
-            }
+        let candidates = Self.activeConversations(directory).filter {
+            matches($0.project.name + " " + $0.session.title)
         }
         let exact = candidates.filter { $0.session.title == trimmed }
         conversations = exact.isEmpty ? candidates : exact

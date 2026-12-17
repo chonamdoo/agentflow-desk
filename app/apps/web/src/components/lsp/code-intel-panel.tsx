@@ -369,6 +369,7 @@ export function CodeIntelPanel({
 
   const busy = pending !== null;
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const move = TAB_KEYS[event.key];
     if (!move) return;
     event.preventDefault();

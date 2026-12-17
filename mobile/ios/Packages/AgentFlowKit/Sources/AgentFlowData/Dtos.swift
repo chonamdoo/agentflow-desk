@@ -1030,7 +1030,7 @@ extension DtoMapper {
                     scheduleSummary: item.scheduleSummary ?? ""
                 )
             },
-            occurrences: (dto.occurrences ?? []).map { item in
+            occurrences: dto.occurrences?.map { item in
                 let scheduledAtMs = item.scheduledAtMs ?? 0
                 return ScheduleCalendarOccurrence(
                     id: item.id ?? "occ:\(item.routineId):\(scheduledAtMs)",

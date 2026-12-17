@@ -314,6 +314,7 @@ pub enum BackendMsg {
         session_id: String,
         error_code: Option<String>,
     },
+    SubagentStopFailed(Arc<desk_protocol::SubagentStopPlan>),
     ThreadLoaded {
         session_id: String,
         generation: u64,
@@ -924,7 +925,9 @@ impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
             self,
-            Self::BotsLoaded { .. }
+            Self::ThreadLoaded { .. }
+                | Self::SubagentStopFailed(_)
+                | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
                 | Self::BotImportCommitted(_)
@@ -2653,10 +2656,9 @@ impl BackendController {
     }
 
     pub fn request_thread(&self, session_id: String, generation: u64) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (Some(client), tx) = self.scoped_client() else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_session_snapshot(&session_id, None)
@@ -2764,6 +2766,31 @@ impl BackendController {
                 })
                 .await;
         });
+    }
+
+    pub fn interrupt_subagent(
+        &self,
+        connection: u64,
+        plan: Arc<desk_protocol::SubagentStopPlan>,
+    ) -> bool {
+        let Some(client) = self.client_for_view(connection) else {
+            return false;
+        };
+        if client.is_session_revoked() {
+            return false;
+        }
+        let tx = self.scoped_tx(connection);
+        self.runtime.spawn(async move {
+            if tx.current()
+                && client
+                    .interrupt_session(&plan.target_session_id)
+                    .await
+                    .is_err()
+            {
+                let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
+            }
+        });
+        true
     }
 
     pub fn interrupt_session(&self, session_id: String) {
