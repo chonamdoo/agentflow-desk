@@ -39,6 +39,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -76,8 +77,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +92,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -629,8 +634,59 @@ fun HeaderActionButton(
     }
 }
 
+@Composable
+fun AgentFlowStartCard(
+    label: String,
+    icon: ImageVector,
+    iconBackground: Color,
+    iconTint: Color,
+    trailingIcon: ImageVector,
+    actionLabel: String,
+    stacked: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = AgentFlowTokens.colors
+    val shape = RoundedCornerShape(AgentFlowRadius.lg)
+    val title: @Composable (Modifier) -> Unit = {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, lineHeight = AgentFlowLegacyTypeScale.lh22),
+            color = colors.fg,
+            modifier = it,
+        )
+    }
+    Column(
+        modifier = modifier.fillMaxWidth()
+            .heightIn(min = AgentFlowStartMetrics.cardMinHeight(stacked))
+            .clip(shape)
+            .background(colors.mobileSurface, shape)
+            .border(AgentFlowBorder.hairline, colors.line, shape)
+            .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowStartMetrics.cardPadding),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowStartMetrics.rowGap),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier.size(AgentFlowComponentSize.avatarMd)
+                    .background(iconBackground, RoundedCornerShape(AgentFlowRadius.md)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = iconTint)
+            }
+            if (stacked) Spacer(Modifier.weight(1f)) else title(Modifier.weight(1f))
+            Icon(trailingIcon, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.fg3)
+        }
+        if (stacked) title(Modifier)
+    }
+}
+
 @Immutable
-data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0)
+data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0, val badgeDescription: String? = null)
 
 @Composable
 fun AgentFlowTabBar(
@@ -653,9 +709,6 @@ fun AgentFlowTabBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
-        val containerColor = tokens.s1
-        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
-
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -670,14 +723,12 @@ fun AgentFlowTabBar(
         ) {
             Row(
                 modifier = Modifier
-                    .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .shadow(elevation = AgentFlowSpacing.s1u, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
                     .clip(capsuleShape)
-                    .background(containerColor, capsuleShape)
+                    .background(tokens.s2, capsuleShape)
                     .border(AgentFlowBorder.hairline, tokens.line, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
-                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
@@ -721,7 +772,11 @@ private fun FloatingDockTabItem(
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
-            .semantics { this.selected = selected }
+            .border(AgentFlowBorder.hairline, if (selected) contentColor else Color.Transparent, itemShape)
+            .semantics {
+                this.selected = selected
+                if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -730,39 +785,53 @@ private fun FloatingDockTabItem(
             )
             .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap, Alignment.CenterVertically),
     ) {
-        if (tab.badgeCount > 0) {
-            BadgedBox(
-                badge = {
-                    Badge(
-                        containerColor = tokens.needs,
-                        contentColor = tokens.emberInk,
-                    ) {
-                        Text(
-                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                },
-            ) {
-                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
-            }
-        } else {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
-        }
+        AgentFlowTabIcon(tab, contentColor = contentColor)
         Text(
             text = tab.label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontSize = AgentFlowDockMetrics.labelSize,
+                lineHeight = AgentFlowDockMetrics.labelHeight,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             ),
             color = contentColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+fun AgentFlowTabIcon(
+    tab: TabSpec,
+    modifier: Modifier = Modifier,
+    contentColor: Color = LocalContentColor.current,
+) {
+    val tokens = AgentFlowTokens.colors
+    if (tab.badgeCount > 0) {
+        BadgedBox(
+            modifier = modifier,
+            badge = {
+                Badge(
+                    modifier = Modifier.clearAndSetSemantics {},
+                    containerColor = tokens.needs,
+                    contentColor = tokens.emberInk,
+                ) {
+                    Text(
+                        text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            },
+        ) {
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
+        }
+    } else {
+        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(AgentFlowComponentSize.iconLg))
     }
 }
 

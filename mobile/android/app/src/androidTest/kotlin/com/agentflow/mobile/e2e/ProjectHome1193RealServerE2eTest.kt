@@ -28,6 +28,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -38,16 +39,19 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextRange
-import androidx.test.core.app.ApplicationProvider
-import androidx.test.platform.app.InstrumentationRegistry
+import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.prefs.DisplayMode
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -123,26 +127,72 @@ class ProjectHome1193RealServerE2eTest {
         assertZeroSends()
     }
 
-    private fun fourTabsReturnToHomeWithReachableQuickMenu() {
+    private fun tabsReturnToHomeWithReachableQuickMenu(activity: MainActivity) {
+        val config = activity.resources.configuration
+        val tablet = minOf(config.smallestScreenWidthDp, config.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-        composeRule.onAllNodes(tab).assertCountEquals(4)
-        for (label in listOf("확인", "프로젝트", "봇", "홈")) {
+        composeRule.onAllNodes(tab).assertCountEquals(if (tablet) 4 else 3)
+        for (label in listOf("확인", "프로젝트", "홈")) {
             val target = composeRule.onNode(tab and hasText(label))
             target.assertIsDisplayed().performClick()
             target.assertIsSelected()
+            if (label != "홈") {
+                if (tablet) {
+                    val bots = composeRule.onNode(tab and hasText("봇"))
+                    bots.assertIsDisplayed().performClick()
+                    bots.assertIsSelected()
+                    composeRule.onAllNodes(tab).assertCountEquals(4)
+                } else {
+                    composeRule.openBotsFromHeader()
+                    composeRule.onAllNodes(tab).assertCountEquals(0)
+                }
+                composeRule.closeBotList()
+                target.assertIsSelected()
+            }
         }
         waitForTag("home-drawer-button", timeoutMs = 10_000L)
         val drawer = composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed()
         val bounds = drawer.getUnclippedBoundsInRoot()
         assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
         drawer.performTouchInput { click() }
-        waitForText("빠른 이동", timeoutMs = 10_000L)
-        composeRule.onNodeWithText("전체 대화 검색").assertIsDisplayed()
+        waitForTag("home-drawer-heading", timeoutMs = 10_000L)
+        val rootBounds = composeRule.onRoot().getUnclippedBoundsInRoot()
+        val panelBounds = composeRule.onNodeWithTag("mobile-menu-sheet", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals(rootBounds.top, panelBounds.top)
+        assertEquals(rootBounds.bottom, panelBounds.bottom)
+        assertTrue(panelBounds.right < rootBounds.right)
+        composeRule.onNodeWithContentDescription("전체 검색").assertIsDisplayed()
+        composeRule.onNodeWithText("새 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("최근 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("연결 · 채널").assertExists()
+        composeRule.onNodeWithContentDescription("메뉴 닫기").assertIsDisplayed().performClick()
+        waitForTag("home-idle-scroll", timeoutMs = 10_000L)
+        composeRule.onNode(tab and hasText("홈")).assertIsSelected()
     }
 
     @Test
     fun homeNeutralStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
         withPairedHome { activity ->
+            val start = composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().getUnclippedBoundsInRoot()
+            val text = composeRule.onNodeWithText("글 다듬기", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val stacked = AgentFlowStartMetrics.stacked(activity.resources.configuration.screenWidthDp)
+            val heading = composeRule.onNodeWithTag("home-welcome-header", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
+            val titleTop = AgentFlowStartMetrics.logo + AgentFlowStartMetrics.logoGap
+            assertEquals(titleTop.value, (title.top - heading.top).value, 0.5f)
+            val titleSize = AgentFlowStartMetrics.heading(activity.resources.configuration.screenWidthDp)
+            with(composeRule.density) {
+                val referenceHeight = (titleSize * AgentFlowStartMetrics.headingLineRatio).toPx()
+                val measuredHeight = (title.bottom - title.top).toPx()
+                assertEquals(referenceHeight, measuredHeight, 0.5f)
+            }
+            val directory = composeRule.onNodeWithText("내 봇과 그룹").getUnclippedBoundsInRoot()
+            assertTrue(directory.top >= title.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
+            assertTrue(directory.right - directory.left >= AgentFlowStartMetrics.directoryMinWidth - 0.5.dp)
+            assertTrue(start.top >= heading.bottom + AgentFlowStartMetrics.groupGap - 0.5.dp)
+            val labelOffset = (text.top - start.top).value
+            assertTrue(if (stacked) labelOffset >= 60f else labelOffset < 58f)
+            assertTrue(start.bottom - start.top >= AgentFlowStartMetrics.cardMinHeight(stacked) - 0.5.dp)
             composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity)
             resetComposer(activity)
             composeRule.onNodeWithTag("home-starter-group").assertIsDisplayed()
@@ -223,7 +273,7 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
             resetComposer(activity)
-            fourTabsReturnToHomeWithReachableQuickMenu()
+            tabsReturnToHomeWithReachableQuickMenu(activity)
             assertZeroSends()
         }
     }

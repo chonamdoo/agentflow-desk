@@ -12,10 +12,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.BuildConfig
@@ -139,19 +142,74 @@ object AgentFlowComponentSize {
 }
 
 object AgentFlowDrawerMetrics {
-    fun widthFor(viewport: Dp): Dp =
-        minOf(BuildConfig.DRAWER_MAX_WIDTH.dp, viewport * BuildConfig.DRAWER_VIEWPORT_SHARE)
+    val panelShadow = Shadow(
+        radius = BuildConfig.MOBILE_DRAWER_SHADOW_BLUR.dp,
+        offset = DpOffset(BuildConfig.MOBILE_DRAWER_SHADOW_OFFSET_X.dp, 0.dp),
+        color = Color(
+            red = BuildConfig.MOBILE_DRAWER_SHADOW_RED,
+            green = BuildConfig.MOBILE_DRAWER_SHADOW_GREEN,
+            blue = BuildConfig.MOBILE_DRAWER_SHADOW_BLUE,
+            alpha = BuildConfig.MOBILE_DRAWER_SHADOW_ALPHA_BYTE,
+        ),
+    )
 
-    val contentInset = AgentFlowSpacing.s2_5u
+    fun widthFor(viewport: Dp): Dp =
+        (viewport - BuildConfig.DRAWER_BACKDROP_WIDTH.dp).coerceIn(0.dp, BuildConfig.DRAWER_MAX_WIDTH.dp)
+
+    val contentInset = AgentFlowSpacing.s3u
     val headerInset = AgentFlowSpacing.s5u
     val footerInset = AgentFlowSpacing.s3u
 }
 
 object AgentFlowDockMetrics {
-    val horizontalInset = 14.dp
-    val bottomGap = AgentFlowSpacing.s3u
-    val capsulePadding = 6.dp
-    val tabMinHeight = 54.dp
+    val tabletMinWidth = BuildConfig.MOBILE_TABLET_MIN_WIDTH.dp
+    val horizontalInset = BuildConfig.MOBILE_TAB_HORIZONTAL_INSET.dp
+    val bottomGap = BuildConfig.MOBILE_TAB_BOTTOM_GAP.dp
+    val capsulePadding = BuildConfig.MOBILE_TAB_PADDING.dp
+    val tabMinHeight = BuildConfig.MOBILE_TAB_HEIGHT.dp
+    val tabGap = BuildConfig.MOBILE_TAB_GAP.dp
+    val labelSize = GeneratedAgentFlowTypeScale.xs3Size
+    val labelHeight = GeneratedAgentFlowTypeScale.xs3LineHeight
+}
+
+object AgentFlowStartMetrics {
+    val panelTop = AgentFlowSpacing.s2u
+    val panelBottom = AgentFlowSpacing.s3u
+    val groupGap = AgentFlowSpacing.s3u
+    val logoGap = AgentFlowSpacing.s3_5u
+    val directoryGap = AgentFlowSpacing.s1u
+    val directoryMinWidth = BuildConfig.MOBILE_START_DIRECTORY_MIN_WIDTH.dp
+    val directoryIcon = AgentFlowComponentSize.iconMd + AgentFlowSpacing.s0_5u
+    val directoryArrow = AgentFlowComponentSize.iconMd - AgentFlowSpacing.s0_5u
+    val referenceHeader = AgentFlowLegacySpacing.dp56
+    val referenceComposerGap = AgentFlowLegacySpacing.dp3
+    val logo = BuildConfig.START_LOGO.dp
+    fun heading(width: Int) = (width * BuildConfig.MOBILE_START_HEADING_WIDTH_PERMILLE / 1000f)
+        .coerceIn(BuildConfig.MOBILE_START_HEADING_SIZE.toFloat(), BuildConfig.MOBILE_START_HEADING_MAX.toFloat()).sp
+
+    val headingLineRatio = BuildConfig.MOBILE_START_HEADING_LINE_PERCENT / 100f
+    fun headingLine(width: Int, density: Density) = with(density) {
+        (heading(width) * headingLineRatio).roundToPx().toSp()
+    }
+    val rowGap = BuildConfig.MOBILE_START_STACKED_ROW_GAP.dp
+    val cardPadding = AgentFlowSpacing.s3u + AgentFlowBorder.hairline
+    fun stacked(width: Int) = width >= BuildConfig.MOBILE_START_STACKED_MIN_WIDTH
+    fun horizontalInset(stacked: Boolean) = if (stacked) AgentFlowSpacing.s4u else AgentFlowSpacing.s3u
+    fun cardMinHeight(stacked: Boolean) =
+        if (stacked) BuildConfig.MOBILE_START_STACKED_CARD_HEIGHT.dp else BuildConfig.MOBILE_START_CARD_HEIGHT.dp
+    val statusBorder = BuildConfig.MOBILE_STATUS_DOT_BORDER.dp
+    val statusDot = BuildConfig.MOBILE_STATUS_DOT_SIZE.dp + statusBorder * 2
+}
+
+object AgentFlowComposerMetrics {
+    val topGap = AgentFlowSpacing.s2u
+    fun horizontalInset(width: Int) = if (AgentFlowStartMetrics.stacked(width)) {
+        BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
+    } else BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
+    val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
+    val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
+    val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
+    val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
 }
 
 object AgentFlowWorkingCardMetrics {
@@ -230,11 +288,35 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    fun mobileShell(): AgentFlowColors = copy(
+        s2 = Color(if (isDark) BuildConfig.SHELL_S2_DARK else BuildConfig.SHELL_S2_LIGHT),
+        fg = Color(if (isDark) BuildConfig.SHELL_FG_DARK else BuildConfig.SHELL_FG_LIGHT),
+        fg2 = Color(if (isDark) BuildConfig.SHELL_FG2_DARK else BuildConfig.SHELL_FG2_LIGHT),
+        fg3 = Color(if (isDark) BuildConfig.SHELL_FG3_DARK else BuildConfig.SHELL_FG3_LIGHT),
+        fg4 = Color(if (isDark) BuildConfig.SHELL_FG4_DARK else BuildConfig.SHELL_FG4_LIGHT),
+        line = Color(if (isDark) BuildConfig.SHELL_LINE_DARK else BuildConfig.SHELL_LINE_LIGHT),
+        line2 = Color(if (isDark) BuildConfig.SHELL_LINE2_DARK else BuildConfig.SHELL_LINE2_LIGHT),
+        accent = Color(if (isDark) BuildConfig.SHELL_ACTION_DARK else BuildConfig.SHELL_ACTION_LIGHT),
+        accentTint = Color(if (isDark) BuildConfig.SHELL_TILE_BG_DARK else BuildConfig.SHELL_TILE_BG_LIGHT),
+        accentTintInk = Color(if (isDark) BuildConfig.SHELL_TILE_FG_DARK else BuildConfig.SHELL_TILE_FG_LIGHT),
+        done = Color(if (isDark) BuildConfig.SHELL_DONE_DARK else BuildConfig.SHELL_DONE_LIGHT),
+        bg = Color(if (isDark) BuildConfig.SHELL_CANVAS_DARK else BuildConfig.SHELL_CANVAS_LIGHT),
+    )
+
+    val mobileSurface: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_S1_DARK else BuildConfig.SHELL_S1_LIGHT)
+
+    val mintSoft: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_MINT_SOFT_DARK else BuildConfig.SHELL_MINT_SOFT_LIGHT)
+
+    val mintInk: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_MERGED_DARK else BuildConfig.SHELL_MERGED_LIGHT)
+
     val menuBackground: Color
         get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)
 
     val menuScrim: Color
-        get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.TINT_BG)
+        get() = Color.Transparent
 
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2

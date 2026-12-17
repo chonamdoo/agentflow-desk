@@ -175,7 +175,7 @@ class UnifiedChatComposerReplySpecTest {
         val other = MutableStateFlow(Loadable.Loaded(listOf(local.copy(remainingPercent = 91))))
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
-                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}) {
+                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}, {}, {}) {
                     if (it == host) rows else other
                 }) {}
             }
@@ -365,7 +365,8 @@ class UnifiedChatComposerReplySpecTest {
             assertTrue(bounds("composer-plus-button").right <= model.left)
             assertTrue(model.right <= send.left && model.right - model.left >= 48.dp)
             assertTrue(send.right <= card.right && card.right <= size.dp)
-            assertTrue(card.bottom - card.top >= 108.dp)
+            assertEquals(118f, (card.bottom - card.top).value, 0.5f)
+            assertEquals(13f, card.left.value, 0.5f)
             assertTrue(bounds("composer-plus-button").right - bounds("composer-plus-button").left >= 48.dp)
             assertTrue(send.right - send.left >= 48.dp)
         }
@@ -450,7 +451,9 @@ class UnifiedChatComposerReplySpecTest {
             assertTrue(input.left <= plus.right && input.right >= send.left)
             assertTrue(plus.right <= send.left)
             assertEquals(48f, twoLineH, 1.5f)
-            assertTrue((container.right - container.left).value <= 333f)
+            assertEquals(334f, (container.right - container.left).value, 0.5f)
+            assertEquals(13f, container.left.value, 0.5f)
+            assertEquals(347f, container.right.value, 0.5f)
 
             text = "테스트가 실패한 이유와\n당시 변경을 확인해 줘.\n고칠 파일이 있다면\n경로만 먼저 알려 줘."
             composeRule.waitForIdle()

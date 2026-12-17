@@ -18,7 +18,7 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
-    data object Projects : AppDestination
+    data class Projects(val start: ProjectStart = ProjectStart.LIST) : AppDestination
 
     @Immutable
     @Serializable
@@ -38,7 +38,7 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
-    data object Settings : AppDestination
+    data class Settings(val start: SettingsStart = SettingsStart.INDEX) : AppDestination
 
     @Immutable
     @Serializable
@@ -124,12 +124,17 @@ sealed interface AppDestination : NavKey {
     ) : AppDestination
 }
 
+@Serializable
+enum class ProjectStart { LIST, NEW_CHAT, TASK, CHANGES }
+
+@Serializable
+enum class SettingsStart { INDEX, FLOW, CHANNELS }
+
 enum class TopLevelTab(
     val destination: AppDestination,
     val labelKo: String,
 ) {
     HOME(AppDestination.Home, "홈"),
     APPROVALS(AppDestination.Approvals, "확인"),
-    PROJECTS(AppDestination.Projects, "프로젝트"),
-    BOTS(AppDestination.Bots, "봇"),
+    PROJECTS(AppDestination.Projects(), "프로젝트"),
 }

@@ -18,8 +18,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,16 +31,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDrawerMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
 @Composable
@@ -59,8 +61,16 @@ internal fun MobileMenuDrawer(
         var focused by remember { mutableStateOf(false) }
         val metrics = AgentFlowDrawerMetrics
         BoxWithConstraints {
+            val sheetBounds = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
+            Box(
+                sheetBounds.graphicsLayer {
+                    if (size.height > 0f) {
+                        scaleY = 1f + 2f * metrics.panelShadow.radius.toPx() / size.height
+                    }
+                }.dropShadow(RectangleShape, metrics.panelShadow),
+            )
             ModalDrawerSheet(
-                modifier = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
+                modifier = sheetBounds.testTag("mobile-menu-sheet")
                     .focusRequester(panel).onFocusChanged { focused = it.isFocused }.focusable(),
                 drawerShape = RectangleShape,
                 drawerContainerColor = colors.menuBackground,
@@ -82,13 +92,18 @@ internal fun MobileMenuDrawer(
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
                             Column(Modifier.padding(horizontal = footerInset)) {
-                                MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)
+                                MobileActionRow("설정", DsIcons.Settings, forward = true, onClick = onSettings)
                                 if (actions != null) SubscriptionLinks(actions, onDismiss)
                             }
                         }
                         Column {
                             Row(
-                                Modifier.fillMaxWidth().padding(horizontal = metrics.headerInset),
+                                Modifier.fillMaxWidth().padding(
+                                    start = metrics.headerInset,
+                                    end = metrics.contentInset,
+                                    top = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2_5u,
+                                    bottom = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s3u,
+                                ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(Modifier.weight(1f)) { title() }

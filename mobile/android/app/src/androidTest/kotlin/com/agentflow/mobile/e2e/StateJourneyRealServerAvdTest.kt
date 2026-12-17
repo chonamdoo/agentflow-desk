@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -194,18 +195,26 @@ class StateJourneyRealServerAvdTest {
             completeInitialPairing(skipOptionalPermissions = true)
 
             assertTrue(
-                "All 4 bottom tabs must appear after pairing",
+                "All 3 bottom tabs must appear after pairing",
                 waitForNode("홈", 20_000L) &&
                     waitForNode("확인", 20_000L) &&
-                    waitForNode("프로젝트", 20_000L) &&
-                    waitForNode("봇", 20_000L),
+                    waitForNode("프로젝트", 20_000L),
             )
             assertTrue("Home must show connected status", waitForNode("연결됨", 15_000L))
             assertNoPairingPromptVisible()
 
-            clickTab("봇")
+            val screen = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+            val bottomTabs = listOf("홈", "확인", "프로젝트").map { label ->
+                composeRule.onNode(isSelectable() and hasText(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            }
             assertTrue(
-                "Seeded real-server bot '${args.botName}' must appear on 봇 tab",
+                "All top-level tabs must share the bottom row",
+                bottomTabs.all { it.top > screen.center.y && it.top == bottomTabs.first().top },
+            )
+
+            composeRule.openBotsFromDrawer()
+            assertTrue(
+                "Seeded real-server bot '${args.botName}' must appear in the bot list",
                 waitForScrollableNode(args.botName, 20_000L),
             )
             assertEquals(initialBotCount, countServerBots(args.serverUrl, args.ownerToken))
@@ -287,9 +296,9 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("봇", 20_000L))
+            assertTrue("Cold restoration must preserve paired tabs without pairing re-entry", waitForNode("홈", 20_000L))
             assertNoPairingPromptVisible()
-            clickTab("봇")
+            composeRule.openBotsFromDrawer()
             assertTrue(
                 "Cold restoration must converge with real server bot '${args.botName}'",
                 waitForScrollableNode(args.botName, 20_000L),
@@ -486,7 +495,7 @@ class StateJourneyRealServerAvdTest {
             val devicesBeforeAppPair = fetchActiveDeviceCount(args.serverUrl, args.ownerToken)
             launchMainActivity(Intent(Intent.ACTION_VIEW, Uri.parse(standardPairUri), context, MainActivity::class.java))
             completeInitialPairing(skipOptionalPermissions = true)
-            clickTab("봇")
+            composeRule.openBotsFromDrawer()
             assertTrue("Paired standard session must show '${args.botName}'", waitForScrollableNode(args.botName, 20_000L))
             val devicesAfterAppPair = fetchActiveDeviceCount(args.serverUrl, args.ownerToken)
             assertEquals(
@@ -529,8 +538,8 @@ class StateJourneyRealServerAvdTest {
 
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            assertTrue("Relaunched app must render shell", waitForNode("봇", 20_000L))
-            clickTab("봇")
+            assertTrue("Relaunched app must render shell", waitForNode("홈", 20_000L))
+            composeRule.openBotsFromDrawer()
             val revokedUiVisible = waitForCondition(20_000L) {
                 hasAnyNodeWithText("다시 연결이 필요합니다") ||
                     hasSubstringNode("기기 인증이 만료됐거나 해제됐습니다") ||
@@ -546,7 +555,7 @@ class StateJourneyRealServerAvdTest {
                 botsBeforeStale,
                 countServerBots(args.serverUrl, args.ownerToken),
             )
-            clickTab("홈")
+            composeRule.closeBotList()
             assertTrue(
                 "C49_REVOKED_CREDENTIAL_ACCEPTED: Home status pill must show 재연결 필요 after revocation",
                 waitForCondition(15_000L) {
@@ -921,7 +930,7 @@ class StateJourneyRealServerAvdTest {
         try {
             launchMainActivity(Intent(Intent.ACTION_VIEW, Uri.parse(proxyPairUri), context, MainActivity::class.java))
             completeInitialPairing(skipOptionalPermissions = true)
-            clickTab("봇")
+            composeRule.openBotsFromDrawer()
             assertTrue(
                 "Bot must load through live proxy before outage (labels=${safeVisibleLabels()})",
                 waitForScrollableNode(args.botName, 20_000L),
@@ -930,7 +939,7 @@ class StateJourneyRealServerAvdTest {
             postProxyControl(args.proxyCtrlUrl, "/__test_proxy/cut")
             finishAllMainActivities()
             launchMainActivity(Intent(context, MainActivity::class.java))
-            clickTab("봇")
+            composeRule.openBotsFromDrawer()
             assertTrue(
                 "Localized offline error and retry button must render during proxy outage (labels=${safeVisibleLabels()})",
                 waitForCondition(20_000L) {
