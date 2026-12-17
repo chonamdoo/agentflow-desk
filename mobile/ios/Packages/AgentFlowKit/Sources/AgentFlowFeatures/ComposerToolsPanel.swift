@@ -1,0 +1,154 @@
+import AgentFlowDesignSystem
+import SwiftUI
+
+extension View {
+    @ViewBuilder func composerToolPresentation<Content: View>(
+        isPresented: Binding<Bool>,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            mobileDrawer(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        } else {
+            sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        }
+        #else
+        sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        #endif
+    }
+}
+
+struct ComposerToolsPanel<Content: View>: View {
+    let close: () -> Void
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var size
+    @ScaledMetric(relativeTo: .headline) private var titleSize = AgentFlowTypeSize.title
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            GeometryReader { proxy in
+                let available = proxy.size.height
+                let desired = ComposerLayoutMetrics.toolPanelHeight - proxy.safeAreaInsets.bottom
+                ZStack(alignment: .bottom) {
+                    Color.black.opacity(AgentFlowOpacity.scrim)
+                        .ignoresSafeArea()
+                        .onTapGesture(perform: close)
+                        .accessibilityHidden(true)
+                    panel(palette)
+                        .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
+                        .background(
+                            palette.s1.clipShape(UnevenRoundedRectangle(
+                                topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
+                            )).ignoresSafeArea(edges: .bottom)
+                        )
+                        .accessibilityAction(.escape, close)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+        } else {
+            sheetPanel(palette)
+        }
+        #else
+        sheetPanel(palette)
+        #endif
+    }
+
+    private func panel(_ palette: AgentFlowPalette) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: AgentFlowSpace.u2) {
+                Text("입력 도구")
+                    .font(.system(size: titleSize, weight: .bold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                        .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("닫기")
+                .accessibilityIdentifier("composer-tools-close")
+            }
+            .padding(.leading, ComposerLayoutMetrics.toolInset + AgentFlowSpace.u1)
+            .padding(.trailing, ComposerLayoutMetrics.toolInset)
+            .padding(.top, ComposerLayoutMetrics.toolTopInset)
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture().onEnded { value in
+                if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
+                    abs(value.translation.width) < value.translation.height { close() }
+            })
+            ScrollView {
+                VStack(alignment: .leading, spacing: ComposerLayoutMetrics.toolGap) {
+                    content()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, ComposerLayoutMetrics.toolInset)
+                .padding(.bottom, AgentFlowSpace.u4)
+            }
+        }
+        .foregroundStyle(palette.fg)
+        .tint(palette.fg)
+    }
+
+    private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
+        panel(palette)
+        .background(palette.s1)
+        .presentationBackground(palette.s1)
+        .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
+        .presentationContentInteraction(.scrolls)
+        .presentationCornerRadius(AgentFlowRadius.xl2)
+        .presentationDragIndicator(.hidden)
+    }
+}
+
+struct ComposerToolRow: View {
+    let title: String
+    let icon: String
+    var shortcut: String?
+    let select: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .body) private var labelSize = AgentFlowTypeSize.body
+
+    var body: some View {
+        Button(action: select) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: icon)
+                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                    .frame(width: AgentFlowComponentSize.iconLg)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: labelSize, weight: .semibold))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if let shortcut {
+                    Text(shortcut)
+                        .font(AgentFlowFont.mono)
+                        .foregroundStyle(AgentFlowPalette.resolved(for: colorScheme).fg2)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u1)
+            .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+}
+
+extension HomeComposerQuickAction {
+    var isComposerShortcut: Bool {
+        switch destination {
+        case .openBots, .chooseProject, .openMaterials, .openPair: true
+        case .fillPrompt, .openConfirmations, .openProjects: false
+        }
+    }
+}

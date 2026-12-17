@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 public struct BrandMonogramShape: Shape {
     private static let aPathData =
@@ -56,11 +59,28 @@ public struct BrandLogoView: View {
     }
 
     public var body: some View {
+        #if os(iOS)
+        if showTile, let image = UIImage(named: "AppIcon-iphone-60") {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                .accessibilityLabel("AgentFlow")
+        } else {
+            monogram
+        }
+        #else
+        monogram
+        #endif
+    }
+
+    private var monogram: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tileRadius = size * 0.24
         let useSmallOptical = !showTile && size <= 22
         let fill = palette.tileFg
-        ZStack {
+        return ZStack {
             if showTile {
                 RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
                     .fill(palette.tileBg)

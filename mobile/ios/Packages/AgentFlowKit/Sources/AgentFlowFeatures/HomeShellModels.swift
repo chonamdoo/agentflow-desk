@@ -88,6 +88,8 @@ public struct HomeConnectionPillState: Sendable, Equatable {
 public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     public enum Destination: Sendable, Equatable {
         case openMaterials
+        case openBots
+        case chooseProject
         case fillPrompt(String)
         case openConfirmations
         case openProjects
@@ -121,6 +123,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
     }
 
     public enum IconTone: Sendable, Equatable {
+        case neutral
         case accent
         case done
         case running
@@ -154,7 +157,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
         HomeStarterItem(
             id: "polish-writing",
             title: "글 다듬기",
-            systemImage: "pencil.line",
+            systemImage: "square.and.pencil",
             trailingSystemImage: "arrow.up.right",
             iconTone: .accent,
             action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.")
@@ -172,7 +175,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
             title: "프로젝트 이어가기",
             systemImage: "folder",
             trailingSystemImage: "chevron.right",
-            iconTone: .running,
+            iconTone: .neutral,
             action: .openProjectPicker
         )
     ]
@@ -379,6 +382,18 @@ public enum HomeComposerStateHelper {
         }
         return [
             HomeComposerQuickAction(
+                id: "home-tool-bots",
+                title: AppTab.bots.navigationTitle,
+                systemImage: "bubble.left.and.bubble.right",
+                destination: .openBots
+            ),
+            HomeComposerQuickAction(
+                id: "home-tool-choose-project",
+                title: "프로젝트에서 시작",
+                systemImage: "folder",
+                destination: .chooseProject
+            ),
+            HomeComposerQuickAction(
                 id: "today-summary",
                 title: "오늘 상황 요약",
                 systemImage: "sparkles",
@@ -408,6 +423,12 @@ public enum HomeComposerStateHelper {
 
 public enum HomeQuickAccessAction: String, CaseIterable, Sendable, Equatable, Hashable {
     case compose
+    case recent
+    case workflow
+    case connections
+    case changes
+    case diagnostics
+    case newTask
     case search
     case bots
     case approvals
@@ -445,6 +466,9 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
         self.badgeTone = badgeTone
     }
 
+    static let navigation: [HomeQuickAccessAction] = [.recent, .projects, .bots, .approvals]
+    static let tools: [HomeQuickAccessAction] = [.workflow, .schedules, .connections, .changes, .diagnostics, .newTask]
+
     public static func items(
         unreadCount: Int,
         qaPendingCount: Int,
@@ -453,6 +477,12 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
     ) -> [HomeQuickAccessItem] {
         [
             HomeQuickAccessItem(
+                id: .recent,
+                title: "최근 대화",
+                subtitle: "최근에 열린 프로젝트 대화",
+                systemImage: "clock.arrow.circlepath"
+            ),
+            HomeQuickAccessItem(
                 id: .projects,
                 title: UserFacingCopy.projectsTitle,
                 subtitle: "작업 · PR 변경 내용",
@@ -460,7 +490,7 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             ),
             HomeQuickAccessItem(
                 id: .bots,
-                title: "내 봇과 그룹",
+                title: AppTab.bots.navigationTitle,
                 subtitle: "봇과 그룹 대화 열기",
                 systemImage: "bubble.left.and.bubble.right"
             ),
@@ -471,10 +501,40 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
                 systemImage: "checkmark.circle"
             ),
             HomeQuickAccessItem(
+                id: .workflow,
+                title: "작업 흐름",
+                subtitle: "작업 흐름과 에이전트",
+                systemImage: "point.3.connected.trianglepath.dotted"
+            ),
+            HomeQuickAccessItem(
                 id: .schedules,
                 title: "일정",
                 subtitle: "예약 작업 확인",
                 systemImage: "calendar"
+            ),
+            HomeQuickAccessItem(
+                id: .connections,
+                title: "연결 · 채널",
+                subtitle: "연결된 도구와 채널 확인",
+                systemImage: "link"
+            ),
+            HomeQuickAccessItem(
+                id: .changes,
+                title: "Diff · PR",
+                subtitle: "프로젝트 작업과 변경 내용",
+                systemImage: "arrow.triangle.branch"
+            ),
+            HomeQuickAccessItem(
+                id: .diagnostics,
+                title: "운영 점검",
+                subtitle: "운영 상태 확인",
+                systemImage: "waveform.path.ecg"
+            ),
+            HomeQuickAccessItem(
+                id: .newTask,
+                title: "새 작업",
+                subtitle: "프로젝트에서 새 작업 시작",
+                systemImage: "plus.square"
             ),
             HomeQuickAccessItem(
                 id: .qa,
