@@ -16,23 +16,23 @@ final class E810MobileTokensAndShellTests: XCTestCase {
     }
 
     func testPaletteMatchesSharedMobileTokens() {
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#07090f")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#0e1117")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#171b22")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
         XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#23272e")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.line), "#2b303a")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.line), "#394557")
         XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
         XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#eceef2")
         XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#12151a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#161b22")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#21385d")
         XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#171b22")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#202938")
         XCTAssertEqual(hex(AgentFlowPalette.dark.stopBg), "#452f38")
         XCTAssertEqual(hex(AgentFlowPalette.dark.stopFg), "#ffc3be")
 
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f7fa")
+        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f8fb")
         XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.line), "#d7dce4")
+        XCTAssertEqual(hex(AgentFlowPalette.light.line), "#d6dee9")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg), "#181c23")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg2), "#343a45")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg3), "#505866")
@@ -43,7 +43,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
         XCTAssertEqual(hex(AgentFlowPalette.light.action), "#21252b")
         XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#edf0f5")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e3ecff")
         XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
         XCTAssertEqual(
             AgentFlowPalette.light.agents.map { hex($0) },
@@ -62,7 +62,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(AgentFlowLayout.headerHorizontalPadding, 18)
         XCTAssertEqual(AgentFlowLayout.headerVerticalPadding, 12)
         XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
-        XCTAssertEqual(AgentFlowLayout.tabBarHorizontalMargin, 12)
+        XCTAssertEqual(AgentFlowLayout.tabBarHorizontalMargin, 14)
         XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 12)
         XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
     }
@@ -79,7 +79,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
             let tabBarSize = NSHostingController(rootView: tabBar)
                 .sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude))
             XCTAssertEqual(tabBarSize.width, 390, accuracy: 0.5)
-            XCTAssertEqual(tabBarSize.height, 86, accuracy: 0.5)
+            XCTAssertEqual(tabBarSize.height, 76, accuracy: 0.5)
 
             let header = AgentFlowMobileHeader(
                 title: UserFacingCopy.conversationsTitle,

@@ -575,7 +575,7 @@ public struct BriefingView: View {
                 )
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.bottom, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity, minHeight: minHeight)
     }

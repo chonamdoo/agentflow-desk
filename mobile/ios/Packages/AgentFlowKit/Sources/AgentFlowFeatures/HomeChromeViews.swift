@@ -90,7 +90,7 @@ struct HomeTopChrome: View {
             .accessibilityLabel(pillState.accessibilityLabel)
             .accessibilityIdentifier("home-status-pill")
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u1)
         .background(
@@ -117,7 +117,7 @@ struct HomeStartSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
+        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
 
         let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
         VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
@@ -221,7 +221,7 @@ struct HomeStartSection: View {
                             }
                             .padding(.horizontal, AgentFlowSpace.u4)
                             .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight, alignment: .leading)
                             .background(containerShape.fill(palette.s1))
                             .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                             .contentShape(containerShape)
@@ -878,11 +878,11 @@ struct HomeQuickAccessSheet: View {
                 .font(AgentFlowFont.ui)
                 .buttonStyle(.plain)
                 .foregroundStyle(palette.fg)
-                .padding(.horizontal, AgentFlowSpace.u4)
+                .padding(.horizontal, AgentFlowSpace.u3)
                 .frame(width: min(AgentFlowLayout.drawerMaxWidth, max(0, bounds.size.width - AgentFlowLayout.drawerBackdropWidth)))
                 .frame(maxHeight: .infinity)
                 .background(
-                    palette.bg.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
+                    palette.drawerSurface.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
                         .ignoresSafeArea()
                 )
                 .accessibilityAction(.escape, onClose)

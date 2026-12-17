@@ -43,6 +43,19 @@ final class WorkspaceRealServerUITests: XCTestCase {
         let input = app.descendants(matching: .any)["home-composer-field"].firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         XCTAssertLessThanOrEqual(last.frame.maxY, input.frame.minY)
+        let composer = app.descendants(matching: .any)["composer-container"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(composer.frame.height, 111)
+        XCTAssertLessThanOrEqual(last.frame.maxY, composer.frame.minY)
+        XCTAssertTrue(composer.frame.contains(tools.frame))
+        let rects = tabs.map(\.frame)
+        for (left, right) in zip(rects, rects.dropFirst()) {
+            XCTAssertLessThan(left.maxX, right.minX)
+            XCTAssertEqual(left.width, right.width, accuracy: 1)
+            XCTAssertEqual(left.midY, right.midY, accuracy: 1)
+        }
+        XCTAssertTrue(rects.allSatisfy { $0.minY >= composer.frame.maxY + 11 })
+        print("HOME_SHELL composer=\(composer.frame) tabs=\(rects)")
         print("HOME_GEOMETRY width=\(app.frame.width) last=\(last.frame.maxY) input=\(input.frame.minY) plus=\(tools.frame.width)x\(tools.frame.height)")
         capture("home")
         tools.tap()

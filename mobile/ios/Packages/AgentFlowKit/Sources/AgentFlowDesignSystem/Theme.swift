@@ -4,6 +4,7 @@ import SwiftUI
 public struct AgentFlowPalette: Sendable {
     public let bg: Color
     public let sunk: Color
+    public let drawerSurface: Color
     public let s1: Color
     public let s2: Color
     public let s3: Color
@@ -97,6 +98,7 @@ public struct AgentFlowPalette: Sendable {
     public static let dark = AgentFlowPalette(
         bg: GeneratedAgentFlowDarkColors.bg,
         sunk: GeneratedAgentFlowDarkColors.sunk,
+        drawerSurface: Color(red: 22.0 / 255.0, green: 28.0 / 255.0, blue: 38.0 / 255.0),
         s1: GeneratedAgentFlowDarkColors.s1,
         s2: GeneratedAgentFlowDarkColors.s2,
         s3: GeneratedAgentFlowDarkColors.s3,
@@ -148,6 +150,7 @@ public struct AgentFlowPalette: Sendable {
     public static let light = AgentFlowPalette(
         bg: GeneratedAgentFlowLightColors.bg,
         sunk: GeneratedAgentFlowLightColors.sunk,
+        drawerSurface: GeneratedAgentFlowLightColors.bg,
         s1: GeneratedAgentFlowLightColors.s1,
         s2: GeneratedAgentFlowLightColors.s2,
         s3: GeneratedAgentFlowLightColors.s3,
@@ -339,9 +342,16 @@ public enum AgentFlowLayout {
     public static let scrollBottomClearance: CGFloat = 44
     /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
     public static let sheetBottomClearance: CGFloat = 36
-    public static let tabBarTopPadding: CGFloat = AgentFlowSpace.u2
+    public static let tabBarTopPadding: CGFloat = AgentFlowLegacySpace.v3
+    public static let tabBarItemGap = AgentFlowSpace.u0_5
+    public static let tabBarItemHeight: CGFloat = 49
+    public static let tabBarInset = AgentFlowSpace.u1_5
+    public static let composerHorizontalInset = AgentFlowLegacySpace.v13
+    public static let composerHeight = AgentFlowComponentSize.composerMinHeight + AgentFlowLegacySpace.v3
+    public static let composerToolsFraction: CGFloat = 0.763
+    public static let starterHeight: CGFloat = 60
     public static let tabBarBottomPadding: CGFloat = AgentFlowSpace.u3
-    public static let tabBarHorizontalMargin: CGFloat = AgentFlowSpace.u3
+    public static let tabBarHorizontalMargin: CGFloat = AgentFlowSpace.u3_5
     public static let screenHorizontalPadding: CGFloat = AgentFlowSpace.u5
     public static let headerMinHeight: CGFloat = 74
     public static let headerHorizontalPadding: CGFloat = 18

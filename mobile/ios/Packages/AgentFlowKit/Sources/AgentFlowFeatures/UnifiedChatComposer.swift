@@ -82,8 +82,8 @@ struct UnifiedComposerReplyTargetConfig {
 
 enum ComposerLayoutMetrics {
     static let maxWidth = AgentFlowComponentSize.composerMaxWidth
-    static let minHeight = AgentFlowComponentSize.composerMinHeight
-    static let radius = AgentFlowComponentSize.composerRadius
+    static let minHeight = AgentFlowLayout.composerHeight
+    static let radius = AgentFlowRadius.lg
     static let inputFontSize: CGFloat = 16
     static let inputMinHeight: CGFloat = 24
     static let visibleLines = 4
@@ -516,7 +516,7 @@ struct UnifiedChatComposer: View {
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u2)
         .onChange(of: usageSource?.profile) { _, _ in
@@ -882,7 +882,7 @@ struct UnifiedChatComposer: View {
                 }
             }
         }
-        .presentationDetents([.fraction(0.75), .large])
+        .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
         .presentationDragIndicator(.visible)
     }
 
