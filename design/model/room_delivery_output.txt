@@ -13,7 +13,8 @@ Q2-A → Q1-A  답장 2/4  완료 false
   CountDuplicates -> pair
   ReuseAcrossPairs -> pair
   RequireKnownReceipt -> pair
+  DropReservedReply -> pair
   LegacyCompletes -> completion
   IgnoreTerminal -> completion
   DropOnRestart -> pair
-변이 검출: 16 / 16
+변이 검출: 17 / 17

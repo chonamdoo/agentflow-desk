@@ -40,6 +40,7 @@ enum Fault {
     CountDuplicates,
     ReuseAcrossPairs,
     RequireKnownReceipt,
+    DropReservedReply,
     LegacyCompletes,
     IgnoreTerminal,
     DropOnRestart,
@@ -65,6 +66,7 @@ struct Reply {
 fn record(state: &mut State, case: Case, reply: Reply, fault: Fault) {
     if (reply.key < 2
         && ((case.receipt == Receipt::Unknown && fault == Fault::RequireKnownReceipt)
+            || (case.receipt == Receipt::Reserved && fault == Fault::DropReservedReply)
             || (!case.executed && fault != Fault::MissingExecution)
             || (!case.origin_present && fault != Fault::RecreateOrigin)))
         || (!reply.confirmed_sender && fault != Fault::TrustSender)
@@ -248,6 +250,7 @@ fn main() {
         (Fault::CountDuplicates, "pair"),
         (Fault::ReuseAcrossPairs, "pair"),
         (Fault::RequireKnownReceipt, "pair"),
+        (Fault::DropReservedReply, "pair"),
         (Fault::LegacyCompletes, "completion"),
         (Fault::IgnoreTerminal, "completion"),
         (Fault::DropOnRestart, "pair"),
