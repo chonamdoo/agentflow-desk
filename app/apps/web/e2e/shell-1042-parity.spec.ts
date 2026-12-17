@@ -83,6 +83,9 @@ fi
     if (new URL(page.url()).pathname !== "/") {
       await page.goto(`${server.url}/`, { waitUntil: "networkidle" });
     }
+    await expect(page.getByTestId("sidebar-home")).toBeVisible();
+    await expect(page.getByTestId("sidebar-inbox")).toBeVisible();
+    await expect(page.getByTestId("statusbar-today")).toHaveAttribute("href", "/reports");
     const homeTextarea = page.locator("main textarea").first();
     await expect(homeTextarea).toBeVisible({ timeout: 15_000 });
     await expect(homeTextarea).toBeFocused({ timeout: 10_000 });
