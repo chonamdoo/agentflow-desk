@@ -138,7 +138,17 @@ pub struct StyleExample {
 
 pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS personal_assist_signals (
+        "CREATE TABLE IF NOT EXISTS personal_assist_install_owner (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            account_id TEXT NOT NULL UNIQUE,
+            binding_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
+        );
+        CREATE TRIGGER IF NOT EXISTS personal_owner_changed AFTER UPDATE OF account_id
+        ON personal_assist_install_owner WHEN OLD.account_id <> NEW.account_id
+        BEGIN
+            UPDATE personal_assist_install_owner SET binding_id = lower(hex(randomblob(16))) WHERE singleton = 1;
+        END;
+        CREATE TABLE IF NOT EXISTS personal_assist_signals (
             account_id TEXT NOT NULL,
             request_id TEXT NOT NULL,
             task_kind TEXT NOT NULL,
@@ -535,6 +545,7 @@ impl DeskDb {
 
     pub fn mark_personal_assist_suggestion_shown(
         &self,
+        account_id: &str,
         suggestion_id: &str,
         device_id: &str,
         now_ms: i64,
@@ -544,8 +555,9 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
@@ -576,8 +588,9 @@ impl DeskDb {
              WHERE suggestion_id = ?1",
             params![suggestion_id, now_ms],
         )?;
-        let updated =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let updated = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
@@ -587,7 +600,9 @@ impl DeskDb {
 
     pub fn record_personal_assist_feedback(
         &self,
+        account_id: &str,
         suggestion_id: &str,
+        device_id: &str,
         action: FeedbackAction,
         now_ms: i64,
     ) -> Result<FeaturePrefs, DbError> {
@@ -595,11 +610,18 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
+        if existing.device_id != device_id {
+            return Err(DbError::Conflict {
+                code: ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE,
+                message: "Another device holds the display right for this suggestion.".to_string(),
+            });
+        }
         if existing.status != STATUS_RESERVED && existing.status != STATUS_SHOWN {
             return Err(DbError::Conflict {
                 code: ERR_SUGGESTION_CLOSED,
@@ -895,8 +917,13 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
                 .expect("eval"),
         );
-        db.mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-1", T0 + 1)
-            .expect("shown");
+        db.mark_personal_assist_suggestion_shown(
+            &first.account_id,
+            &first.suggestion_id,
+            "dev-1",
+            T0 + 1,
+        )
+        .expect("shown");
         seed_successes(&db, "acct-a", &["r4"], T0 + HOUR);
         assert_eq!(
             quiet(
@@ -930,7 +957,12 @@ mod tests {
         );
         let after = T0 + EXPOSURE_LEASE_MS;
         let err = db
-            .mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-1", after)
+            .mark_personal_assist_suggestion_shown(
+                &first.account_id,
+                &first.suggestion_id,
+                "dev-1",
+                after,
+            )
             .expect_err("expired");
         assert!(matches!(err, DbError::Gone { code, .. } if code == ERR_SUGGESTION_EXPIRED));
         assert_eq!(
@@ -963,12 +995,24 @@ mod tests {
                 .expect("eval"),
         );
         let prefs = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0 + 1)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::Dismiss,
+                T0 + 1,
+            )
             .expect("dismiss");
         assert_eq!(prefs.snoozed_until_ms, Some(T0 + 1 + DISMISS_COOLDOWN_MS));
         assert!(!prefs.opted_out);
         let err = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0 + 2)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::Dismiss,
+                T0 + 2,
+            )
             .expect_err("closed");
         assert!(matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLOSED));
 
@@ -1006,8 +1050,14 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
                 .expect("eval"),
         );
-        db.record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0)
-            .expect("dismiss");
+        db.record_personal_assist_feedback(
+            &s.account_id,
+            &s.suggestion_id,
+            &s.device_id,
+            FeedbackAction::Dismiss,
+            T0,
+        )
+        .expect("dismiss");
         let end = T0 + DISMISS_COOLDOWN_MS;
         seed_successes(&db, "acct-a", &["n1", "n2", "n3"], end);
         show(
@@ -1025,7 +1075,13 @@ mod tests {
                 .expect("eval"),
         );
         let prefs = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::OptOut, T0)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::OptOut,
+                T0,
+            )
             .expect("opt out");
         assert!(prefs.opted_out);
         let later = T0 + 30 * DAY;
@@ -1073,7 +1129,12 @@ mod tests {
             SuggestionDecision::Quiet { reason } => panic!("{reason}"),
         }
         let err = db
-            .mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-2", T0 + 3)
+            .mark_personal_assist_suggestion_shown(
+                &first.account_id,
+                &first.suggestion_id,
+                "dev-2",
+                T0 + 3,
+            )
             .expect_err("other device");
         assert!(
             matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE)
@@ -1247,7 +1308,7 @@ mod tests {
         db.add_personal_style_example("acct-a", "목요일 오후 2시에 뵙겠습니다", T0 + 1)
             .expect("add");
         let err = db
-            .mark_personal_assist_suggestion_shown(&s.suggestion_id, "dev-1", T0 + 2)
+            .mark_personal_assist_suggestion_shown(&s.account_id, &s.suggestion_id, "dev-1", T0 + 2)
             .expect_err("invalidated");
         assert!(matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLOSED));
         seed_successes(&db, "acct-a", &["r4"], T0 + 2 * DAY);
@@ -1349,6 +1410,45 @@ mod tests {
     }
 
     #[test]
+    fn feedback_and_display_require_the_claimed_account_and_device() {
+        let db = test_db();
+        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
+        let claim = show(
+            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
+                .expect("claim"),
+        );
+        let id = &claim.suggestion_id;
+        for (account, device, expected) in [
+            ("acct-b", "dev-1", ERR_SUGGESTION_NOT_FOUND),
+            ("acct-a", "dev-2", ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE),
+        ] {
+            let display = db
+                .mark_personal_assist_suggestion_shown(account, id, device, T0)
+                .expect_err("display denied");
+            let feedback = db
+                .record_personal_assist_feedback(account, id, device, FeedbackAction::OptOut, T0)
+                .expect_err("feedback denied");
+            for err in [display, feedback] {
+                match err {
+                    DbError::NotFound { code, .. } | DbError::Conflict { code, .. } => {
+                        assert_eq!(code, expected)
+                    }
+                    other => panic!("unexpected error {other:?}"),
+                }
+            }
+        }
+        assert!(
+            !db.personal_assist_reply_style_prefs("acct-a")
+                .expect("prefs")
+                .opted_out
+        );
+        db.mark_personal_assist_suggestion_shown("acct-a", id, "dev-1", T0)
+            .expect("owner display");
+        db.record_personal_assist_feedback("acct-a", id, "dev-1", FeedbackAction::Dismiss, T0)
+            .expect("owner feedback");
+    }
+
+    #[test]
     fn feedback_on_expired_unshown_reservation_is_gone_and_frees_cap() {
         let db = test_db();
         seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
@@ -1359,7 +1459,13 @@ mod tests {
         let after = T0 + EXPOSURE_LEASE_MS;
         for action in [FeedbackAction::Dismiss, FeedbackAction::OptOut] {
             let err = db
-                .record_personal_assist_feedback(&first.suggestion_id, action, after)
+                .record_personal_assist_feedback(
+                    &first.account_id,
+                    &first.suggestion_id,
+                    &first.device_id,
+                    action,
+                    after,
+                )
                 .expect_err("expired");
             assert!(matches!(err, DbError::Gone { code, .. } if code == ERR_SUGGESTION_EXPIRED));
         }

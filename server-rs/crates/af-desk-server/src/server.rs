@@ -718,6 +718,10 @@ impl ServerState {
             config.instance_id.clone(),
             config.version.clone(),
         ));
+        let _ = batch2_state
+            .personal
+            .attach
+            .set(Arc::downgrade(&ssh_attach));
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
@@ -2657,7 +2661,9 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
         .timer(TokioTimer::new());
 
     let service_state = Arc::clone(&state);
-    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let personal_connection = crate::personal_access::PersonalConnection(uuid::Uuid::new_v4());
+    let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+        req.extensions_mut().insert(personal_connection);
         let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
         let ctx = ConnCtx {
             state: Arc::clone(&service_state),
@@ -2955,7 +2961,7 @@ async fn handle_http_request(
     let peer_ip = ctx.peer_ip;
     let is_ws_upgrade = is_websocket_upgrade(req.headers());
     let on_upgrade = is_ws_upgrade.then(|| hyper::upgrade::on(&mut req));
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
 
     if !has_valid_host_headers(&parts, is_ws_upgrade) {
         return Ok(with_close_header(empty_status_response(
@@ -3100,6 +3106,61 @@ async fn handle_http_request(
             }
         }
     };
+
+    if !auth_parts.proxy_only
+        && let Some(db) = state.db.as_ref()
+        && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")
+        && crate::routes_personal_assist::is_personal_assist_path(relative)
+    {
+        let response = match crate::routes_personal_assist::reply_style_state() {
+            crate::capability::State::Unavailable(reason) => {
+                Some(crate::capability::unavailable_response(
+                    crate::capability::Capability::PersonalAssistReplyStyle,
+                    reason,
+                    csp_host,
+                    skip_csp,
+                ))
+            }
+            crate::capability::State::Available
+                if parts.method == Method::POST
+                    && relative.trim_end_matches('/') == "/personal-assist/signals" =>
+            {
+                Some(crate::routes_personal_assist::retired_signal(
+                    &auth_parts.actor,
+                    csp_host,
+                    skip_csp,
+                ))
+            }
+            crate::capability::State::Available => {
+                let grant = crate::personal_access::capture(
+                    db,
+                    &state.batch2_state,
+                    &ingress_mode,
+                    &auth_parts.actor,
+                    bearer_token(&parts),
+                );
+                crate::personal_access::admit(
+                    grant,
+                    &mut parts,
+                    relative,
+                    !body.is_end_stream(),
+                    csp_host,
+                    skip_csp,
+                )
+            }
+        };
+        if let Some(mut response) = response {
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            ctx.chunk_watch.prune_before(req_id + 1);
+            return Ok(with_close_header(finalize_local_response(
+                attach_cookie(response, auth_parts.set_cookie),
+                is_head,
+            )));
+        }
+    }
 
     let max_body_bytes =
         resolve_max_body_bytes(&parts.method, &auth_parts, state.upstream.is_some());
@@ -3334,6 +3395,7 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        let mobile_ticket = ticket_subscription.get().map(|(id, _)| id.clone());
         let mobile_bearer = auth_parts.actor.starts_with("mobile:");
         let ws_subscription = if mobile_bearer {
             let Some(session) = bearer_token(&parts)
@@ -3364,7 +3426,7 @@ async fn handle_http_request(
             Some(session)
         } else {
             match ticket_subscription.into_inner() {
-                Some(session) if session.is_active() => Some(session),
+                Some((_, session)) if session.is_active() => Some(session),
                 Some(_) => {
                     return Ok(ws_rejected_response(
                         empty_status_response(StatusCode::UNAUTHORIZED),
@@ -3389,6 +3451,17 @@ async fn handle_http_request(
         }
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                personal: (auth_parts.decoded_path == "/ws")
+                    .then(|| {
+                        crate::personal_access::PersonalSocket::register(
+                            &state.batch2_state,
+                            &ingress_mode,
+                            &auth_parts.actor,
+                            bearer_token(&parts),
+                            mobile_ticket.as_deref(),
+                        )
+                    })
+                    .flatten(),
                 owner: crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor),
                 parts: &parts,
                 decoded_path: &auth_parts.decoded_path,
@@ -3942,13 +4015,19 @@ async fn dispatch_authenticated(
             raw_query: parts.uri.query(),
             body: &body_bytes,
         };
-        if let Some(resp) = try_handle_batch3_with_headers(
+        let request_grant = parts
+            .extensions
+            .get::<crate::personal_access::PersonalAssistGrant>()
+            .cloned();
+        let dispatch = try_handle_batch3_with_headers(
             &parts.method,
             &decoded_path,
             Some(&parts.headers),
             &batch3_ctx,
-        )
-        .await
+        );
+        if let Some(resp) = crate::personal_access::REQUEST_GRANT
+            .scope(request_grant, dispatch)
+            .await
         {
             if matches!(
                 parts.method,

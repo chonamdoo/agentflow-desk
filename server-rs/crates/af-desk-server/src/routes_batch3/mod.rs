@@ -1136,6 +1136,9 @@ pub async fn try_handle_batch3_with_headers(
         return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;
     }
     if crate::routes_personal_assist::is_personal_assist_path(trimmed) {
+        if let Some(response) = crate::personal_access::handle(method, trimmed, ctx) {
+            return Some(response);
+        }
         return crate::routes_personal_assist::handle_batch3(method, trimmed, ctx).await;
     }
     if trimmed == "/schedules/calendar" {

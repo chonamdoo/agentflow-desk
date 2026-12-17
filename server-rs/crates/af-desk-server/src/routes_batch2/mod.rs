@@ -60,6 +60,7 @@ struct PairCodeGrant {
 }
 
 struct MobileSessionRecord {
+    personal: Option<(String, Uuid)>,
     token_digest: [u8; 32],
     ws_tickets: HashMap<String, Instant>,
     active: watch::Sender<bool>,
@@ -171,6 +172,7 @@ pub struct Batch2State {
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
+    pub(crate) personal: crate::personal_access::PersonalAccess,
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub(crate) direct_api_lock: Arc<tokio::sync::Mutex<()>>,
@@ -403,10 +405,10 @@ impl Batch2State {
         &self,
         ticket: &str,
         request_host: &str,
-    ) -> Option<SessionSubscription> {
+    ) -> Option<(String, SessionSubscription)> {
         let mut sessions = self.mobile_sessions.lock().ok()?;
         let now = Instant::now();
-        sessions.values_mut().find_map(|session| {
+        sessions.iter_mut().find_map(|(id, session)| {
             if !is_valid_mobile_scope(&session.scope)
                 || session.expires_at <= now
                 || !hosts_match(&session.bound_host, request_host)
@@ -414,7 +416,7 @@ impl Batch2State {
                 return None;
             }
             let expiry = session.ws_tickets.remove(ticket)?;
-            (expiry > now).then(|| session.subscribe())
+            (expiry > now).then(|| (id.clone(), session.subscribe()))
         })
     }
 
@@ -715,6 +717,7 @@ impl Batch2State {
             sessions.insert(
                 session_id.clone(),
                 MobileSessionRecord {
+                    personal: None,
                     token_digest,
                     ws_tickets: HashMap::new(),
                     active: watch::channel(true).0,
@@ -826,6 +829,37 @@ impl Batch2State {
             sessions.clear();
         }
         Ok(())
+    }
+
+    pub(crate) fn personal_mobile(
+        &self,
+        id: &str,
+        account: &str,
+        decision: Option<bool>,
+    ) -> Option<(Option<Uuid>, bool)> {
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        let session = sessions.get_mut(id)?;
+        if session.scope != SCOPE_MOBILE_STANDARD
+            || session.expires_at <= Instant::now()
+            || session
+                .personal
+                .as_ref()
+                .is_some_and(|(owner, _)| owner != account)
+        {
+            return None;
+        }
+        let was_allowed = session.personal.is_some();
+        match decision {
+            Some(true) if !was_allowed => {
+                session.personal = Some((account.to_owned(), Uuid::new_v4()))
+            }
+            Some(false) => session.personal = None,
+            _ => {}
+        }
+        Some((
+            session.personal.as_ref().map(|(_, generation)| *generation),
+            was_allowed && session.personal.is_none(),
+        ))
     }
 
     pub fn mobile_session_count(&self) -> u32 {
@@ -969,6 +1003,7 @@ impl Batch2State {
             sessions.insert(
                 id.to_string(),
                 MobileSessionRecord {
+                    personal: None,
                     token_digest,
                     ws_tickets: HashMap::new(),
                     active: watch::channel(true).0,

@@ -182,6 +182,7 @@ pub async fn try_handle_batch4_http(
 }
 
 pub struct Batch4WsParams<'a> {
+    pub personal: Option<crate::personal_access::PersonalSocket>,
     pub owner: bool,
     pub parts: &'a http::request::Parts,
     pub decoded_path: &'a str,
@@ -291,7 +292,10 @@ pub fn try_handle_batch4_ws(
                 realtime,
                 server_version,
                 raw_query,
-                data_dir,
+                ws_hub::SocketContext {
+                    data_dir,
+                    personal: params.personal,
+                },
             )
             .await;
         }
