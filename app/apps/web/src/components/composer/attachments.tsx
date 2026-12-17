@@ -268,15 +268,17 @@ export async function filesToAttachments(
 
 /** Thumbnails and file chips above the composer text. */
 export function AttachmentStrip({
+  compact = false,
   items,
   onRemove,
 }: {
+  compact?: boolean;
   items: ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
   if (items.length === 0) return null;
   return (
-    <div className="flex flex-wrap gap-2 px-3 pt-3">
+    <div className={compact ? "flex min-w-0 flex-wrap gap-2" : "flex flex-wrap gap-2 px-3 pt-3"}>
       {items.map((a) => (
         <div key={a.id} className="group relative animate-rise">
           {a.type === "image" ? (
@@ -286,7 +288,9 @@ export function AttachmentStrip({
               className="size-14 rounded-lg border border-border object-cover"
             />
           ) : (
-            <div className="flex h-14 max-w-44 items-center gap-2 rounded-lg border border-border bg-muted/40 px-2.5">
+            <div
+              className={`flex max-w-44 items-center gap-2 rounded-lg border border-border bg-muted/40 px-2.5 ${compact ? "h-9 pr-[var(--s7u)]" : "h-14"}`}
+            >
               {attachmentIconKind(a) === "video" ? (
                 <Film className="size-4 shrink-0 text-muted-foreground" />
               ) : attachmentIconKind(a) === "audio" ? (
@@ -303,7 +307,11 @@ export function AttachmentStrip({
             type="button"
             aria-label={`Remove ${a.name}`}
             onClick={() => onRemove(a.id)}
-            className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 hover:text-foreground touch:opacity-100"
+            className={
+              compact && a.type !== "image"
+                ? "absolute inset-y-0 right-0 flex w-7 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"
+                : "absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full border border-border bg-popover text-muted-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground touch:opacity-100"
+            }
           >
             <X className="size-3" />
           </button>

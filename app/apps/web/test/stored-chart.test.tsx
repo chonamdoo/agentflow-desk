@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
 import { StoredChart } from "@/components/bots/p45-pages/StoredChart";
 
-function chart(chartType: "bar" | "line" | "sparkline", values: number[]) {
+function chart(chartType: "bar" | "line" | "sparkline", values: number[], height = 180) {
   render(
     <StoredChart
       chart={{
@@ -10,7 +10,7 @@ function chart(chartType: "bar" | "line" | "sparkline", values: number[]) {
         title: "일별 추이",
         chartType,
         width: 480,
-        height: 180,
+        height,
         points: values.map((value) => ({ label: "같은 이름", value })),
       }}
     />,
@@ -42,4 +42,10 @@ it("renders a single zero point on a sparkline", () => {
   const graph = chart("sparkline", [0]);
   expect(graph.querySelector("circle")?.getAttribute("cx")).toBe("240");
   expect(graph.querySelector("circle")?.getAttribute("cy")).toBe("0");
+});
+
+it("keeps space for six labels in a wide bar chart", () => {
+  const graph = chart("bar", [1, 2, 3, 4, 5, 6], 240);
+  expect(graph.getAttribute("width")).toBe("240");
+  expect(screen.getByRole("list").style.maxWidth).toBe("240px");
 });

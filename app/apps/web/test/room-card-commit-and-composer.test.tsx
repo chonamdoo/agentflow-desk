@@ -2354,6 +2354,40 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(new Set(send.mock.calls.map(([, payload]) => payload.clientMessageId)).size).toBe(3);
   });
 
+  it("allows stopping without a sender but disables both message interventions", () => {
+    const onStopRoom = vi.fn();
+    const room: BotRoomSummary = {
+      roomId: "room-stop-only",
+      name: "중단 전용",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "running",
+      turnSeq: 7,
+    };
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId={room.roomId}
+          onStopRoom={onStopRoom}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    const form = within(screen.getByTestId("room-composer-form"));
+    fireEvent.click(form.getByTestId("room-composer-stop-btn"));
+    expect(onStopRoom).toHaveBeenCalledWith(room.roomId, 7);
+    fireEvent.change(form.getByTestId("room-composer-input"), { target: { value: "추가 지시" } });
+    for (const name of ["대기열에 추가", "답변 중단 후 보내기"]) {
+      expect(form.getByRole("button", { name }).hasAttribute("disabled")).toBe(true);
+    }
+    expect(onStopRoom).toHaveBeenCalledTimes(1);
+  });
+
   it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {
     const onStopRoom = vi.fn();
     const onToggleBotState = vi.fn();
@@ -2380,6 +2414,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
           studios={[]}
           afProjects={[]}
           selectedRoomId="room-stop-unify"
+          onSendRoomMessage={vi.fn()}
           onStopRoom={onStopRoom}
           onToggleBotState={onToggleBotState}
           onDispatchTicket={vi.fn()}

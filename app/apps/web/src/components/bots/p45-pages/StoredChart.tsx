@@ -13,6 +13,10 @@ export function StoredChart({ chart }: { chart: Chart }) {
   const y = (value: number) => height * ((high - value) / range);
   const zero = y(0);
   const coords = values.map((value, i) => ({ x: (i + 0.5) * step, y: y(value) }));
+  const displayWidth =
+    chartType === "bar" && points.length <= 6 && width >= 2 * height
+      ? Math.min(width, Math.max(points.length * 40, (width / height) * 72))
+      : width;
   const barWidth = Math.min(step * 0.65, width / 10);
   return (
     <div className="rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-3">
@@ -20,7 +24,7 @@ export function StoredChart({ chart }: { chart: Chart }) {
         role="img"
         aria-label={title}
         viewBox={`-3 -3 ${width + 6} ${height + 6}`}
-        width={width}
+        width={displayWidth}
         className="mx-auto h-auto max-w-full text-primary"
       >
         <title>{title}</title>
@@ -52,8 +56,8 @@ export function StoredChart({ chart }: { chart: Chart }) {
         )}
       </svg>
       <ul
-        className="mx-auto mt-2 flex flex-wrap justify-center gap-y-2 text-center text-xs tabular-nums"
-        style={{ maxWidth: width }}
+        className="mx-auto mt-2 flex flex-wrap justify-center gap-x-1 gap-y-2 wrap-anywhere text-center text-xs tabular-nums"
+        style={{ maxWidth: displayWidth }}
       >
         {points.map((point, i) => (
           <li className={points.length <= 6 ? "min-w-0 flex-1" : "min-w-0 px-2"} key={coords[i]?.x}>

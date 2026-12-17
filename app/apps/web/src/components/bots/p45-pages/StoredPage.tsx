@@ -94,10 +94,10 @@ function BlockContent({ block, rows }: { block: PageBlock; rows: ProjectedSnapsh
       );
     case "KpiGrid":
       return (
-        <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,7rem),1fr))] gap-2">
+        <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5rem),1fr))] gap-2">
           {block.items.map((item) => (
             <div
-              className="min-w-0 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-3"
+              className="min-w-0 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] px-2 py-3 @sm:px-3"
               key={item.id}
             >
               <dt className="text-xs text-muted-foreground">{item.label}: </dt>
@@ -164,17 +164,17 @@ export function StoredPage({
     >
       {content}
       {page.blocks.length > 0 && (
-        <div className="grid min-w-0 grid-cols-1 gap-3 @2xl:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 items-start gap-3 @2xl:grid-cols-2">
           {page.blocks.map((block) => (
             <section
               key={blockKey(block.kind)}
-              className={`${AF_SURFACE_WELL} min-w-0 space-y-2 p-3 ${block.kind === "DataTable" || page.blocks.length === 1 ? "col-span-full" : ""}`}
+              className={`${AF_SURFACE_WELL} min-w-0 space-y-2 p-3 sm:px-3.5 ${block.kind === "DataTable" || block.kind === "TabsCssOnly" || page.blocks.length === 1 ? "col-span-full" : ""}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 {"title" in block && block.title ? (
                   <h3 className="min-w-0 font-semibold">{block.title}</h3>
                 ) : null}
-                <span className="ml-auto rounded-full bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground">
+                <span className="ml-auto rounded-full bg-muted px-2 py-0.5 font-mono text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
                   {block.kind}
                 </span>
               </div>
