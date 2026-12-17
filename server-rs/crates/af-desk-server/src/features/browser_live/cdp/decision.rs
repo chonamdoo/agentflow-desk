@@ -67,7 +67,12 @@ impl Round {
     }
 }
 fn guard_game() -> Value {
-    json!({"expression":"document.readyState === 'complete' && !document.querySelector('input,textarea,select,iframe,[contenteditable]') && document.activeElement === document.body ? location.href : null","returnByValue":true})
+    let area = std::env::var("AFDESK_BOXING_ACTIVE_ID").unwrap_or_else(|_| "gameScreen".to_owned());
+    let id = json!(area);
+    let expression = format!(
+        "(() => {{ const arena=document.getElementById({id}); if (!arena?.checkVisibility({{opacityProperty:true,visibilityProperty:true}})) return false; return document.readyState === 'complete' && !document.querySelector('input,textarea,select,iframe,[contenteditable]') && document.activeElement === document.body ? location.href : null; }})()"
+    );
+    json!({"expression":expression,"returnByValue":true})
 }
 fn stale() -> LiveBrowserError {
     LiveBrowserError::bad_request("stale_observation", "Observe the active tab again")
@@ -152,6 +157,12 @@ impl LiveCdpClient {
                     Some(observation.session.clone()),
                 )
                 .await?;
+            if guard.pointer("/result/value") == Some(&Value::Bool(false)) {
+                return Err(LiveBrowserError::conflict(
+                    "game_inactive",
+                    "The configured play area is not visible",
+                ));
+            }
             if guard.pointer("/result/value").and_then(Value::as_str) != Some(game.as_str()) {
                 return Err(stale());
             }

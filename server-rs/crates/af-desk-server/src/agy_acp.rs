@@ -3560,6 +3560,10 @@ async fn build_acp_prompt_blocks(
     blocks
 }
 
+fn has_one_inline_image(blocks: &[Value]) -> bool {
+    matches!(blocks,[text,image] if text["type"]=="text" && image["type"]=="image" && image["data"].as_str().is_some_and(|data|!data.is_empty()))
+}
+
 fn acp_initialize_params() -> Value {
     json!({
         "protocolVersion": ACP_PROTOCOL_VERSION,
@@ -3615,6 +3619,12 @@ where
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_blocks =
         build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await;
+    if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
+    {
+        return Err(AcpFailure::Protocol(
+            "Boxing requires an inline image".to_owned(),
+        ));
+    }
     let prompt_params = json!({
         "sessionId": opened.session_id,
         "prompt": prompt_blocks,
@@ -8331,6 +8341,8 @@ done
                 .unwrap_or_default()
                 .contains(&png_path.display().to_string())
         );
+        assert!(has_one_inline_image(&blocks_supported));
+        assert!(!has_one_inline_image(&blocks_supported[..1]));
         assert_eq!(blocks_supported[1]["type"], "image");
         assert_eq!(blocks_supported[1]["mimeType"], "image/png");
         assert_eq!(blocks_supported[1]["data"], encode_base64(&png_bytes));

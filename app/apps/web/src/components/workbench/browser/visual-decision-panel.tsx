@@ -159,6 +159,22 @@ export function VisualDecisionPanel({
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
       if (game) {
+        if (reason === "game_inactive") {
+          setStatus(
+            ko
+              ? `경기 화면 없음 · 입력 ${confirmed}회 확인`
+              : `No active game · ${confirmed} confirmed`,
+          );
+          return;
+        }
+        if (reason === "stale_observation") {
+          setStatus(
+            ko
+              ? `탭 또는 입력 상태 변경 · ${confirmed}회 확인`
+              : `Page or input changed · ${confirmed} confirmed`,
+          );
+          return;
+        }
         const message = controller.signal.aborted
           ? local
             ? ko
