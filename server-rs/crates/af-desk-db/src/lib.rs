@@ -22,6 +22,7 @@ pub mod conversation_quotes;
 pub mod conversation_recall;
 pub mod decision_metrics;
 pub mod derived_sessions;
+pub mod direct_api_binding;
 pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;

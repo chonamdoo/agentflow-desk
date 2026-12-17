@@ -44,6 +44,12 @@ pub enum DbError {
     Gone { code: &'static str, message: String },
     #[error("insufficient storage: {code}: {message}")]
     InsufficientStorage { code: &'static str, message: String },
+    #[error("capability unavailable: {}: {message}", .capability.id())]
+    CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId,
+        reason: af_protocol::capabilities::CapabilityUnavailableReason,
+        message: String,
+    },
     #[error("database mutex poisoned")]
     Poisoned,
 }
