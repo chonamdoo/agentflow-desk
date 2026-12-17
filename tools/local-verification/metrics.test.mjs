@@ -3,9 +3,10 @@ import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { observation, summarize } from './metrics.mjs'
+import { authentic, save, seal } from './verify.mjs'
+import { metrics, observation, summarize } from './metrics.mjs'
 
 function record(number,actions,incidents) {
   const head='a'.repeat(40)
@@ -68,4 +69,30 @@ test('installed command loads metrics with an empty history',t=>{
   writeFileSync(join(home,'config.json'),JSON.stringify({project,common:join(home,'.git'),repo:'example/project'}))
   const raw=execFileSync(process.execPath,['verify.mjs','metrics'],options)
   assert.deepEqual(JSON.parse(raw),summarize([]))
+})
+
+test('repeated raw labels on one PR are not a recurrence',()=>{
+  const one=record(1,'none','123/r10')
+  one.observation.incidents.push('123/r10')
+  assert.equal(summarize([one]).recurrence.count,0)
+})
+
+test('signed history and labels cannot replace each other',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'af-labels-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'})
+  const key=publicKey.export({format:'der',type:'spki'}).toString('base64')
+  const query=()=>metrics(dir,key,[],{authentic,save,seal})
+  const history=join(dir,'pr-1.json')
+  const label=join(dir,'observation-1.json')
+  const {observation,...data}=record(1,'approval','none')
+  const signedHistory=seal(data,privateKey)
+  const signedLabel=seal({number:1,...observation},privateKey)
+  save(history,signedLabel)
+  assert.throws(query,/wrong_history/)
+  save(history,signedHistory)
+  save(label,signedHistory)
+  assert.throws(query,/wrong_history/)
+  save(label,signedLabel)
+  assert.equal(query().requiredApproval.count,1)
 })

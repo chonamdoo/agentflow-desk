@@ -43,7 +43,7 @@ export function summarize(records) {
     }
     if (label.incidents===null) continue
     classified++
-    for (const pair of label.incidents) {
+    for (const pair of new Set(label.incidents)) {
       if (!cases.has(pair)) cases.set(pair,new Set())
       if (cases.get(pair).size) recurred.add(number)
       cases.get(pair).add(number)
@@ -68,11 +68,15 @@ export function summarize(records) {
 }
 
 export function metrics(dir,key,args,{authentic,save,seal}) {
-  function signed(path,number) {
+  function signed(path,number,kind) {
     const envelope=read(path)
     if (!authentic(envelope,key)) throw new Error('invalid_history_signature')
     const data=JSON.parse(envelope.payload)
-    if (data.number!==number) throw new Error('wrong_history')
+    const valid=kind==='history'
+      ? Array.isArray(data?.attempts) && data.attempts.length>0
+      : data?.attempts===undefined && Number.isInteger(data?.round) && typeof data.head==='string' &&
+        [data.actions,data.incidents].every(value=>value===null || Array.isArray(value))
+    if (!valid || data.number!==number) throw new Error('wrong_history')
     return data
   }
   const records=[]
@@ -80,9 +84,9 @@ export function metrics(dir,key,args,{authentic,save,seal}) {
     const match=/^pr-([1-9]\d*)\.json$/.exec(name)
     if (!match) continue
     const number=Number(match[1])
-    const data=signed(join(dir,name),number)
+    const data=signed(join(dir,name),number,'history')
     const file=join(dir,'observation-'+number+'.json')
-    if (existsSync(file)) data.observation=signed(file,number)
+    if (existsSync(file)) data.observation=signed(file,number,'observation')
     records.push(data)
   }
   if (args.length) {
