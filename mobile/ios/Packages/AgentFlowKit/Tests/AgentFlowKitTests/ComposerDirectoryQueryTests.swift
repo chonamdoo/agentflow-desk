@@ -32,6 +32,22 @@ final class ComposerDirectoryQueryTests: XCTestCase {
         XCTAssertNil(Query.file("").inserting("file\n@bot", in: "@"))
     }
 
+    func testMentionRowsReflectTheActualCandidateSource() {
+        typealias Target = WorkspaceClient.ComposerDestination
+        func options(_ target: Target?, title: Bool = true, canAttach: Bool = true) -> ComposerMentionOptions {
+            ComposerMentionOptions(target: target, hasBotTitle: title, canAttach: canAttach)
+        }
+        XCTAssertEqual(options(nil).title, "봇 멘션")
+        XCTAssertNil(options(nil, title: false).title)
+        XCTAssertEqual(options(.home).title, "봇 · 파일 멘션")
+        XCTAssertEqual(options(.home, canAttach: false).title, "봇 멘션")
+        for target in [Target.project("p"), .session("s")] {
+            XCTAssertEqual(options(target, canAttach: false).title, "파일 멘션")
+            XCTAssertFalse(ComposerMentionOptions.showsBots(for: target))
+        }
+        XCTAssertNil(options(.bot("b"), canAttach: false).title)
+    }
+
     func testWorkspaceFilesRequireASessionOrProject() {
         typealias Target = WorkspaceClient.ComposerDestination
         XCTAssertFalse(Target.home.hasFiles)

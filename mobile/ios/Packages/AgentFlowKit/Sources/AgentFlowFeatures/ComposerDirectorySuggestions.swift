@@ -3,6 +3,25 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+struct ComposerMentionOptions {
+    let bots: Bool
+    let files: Bool
+
+    init(target: WorkspaceClient.ComposerDestination?, hasBotTitle: Bool, canAttach: Bool) {
+        bots = hasBotTitle && Self.showsBots(for: target)
+        files = target != nil && (target?.hasFiles == true || canAttach)
+    }
+
+    static func showsBots(for target: WorkspaceClient.ComposerDestination?) -> Bool {
+        target == nil || target == .home
+    }
+
+    var title: String? {
+        if bots { return files ? "봇 · 파일 멘션" : "봇 멘션" }
+        return files ? "파일 멘션" : nil
+    }
+}
+
 enum ComposerDirectoryQuery: Equatable {
     case skill(String)
     case file(String)
@@ -86,7 +105,7 @@ struct ComposerDirectorySuggestions: View {
         Group {
             if let query {
                 results(for: query, request: request)
-            } else if !bots.isEmpty {
+            } else if ComposerMentionOptions.showsBots(for: target), !bots.isEmpty {
                 ComposerCandidateList(title: UserFacingCopy.botsTitle, items: bots)
             }
         }
@@ -114,7 +133,8 @@ struct ComposerDirectorySuggestions: View {
     }
 
     @ViewBuilder private func results(for query: ComposerDirectoryQuery, request: Request?) -> some View {
-        let items = suggestions(for: query, request: request)
+        let matches = suggestions(for: query, request: request)
+        let items = matches + attachmentActions(for: query)
         if choosingSkill {
             HStack {
                 Text("스킬 호출").font(AgentFlowFont.ui.weight(.semibold))
@@ -131,7 +151,7 @@ struct ComposerDirectorySuggestions: View {
                 ProgressView("목록을 불러오는 중")
             } else if failed {
                 Button("목록을 불러오지 못했습니다. 다시 시도") { retry += 1 }
-            } else if items.isEmpty {
+            } else if matches.isEmpty {
                 Text(query.skills ? "일치하는 스킬이 없습니다." : "일치하는 파일이 없습니다.")
                     .font(AgentFlowFont.ui)
             }
@@ -139,7 +159,7 @@ struct ComposerDirectorySuggestions: View {
     }
 
     private func suggestions(for query: ComposerDirectoryQuery, request: Request?) -> [ComposerCandidate] {
-        var result = query.skills ? [] : bots
+        var result = !query.skills && ComposerMentionOptions.showsBots(for: target) ? bots : []
         let files = query.skills ? [] : attachments.map(\.name)
         let remote = request != nil && loaded == request ? names : []
         var seen = Set<String>()
@@ -160,12 +180,12 @@ struct ComposerDirectorySuggestions: View {
                 onInsert()
             })
         }
-        if !query.skills, let addFile {
-            result.append(ComposerCandidate(id: "mention-add-file", prefix: "+", title: "파일 추가", detail: "") {
-                addFile()
-            })
-        }
         return result
+    }
+
+    private func attachmentActions(for query: ComposerDirectoryQuery) -> [ComposerCandidate] {
+        guard !query.skills, let addFile else { return [] }
+        return [ComposerCandidate(id: "mention-add-file", prefix: "+", title: "파일 추가", detail: "", select: addFile)]
     }
 }
 

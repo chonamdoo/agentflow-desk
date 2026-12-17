@@ -348,10 +348,8 @@ struct UnifiedChatComposer: View {
     private var canEditDraft: Bool { !isInputDisabled && !isSending }
     private var canUseVoice: Bool { canEditDraft }
 
-    private var offersBots: Bool { candidateTitle != nil && directoryTarget == .home }
-
-    private var offersFiles: Bool {
-        directoryTarget?.hasFiles == true || attachments != nil
+    private var mentionOptions: ComposerMentionOptions {
+        ComposerMentionOptions(target: directoryTarget, hasBotTitle: candidateTitle != nil, canAttach: attachments != nil)
     }
 
     private var hasTools: Bool {
@@ -814,7 +812,7 @@ struct UnifiedChatComposer: View {
             choosingSkill = true
             isFocused.wrappedValue = true
         case .mention:
-            guard canEditDraft, offersBots || offersFiles else { return }
+            guard canEditDraft, mentionOptions.title != nil else { return }
             choosingSkill = false
             text = ComposerDirectoryQuery.mention(in: text)
             suggestionCursorToken += 1
@@ -831,11 +829,8 @@ struct UnifiedChatComposer: View {
             if allowsFiles {
                 ComposerToolRow(title: "파일 추가", icon: "paperclip") { selectTool(.file) }
             }
-            if canEditDraft, directoryTarget != nil, offersBots || offersFiles {
-                ComposerToolRow(
-                    title: offersBots ? (offersFiles ? "봇 · 파일 멘션" : "봇 멘션") : "파일 멘션",
-                    icon: "at", shortcut: "@"
-                ) { selectTool(.mention) }
+            if canEditDraft, let title = mentionOptions.title {
+                ComposerToolRow(title: title, icon: "at", shortcut: "@") { selectTool(.mention) }
             }
             if canEditDraft, directoryTarget != nil, usageSource?.workspace != nil {
                 ComposerToolRow(title: "스킬 호출", icon: "command", shortcut: "/") { selectTool(.skills) }
