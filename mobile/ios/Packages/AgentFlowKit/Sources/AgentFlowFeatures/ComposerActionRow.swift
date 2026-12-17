@@ -31,8 +31,7 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
             if showTools {
                 Button(action: onTools) {
                     ComposerCircleFace(fill: palette.s2) {
-                        Image(systemName: "plus")
-                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                        ShellActionSymbol("plus")
                             .foregroundStyle(palette.fg)
                     }
                 }

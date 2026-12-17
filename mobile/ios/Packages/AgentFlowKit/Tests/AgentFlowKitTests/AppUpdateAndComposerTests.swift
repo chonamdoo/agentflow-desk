@@ -881,6 +881,52 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes() {
+        let maximumSide = AgentFlowComponentSize.composerButton - AgentFlowSpace.u2_5 * 2
+        let symbols = [
+            ("laptopcomputer", AgentFlowComponentSize.iconLg),
+            ("stop.circle", AgentFlowComponentSize.iconLg),
+            ("exclamationmark.circle", AgentFlowComponentSize.iconLg),
+            ("line.3.horizontal", AgentFlowComponentSize.iconMd),
+            ("plus", AgentFlowComponentSize.iconLg),
+            ("arrow.up", AgentFlowComponentSize.iconLg),
+            ("stop.fill", AgentFlowTypeSize.xxxs)
+        ]
+        for (name, baseSize) in symbols {
+            let symbol = ShellActionSymbol(name, size: baseSize)
+            let normal = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .large)).fittingSize
+            let enlarged = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .accessibility5)).fittingSize
+            XCTAssertEqual(normal.width, baseSize, accuracy: 0.5, name)
+            XCTAssertEqual(normal.width, normal.height, accuracy: 0.5, name)
+            XCTAssertGreaterThanOrEqual(enlarged.width, normal.width, name)
+            XCTAssertLessThanOrEqual(enlarged.width, maximumSide, name)
+            XCTAssertEqual(enlarged.width, enlarged.height, accuracy: 0.5, name)
+        }
+    }
+
+    @MainActor
+    func testCompactRoomPromptKeepsRunningModeAndPrioritizesOwnerQuestion() {
+        for (mode, title) in [(RoomSendMode.steer, "방향 추가"), (.stopAndSend, "중단 후 전송"), (.queue, "대기열 추가")] {
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: true, sendMode: mode), title)
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: true, isRunning: true, sendMode: mode), "답변 입력")
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: false, sendMode: mode), "메시지 입력")
+        }
+    }
+
+    func testComposerGrowsCompleteLinesWithinAvailableHeight() {
+        let standard = ComposerTextMetrics()
+        XCTAssertEqual(standard.lineCount, ComposerLayoutMetrics.visibleLines)
+        XCTAssertEqual(standard.lineHeight, ComposerLayoutMetrics.inputMinHeight)
+        for size in [AgentFlowTypeSize.h2, AgentFlowTypeSize.display, AgentFlowComponentSize.controlLg] {
+            let enlarged = ComposerTextMetrics(size: size)
+            XCTAssertGreaterThan(enlarged.lineHeight, standard.lineHeight)
+            XCTAssertGreaterThanOrEqual(enlarged.lineCount, 1)
+            XCTAssertLessThanOrEqual(enlarged.lineHeight * CGFloat(enlarged.lineCount), ComposerLayoutMetrics.inputMaxHeight)
+            XCTAssertGreaterThan(enlarged.lineHeight * CGFloat(enlarged.lineCount + 1), ComposerLayoutMetrics.inputMaxHeight)
+        }
+    }
+
+    @MainActor
     func testCommonComposerActionRowKeepsSelectionByToolsAcrossWidths() throws {
         for theme in [ColorScheme.light, .dark] {
             for width in [CGFloat(240), 320, 390, 768] {

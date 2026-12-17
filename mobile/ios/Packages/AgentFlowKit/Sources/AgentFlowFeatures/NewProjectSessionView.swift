@@ -786,6 +786,7 @@ public struct NewProjectSessionView: View {
                         set: { viewModel.draftText = $0 }
                     ),
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
+                    compactPlaceholder: "작업 입력",
                     isSending: viewModel.isSending || recallController.isVerifyingQuotes,
                     canSend: canCompose
                         && !viewModel.isSending
