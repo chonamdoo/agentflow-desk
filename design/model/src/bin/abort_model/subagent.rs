@@ -20,11 +20,25 @@ enum Change {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Between {
+    Stable,
+    Restart,
+    Reconnect,
+    OtherConnection,
+    ParentReplaced,
+    ChildReused,
+    Offline,
+    ChildDone,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reply {
     Requested,
     Unknown,
     Stopped,
     Completed,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +53,15 @@ enum Fault {
     StopSibling,
     OptimisticStop,
     DropRequest,
+    LoseUnknownOnRestart,
+    LoseUnknownOnReconnect,
+    ConvertFailure,
+    ConvertCompletion,
+    ReplayAfterDone,
+    EnableUnsupported,
+    StopFinished,
+    ReplayOtherConnection,
+    LoseRequestedOnRestart,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +71,7 @@ struct Case {
     same_parent: bool,
     writable: bool,
     change: Change,
+    between: Between,
     reply: Reply,
 }
 
@@ -56,7 +80,8 @@ struct ResultState {
     sends: u8,
     parent_running: bool,
     sibling_running: bool,
-    child_stopped: bool,
+    child: Option<Reply>,
+    replayed: Option<Reply>,
 }
 
 fn simulate(case: Case, fault: Fault) -> ResultState {
@@ -77,27 +102,77 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         Change::ChildDone => active = false,
         Change::HandleLost => isolated = false,
     }
-    let mut pending = false;
-    for _ in 0..2 {
-        if !observes
-            || !active
+    let mut receipt = None;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            match case.between {
+                Between::Stable => (),
+                Between::ParentReplaced | Between::ChildReused => current = false,
+                Between::OtherConnection => current = fault == Fault::ReplayOtherConnection,
+                Between::Restart | Between::Reconnect => {
+                    current = false;
+                    if receipt == Some(Reply::Unknown)
+                        && matches!(
+                            (case.between, fault),
+                            (Between::Restart, Fault::LoseUnknownOnRestart)
+                                | (Between::Reconnect, Fault::LoseUnknownOnReconnect)
+                        )
+                    {
+                        receipt = None;
+                    }
+                    if receipt == Some(Reply::Requested)
+                        && case.between == Between::Restart
+                        && fault == Fault::LoseRequestedOnRestart
+                    {
+                        receipt = None;
+                    }
+                    if receipt.is_none() && case.change == Change::Stable {
+                        current = true;
+                    }
+                }
+                Between::ChildDone => {
+                    if active && state.sends > 0 {
+                        state.child = Some(Reply::Completed);
+                    }
+                    active = false;
+                }
+                Between::Offline | Between::Revoked => authorized = false,
+            }
+        }
+        if (!observes && fault != Fault::EnableUnsupported)
             || (!isolated && fault != Fault::StreamOnly)
             || (!case.same_parent && fault != Fault::ParentBlind)
             || (!current && fault != Fault::StaleIdentity)
             || (!authorized && fault != Fault::StaleAccess)
-            || (pending && fault != Fault::Duplicate)
             || fault == Fault::DropRequest
         {
             continue;
         }
+        if !active
+            && !matches!(
+                (receipt, fault),
+                (Some(_), Fault::ReplayAfterDone) | (None, Fault::StopFinished)
+            )
+        {
+            continue;
+        }
+        if receipt.is_some() && fault != Fault::Duplicate {
+            state.replayed = receipt;
+            continue;
+        }
+        receipt = Some(case.reply);
         state.sends += 1;
-        pending = true;
         match fault {
             Fault::StopParent => state.parent_running = false,
             Fault::StopSibling => state.sibling_running = false,
             _ => (),
         }
-        state.child_stopped = case.reply == Reply::Stopped || fault == Fault::OptimisticStop;
+        state.child = Some(match (case.reply, fault) {
+            (Reply::Failed, Fault::ConvertFailure)
+            | (Reply::Completed, Fault::ConvertCompletion)
+            | (Reply::Requested | Reply::Unknown, Fault::OptimisticStop) => Reply::Stopped,
+            (outcome, _) => outcome,
+        });
         active = matches!(case.reply, Reply::Requested | Reply::Unknown);
     }
     state
@@ -121,7 +196,17 @@ fn failure(case: Case, result: &ResultState) -> Option<&'static str> {
     if can_stop && result.sends == 0 {
         return Some("missed");
     }
-    if result.child_stopped != (can_stop && case.reply == Reply::Stopped) {
+    let running = matches!(case.reply, Reply::Requested | Reply::Unknown);
+    let should_replay = can_stop && running && case.between == Between::Stable;
+    if result.replayed != should_replay.then_some(case.reply) {
+        return Some("stale");
+    }
+    let expected = if running && case.between == Between::ChildDone {
+        Reply::Completed
+    } else {
+        case.reply
+    };
+    if result.child != can_stop.then_some(expected) {
         return Some("evidence");
     }
     None
@@ -143,20 +228,34 @@ fn cases(mut check: impl FnMut(Case)) {
                 ChildDone,
                 HandleLost,
             ] {
-                for reply in [
-                    Reply::Requested,
-                    Reply::Unknown,
-                    Reply::Stopped,
-                    Reply::Completed,
+                for between in [
+                    Between::Stable,
+                    Between::Restart,
+                    Between::Reconnect,
+                    Between::OtherConnection,
+                    Between::ParentReplaced,
+                    Between::ChildReused,
+                    Between::Offline,
+                    Between::ChildDone,
+                    Between::Revoked,
                 ] {
-                    check(Case {
-                        adapter,
-                        isolated: flags & 1 != 0,
-                        same_parent: flags & 2 != 0,
-                        writable: flags & 4 != 0,
-                        change,
-                        reply,
-                    });
+                    for reply in [
+                        Reply::Requested,
+                        Reply::Unknown,
+                        Reply::Stopped,
+                        Reply::Completed,
+                        Reply::Failed,
+                    ] {
+                        check(Case {
+                            adapter,
+                            isolated: flags & 1 != 0,
+                            same_parent: flags & 2 != 0,
+                            writable: flags & 4 != 0,
+                            change,
+                            between,
+                            reply,
+                        });
+                    }
                 }
             }
         }
@@ -186,6 +285,15 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::StopSibling, "isolation"),
         (Fault::OptimisticStop, "evidence"),
         (Fault::DropRequest, "missed"),
+        (Fault::LoseUnknownOnRestart, "duplicate"),
+        (Fault::LoseUnknownOnReconnect, "duplicate"),
+        (Fault::ConvertFailure, "evidence"),
+        (Fault::ConvertCompletion, "evidence"),
+        (Fault::ReplayAfterDone, "stale"),
+        (Fault::EnableUnsupported, "unauthorized"),
+        (Fault::StopFinished, "unauthorized"),
+        (Fault::ReplayOtherConnection, "stale"),
+        (Fault::LoseRequestedOnRestart, "duplicate"),
     ];
     let mut detected = 0;
     for (fault, property) in mutations {
