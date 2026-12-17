@@ -1,3 +1,4 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -8,19 +9,25 @@ struct ComposerUsageSource: Sendable {
     let compactionRepository: (any SessionCompactionPolicyRepository)?
     let estopActive: Bool
     let hostMode: HostMode?
+    let workspace: WorkspaceClient?
+    let generation: UInt64
 
     init(
         profile: RemoteHostProfile,
         repository: any ComposerUsageRepository,
         compactionRepository: (any SessionCompactionPolicyRepository)? = nil,
         estopActive: Bool = false,
-        hostMode: HostMode? = nil
+        hostMode: HostMode? = nil,
+        workspace: WorkspaceClient? = nil,
+        generation: UInt64 = 0
     ) {
         self.profile = profile
         self.repository = repository
         self.compactionRepository = compactionRepository ?? (repository as? any SessionCompactionPolicyRepository)
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.workspace = workspace
+        self.generation = generation
     }
 
     var canMutateCompaction: Bool {

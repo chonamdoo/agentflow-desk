@@ -1,3 +1,4 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -89,7 +90,15 @@ enum ComposerLayoutMetrics {
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
-    static let toolInset = AgentFlowSpace.u2_5
+    static let toolInset = AgentFlowSpace.u4 + AgentFlowBorder.hairline
+    static let toolTopInset = AgentFlowSpace.u2 + AgentFlowBorder.hairline
+    static let toolGap = AgentFlowSpace.u2
+    static let toolGroupGap = AgentFlowSpace.u3 + AgentFlowSpace.u3 + AgentFlowBorder.hairline
+    static var toolPanelHeight: CGFloat {
+        let primary = buttonTouchTarget * 4 + toolGap * 3
+        let secondary = buttonTouchTarget * 6 + toolGap * 5
+        return toolTopInset + buttonTouchTarget + primary + toolGroupGap + secondary + toolInset
+    }
     static let modelLabelMinWidth = buttonTouchTarget * 6
     static let effortPickerMinWidth = buttonTouchTarget * 9
     static let buttonTextGap: CGFloat = 10
@@ -216,12 +225,14 @@ struct UnifiedChatComposer: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
     private enum InputTool {
-        case camera, photos, file, voice, recall, mention
+        case camera, photos, file, voice, recall, mention, skills
         case room(String)
         case quick(String)
     }
 
     @State private var showingTools = false
+    @State private var choosingSkill = false
+    @State private var suggestionCursorToken = 0
     @State private var pendingTool: InputTool?
     @State private var usageState = ComposerUsageState()
     @State private var showCameraSheet = false
@@ -241,6 +252,7 @@ struct UnifiedChatComposer: View {
     let isStopping: Bool
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
+    let directoryTarget: WorkspaceClient.ComposerDestination?
     let candidateTitle: String?
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
@@ -271,6 +283,7 @@ struct UnifiedChatComposer: View {
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
+        directoryTarget: WorkspaceClient.ComposerDestination? = nil,
         candidateTitle: String? = nil,
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
@@ -300,6 +313,7 @@ struct UnifiedChatComposer: View {
         self.isStopping = isStopping
         self.onStop = onStop
         self.isFocused = isFocused
+        self.directoryTarget = directoryTarget
         self.candidateTitle = candidateTitle
         self.candidates = candidates
         self.quickActions = quickActions
@@ -331,7 +345,14 @@ struct UnifiedChatComposer: View {
         return ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
     }
 
-    private var canUseVoice: Bool { !isInputDisabled && !isSending }
+    private var canEditDraft: Bool { !isInputDisabled && !isSending }
+    private var canUseVoice: Bool { canEditDraft }
+
+    private var offersBots: Bool { candidateTitle != nil && directoryTarget == .home }
+
+    private var offersFiles: Bool {
+        directoryTarget?.hasFiles == true || attachments != nil
+    }
 
     private var hasTools: Bool {
         canUseVoice
@@ -360,7 +381,20 @@ struct UnifiedChatComposer: View {
                 onDismiss: { voiceController.dismissBanner() }
             )
 
-            if !candidates.isEmpty {
+            if canEditDraft, let directoryTarget {
+                ComposerDirectorySuggestions(
+                    target: directoryTarget,
+                    text: $text,
+                    choosingSkill: $choosingSkill,
+                    bots: candidates,
+                    attachments: currentAttachments,
+                    addFile: attachments == nil ? nil : { showFileImporter = true },
+                    onInsert: {
+                        suggestionCursorToken += 1
+                        isFocused.wrappedValue = true
+                    }
+                )
+            } else if !candidates.isEmpty {
                 ComposerCandidateList(title: candidateTitle, items: candidates)
             }
 
@@ -525,7 +559,18 @@ struct UnifiedChatComposer: View {
         .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowLayout.composerBottomInset)
+        .onChange(of: directoryTarget) { _, _ in
+            choosingSkill = false
+            pendingTool = nil
+            showingTools = false
+        }
+        .onChange(of: usageSource?.generation) { _, _ in
+            choosingSkill = false
+            pendingTool = nil
+            showingTools = false
+        }
         .onChange(of: usageSource?.profile) { _, _ in
+            choosingSkill = false
             pendingTool = nil
             showingTools = false
             usageState.resetForConnectionChange()
@@ -535,7 +580,7 @@ struct UnifiedChatComposer: View {
             showingTools = false
             usageState.transition(to: next)
         }
-        .sheet(isPresented: $showingTools, onDismiss: performTool) {
+        .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -593,7 +638,7 @@ struct UnifiedChatComposer: View {
                 text: $text,
                 isFocused: isFocused,
                 isInputDisabled: isInputDisabled,
-                cursorEndRequestToken: cursorEndRequestToken,
+                cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
                 textFieldIdentifier: textFieldIdentifier,
                 foregroundColor: palette.fg,
                 placeholderColor: palette.fg3,
@@ -764,9 +809,15 @@ struct UnifiedChatComposer: View {
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
+        case .skills:
+            guard canEditDraft, directoryTarget != nil, usageSource?.workspace != nil else { return }
+            choosingSkill = true
+            isFocused.wrappedValue = true
         case .mention:
-            guard !isInputDisabled, !isSending, candidateTitle != nil else { return }
-            text += text.isEmpty || text.last?.isWhitespace == true ? "@" : " @"
+            guard canEditDraft, offersBots || offersFiles else { return }
+            choosingSkill = false
+            text = ComposerDirectoryQuery.mention(in: text)
+            suggestionCursorToken += 1
             isFocused.wrappedValue = true
         }
     }
@@ -780,17 +831,15 @@ struct UnifiedChatComposer: View {
             if allowsFiles {
                 ComposerToolRow(title: "파일 추가", icon: "paperclip") { selectTool(.file) }
             }
-            if canUseVoice, candidateTitle != nil {
-                ComposerToolRow(title: "봇 멘션", icon: "at", shortcut: "@") { selectTool(.mention) }
+            if canEditDraft, directoryTarget != nil, offersBots || offersFiles {
+                ComposerToolRow(
+                    title: offersBots ? (offersFiles ? "봇 · 파일 멘션" : "봇 멘션") : "파일 멘션",
+                    icon: "at", shortcut: "@"
+                ) { selectTool(.mention) }
             }
-            #if os(iOS)
-            if allowsFiles {
-                ComposerToolRow(title: "사진 선택", icon: "photo.on.rectangle") { selectTool(.photos) }
-                if CameraImagePickerSheet.isCameraAvailable {
-                    ComposerToolRow(title: "카메라 촬영", icon: "camera") { selectTool(.camera) }
-                }
+            if canEditDraft, directoryTarget != nil, usageSource?.workspace != nil {
+                ComposerToolRow(title: "스킬 호출", icon: "command", shortcut: "/") { selectTool(.skills) }
             }
-            #endif
             if canUseVoice {
                 ComposerToolRow(
                     title: voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
@@ -810,7 +859,16 @@ struct UnifiedChatComposer: View {
                     .accessibilityIdentifier("composer-recall-quote-menu-item")
             }
             quickToolRows(shortcuts)
+            #if os(iOS)
+            if allowsFiles {
+                ComposerToolRow(title: "사진 선택", icon: "photo.on.rectangle") { selectTool(.photos) }
+                if CameraImagePickerSheet.isCameraAvailable {
+                    ComposerToolRow(title: "카메라 촬영", icon: "camera") { selectTool(.camera) }
+                }
+            }
+            #endif
             if let usageSource {
+                ComposerPermissionRow(source: usageSource)
                 if let scope = usageScope {
                     ComposerUsageButton(
                         repository: usageSource.repository,
@@ -823,7 +881,7 @@ struct UnifiedChatComposer: View {
                     )
                     .id(scope)
                     .padding(.horizontal, AgentFlowSpace.u3)
-                    .frame(minHeight: AgentFlowComponentSize.controlLg)
+                    .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                 }
                 HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
                     Image(systemName: "slider.horizontal.3")
@@ -833,7 +891,7 @@ struct UnifiedChatComposer: View {
                     MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
             }
             quickToolRows(extraActions)
         }
@@ -850,7 +908,7 @@ struct UnifiedChatComposer: View {
         Rectangle()
             .fill(palette.line)
             .frame(height: AgentFlowBorder.hairline)
-            .padding(.vertical, AgentFlowSpace.u1_5)
+            .padding(.vertical, AgentFlowSpace.u1)
     }
 
     @ViewBuilder

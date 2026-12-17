@@ -63,8 +63,18 @@ final class WorkspaceRealServerUITests: XCTestCase {
         tools.tap()
         let close = app.buttons["composer-tools-close"]
         XCTAssertTrue(close.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["파일 추가"].exists)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "음성 입력")).firstMatch.exists)
+        let titles = ["파일 추가", "봇 · 파일 멘션", "스킬 호출", "음성 입력"]
+        let primary = titles.map { app.buttons.matching(NSPredicate(format: "label == %@", $0)).firstMatch }
+        for (row, title) in zip(primary, titles) {
+            XCTAssertTrue(row.waitForExistence(timeout: 5), title)
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44, title)
+        }
+        for (current, next) in zip(primary, primary.dropFirst()) {
+            XCTAssertLessThanOrEqual(current.frame.maxY, next.frame.minY)
+        }
+        let permission = app.buttons["실행 권한"]
+        XCTAssertTrue(permission.exists)
+        XCTAssertEqual(permission.value as? String, "표준")
         capture("input-tools")
         close.tap()
         drawer.tap()

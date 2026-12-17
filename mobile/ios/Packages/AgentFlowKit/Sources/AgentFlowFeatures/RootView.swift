@@ -202,7 +202,9 @@ public struct RootView: View {
                 repository: stores.composerModelRepository,
                 compactionRepository: stores.composerModelRepository,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                workspace: stores.connection.state.workspace,
+                generation: stores.connection.state.pairedGeneration
             )
         })
         .screenBackground(palette)

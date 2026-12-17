@@ -1,14 +1,63 @@
 import AgentFlowDesignSystem
 import SwiftUI
 
+extension View {
+    @ViewBuilder func composerToolPresentation<Content: View>(
+        isPresented: Binding<Bool>,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            mobileDrawer(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        } else {
+            sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        }
+        #else
+        sheet(isPresented: isPresented, onDismiss: onDismiss, content: content)
+        #endif
+    }
+}
+
 struct ComposerToolsPanel<Content: View>: View {
     let close: () -> Void
     @ViewBuilder let content: () -> Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var size
     @ScaledMetric(relativeTo: .headline) private var titleSize = AgentFlowTypeSize.title
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            GeometryReader { proxy in
+                let available = proxy.size.height
+                let desired = ComposerLayoutMetrics.toolPanelHeight - proxy.safeAreaInsets.bottom
+                ZStack(alignment: .bottom) {
+                    Color.black.opacity(AgentFlowOpacity.scrim)
+                        .ignoresSafeArea()
+                        .onTapGesture(perform: close)
+                        .accessibilityHidden(true)
+                    panel(palette)
+                        .frame(height: size.isAccessibilitySize ? available : min(available, max(0, desired)))
+                        .background(
+                            palette.s1.clipShape(UnevenRoundedRectangle(
+                                topLeadingRadius: AgentFlowRadius.xl2, topTrailingRadius: AgentFlowRadius.xl2
+                            )).ignoresSafeArea(edges: .bottom)
+                        )
+                        .accessibilityAction(.escape, close)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+        } else {
+            sheetPanel(palette)
+        }
+        #else
+        sheetPanel(palette)
+        #endif
+    }
+
+    private func panel(_ palette: AgentFlowPalette) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text("입력 도구")
@@ -18,8 +67,8 @@ struct ComposerToolsPanel<Content: View>: View {
                 Spacer(minLength: 0)
                 Button(action: close) {
                     Image(systemName: "xmark")
-                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
-                        .frame(width: AgentFlowComponentSize.controlLg, height: AgentFlowComponentSize.controlLg)
+                        .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                        .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -28,9 +77,14 @@ struct ComposerToolsPanel<Content: View>: View {
             }
             .padding(.leading, ComposerLayoutMetrics.toolInset + AgentFlowSpace.u1)
             .padding(.trailing, ComposerLayoutMetrics.toolInset)
-            .padding(.top, AgentFlowSpace.u2)
+            .padding(.top, ComposerLayoutMetrics.toolTopInset)
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture().onEnded { value in
+                if value.translation.height > ComposerLayoutMetrics.buttonTouchTarget &&
+                    abs(value.translation.width) < value.translation.height { close() }
+            })
             ScrollView {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                VStack(alignment: .leading, spacing: ComposerLayoutMetrics.toolGap) {
                     content()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -40,6 +94,10 @@ struct ComposerToolsPanel<Content: View>: View {
         }
         .foregroundStyle(palette.fg)
         .tint(palette.fg)
+    }
+
+    private func sheetPanel(_ palette: AgentFlowPalette) -> some View {
+        panel(palette)
         .background(palette.s1)
         .presentationBackground(palette.s1)
         .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
@@ -55,13 +113,13 @@ struct ComposerToolRow: View {
     var shortcut: String?
     let select: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .body) private var labelSize = AgentFlowTypeSize.ui
+    @ScaledMetric(relativeTo: .body) private var labelSize = AgentFlowTypeSize.body
 
     var body: some View {
         Button(action: select) {
             HStack(spacing: AgentFlowSpace.u3) {
                 Image(systemName: icon)
-                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
                     .frame(width: AgentFlowComponentSize.iconLg)
                     .accessibilityHidden(true)
                 Text(title)
@@ -78,7 +136,7 @@ struct ComposerToolRow: View {
             }
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u1)
-            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
