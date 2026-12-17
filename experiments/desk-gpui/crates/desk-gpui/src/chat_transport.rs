@@ -150,15 +150,21 @@ impl BackendController {
                         .cloned()
                 }
                 .ok_or(SendFailure::ConnectionChanged)?;
+                if matches!(intent.origin.chat, Chat::New(_))
+                    && intent.recall.as_ref().is_some_and(|r| r.has_quotes())
+                {
+                    return Err(SendFailure::Rejected("기존 대화를 연 뒤 발화를 인용하세요.".into()));
+                }
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
                         let response = match client
-                            .send_session_message_with_options(
+                            .send_session_message_with_recall(
                                 sid,
                                 &intent.content.text,
                                 &files,
                                 WhenBusy::Queue,
                                 intent.content.model_selection.as_ref(),
+                                intent.recall.as_ref(),
                             )
                             .await
                         {
@@ -173,12 +179,13 @@ impl BackendController {
                                     || message.contains("subscription model")) =>
                             {
                                 client
-                                    .send_session_message_with_options(
+                                    .send_session_message_with_recall(
                                         sid,
                                         &intent.content.text,
                                         &files,
                                         WhenBusy::Queue,
                                         None,
+                                        intent.recall.as_ref(),
                                     )
                                     .await
                                     .map_err(classify_send_error)?
@@ -199,7 +206,12 @@ impl BackendController {
                             .as_ref()
                             .expect("new chat start options");
                         match client
-                            .start_session_with_input(start, Some(&intent.content.text), &files)
+                            .start_session_excluding_memories(
+                                start,
+                                Some(&intent.content.text),
+                                &files,
+                                intent.recall.as_ref().map_or(&[], |r| r.exclusions()),
+                            )
                             .await
                             .map_err(classify_send_error)?
                         {
@@ -239,6 +251,9 @@ impl BackendController {
 }
 
 fn classify_send_error(error: DeskError) -> SendFailure {
+    if let Some(reason) = crate::global_search_modal::recall::rejection(&error) {
+        return SendFailure::Rejected(reason.into());
+    }
     match error {
         DeskError::InvalidConfig(_) | DeskError::SessionRevoked => SendFailure::ConnectionChanged,
         DeskError::HttpStatus {

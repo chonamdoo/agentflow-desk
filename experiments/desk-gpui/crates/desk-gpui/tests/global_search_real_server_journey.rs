@@ -398,6 +398,11 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     )
     .map_err(|e| format!("write tools.lock.json: {e}"))?;
 
+    std::fs::write(
+        root.join("data/settings.json"),
+        serde_json::json!({"sessions":{"conversationQuote":true}}).to_string(),
+    )
+    .map_err(|e| format!("write isolated conversation settings: {e}"))?;
     let token = "g21-e2e-token-0123456789abcdef0123456789abcdef";
     let token_file = root.join("install-token");
     std::fs::write(&token_file, format!("{token}\n"))
@@ -483,6 +488,49 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         Ok::<_, String>(sid)
     })?;
 
+    rt.block_on(async {
+        let result = client
+            .search_owner_transcripts(&ServerTranscriptSearchQuery::new("G21-E2E-MATCH"))
+            .await
+            .map_err(|_| "owner search failed")?;
+        let hit = result
+            .hits
+            .iter()
+            .find(|h| h.message.session_id == session_id)
+            .ok_or("owner hit missing")?;
+        let source = client
+            .owner_source(&session_id, &hit.message.item_id)
+            .await
+            .map_err(|_| "owner source failed")?;
+        if !source.text.starts_with("G21-E2E-MATCH item #") {
+            return Err("source did not match owner item");
+        }
+        let reference = source.quote_ref().map_err(|_| "source identity mismatch")?;
+        let selection = desk_protocol::recall::RecallSelection::new(
+            "mac-quote-once".into(),
+            vec![reference],
+            vec![],
+        )
+        .map_err(|_| "invalid quote selection")?;
+        client
+            .send_session_message_with_recall(
+                &session_id,
+                "One turn only",
+                &[],
+                WhenBusy::Queue,
+                None,
+                Some(&selection),
+            )
+            .await
+            .map_err(|_| "one-shot quote failed")?;
+        if !matches!(
+            client.recall_memories(None, &[]).await,
+            Err(desk_protocol::DeskError::HttpStatus { status: 503, .. })
+        ) {
+            return Err("approval gate must stay closed");
+        }
+        Ok::<_, &'static str>(())
+    })?;
     let independent_page1 = rt
         .block_on(
             client.search_transcripts_server(&ServerTranscriptSearchQuery {

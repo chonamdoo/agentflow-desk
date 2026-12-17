@@ -49,6 +49,8 @@ struct SendMessageBody<'a> {
     when_busy: WhenBusy,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_selection: Option<&'a SendMessageModelSelection>,
+    #[serde(flatten)]
+    recall: Option<&'a crate::recall::RecallSelection>,
 }
 
 #[derive(Serialize)]
@@ -1033,20 +1035,34 @@ impl DeskClient {
         when_busy: WhenBusy,
         model_selection: Option<&SendMessageModelSelection>,
     ) -> Result<SendMessageResponse, DeskError> {
+        self.send_session_message_with_recall(
+            session_id,
+            text,
+            attachments,
+            when_busy,
+            model_selection,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_session_message_with_recall(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        when_busy: WhenBusy,
+        model_selection: Option<&SendMessageModelSelection>,
+        recall: Option<&crate::recall::RecallSelection>,
+    ) -> Result<SendMessageResponse, DeskError> {
         let url = self.session_url(session_id, "messages")?;
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
             model_selection,
+            recall,
         };
-        let response = self
-            .authorized_request(Method::POST, url)?
-            .json(&body)
-            .send()
-            .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
-
-        decode_json_response(response).await
+        self.post_url_json(url, &body).await
     }
 
     /// Calls `POST /api/sessions/:id/interrupt` to interrupt an active turn.
@@ -1160,10 +1176,32 @@ impl DeskClient {
         text: Option<&str>,
         attachments: &[MessageAttachment],
     ) -> Result<StartSessionOutcome, DeskError> {
+        self.start_session_excluding_memories(options, text, attachments, &[])
+            .await
+    }
+
+    pub async fn start_session_excluding_memories(
+        &self,
+        options: &StartSessionRequest,
+        text: Option<&str>,
+        attachments: &[MessageAttachment],
+        excluded: &[String],
+    ) -> Result<StartSessionOutcome, DeskError> {
+        #[derive(Serialize)]
+        struct Body<'a, T> {
+            #[serde(flatten)]
+            session: T,
+            #[serde(rename = "excludeMemoryIds", skip_serializing_if = "Option::is_none")]
+            excluded: Option<&'a [String]>,
+        }
+        crate::recall::validate_exclusions(excluded)?;
         let url = self.config.http_url("api/sessions")?;
         let response = self
             .authorized_request(Method::POST, url)?
-            .json(&options.wire(text, attachments))
+            .json(&Body {
+                session: options.wire(text, attachments),
+                excluded: (!excluded.is_empty()).then_some(excluded),
+            })
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;

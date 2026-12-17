@@ -8619,7 +8619,17 @@ impl DeskApp {
                 self.show_global_search_modal = true;
                 self.pending_global_search_focus = true;
                 let mode = self.theme_mode;
+                let project = self
+                    .active_draft_project_id()
+                    .or_else(|| self.active_project_id.clone());
                 self.global_search_modal.update(cx, |m, cx| {
+                    m.open_recall_context(
+                        self.backend.clone(),
+                        self.thread_pane.clone(),
+                        project,
+                        self.capabilities.as_ref(),
+                        cx,
+                    );
                     m.set_theme_mode(mode, cx);
                 });
                 cx.notify();
@@ -13916,6 +13926,9 @@ impl DeskApp {
             .as_ref()
             .and_then(|snap| snap.capabilities.clone());
         let caps_for_panes = self.capabilities.clone();
+        self.global_search_modal.update(cx, |m, cx| {
+            m.check_recall_access(caps_for_panes.as_ref(), cx);
+        });
         self.settings_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });

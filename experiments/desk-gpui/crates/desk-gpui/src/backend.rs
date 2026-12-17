@@ -2217,7 +2217,7 @@ impl BackendController {
             .is_some_and(DeskClient::is_session_revoked)
     }
 
-    fn client_for_view(&self, connection: u64) -> Option<DeskClient> {
+    pub(crate) fn client_for_view(&self, connection: u64) -> Option<DeskClient> {
         let slot = self.client_slot.lock().expect("client slot");
         if self.connection_generation() != connection {
             return None;

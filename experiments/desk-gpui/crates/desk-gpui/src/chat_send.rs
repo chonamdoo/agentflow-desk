@@ -31,6 +31,7 @@ pub struct SendIntent {
     pub generation: u64,
     pub origin: Origin,
     pub content: Arc<SendContent>,
+    pub recall: Option<desk_protocol::recall::RecallSelection>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +63,7 @@ pub struct SendOutbox {
     next_draft: u64,
     pub generation: u64,
     pub active: Option<Origin>,
+    pub recall: Option<desk_protocol::recall::RecallSelection>,
     pub entries: BTreeMap<u64, Entry>,
 }
 
@@ -107,7 +109,8 @@ impl SendOutbox {
         let start = is_new.then(start);
         let model_selection = (!is_new).then_some(model_selection).flatten();
         let content = Arc::new(SendContent { text, files: std::mem::take(files), start, model_selection });
-        Some(self.enqueue(origin.clone(), content))
+        let recall = self.recall.take();
+        Some(self.enqueue(origin.clone(), content, recall))
     }
 
     pub fn capture(&mut self, content: Arc<SendContent>) -> Option<Arc<SendIntent>> {
@@ -118,7 +121,7 @@ impl SendOutbox {
         if matches!(origin.chat, Chat::New(_)) != content.start.is_some() {
             return None;
         }
-        Some(self.enqueue(origin, content))
+        Some(self.enqueue(origin, content, None))
     }
 
     pub(crate) fn capture_retry(
@@ -135,13 +138,13 @@ impl SendOutbox {
         {
             return None;
         }
-        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection })))
+        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection }), None))
     }
 
-    fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>) -> Arc<SendIntent> {
+    fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>, recall: Option<desk_protocol::recall::RecallSelection>) -> Arc<SendIntent> {
         self.next_request += 1;
         let intent = Arc::new(SendIntent {
-            id: self.next_request, generation: self.generation, origin, content,
+            id: self.next_request, generation: self.generation, origin, content, recall,
         });
         self.entries.insert(intent.id, Entry { intent: Arc::clone(&intent), failure: None });
         intent
@@ -177,6 +180,9 @@ impl SendOutbox {
             (Some(SendFailure::ConnectionChanged | SendFailure::Rejected(_)), None) => (),
             _ => return None,
         }
+        if entry.intent.recall.is_some() && entry.intent.generation != self.generation { return None; }
+        let origin = entry.intent.origin.clone();
+        let recall = entry.intent.recall.clone();
         let is_new = matches!(entry.intent.origin.chat, Chat::New(_));
         let mut content = self.entries.remove(&id)?.intent.content.clone();
         if files.is_some() || !is_new {
@@ -195,6 +201,6 @@ impl SendOutbox {
                 model_selection: next_model,
             });
         }
-        self.capture(content)
+        Some(self.enqueue(origin, content, recall))
     }
 }

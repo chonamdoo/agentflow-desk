@@ -1047,6 +1047,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_verified_source_sends_only_reference_and_forbids_changed_text() {
+        let raw = "unique-owner-sentence";
+        let source = json!({
+            "sessionId":"s1", "threadId":"t1", "itemId":"i1","speakerOrigin":"owner",
+            "projectId":"p1","kind":"user_message","visibilityScope":"private",
+            "text":raw,"contentSha256":crate::digest::sha256_hex(raw.as_bytes()),"contentRevision":1,
+            "createdAt":"2026-12-12","updatedAt":"2026-12-13"
+        });
+        let (url, rx) = spawn_one_shot_server("application/json", source.to_string()).await;
+        let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+        let mut verified = client.owner_source("s1", "i1").await.unwrap();
+        assert!(
+            rx.await
+                .unwrap()
+                .starts_with("GET /api/sessions/s1/items/i1/source ")
+        );
+        let reference = verified.quote_ref().unwrap();
+        verified.text.push('!');
+        assert!(verified.quote_ref().is_err());
+        verified.text.pop();
+        verified.message.speaker_origin = "assistant".into();
+        assert!(verified.quote_ref().is_err());
+        let choice = crate::recall::RecallSelection::new(
+            "turn-1".into(),
+            vec![reference],
+            vec!["mem-b".into(), "mem-a".into(), "mem-a".into()],
+        )
+        .unwrap();
+        let (url, rx) =
+            spawn_one_shot_server("application/json", json!({"status":"sent"}).to_string()).await;
+        let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+        client
+            .send_session_message_with_recall(
+                "s2",
+                "current question",
+                &[],
+                crate::WhenBusy::Queue,
+                None,
+                Some(&choice),
+            )
+            .await
+            .unwrap();
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("POST /api/sessions/s2/messages "));
+        assert!(!request.contains(raw));
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["input"]["text"], "current question");
+        assert_eq!(body["clientMessageId"], "turn-1");
+        assert_eq!(
+            body["quoteRefs"],
+            json!([{"sessionId":"s1","itemId":"i1","contentSha256":source["contentSha256"],"contentRevision":1}])
+        );
+        assert_eq!(body["excludeMemoryIds"], json!(["mem-a", "mem-b"]));
+    }
+
+    #[tokio::test]
+    async fn recall_approval_checks_exact_source_and_sends_only_the_reference() {
+        let private = "example-private-origin";
+        let digest = crate::digest::sha256_hex(private.as_bytes());
+        let source: crate::recall::OwnerSource = serde_json::from_value(json!({
+            "sessionId":"s1","threadId":"t1","itemId":"i1","speakerOrigin":"owner",
+            "kind":"user_message","visibilityScope":"private_session","text":private,
+            "contentRevision":1,"contentSha256":digest,"createdAt":"2026-12-12","updatedAt":"2026-12-12"
+        })).unwrap();
+        let reference = source.quote_ref().unwrap();
+        for revision in [1, 2] {
+            let body = json!({"duplicate":false,"memory":{
+                "memoryId":"m1","approvedBy":"owner","sourceSessionId":"s1","sourceItemId":"i1",
+                "contentRevision":revision,"contentSha256":digest,"targetKind":"new_session",
+                "visibilityScope":"private_session","pinned":false,"approvedAt":"2026-12-12",
+                "status":"active","updatedAt":"2026-12-12"
+            }});
+            let (url, rx) = spawn_one_shot_server("application/json", body.to_string()).await;
+            let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+            let result = client.approve_recall_memory(&reference).await;
+            assert_eq!(result.is_ok(), revision == 1);
+            let request = rx.await.unwrap();
+            assert!(request.starts_with("POST /api/recall/memories "));
+            assert!(!request.contains(private));
+            let json: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(json, serde_json::to_value(&reference).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_owner_search_and_new_session_exclusions_keep_legacy_shape() {
+        let (url, rx) = spawn_one_shot_server(
+            "application/json",
+            json!({"query":"hello","hits":[]}).to_string(),
+        )
+        .await;
+        let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+        client
+            .search_owner_transcripts(&ServerTranscriptSearchQuery::new("hello"))
+            .await
+            .unwrap();
+        assert!(
+            rx.await
+                .unwrap()
+                .starts_with("GET /api/search/transcripts?q=hello&speaker=owner ")
+        );
+        for excluded in [Vec::new(), vec!["mem-1".to_owned()]] {
+            let (url, rx) = spawn_one_shot_server(
+                "application/json",
+                json!({"status":"started","sessionId":"s3"}).to_string(),
+            )
+            .await;
+            let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+            let options = crate::StartSessionRequest {
+                project_id: Some("p1".into()),
+                ..Default::default()
+            };
+            client
+                .start_session_excluding_memories(&options, Some("hello"), &[], &excluded)
+                .await
+                .unwrap();
+            let request = rx.await.unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["projectId"], "p1");
+            assert_eq!(body["input"]["text"], "hello");
+            assert!(body.get("quoteRefs").is_none());
+            if excluded.is_empty() {
+                assert!(body.get("excludeMemoryIds").is_none());
+            } else {
+                assert_eq!(body["excludeMemoryIds"], json!(excluded));
+            }
+        }
+    }
+    #[tokio::test]
     async fn client_calls_all_usage_and_search_endpoints_with_exact_paths() {
         let report_body = json!({
             "from": "2026-11-01",

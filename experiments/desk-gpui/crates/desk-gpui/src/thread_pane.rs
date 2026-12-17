@@ -3106,6 +3106,7 @@ impl ThreadPane {
     }
 
     pub fn suspend_send(&mut self) {
+        self.outbox.recall = None;
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
@@ -3123,6 +3124,9 @@ impl ThreadPane {
             self.suspend_send();
         }
         self.send_ready = true;
+        if self.outbox.generation != generation {
+            self.outbox.recall = None;
+        }
         self.outbox.generation = generation;
         if self.send_server.as_ref() == Some(&server) && self.outbox.active.is_some() {
             return;
@@ -3148,6 +3152,7 @@ impl ThreadPane {
         if next == self.outbox.active {
             return;
         }
+        self.outbox.recall = None;
         self.composer_drag.end_drag();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
@@ -3796,11 +3801,38 @@ impl ThreadPane {
         self.on_toggle_diff = on_toggle_diff;
     }
 
+    pub(crate) fn recall_selection(&self) -> Option<&desk_protocol::recall::RecallSelection> {
+        self.outbox.recall.as_ref()
+    }
+
+    pub(crate) fn choose_recall(
+        &mut self,
+        generation: u64,
+        origin: &Origin,
+        selection: Option<desk_protocol::recall::RecallSelection>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.outbox.active.as_ref() != Some(origin)
+            || self.send_connection() != Some(generation)
+            || self.is_session_archived()
+            || self.sending()
+            || (matches!(origin.chat, Chat::New(_))
+                && selection.as_ref().is_some_and(|s| s.has_quotes()))
+        {
+            return false;
+        }
+        self.outbox.recall = selection;
+        cx.notify();
+        true
+    }
+
     pub fn detach_send_origin(&mut self) {
+        self.outbox.recall = None;
         self.outbox.active = None;
     }
 
     pub fn discard_active_draft(&mut self) {
+        self.outbox.recall = None;
         self.composer_drag.end_drag();
         self.composer.clear();
         self.pending_attachments.clear();
@@ -7762,6 +7794,25 @@ impl Render for ThreadPane {
                 this.add_attachment_paths(paths.paths(), cx);
             }));
 
+        if let Some(selection) = &self.outbox.recall {
+            let mut parts = Vec::new();
+            if selection.has_quotes() {
+                parts.push("이번만 인용".to_owned());
+            }
+            if !selection.exclusions().is_empty() {
+                parts.push(format!("기억 {}건 제외", selection.exclusions().len()));
+            }
+            composer_card = composer_card.child(
+                render_note_panel(palette)
+                    .id("thread-clear-recall")
+                    .cursor_pointer()
+                    .child(format!("{} · 선택 해제 ×", parts.join(" · ")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.outbox.recall = None;
+                        cx.notify();
+                    })),
+            );
+        }
         if let Some(recoveries) = self.render_send_recoveries(palette, cx) {
             composer_card = composer_card.child(recoveries);
         }
