@@ -6,7 +6,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
 
   let server: E2eServer;
 
-  test.beforeAll(async () => {
+  test.beforeAll(async ({ request }) => {
     server = await startE2eServer({ builtin: true });
     const headers = {
       authorization: `Bearer ${server.token}`,
@@ -18,6 +18,19 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       body: "{}",
     });
     expect(res.ok, await res.text()).toBe(true);
+    const account = await request.post(`${server.url}/api/provider-accounts`, {
+      headers: { authorization: `Bearer ${server.token}` },
+      data: {
+        id: "desk-priority",
+        label: "검증 계정",
+        providerKind: "codex",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        profileDir: "profiles/desk-priority",
+        enabled: true,
+      },
+    });
+    expect(account.ok()).toBeTruthy();
   });
 
   test.afterAll(async () => {
@@ -105,19 +118,6 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
   test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
     page,
   }) => {
-    const account = await page.request.post(`${server.url}/api/provider-accounts`, {
-      headers: { authorization: `Bearer ${server.token}` },
-      data: {
-        id: "desk-priority",
-        label: "검증 계정",
-        providerKind: "codex",
-        authMode: "subscription_cli",
-        profileIsolation: "isolated_dir",
-        profileDir: "profiles/desk-priority",
-        enabled: true,
-      },
-    });
-    expect(account.ok()).toBeTruthy();
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/providers`);
@@ -151,7 +151,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await rail.getByRole("searchbox", { name: "작업 공간 링크 필터" }).fill("일정");
     await expect(links.getByRole("link")).toHaveCount(1);
     await expect(links.getByRole("link")).toHaveAttribute("href", "/schedules");
-    await page.setViewportSize({ width: 820, height: 460 });
+    await page.setViewportSize({ width: 820, height: 600 });
+    await expect(rail.getByRole("searchbox", { name: "작업 공간 링크 필터" })).toBeInViewport();
     await page.reload();
     await expect(summary).toBeInViewport();
     const selected = rail.locator('[data-section="providers"]');
@@ -161,7 +162,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       el.scrollTop = 0;
     });
     await expect(selected).not.toBeInViewport();
-    await page.setViewportSize({ width: 820, height: 420 });
+    await page.setViewportSize({ width: 820, height: 550 });
     await page.evaluate(
       () =>
         new Promise<void>((done) =>
@@ -177,6 +178,71 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
     await rail.getByTestId("settings-exit-btn").click();
     await page.waitForURL((u) => u.pathname === "/");
+  });
+
+  test("preserves navigation, subscription detail and return across both compact boundaries", async ({
+    page,
+  }) => {
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const picker = page.getByTestId("settings-section-picker");
+    const rail = page.getByTestId("settings-rail");
+    const section = page.getByTestId("provider-accounts-section");
+    for (const [width, height, compact] of [
+      [721, 541, false],
+      [720, 541, true],
+      [721, 540, true],
+      [820, 541, false],
+      [820, 460, true],
+      [820, 420, true],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(rail).toBeVisible({ visible: !compact });
+      await expect(picker).toBeVisible({ visible: compact });
+      if (!compact) {
+        await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+        await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
+        continue;
+      }
+      await expect(picker).toHaveValue("providers");
+      await picker.selectOption("general");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("일반");
+      await picker.selectOption("providers");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+      const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+      await bundle.click();
+      await expect(page.getByRole("dialog").last()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(bundle).toBeFocused();
+      await expect(picker).toBeInViewport({ ratio: 1 });
+      await page.getByTestId("settings-mobile-back-btn").click();
+      await expect(page.getByTestId("settings-section-heading")).toHaveCount(0);
+      await page.goto(`${server.url}/settings/providers`);
+      await expect(section).toBeVisible();
+    }
+  });
+
+  test("reveals the current item from a hidden rail and keeps it visible through repeated resizes", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const rail = page.getByTestId("settings-rail");
+    const selected = rail.locator('[data-section="providers"]');
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+    await expect(rail).toBeHidden();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(selected).toBeInViewport({ ratio: 1 });
+    for (const height of [600, 595, 590, 580, 570, 560, 800, 680, 715, 541]) {
+      await page.setViewportSize({ width: 820, height });
+      await expect(selected).toBeInViewport({ ratio: 1 });
+      await expect(page.getByTestId("settings-section-heading")).toBeInViewport({ ratio: 1 });
+    }
+    await rail.locator('[data-section="about"]').click();
+    await expect(rail.locator('[data-section="about"]')).toHaveAttribute("aria-current", "page");
+    await rail.locator(".set-footer [aria-current=location]").click();
+    await expect(rail.locator('[data-section="general"]')).toBeInViewport({ ratio: 1 });
   });
 
   test("keeps >=44px coarse touch targets and single-tap exit at 360x740", async ({ browser }) => {

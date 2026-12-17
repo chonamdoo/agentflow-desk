@@ -64,6 +64,7 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { sidebarPalette } from "@/lib/shell-metrics";
+import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
 import { resolveSidebarWidth } from "@/stores/layout";
@@ -487,46 +488,6 @@ function SettingsFooter() {
   );
 }
 
-function scrollActiveNavIntoView(node: HTMLElement | null) {
-  const rail = node?.closest<HTMLElement>(".set-rail-content");
-  const index = node?.closest<HTMLElement>(".set-index");
-  if (!node || !rail || !index || !rail.clientHeight) return;
-
-  const reveal = () => {
-    const target = getComputedStyle(index).overflowY === "auto" ? index : rail;
-    const box = target.getBoundingClientRect();
-    const item = node.getBoundingClientRect();
-    if (item.top < box.top) target.scrollTop -= Math.ceil(box.top - item.top);
-    else if (item.bottom > box.bottom) target.scrollTop += Math.ceil(item.bottom - box.bottom);
-  };
-  reveal();
-  if (typeof ResizeObserver === "undefined") return;
-
-  const height = rail.clientHeight;
-  const railTop = rail.scrollTop;
-  const indexTop = index.scrollTop;
-  const controller = new AbortController();
-  const observer = new ResizeObserver(() => {
-    if (controller.signal.aborted || rail.clientHeight === height) return;
-    stop();
-    if (rail.clientHeight && rail.scrollTop === railTop && index.scrollTop === indexTop) reveal();
-  });
-  function stop() {
-    controller.abort();
-    observer.disconnect();
-  }
-  const watchScroll = () => {
-    if (rail.scrollTop !== railTop || index.scrollTop !== indexTop) stop();
-  };
-  const options = { signal: controller.signal, passive: true, capture: true };
-  for (const event of ["wheel", "touchstart", "pointerdown", "keydown", "input"]) {
-    rail.addEventListener(event, stop, options);
-  }
-  rail.addEventListener("scroll", watchScroll, options);
-  observer.observe(rail);
-  return stop;
-}
-
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
@@ -542,6 +503,7 @@ export function SettingsPage({ section }: { section: string }) {
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
+  const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
   const width = resolveSidebarWidth(null, useWindowWidth());
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
@@ -572,10 +534,10 @@ export function SettingsPage({ section }: { section: string }) {
       <aside
         aria-label={t("settings.sectionNav")}
         style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
-        className="set-rail hidden md:flex"
+        className="set-rail flex compact-navigation:hidden"
         data-testid="settings-rail"
       >
-        <div className="set-rail-content scroll-thin">
+        <div ref={viewportRef} className="set-rail-content scroll-thin">
           <SettingsWorkspaceNav />
           <Button
             type="button"
@@ -589,7 +551,7 @@ export function SettingsPage({ section }: { section: string }) {
             <Home className="size-[var(--sz-icon-md)] shrink-0" />
             <span>{t("settings.exitToWork")}</span>
           </Button>
-          <div className="set-index scroll-thin">
+          <div ref={innerRef} className="set-index scroll-thin">
             <h2 className="set-index-title">{t("settings.title")}</h2>
             <label className="set-search">
               <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
@@ -618,7 +580,7 @@ export function SettingsPage({ section }: { section: string }) {
                     return (
                       <Link
                         key={s.id}
-                        ref={current ? scrollActiveNavIntoView : undefined}
+                        ref={current ? selectedRef : undefined}
                         to="/settings/$section"
                         params={{ section: s.id }}
                         replace
@@ -660,7 +622,7 @@ export function SettingsPage({ section }: { section: string }) {
 
       <div className="set-workspace">
         <header className="set-head" data-testid="settings-head">
-          <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] md:hidden">
+          <div className="hidden min-w-0 flex-1 items-center gap-[var(--s2u)] compact-navigation:flex">
             <MobileNavButton />
             <Button
               type="button"
@@ -693,7 +655,7 @@ export function SettingsPage({ section }: { section: string }) {
               ))}
             </select>
           </div>
-          <span className="hidden md:inline" data-testid="settings-breadcrumb">
+          <span className="compact-navigation:hidden" data-testid="settings-breadcrumb">
             {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
           </span>
           <Button
@@ -704,7 +666,7 @@ export function SettingsPage({ section }: { section: string }) {
             title={t("settings.close")}
             onClick={handleBack}
             data-testid="settings-close-btn"
-            className="hidden shrink-0 md:inline-flex"
+            className="shrink-0 pointer-coarse:size-[var(--sz-control-lg)]"
           >
             <X className="size-[var(--sz-icon-md)]" />
           </Button>

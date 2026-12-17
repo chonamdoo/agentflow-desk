@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/design-system";
 import { createMockClient } from "@/lib/api/mock";
 import { SettingsPage } from "@/routes/settings";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
@@ -55,6 +56,38 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
 
     const applied = applyAtMention("안녕 @코 확인해줘", { start: 3, end: 5 }, "코딩");
     expect(applied).toEqual({ text: "안녕 @코딩  확인해줘", caret: 7 });
+  });
+
+  it("reveals the selected bot without scrolling the page", () => {
+    const candidates = Array.from({ length: 8 }, (_, id) => ({
+      botId: String(id),
+      displayName: String(id),
+      slug: String(id),
+      role: "연구",
+    }));
+    const popup = (activeIndex: number) => (
+      <BotMentionPopup
+        id="mentions"
+        candidates={candidates}
+        activeIndex={activeIndex}
+        onHover={vi.fn()}
+        onPick={vi.fn()}
+      />
+    );
+    const { rerender } = render(popup(0));
+    const list = screen.getByRole("listbox");
+    Object.defineProperty(list, "clientHeight", { value: 88 });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 50, 160, 88));
+    const rows = screen.getAllByRole("option");
+    for (const [index, row] of rows.entries()) {
+      vi.spyOn(row, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, 50 + 44 * index - list.scrollTop, 160, 44),
+      );
+    }
+    rerender(popup(7));
+    expect(list.scrollTop).toBe(264);
+    rerender(popup(0));
+    expect(list.scrollTop).toBe(0);
   });
 
   it("renders BotMentionPopup and handles hover/click picking", () => {
@@ -210,12 +243,15 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
   });
 
   it("places 작업 흐름 in Sidebar primary nav and CodingWorkflowSettingsCard at top of SettingsPage", async () => {
+    const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
+    useLocaleStore.getState().setLanguage("ko");
     renderWithClient(
       <div>
         <Sidebar width={260} />
         <SettingsPage section="general" />
       </div>,
-      createMockClient(),
+      client,
       { withRouter: true },
     );
 

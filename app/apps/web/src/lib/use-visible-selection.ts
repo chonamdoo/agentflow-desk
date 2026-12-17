@@ -1,0 +1,68 @@
+import { useLayoutEffect, useRef, useState } from "react";
+
+export function useVisibleSelection<T extends HTMLElement>() {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
+  const [selected, selectedRef] = useState<T | null>(null);
+
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    const inner = innerRef.current;
+    if (!selected || !viewport?.contains(selected)) return;
+
+    const controller = new AbortController();
+    let current: HTMLElement | undefined;
+    let position = 0;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
+
+    function stop() {
+      controller.abort();
+      observer?.disconnect();
+    }
+
+    function reveal() {
+      if (controller.signal.aborted || !viewport?.clientHeight || !selected) return;
+      const container = inner && getComputedStyle(inner).overflowY === "auto" ? inner : viewport;
+      const box = container.getBoundingClientRect();
+      const row = selected.getBoundingClientRect();
+      const style = getComputedStyle(selected);
+      const margin = Math.max(
+        0,
+        Math.min(
+          Number.parseFloat(style.marginBlockStart) || 0,
+          Number.parseFloat(style.marginBlockEnd) || 0,
+          (container.clientHeight - row.height) / 2,
+        ),
+      );
+      const top = box.top + container.clientTop + margin;
+      const bottom = box.top + container.clientTop + container.clientHeight - margin;
+      if (row.top < top || row.height > container.clientHeight) {
+        container.scrollTop += Math.floor(row.top - top);
+      } else if (row.bottom > bottom) {
+        container.scrollTop += Math.ceil(row.bottom - bottom);
+      }
+      current = container;
+      position = current.scrollTop;
+    }
+
+    const options = { signal: controller.signal, passive: true, capture: true };
+    for (const event of ["wheel", "touchstart", "pointerdown", "keydown", "input"]) {
+      viewport.addEventListener(event, stop, options);
+    }
+    viewport.addEventListener(
+      "scroll",
+      (event) => {
+        if (current && event.target === current && current.scrollTop !== position) stop();
+      },
+      options,
+    );
+
+    reveal();
+    observer?.observe(viewport);
+    observer?.observe(selected);
+    if (inner) observer?.observe(inner);
+    return stop;
+  }, [selected]);
+
+  return { viewportRef, innerRef, selectedRef };
+}

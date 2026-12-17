@@ -11,6 +11,24 @@
 @custom-variant dark (&:is(.dark *));
 @custom-variant touch (@media (hover: none));
 
+@custom-variant short-viewport (@media (max-height: 540px));
+@custom-variant compact-navigation {
+  @media (max-width: 720px) {
+    @slot;
+  }
+  @variant short-viewport {
+    @slot;
+  }
+}
+@custom-variant short-phone {
+  @variant max-md {
+    @variant short-viewport {
+      @slot;
+    }
+  }
+}
+@custom-variant pinned-navigation (@media (min-height: 43rem));
+
 @theme inline {
   --font-heading: var(--font-sans);
   --font-sans:
@@ -1733,12 +1751,8 @@
     min-block-size: 0;
     background: var(--bg);
   }
-  @media (min-width: 48rem) {
-    .set-rail {
-      width: var(--set-rail-width);
-    }
-  }
   .set-rail {
+    width: var(--set-rail-width);
     background: var(--shell-sidebar-light);
     box-shadow: inset calc(-1 * var(--border-hairline)) 0 0 var(--line);
     min-block-size: 0;
@@ -1760,7 +1774,7 @@
   .set-rail-content > * {
     flex-shrink: 0;
   }
-  @media (min-height: 43rem) {
+  @variant pinned-navigation {
     .set-rail-content .set-index {
       flex: 1;
       min-height: 0;
@@ -1932,16 +1946,16 @@
   .set-g {
     margin-bottom: var(--set-section-gap);
   }
-  @media (max-width: 767.98px) {
+  @variant compact-navigation {
     .set {
       display: flex;
       flex-direction: column;
     }
     .set-head {
-      padding: 0 var(--s3u);
+      padding: 0 var(--s2u);
     }
     .set-body {
-      padding: var(--s5u) var(--s4u) var(--s8u);
+      padding: var(--s5u) var(--s5u) var(--s8u);
     }
   }
 
@@ -3462,7 +3476,14 @@
     font-weight: 600;
   }
 
-  @media (width < 48rem) and (max-height: 540px) {
+  [data-settings-shell="true"] [data-testid="mobile-bottom-nav"] {
+    display: none;
+    @variant compact-navigation {
+      display: block;
+    }
+  }
+
+  @variant short-phone {
     [data-e810-shell="true"] [data-testid="mobile-bottom-nav"] {
       display: none;
     }
@@ -3578,7 +3599,7 @@
 }
 
 @layer utilities {
-  @media (width < 48rem) and (max-height: 540px) {
+  @variant short-phone {
     [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-tools) {
       flex-wrap: nowrap;
       overflow-x: auto;
@@ -3771,7 +3792,7 @@
     justify-content: flex-start;
   }
 
-  @media (width < 48rem) {
+  @variant max-md {
     .message-dock {
       --composer-gutter: var(--s3_5u);
       padding: var(--s2u) var(--s3_5u) max(var(--s3u), env(safe-area-inset-bottom));
