@@ -1687,7 +1687,10 @@ fn prepare_chat_turn(
             || is_deep_drill_bot(&bot)
             || direct_cwd.is_some()
             || body.get("proposedAction").is_some()
-            || body.get("visualDecision").and_then(Value::as_str) != Some("horizontal")
+            || !matches!(
+                body.get("visualDecision").and_then(Value::as_str),
+                Some("horizontal" | "boxing")
+            )
             || !matches!(uploads.files(), [image] if image.is_image))
     {
         return Err(DbError::InvalidInput {

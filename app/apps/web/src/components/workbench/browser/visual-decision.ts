@@ -1,4 +1,5 @@
 import {
+  BoxingPlan,
   BrowserDecisionBots,
   BrowserDecisionMessages,
   type BrowserDecisionModel,
@@ -44,7 +45,12 @@ export async function decisionModels(origin: string, botId: string, signal: Abor
   const { models } = BrowserDecisionModels.parse(
     await request(origin, `/${encodeURIComponent(botId)}/chat-models`, signal),
   );
-  return models.filter((m) => m.provider === "codex" || m.provider === "claude");
+  return models.filter(
+    (m) =>
+      m.provider === "codex" ||
+      m.provider === "claude" ||
+      (m.provider === "agy" && m.model === "gemini-4-neon"),
+  );
 }
 
 function waitFor<T extends "state" | "decision.observed" | "decision.applied">(
@@ -86,7 +92,7 @@ async function answerFor(selection: Selection, frame: Observed, signal: AbortSig
     await request(origin, path, signal, {
       clientMessageId: crypto.randomUUID(),
       content: goal,
-      visualDecision: "horizontal",
+      visualDecision: model.provider === "agy" ? "boxing" : "horizontal",
       modelSelection: {
         provider: model.provider,
         accountId: model.accountId,
@@ -120,6 +126,88 @@ async function answerFor(selection: Selection, frame: Observed, signal: AbortSig
     await new Promise((resolve) => setTimeout(resolve, 160));
   }
   throw signal.reason;
+}
+
+export async function runBoxing(
+  api: Pick<BrowserApi, "openChannel">,
+  target: Pick<Selection, "sessionId" | "tabId">,
+  subscription: Selection | undefined,
+  cancel: AbortSignal,
+  progress: (step: number, sent: number, move: Applied["choice"]) => void,
+) {
+  cancel.throwIfAborted();
+  if (subscription && subscription.model.provider !== "agy") throw new Error("invalid_model");
+  const channel = api.openChannel(target.sessionId, { native: true });
+  const stop = new AbortController();
+  const signal = AbortSignal.any([cancel, stop.signal, AbortSignal.timeout(60000)]);
+  const off = channel.onConnection((s) => {
+    if (s === "closed") stop.abort(new Error("connection_closed"));
+  });
+  const offMessage = channel.onMessage((message) => {
+    if (
+      (message.type === "dialogs" && message.dialogs.length) ||
+      ((message.type === "state" || message.type === "tabs") &&
+        (message.engine !== "runner" ||
+          !message.tabs.some((t) => t.active && t.tabId === target.tabId)))
+    )
+      stop.abort(new Error("stale_observation"));
+  });
+  try {
+    const state = await waitFor(channel, "state", signal);
+    if (!state.open || state.engine !== "runner") throw new Error("stale_observation");
+    let plan: ReturnType<typeof BoxingPlan.parse> | undefined;
+    if (subscription) {
+      if (!channel.decision({ type: "decision.observe", game: "prepare" }))
+        throw new Error("connection_closed");
+      const preview = await waitFor(channel, "decision.observed", signal);
+      if (preview.tabId !== target.tabId) throw new Error("stale_observation");
+      plan = BoxingPlan.parse(
+        JSON.parse(
+          await answerFor(
+            subscription,
+            preview,
+            AbortSignal.any([signal, AbortSignal.timeout(40000)]),
+          ),
+        ),
+      );
+    }
+    let sent = 0;
+    for (let i = 0; i < (plan?.moves.length ?? 8); i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, 650));
+      signal.throwIfAborted();
+      if (!channel.decision({ type: "decision.observe", game: subscription ? "plan" : "local" }))
+        throw new Error("connection_closed");
+      const frame = await waitFor(channel, "decision.observed", signal);
+      if (frame.tabId !== target.tabId) throw new Error("stale_observation");
+      const valid = AbortSignal.any([signal, AbortSignal.timeout(frame.validForMs)]);
+      const choice = subscription ? plan?.moves[i] : frame.prediction;
+      if (!choice) throw new Error("invalid_move");
+      valid.throwIfAborted();
+      if (
+        !channel.decision({
+          type: "decision.apply",
+          observationId: frame.observationId,
+          answer: JSON.stringify({ choice }),
+        })
+      )
+        throw new Error("connection_closed");
+      const receipt = await waitFor(channel, "decision.applied", signal);
+      if (
+        receipt.observationId !== frame.observationId ||
+        receipt.choice !== choice ||
+        receipt.sent !== (choice !== "stop" && choice !== "wait")
+      )
+        throw new Error("invalid_receipt");
+      if (receipt.sent) sent++;
+      progress(i + 1, sent, choice);
+      if (choice === "stop") break;
+    }
+    return sent;
+  } finally {
+    offMessage();
+    off();
+    channel.close();
+  }
 }
 
 export async function runVisualDecision(

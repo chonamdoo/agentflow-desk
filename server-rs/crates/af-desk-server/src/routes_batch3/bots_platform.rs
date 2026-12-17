@@ -5658,7 +5658,14 @@ async fn handle_bot_subroute(
                         "Owner required",
                     ));
                 }
-                if mode != "horizontal"
+                if mode
+                    != (if selection.as_ref().is_some_and(|m| {
+                        m.provider == crate::providers::SupportedProvider::Agy.id()
+                    }) {
+                        "boxing"
+                    } else {
+                        "horizontal"
+                    })
                     || !selection.as_ref().is_some_and(
                         crate::bot_chat_runner::visual_decision::supported_subscription,
                     )
@@ -5667,7 +5674,7 @@ async fn handle_bot_subroute(
                     return Some(ctx.err(
                         StatusCode::BAD_REQUEST,
                         "invalid_visual_decision",
-                        "Expected horizontal, one image and a supported subscription model",
+                        "Expected a matching decision mode, one image and a supported subscription model",
                     ));
                 }
             }

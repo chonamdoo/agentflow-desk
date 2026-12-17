@@ -34,6 +34,7 @@ use crate::decision_evidence::{
 };
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
+const BOXING_TOOL: &str = "submit_boxing_moves";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
 pub(crate) const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
@@ -85,6 +86,7 @@ const TURN_NOT_STARTED: &str = "This turn has not started yet. The call was not 
 /// Desk routing tool offered to one agy turn through a per-turn loopback MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutingToolset {
+    Boxing,
     Subagents { slot_count: usize },
     Room(RoomRouteSpec),
     Triangulation { option_ids: Vec<String> },
@@ -149,6 +151,7 @@ pub struct TriangulationVoteCall {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoutingCall {
+    Boxing(Vec<String>),
     Subagents(Vec<Value>),
     Room(RoomRoute),
     TriangulationVote(TriangulationVoteCall),
@@ -188,6 +191,7 @@ impl RoomRoute {
 impl RoutingToolset {
     pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
         match self {
+            Self::Boxing => vec![BOXING_TOOL],
             Self::Subagents { .. } => vec![DELEGATE_SUBAGENTS_TOOL],
             Self::Room(spec) => {
                 let mut names = Vec::with_capacity(2);
@@ -205,7 +209,7 @@ impl RoutingToolset {
 
     pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
         match self {
-            Self::Subagents { .. } | Self::Triangulation { .. } => Vec::new(),
+            Self::Boxing | Self::Subagents { .. } | Self::Triangulation { .. } => Vec::new(),
             Self::Room(spec) => {
                 if spec.allow_readonly_lookup {
                     vec![GITHUB_READ_REPO_ACTIVITY_TOOL, WEB_FETCH_READONLY_TOOL]
@@ -228,6 +232,13 @@ impl RoutingToolset {
 
     fn tool_definitions(&self) -> Vec<Value> {
         let mut defs = match self {
+            Self::Boxing => vec![json!({
+                "name":BOXING_TOOL,
+                "description":"Submit one short boxing combination for the currently visible bout. No keyboard access.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["moves"],"properties":{
+                    "moves":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["jab","cross","block","wait","stop"]}}
+                }}
+            })],
             Self::Subagents { slot_count } => vec![json!({
                 "name": DELEGATE_SUBAGENTS_TOOL,
                 "description": "Ask AgentFlow to run up to three of the listed sub-agents in parallel. AgentFlow runs them after this turn ends and sends their results back in a new message.",
@@ -289,6 +300,23 @@ impl RoutingToolset {
             .as_object()
             .ok_or_else(|| "arguments must be a JSON object".to_string())?;
         match self {
+            Self::Boxing => {
+                let moves = args
+                    .get("moves")
+                    .and_then(Value::as_array)
+                    .filter(|m| args.len() == 1 && (1..=8).contains(&m.len()))
+                    .ok_or("Expected 1 to 8 moves")?;
+                let moves = moves
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .filter(|s| matches!(*s, "jab" | "cross" | "block" | "wait" | "stop"))
+                            .map(str::to_owned)
+                            .ok_or("Invalid move")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(RoutingCall::Boxing(moves))
+            }
             Self::Subagents { slot_count } => validate_subagent_tasks(args, *slot_count),
             Self::Room(spec) => spec.validate(args).map(RoutingCall::Room),
             Self::Triangulation { option_ids } => {
@@ -300,6 +328,7 @@ impl RoutingToolset {
 
     fn acknowledgement(&self, call: &RoutingCall) -> String {
         match call {
+            RoutingCall::Boxing(_) => "Recorded. End the turn without further calls.".to_owned(),
             RoutingCall::Subagents(tasks) => format!(
                 "Accepted {} sub-agent task(s). End your turn now without further output; AgentFlow runs the sub-agents and sends you their results in a new message.",
                 tasks.len()
@@ -1761,7 +1790,10 @@ impl RoutingShared {
         }
         let arguments = params.get("arguments").unwrap_or(&Value::Null);
         match name {
-            DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL | SUBMIT_TRIANGULATION_VOTE_TOOL => {
+            BOXING_TOOL
+            | DELEGATE_SUBAGENTS_TOOL
+            | ROOM_ROUTE_TOOL
+            | SUBMIT_TRIANGULATION_VOTE_TOOL => {
                 let result = |message: &str, error| {
                     if name == ROOM_ROUTE_TOOL {
                         crate::mcp_contract::dual_payload_tool_result(
@@ -2857,6 +2889,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn boxing_mcp_validates_and_records_exactly_one_sequence() {
+        let server = RoutingMcpServer::start(RoutingToolset::Boxing)
+            .await
+            .unwrap();
+        let tool = "submit_boxing_moves";
+        server.decision_gate().open();
+        let invalid = json!({"moves":["jab","Tab"]});
+        assert_eq!(
+            call_named(&server, tool, &invalid).await["result"]["isError"],
+            true
+        );
+        let valid = json!({"moves":["jab","cross","block"]});
+        assert_eq!(
+            call_named(&server, tool, &valid).await["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            call_named(&server, tool, &valid).await["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            server.close_and_take(),
+            Some(RoutingCall::Boxing(vec![
+                "jab".into(),
+                "cross".into(),
+                "block".into()
+            ]))
+        );
+    }
+
+    #[tokio::test]
     async fn submit_triangulation_vote_mcp_tool_validates_and_records_once() {
         let t = SUBMIT_TRIANGULATION_VOTE_TOOL;
         let ids = vec!["opt-1".into(), "opt-2".into()];
@@ -2918,5 +2981,30 @@ mod tests {
             tri_defs[0]["inputSchema"]["properties"]["optionId"]["enum"],
             json!(["opt-1"])
         );
+    }
+}
+
+#[cfg(test)]
+mod boxing_tests {
+    use super::*;
+    #[test]
+    fn boxing_has_one_typed_tool_and_no_lookup() {
+        let tools = RoutingToolset::Boxing;
+        assert_eq!(tools.allowed_tool_names(), vec!["submit_boxing_moves"]);
+        assert!(tools.lookup_tool_names().is_empty());
+        assert_eq!(
+            tools
+                .validate_routing(&json!({"moves":["jab","block","stop"]}))
+                .unwrap(),
+            RoutingCall::Boxing(vec!["jab".into(), "block".into(), "stop".into()])
+        );
+        for invalid in [
+            json!({"moves":[]}),
+            json!({"moves":["Tab"]}),
+            json!({"moves":["jab"],"goal":"x"}),
+            json!({"moves":vec!["block";9]}),
+        ] {
+            assert!(tools.validate_routing(&invalid).is_err());
+        }
     }
 }

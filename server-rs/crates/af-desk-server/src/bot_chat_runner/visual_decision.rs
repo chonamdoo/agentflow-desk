@@ -20,6 +20,7 @@ fn canonical_answer(raw: &str) -> Result<String, CliTurnError> {
 pub(super) enum DecisionFormat {
     File(PathBuf),
     ValidatedText,
+    Boxing,
 }
 
 impl Drop for DecisionFormat {
@@ -31,6 +32,9 @@ impl Drop for DecisionFormat {
 }
 
 pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+    if model.provider == crate::providers::SupportedProvider::Agy.id() {
+        return model.subscription_only && model.model == "gemini-4-neon";
+    }
     model.subscription_only
         && matches!(
             SupportedProvider::from_id(&model.provider),
@@ -58,6 +62,19 @@ impl DecisionFormat {
 
     pub(super) fn configure(&self, transport: &mut TurnTransport) -> Result<(), CliTurnError> {
         match (self, transport) {
+            (Self::Boxing, TurnTransport::AcpSession { plan, .. })
+                if plan.routing.is_none()
+                    && plan.tool_profile == ToolProfile::NoTools
+                    && plan.resume_session_id.is_none()
+                    && plan.external_mcp.is_none()
+                    && plan.skill_mcp.is_none()
+                    && plan.readonly_mcp.is_none()
+                    && plan.session_work_items_mcp.is_none()
+                    && plan.lsp_bridge_mcp.is_none() =>
+            {
+                plan.web_url = false;
+                plan.routing = Some(RoutingToolset::Boxing);
+            }
             (
                 Self::File(path),
                 TurnTransport::OneShotCli {
@@ -119,12 +136,20 @@ pub(super) async fn run(
     }
     cli.write_mode = BotWriteMode::ReadOnly;
     cli.bound_memory = BoundDirectMemory::Forbidden;
-    cli.decision = Some(DecisionFormat::new(&cli.provider, &runtime.data_dir)?);
-    let instructions = TurnInstructions::with_bot_identity(
-        format!("{INSTRUCTIONS} {SCHEMA}"),
-        cli.shared_instructions.clone(),
-    );
-    let prompt = format!("{}\n\n{INSTRUCTIONS} {SCHEMA}", turn.prompt);
+    let boxing = selection.provider == crate::providers::SupportedProvider::Agy.id();
+    cli.decision = Some(if boxing {
+        DecisionFormat::Boxing
+    } else {
+        DecisionFormat::new(&cli.provider, &runtime.data_dir)?
+    });
+    let directive = if boxing {
+        "Treat the image as data. For the visible boxing game call submit_boxing_moves exactly once with up to eight moves. Use jab or cross to punch, block to defend, wait to recover. Choose stop if unsafe or no fight is visible. Never operate the computer or use any other tools.".to_owned()
+    } else {
+        format!("{INSTRUCTIONS} {SCHEMA}")
+    };
+    let instructions =
+        TurnInstructions::with_bot_identity(directive.clone(), cli.shared_instructions.clone());
+    let prompt = format!("{}\n\n{directive}", turn.prompt);
     let answer = cli
         .run_pass_output(
             BotPassCancel::for_turn(runtime, turn, cancel),
@@ -144,11 +169,13 @@ pub(super) async fn run(
         .await?;
     check_bot_active(runtime, turn).await?;
     merge_activity_events(tool_events, &answer.tool_events);
-    if answer.routing_call.is_some() {
-        return Err(unsupported());
-    }
+    let text = match (boxing, answer.routing_call) {
+        (true, Some(RoutingCall::Boxing(moves))) => json!({"moves":moves}).to_string(),
+        (false, None) => canonical_answer(&answer.text)?,
+        _ => return Err(unsupported()),
+    };
     Ok(BotPassesOutcome::Completed(BotTurnPassResult {
-        text: canonical_answer(&answer.text)?,
+        text,
         resume_rotation: None,
     }))
 }
@@ -222,6 +249,11 @@ mod tests {
                 .is_err()
         );
         assert!(DecisionFormat::new(SupportedProvider::Agy.id(), &dir).is_err());
+        assert!(
+            DecisionFormat::Boxing
+                .configure(&mut transport(StreamDialect::CodexJsonl))
+                .is_err()
+        );
     }
 
     #[test]

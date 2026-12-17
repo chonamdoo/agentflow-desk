@@ -147,8 +147,13 @@ export const BrowserViewportSize = z.object({
 });
 export type BrowserViewportSize = z.infer<typeof BrowserViewportSize>;
 
+export const BoxingMove = z.enum(["jab", "cross", "block", "wait", "stop"]);
+export const BoxingPlan = z.object({ moves: z.array(BoxingMove).min(1).max(8) }).strict();
 export const BrowserDecisionCommand = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("decision.observe") }),
+  z.object({
+    type: z.literal("decision.observe"),
+    game: z.enum(["plan", "local", "prepare"]).optional(),
+  }),
   z.object({ type: z.literal("decision.apply"), observationId: z.uuid(), answer: z.string() }),
 ]);
 export type BrowserDecisionCommand = z.infer<typeof BrowserDecisionCommand>;
@@ -227,6 +232,7 @@ export type BrowserClientMessage = z.infer<typeof BrowserClientMessage>;
 export const BrowserServerMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("decision.observed"),
+    prediction: BoxingMove.optional(),
     observationId: z.uuid(),
     tabId: BrowserTabId,
     mediaType: z.literal("image/png"),
@@ -236,7 +242,7 @@ export const BrowserServerMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("decision.applied"),
     observationId: z.uuid(),
-    choice: z.enum(["left", "right", "wait", "stop"]),
+    choice: z.union([z.enum(["left", "right"]), BoxingMove]),
     sent: z.boolean(),
   }),
   /** Sent once after connecting, and again when the browser opens or closes. */
