@@ -97,10 +97,17 @@ impl Sample {
 
 fn measure(tasks: &[Task<'_>]) -> Sample {
     let mut sample = Sample::default();
-    let mut seen = std::collections::BTreeMap::new();
+    let mut grouped = std::collections::BTreeMap::new();
     for task in tasks {
-        if let Some(previous) = seen.insert(task.id, task) {
-            assert_eq!(previous, task, "conflicting observations for one task");
+        grouped.entry(task.id).or_insert_with(Vec::new).push(task);
+    }
+    for rows in grouped.values() {
+        let task = rows[0];
+        if rows
+            .iter()
+            .any(|row| row.status != task.status || row.comparable != task.comparable)
+        {
+            sample.excluded += 1;
             continue;
         }
         match task.status {
@@ -117,7 +124,7 @@ fn measure(tasks: &[Task<'_>]) -> Sample {
         sample.terminal += 1;
         sample.aborted += usize::from(task.status == "aborted");
         let mut events = std::collections::BTreeMap::new();
-        let mut unknown = !task.exact;
+        let mut unknown = !task.exact || rows.iter().any(|row| *row != task);
         for &(id, reason) in task.events {
             if id.is_empty()
                 || reason == Reason::Unknown
@@ -126,7 +133,10 @@ fn measure(tasks: &[Task<'_>]) -> Sample {
                 unknown = true;
             }
         }
-        if task.approval_required && !events.values().any(|v| *v == Reason::RequiredApproval) {
+        if !unknown
+            && task.approval_required
+            && !events.values().any(|v| *v == Reason::RequiredApproval)
+        {
             sample.missing_approval += 1;
             unknown = true;
         }
@@ -222,6 +232,30 @@ fn redirections_count_exact_terminal_tasks_and_preserve_unknowns() {
     }]);
     assert_eq!(incomplete.missing_approval, 0);
     assert_eq!(incomplete.redirects(), None);
+    let partial = Task {
+        exact: false,
+        events: &[],
+        ..approval
+    };
+    let conflict = Task {
+        events: &[("c", RequiredApproval), ("c", Recovery)],
+        ..approval
+    };
+    let reverse = Task {
+        events: &[("c", Recovery), ("c", RequiredApproval)],
+        ..approval
+    };
+    for observations in [
+        &[partial][..],
+        &[conflict],
+        &[reverse],
+        &[approval, partial],
+        &[partial, approval],
+    ] {
+        let observed = measure(observations);
+        assert_eq!(observed.unknowns(), Some((1, 1)));
+        assert_eq!(observed.missing_approval, 0);
+    }
     let missing = measure(&[Task {
         events: &[("d", ProductChoice)],
         ..approval
