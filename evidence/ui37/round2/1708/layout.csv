@@ -1,0 +1,9 @@
+anchor,reference_x_pt,reference_y_pt,after_x_pt,after_y_pt,delta_x_pt,delta_y_pt
+heading,467,102,476.5,140,9.5,38
+role_section,466.5,197,476.5,215.5,10,18.5
+orchestrator,466.5,236,476.5,249.5,10,13.5
+project_manager,466.5,318,476.5,314.5,10,-3.5
+accounts,466.5,412,476.5,384,10,-28
+image_model,467,580,476.5,536,9.5,-44
+management,466.5,662,476,605.5,9.5,-56.5
+installed_providers,467,757,493.5,696,26.5,-61

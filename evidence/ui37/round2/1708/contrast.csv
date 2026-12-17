@@ -1,0 +1,13 @@
+theme,source,element,background,ink,contrast_ratio
+light,reference,selected,#e3ecff,#214bb5,6.467
+light,reference,role_heading,#f6f8fb,#204bb4,7.238
+light,reference,account_heading,#f6f8fb,#1f4ab4,7.319
+light,after,selected,#e3ecff,#1f4ab4,6.566
+light,after,role_heading,#f6f8fb,#1f4ab4,7.319
+light,after,account_heading,#f6f8fb,#1f4ab4,7.319
+dark,reference,selected,#21385d,#bed6ff,7.969
+dark,reference,role_heading,#10141c,#bed6ff,12.514
+dark,reference,account_heading,#10141c,#bed6ff,12.514
+dark,after,selected,#21385d,#bed6ff,7.969
+dark,after,role_heading,#10141c,#bed6ff,12.514
+dark,after,account_heading,#10141c,#bed6ff,12.514
