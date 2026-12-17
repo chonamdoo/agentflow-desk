@@ -6,6 +6,10 @@
     "brandInset": 18,
     "logo": 30
   },
+  "mobileDrawer": {
+    "maxWidth": 300,
+    "viewportShare": 0.86
+  },
   "settings": {
     "navigationHeight": 43,
     "navigationWeight": 540,
@@ -20,10 +24,6 @@
     "hintGap": 3,
     "rowInset": 17,
     "sectionGap": 29
-  },
-  "mobileDrawer": {
-    "maxWidth": 300,
-    "viewportShare": 0.86
   },
   "subscriptions": {
     "panelWidth": 352,
