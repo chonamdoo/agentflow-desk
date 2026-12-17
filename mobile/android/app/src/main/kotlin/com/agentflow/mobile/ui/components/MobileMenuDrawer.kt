@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -18,7 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,13 +44,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDrawerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.LimitWindowRow
@@ -64,38 +70,56 @@ internal fun MobileMenuDrawer(
     val actions = LocalMobileMenu.current
     ActivityDrawer(onDismiss) {
         val panel = remember { FocusRequester() }
-        ModalDrawerSheet(
-            modifier = Modifier.padding(end = AgentFlowSpacing.s7u + AgentFlowSpacing.s2u)
-                .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight()
-                .focusRequester(panel).focusable(),
-            drawerShape = RectangleShape,
-            drawerContainerColor = colors.bg,
-            windowInsets = WindowInsets(0),
-        ) {
-            BoxWithConstraints(
-                Modifier.fillMaxSize().recalculateWindowInsets().windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(horizontal = AgentFlowSpacing.s3u),
+        var focused by remember { mutableStateOf(false) }
+        val metrics = AgentFlowDrawerMetrics
+        BoxWithConstraints {
+            ModalDrawerSheet(
+                modifier = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
+                    .focusRequester(panel).onFocusChanged { focused = it.isFocused }.focusable(),
+                drawerShape = RectangleShape,
+                drawerContainerColor = colors.menuBackground,
+                windowInsets = WindowInsets(0),
             ) {
-                val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
-                val close = remember { FocusRequester() }
-                LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
-                val footer: @Composable () -> Unit = {
-                    HorizontalDivider(color = colors.line)
-                    MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)
-                    if (actions != null) SubscriptionLinks(actions, onDismiss)
-                }
-                Column {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { title() }
-                        IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
-                            Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
+                Box(Modifier.fillMaxSize()) {
+                    VerticalDivider(Modifier.align(Alignment.CenterEnd), color = colors.line)
+                    val focusRing = if (focused && LocalInputModeManager.current.inputMode == InputMode.Keyboard) {
+                        Modifier.border(AgentFlowBorder.focus, colors.ring)
+                    } else Modifier
+                    BoxWithConstraints(
+                        Modifier.fillMaxSize().recalculateWindowInsets().windowInsetsPadding(WindowInsets.safeDrawing)
+                            .then(focusRing).padding(end = AgentFlowBorder.hairline),
+                    ) {
+                        val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
+                        val close = remember { FocusRequester() }
+                        LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
+                        val footerInset = if (compact) metrics.footerInset - metrics.contentInset else metrics.footerInset
+                        val footer: @Composable () -> Unit = {
+                            HorizontalDivider(color = colors.line)
+                            Column(Modifier.padding(horizontal = footerInset)) {
+                                MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)
+                                if (actions != null) SubscriptionLinks(actions, onDismiss)
+                            }
+                        }
+                        Column {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = metrics.headerInset),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.weight(1f)) { title() }
+                                IconButton(onClick = onDismiss, modifier = Modifier.focusRequester(close)) {
+                                    Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg)
+                                }
+                            }
+                            Column(
+                                Modifier.weight(1f).padding(horizontal = metrics.contentInset)
+                                    .verticalScroll(rememberScrollState()),
+                            ) {
+                                content()
+                                if (compact) footer()
+                            }
+                            if (!compact) footer()
                         }
                     }
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                        content()
-                        if (compact) footer()
-                    }
-                    if (!compact) footer()
                 }
             }
         }

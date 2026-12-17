@@ -11,6 +11,7 @@ import com.agentflow.mobile.core.designsystem.components.primaryDisabledContaine
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
 import com.agentflow.mobile.core.designsystem.components.secondaryActionContainerColor
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDrawerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
@@ -33,6 +34,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentFlowDesignTokensTest {
+
+    @Test
+    fun drawerUsesSharedSidebarColorsAndLeavesRoomForDismissalOnNarrowScreens() {
+        assertEquals(Color(0xFFF6F8FB), AgentFlowLightColors.menuBackground)
+        assertEquals(Color(0xFF161C26), AgentFlowDarkColors.menuBackground)
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(360.dp))
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(740.dp))
+        assertEquals(275.2f, AgentFlowDrawerMetrics.widthFor(320.dp).value, 0.01f)
+    }
 
     @Test
     fun enforcesNeutralPrimaryBlueAccentAndDistinctRefusalVsFailedTokens() {

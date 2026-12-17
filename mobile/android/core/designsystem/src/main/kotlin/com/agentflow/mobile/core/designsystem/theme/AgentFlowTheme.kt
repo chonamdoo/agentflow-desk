@@ -15,8 +15,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agentflow.mobile.core.designsystem.BuildConfig
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.StatusTone
 
@@ -136,6 +138,15 @@ object AgentFlowComponentSize {
     val composerPanel = GeneratedAgentFlowComponentSize.composerPanel
 }
 
+object AgentFlowDrawerMetrics {
+    fun widthFor(viewport: Dp): Dp =
+        minOf(BuildConfig.DRAWER_MAX_WIDTH.dp, viewport * BuildConfig.DRAWER_VIEWPORT_SHARE)
+
+    val contentInset = AgentFlowSpacing.s2_5u
+    val headerInset = AgentFlowSpacing.s5u
+    val footerInset = AgentFlowSpacing.s3u
+}
+
 object AgentFlowDockMetrics {
     val horizontalInset = 14.dp
     val bottomGap = AgentFlowSpacing.s3u
@@ -219,6 +230,9 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    val menuBackground: Color
+        get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)
+
     val menuScrim: Color
         get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.TINT_BG)
 
