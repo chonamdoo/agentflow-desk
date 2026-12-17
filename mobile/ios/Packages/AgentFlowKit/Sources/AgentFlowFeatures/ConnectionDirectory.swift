@@ -457,6 +457,7 @@ private struct ChannelBrowser: View {
         if !loading, let title = filters.resultTitle(count: entries.count, isComplete: errors.isEmpty) {
             Text(title)
                 .font(.body.weight(.semibold))
+                .frame(minHeight: AgentFlowLayout.connectionResultHeadingMinHeight)
                 .accessibilityAddTraits(.isHeader)
             if entries.isEmpty {
                 if filters.filtered {

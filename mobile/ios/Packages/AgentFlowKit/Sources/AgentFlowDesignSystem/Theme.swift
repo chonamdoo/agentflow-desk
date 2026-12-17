@@ -329,6 +329,7 @@ public enum AgentFlowDuration {
 }
 
 public enum AgentFlowLayout {
+    public static let connectionResultHeadingMinHeight: CGFloat = 21.6875
     public static let connectionCardInset = AgentFlowSpace.u3_5 + AgentFlowBorder.hairline
     public static let homeStarterRegularHeight: CGFloat = 456
     public static let drawerMaxWidth: CGFloat = 336
