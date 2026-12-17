@@ -1,0 +1,2481 @@
+﻿플랫폼,테마,구분,그룹,상태 또는 토큰,치수 또는 값,조작 요소 수,ZIP과 갤러리 측정값,실앱 일치
+Mac,light,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Mac,light,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Mac,light,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Mac,light,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Mac,light,컴포넌트,메시지 입력창,기본,606 × 108,6,일치,미확인
+Mac,light,컴포넌트,메시지 입력창,작성중,606 × 108,6,일치,미확인
+Mac,light,컴포넌트,메시지 입력창,첨부,606 × 133.5,6,일치,미확인
+Mac,light,컴포넌트,메시지 입력창,전송중,606 × 108,6,일치,미확인
+Mac,light,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Mac,light,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Mac,light,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Mac,light,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Mac,light,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Mac,light,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Mac,light,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Mac,light,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Mac,light,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Mac,light,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Mac,light,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Mac,light,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Mac,light,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Mac,light,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Mac,light,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Mac,light,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Mac,light,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Mac,light,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Mac,light,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Mac,light,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Mac,light,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Mac,light,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Mac,light,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Mac,light,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Mac,light,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Mac,light,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Mac,light,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Mac,light,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Mac,light,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Mac,light,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Mac,light,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Mac,light,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Mac,light,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Mac,light,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Mac,light,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Mac,light,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Mac,light,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Mac,light,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Mac,light,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Mac,light,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Mac,light,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Mac,light,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Mac,light,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Mac,light,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Mac,light,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Mac,light,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Mac,light,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Mac,light,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Mac,light,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Mac,light,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Mac,light,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Mac,light,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Mac,light,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Mac,light,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Mac,light,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Mac,light,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Mac,light,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Mac,light,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Mac,light,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Mac,light,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Mac,light,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Mac,light,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Mac,light,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Mac,light,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Mac,light,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Mac,light,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Mac,light,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Mac,light,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Mac,light,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Mac,light,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Mac,light,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Mac,light,디자인 시스템,색상,bg,#f6f8fb,,일치,미확인
+Mac,light,디자인 시스템,색상,sunk,#eef2f7,,일치,미확인
+Mac,light,디자인 시스템,색상,s1,#ffffff,,일치,미확인
+Mac,light,디자인 시스템,색상,s2,#eef2f7,,일치,미확인
+Mac,light,디자인 시스템,색상,s3,#e9eef5,,일치,미확인
+Mac,light,디자인 시스템,색상,fg,#132039,,일치,미확인
+Mac,light,디자인 시스템,색상,fg2,#34435b,,일치,미확인
+Mac,light,디자인 시스템,색상,fg3,#526078,,일치,미확인
+Mac,light,디자인 시스템,색상,fg4,#606d80,,일치,미확인
+Mac,light,디자인 시스템,색상,hl,#21252b14,,일치,미확인
+Mac,light,디자인 시스템,색상,hl2,#21252b24,,일치,미확인
+Mac,light,디자인 시스템,색상,line,#d6dee9,,일치,미확인
+Mac,light,디자인 시스템,색상,line2,#a3a8b1ff,,일치,미확인
+Mac,light,디자인 시스템,색상,ember,#292e36,,일치,미확인
+Mac,light,디자인 시스템,색상,ember_ink,#ffffff,,일치,미확인
+Mac,light,디자인 시스템,색상,action,#2757d9,,일치,미확인
+Mac,light,디자인 시스템,색상,action_ink,#ffffff,,일치,미확인
+Mac,light,디자인 시스템,색상,ring,#2757d9,,일치,미확인
+Mac,light,디자인 시스템,색상,tile_bg,#e3ecff,,일치,미확인
+Mac,light,디자인 시스템,색상,tile_fg,#1f4ab4,,일치,미확인
+Mac,light,디자인 시스템,색상,running,#1f4ab4,,일치,미확인
+Mac,light,디자인 시스템,색상,needs,#96540a,,일치,미확인
+Mac,light,디자인 시스템,색상,done,#08725e,,일치,미확인
+Mac,light,디자인 시스템,색상,failed,#a8324c,,일치,미확인
+Mac,light,디자인 시스템,색상,idle,#5d6573,,일치,미확인
+Mac,light,디자인 시스템,색상,refusal,#3f5a78,,일치,미확인
+Mac,light,디자인 시스템,색상,sealed,#2f55a8,,일치,미확인
+Mac,light,디자인 시스템,색상,human,#0d6873,,일치,미확인
+Mac,light,디자인 시스템,색상,merged,#08685b,,일치,미확인
+Mac,light,디자인 시스템,색상,taint,#ad344e,,일치,미확인
+Mac,light,디자인 시스템,색상,diff_add,#147c57,,일치,미확인
+Mac,light,디자인 시스템,색상,diff_del,#ad344e,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_1,#4477e9,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_2,#1db6ad,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_3,#e971a5,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_4,#9472e1,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_5,#ef8662,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_6,#4abf8e,,일치,미확인
+Mac,light,디자인 시스템,색상,agent_7,#f3bc44,,일치,미확인
+Mac,light,디자인 시스템,색상,brand,#2757d9,,일치,미확인
+Mac,light,디자인 시스템,색상,brandInk,#ffffff,,일치,미확인
+Mac,light,디자인 시스템,색상,brandHover,#1e49be,,일치,미확인
+Mac,light,디자인 시스템,색상,brandPressed,#193c9e,,일치,미확인
+Mac,light,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Mac,light,디자인 시스템,색상,mintSoft,#def7f0,,일치,미확인
+Mac,light,디자인 시스템,색상,mintInk,#08685b,,일치,미확인
+Mac,light,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Mac,light,디자인 시스템,색상,canvas,#ffffff,,일치,미확인
+Mac,light,디자인 시스템,색상,sidebar,#f6f8fb,,일치,미확인
+Mac,light,디자인 시스템,색상,stroke,#d6dee9,,일치,미확인
+Mac,light,디자인 시스템,색상,outline,#adbacd,,일치,미확인
+Mac,light,디자인 시스템,색상,soft,#56647a,,일치,미확인
+Mac,light,디자인 시스템,색상,hover,#e9eef5,,일치,미확인
+Mac,light,디자인 시스템,색상,quiet,#eef2f7,,일치,미확인
+Mac,light,디자인 시스템,색상,selected,#e3ecff,,일치,미확인
+Mac,light,디자인 시스템,색상,selectedInk,#1f4ab4,,일치,미확인
+Mac,light,디자인 시스템,색상,chat,#edf2fc,,일치,미확인
+Mac,light,디자인 시스템,색상,success,#08725e,,일치,미확인
+Mac,light,디자인 시스템,색상,switchOff,#77859b,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_0,#e5edfc,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_1,#edf1f7,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_2,#dff5ef,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_3,#e4f3f8,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_4,#e6ebf8,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_5,#ebf2fb,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_6,#ebeff6,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_7,#dff3ef,,일치,미확인
+Mac,light,디자인 시스템,색상,stage_8,#e6edfc,,일치,미확인
+Mac,light,디자인 시스템,색상,warning,#95500b,,일치,미확인
+Mac,light,디자인 시스템,색상,warningSoft,#fff3de,,일치,미확인
+Mac,light,디자인 시스템,색상,danger,#ad3048,,일치,미확인
+Mac,light,디자인 시스템,색상,dangerSoft,#ffe9ed,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,glass,"rgba(255,255,255,.92)",,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,edge,#ffffffb3,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,shine,#ffffff99,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,shade,#101c361c,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,blur,16px,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,saturation,112%,,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,panel,"rgba(255,255,255,.95)",,일치,미확인
+Mac,light,디자인 시스템,리퀴드 글라스,shadow,#17233e0a,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_hero,40px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_hero,44px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_display,27px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_display,34px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_title,15.5px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_title,22px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_body,14px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_body,22px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_ui,12.5px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_ui,18px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_xs2,11px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_xs2,15px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_xs3,10px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_xs3,13px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Mac,light,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Mac,light,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Mac,light,디자인 시스템,간격,s1u,4px,,일치,미확인
+Mac,light,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Mac,light,디자인 시스템,간격,s2u,8px,,일치,미확인
+Mac,light,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Mac,light,디자인 시스템,간격,s3u,12px,,일치,미확인
+Mac,light,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Mac,light,디자인 시스템,간격,s4u,16px,,일치,미확인
+Mac,light,디자인 시스템,간격,s5u,20px,,일치,미확인
+Mac,light,디자인 시스템,간격,s6u,24px,,일치,미확인
+Mac,light,디자인 시스템,간격,s7u,32px,,일치,미확인
+Mac,light,디자인 시스템,간격,s8u,48px,,일치,미확인
+Mac,light,디자인 시스템,간격,s9u,72px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_xs,5px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_sm,7px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_md,9px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_lg,12px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_xl,16px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_xxl,22px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Mac,light,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Mac,light,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Mac,light,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Mac,light,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Mac,light,디자인 시스템,크기,control_sm,28px,,일치,미확인
+Mac,light,디자인 시스템,크기,control_md,34px,,일치,미확인
+Mac,light,디자인 시스템,크기,control_lg,44px,,일치,미확인
+Mac,light,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Mac,light,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_button,36px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_compact_button,40px,,일치,미확인
+Mac,light,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,disabledInk,#5d697e,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,disabledFill,#e7ecf3,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Mac,light,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Mac,light,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Mac,light,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Mac,light,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Mac,light,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Mac,light,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Mac,light,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Mac,light,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Mac,light,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Mac,light,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Mac,light,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Mac,light,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Mac,light,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Mac,light,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Mac,light,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Mac,light,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Mac,light,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Mac,light,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Mac,light,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Mac,light,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Mac,light,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Mac,light,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Mac,light,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Mac,light,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Mac,light,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+Mac,dark,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Mac,dark,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Mac,dark,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Mac,dark,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Mac,dark,컴포넌트,메시지 입력창,기본,606 × 108,6,일치,미확인
+Mac,dark,컴포넌트,메시지 입력창,작성중,606 × 108,6,일치,미확인
+Mac,dark,컴포넌트,메시지 입력창,첨부,606 × 133.5,6,일치,미확인
+Mac,dark,컴포넌트,메시지 입력창,전송중,606 × 108,6,일치,미확인
+Mac,dark,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Mac,dark,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Mac,dark,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Mac,dark,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Mac,dark,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Mac,dark,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Mac,dark,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Mac,dark,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Mac,dark,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Mac,dark,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Mac,dark,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Mac,dark,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Mac,dark,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Mac,dark,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Mac,dark,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Mac,dark,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Mac,dark,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Mac,dark,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Mac,dark,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Mac,dark,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Mac,dark,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Mac,dark,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Mac,dark,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Mac,dark,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Mac,dark,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Mac,dark,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Mac,dark,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Mac,dark,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Mac,dark,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Mac,dark,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Mac,dark,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Mac,dark,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Mac,dark,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Mac,dark,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Mac,dark,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Mac,dark,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Mac,dark,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Mac,dark,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Mac,dark,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Mac,dark,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Mac,dark,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Mac,dark,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Mac,dark,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Mac,dark,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Mac,dark,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Mac,dark,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Mac,dark,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Mac,dark,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Mac,dark,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Mac,dark,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Mac,dark,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Mac,dark,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Mac,dark,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Mac,dark,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Mac,dark,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Mac,dark,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Mac,dark,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Mac,dark,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Mac,dark,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Mac,dark,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Mac,dark,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Mac,dark,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Mac,dark,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Mac,dark,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Mac,dark,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Mac,dark,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Mac,dark,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Mac,dark,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Mac,dark,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Mac,dark,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Mac,dark,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Mac,dark,디자인 시스템,색상,bg,#10141c,,일치,미확인
+Mac,dark,디자인 시스템,색상,sunk,#0c1017,,일치,미확인
+Mac,dark,디자인 시스템,색상,s1,#19212d,,일치,미확인
+Mac,dark,디자인 시스템,색상,s2,#202938,,일치,미확인
+Mac,dark,디자인 시스템,색상,s3,#253042,,일치,미확인
+Mac,dark,디자인 시스템,색상,fg,#f1f5fc,,일치,미확인
+Mac,dark,디자인 시스템,색상,fg2,#d6dfed,,일치,미확인
+Mac,dark,디자인 시스템,색상,fg3,#adbbcf,,일치,미확인
+Mac,dark,디자인 시스템,색상,fg4,#96a6bd,,일치,미확인
+Mac,dark,디자인 시스템,색상,hl,#eceef21a,,일치,미확인
+Mac,dark,디자인 시스템,색상,hl2,#eceef22e,,일치,미확인
+Mac,dark,디자인 시스템,색상,line,#394557,,일치,미확인
+Mac,dark,디자인 시스템,색상,line2,#555b65ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,ember,#e2e5ea,,일치,미확인
+Mac,dark,디자인 시스템,색상,ember_ink,#12151a,,일치,미확인
+Mac,dark,디자인 시스템,색상,action,#91b7ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,action_ink,#091b3b,,일치,미확인
+Mac,dark,디자인 시스템,색상,ring,#95bdff,,일치,미확인
+Mac,dark,디자인 시스템,색상,tile_bg,#21385d,,일치,미확인
+Mac,dark,디자인 시스템,색상,tile_fg,#bed6ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,running,#bed6ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,needs,#f6bf7a,,일치,미확인
+Mac,dark,디자인 시스템,색상,done,#6fe1c5,,일치,미확인
+Mac,dark,디자인 시스템,색상,failed,#ff909d,,일치,미확인
+Mac,dark,디자인 시스템,색상,idle,#9aa2ae,,일치,미확인
+Mac,dark,디자인 시스템,색상,refusal,#a9b8cc,,일치,미확인
+Mac,dark,디자인 시스템,색상,sealed,#9dbaff,,일치,미확인
+Mac,dark,디자인 시스템,색상,human,#5cd6cc,,일치,미확인
+Mac,dark,디자인 시스템,색상,merged,#7ce7cf,,일치,미확인
+Mac,dark,디자인 시스템,색상,taint,#f290a6,,일치,미확인
+Mac,dark,디자인 시스템,색상,diff_add,#5cd9a3,,일치,미확인
+Mac,dark,디자인 시스템,색상,diff_del,#ff909d,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_1,#79a2ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_2,#56dbca,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_3,#ff9cc3,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_4,#ba9cfb,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_5,#ffa381,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_6,#79dfb3,,일치,미확인
+Mac,dark,디자인 시스템,색상,agent_7,#ffce6a,,일치,미확인
+Mac,dark,디자인 시스템,색상,brand,#91b7ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,brandInk,#091b3b,,일치,미확인
+Mac,dark,디자인 시스템,색상,brandHover,#a9c7ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,brandPressed,#77a6ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Mac,dark,디자인 시스템,색상,mintSoft,#133d39,,일치,미확인
+Mac,dark,디자인 시스템,색상,mintInk,#7ce7cf,,일치,미확인
+Mac,dark,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Mac,dark,디자인 시스템,색상,canvas,#10141c,,일치,미확인
+Mac,dark,디자인 시스템,색상,sidebar,#161c26,,일치,미확인
+Mac,dark,디자인 시스템,색상,stroke,#394557,,일치,미확인
+Mac,dark,디자인 시스템,색상,outline,#60718b,,일치,미확인
+Mac,dark,디자인 시스템,색상,soft,#a9b8cc,,일치,미확인
+Mac,dark,디자인 시스템,색상,hover,#253042,,일치,미확인
+Mac,dark,디자인 시스템,색상,quiet,#202938,,일치,미확인
+Mac,dark,디자인 시스템,색상,selected,#21385d,,일치,미확인
+Mac,dark,디자인 시스템,색상,selectedInk,#bed6ff,,일치,미확인
+Mac,dark,디자인 시스템,색상,chat,#1f2e46,,일치,미확인
+Mac,dark,디자인 시스템,색상,success,#6fe1c5,,일치,미확인
+Mac,dark,디자인 시스템,색상,switchOff,#8697b0,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_0,#1e3252,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_1,#202938,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_2,#143833,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_3,#183241,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_4,#222f49,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_5,#1d3148,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_6,#232e40,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_7,#173735,,일치,미확인
+Mac,dark,디자인 시스템,색상,stage_8,#1f304a,,일치,미확인
+Mac,dark,디자인 시스템,색상,warning,#ffc579,,일치,미확인
+Mac,dark,디자인 시스템,색상,warningSoft,#422f1f,,일치,미확인
+Mac,dark,디자인 시스템,색상,danger,#ffabb9,,일치,미확인
+Mac,dark,디자인 시스템,색상,dangerSoft,#482833,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,glass,"rgba(32,36,44,.94)",,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,edge,#ffffff1c,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,shine,#ffffff0f,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,shade,#0000004a,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,blur,18px,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,saturation,108%,,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,panel,"rgba(32,36,44,.96)",,일치,미확인
+Mac,dark,디자인 시스템,리퀴드 글라스,shadow,#0002,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_hero,40px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_hero,44px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_display,27px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_display,34px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_title,15.5px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_title,22px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_body,14px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_body,22px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_ui,12.5px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_ui,18px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_xs2,11px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_xs2,15px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_xs3,10px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_xs3,13px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Mac,dark,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Mac,dark,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s1u,4px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s2u,8px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s3u,12px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s4u,16px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s5u,20px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s6u,24px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s7u,32px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s8u,48px,,일치,미확인
+Mac,dark,디자인 시스템,간격,s9u,72px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_xs,5px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_sm,7px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_md,9px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_lg,12px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_xl,16px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_xxl,22px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Mac,dark,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Mac,dark,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Mac,dark,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Mac,dark,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Mac,dark,디자인 시스템,크기,control_sm,28px,,일치,미확인
+Mac,dark,디자인 시스템,크기,control_md,34px,,일치,미확인
+Mac,dark,디자인 시스템,크기,control_lg,44px,,일치,미확인
+Mac,dark,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Mac,dark,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_button,36px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_compact_button,40px,,일치,미확인
+Mac,dark,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,disabledInk,#a8b5c8,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,disabledFill,#2f3a4b,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Mac,dark,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Mac,dark,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Mac,dark,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Mac,dark,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Mac,dark,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Mac,dark,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Mac,dark,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Mac,dark,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Mac,dark,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Mac,dark,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Mac,dark,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Mac,dark,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Mac,dark,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Mac,dark,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Mac,dark,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Mac,dark,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Mac,dark,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Mac,dark,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Mac,dark,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Mac,dark,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Mac,dark,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Mac,dark,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Mac,dark,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Mac,dark,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Mac,dark,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+Web,light,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Web,light,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Web,light,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Web,light,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Web,light,컴포넌트,메시지 입력창,기본,606 × 108,6,일치,미확인
+Web,light,컴포넌트,메시지 입력창,작성중,606 × 108,6,일치,미확인
+Web,light,컴포넌트,메시지 입력창,첨부,606 × 133.5,6,일치,미확인
+Web,light,컴포넌트,메시지 입력창,전송중,606 × 108,6,일치,미확인
+Web,light,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Web,light,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Web,light,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Web,light,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Web,light,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Web,light,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Web,light,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Web,light,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Web,light,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Web,light,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Web,light,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Web,light,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Web,light,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Web,light,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Web,light,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Web,light,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Web,light,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Web,light,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Web,light,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Web,light,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Web,light,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Web,light,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Web,light,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Web,light,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Web,light,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Web,light,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Web,light,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Web,light,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Web,light,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Web,light,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Web,light,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Web,light,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Web,light,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Web,light,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Web,light,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Web,light,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Web,light,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Web,light,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Web,light,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Web,light,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Web,light,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Web,light,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Web,light,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Web,light,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Web,light,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Web,light,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Web,light,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Web,light,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Web,light,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Web,light,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Web,light,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Web,light,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Web,light,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Web,light,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Web,light,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Web,light,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Web,light,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Web,light,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Web,light,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Web,light,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Web,light,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Web,light,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Web,light,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Web,light,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Web,light,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Web,light,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Web,light,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Web,light,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Web,light,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Web,light,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Web,light,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Web,light,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Web,light,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Web,light,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Web,light,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Web,light,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Web,light,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Web,light,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Web,light,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Web,light,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Web,light,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Web,light,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Web,light,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Web,light,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Web,light,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Web,light,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Web,light,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Web,light,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Web,light,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Web,light,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Web,light,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Web,light,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Web,light,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Web,light,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Web,light,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Web,light,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Web,light,디자인 시스템,색상,bg,#f6f8fb,,일치,미확인
+Web,light,디자인 시스템,색상,sunk,#eef2f7,,일치,미확인
+Web,light,디자인 시스템,색상,s1,#ffffff,,일치,미확인
+Web,light,디자인 시스템,색상,s2,#eef2f7,,일치,미확인
+Web,light,디자인 시스템,색상,s3,#e9eef5,,일치,미확인
+Web,light,디자인 시스템,색상,fg,#132039,,일치,미확인
+Web,light,디자인 시스템,색상,fg2,#34435b,,일치,미확인
+Web,light,디자인 시스템,색상,fg3,#526078,,일치,미확인
+Web,light,디자인 시스템,색상,fg4,#606d80,,일치,미확인
+Web,light,디자인 시스템,색상,hl,oklch(1 0 0 / 90%),,일치,미확인
+Web,light,디자인 시스템,색상,hl2,oklch(1 0 0 / 100%),,일치,미확인
+Web,light,디자인 시스템,색상,line,#d6dee9,,일치,미확인
+Web,light,디자인 시스템,색상,line2,#a3a8b1,,일치,미확인
+Web,light,디자인 시스템,색상,ember,#292e36,,일치,미확인
+Web,light,디자인 시스템,색상,ember_ink,#ffffff,,일치,미확인
+Web,light,디자인 시스템,색상,action,#2757d9,,일치,미확인
+Web,light,디자인 시스템,색상,action_ink,#ffffff,,일치,미확인
+Web,light,디자인 시스템,색상,ring,#2757d9,,일치,미확인
+Web,light,디자인 시스템,색상,tile_bg,#e3ecff,,일치,미확인
+Web,light,디자인 시스템,색상,tile_fg,#1f4ab4,,일치,미확인
+Web,light,디자인 시스템,색상,running,#1f4ab4,,일치,미확인
+Web,light,디자인 시스템,색상,needs,oklch(0.575 0.14 62),,일치,미확인
+Web,light,디자인 시스템,색상,done,#08725e,,일치,미확인
+Web,light,디자인 시스템,색상,failed,oklch(0.55 0.21 27),,일치,미확인
+Web,light,디자인 시스템,색상,idle,oklch(0.56 0.014 264),,일치,미확인
+Web,light,디자인 시스템,색상,refusal,oklch(0.5 0.05 250),,일치,미확인
+Web,light,디자인 시스템,색상,sealed,oklch(0.49 0.16 255),,일치,미확인
+Web,light,디자인 시스템,색상,human,oklch(0.52 0.12 222),,일치,미확인
+Web,light,디자인 시스템,색상,merged,#08685b,,일치,미확인
+Web,light,디자인 시스템,색상,taint,oklch(0.52 0.19 5),,일치,미확인
+Web,light,디자인 시스템,색상,diff_add,oklch(0.495 0.14 152),,일치,미확인
+Web,light,디자인 시스템,색상,diff_del,oklch(0.53 0.19 24),,일치,미확인
+Web,light,디자인 시스템,색상,agent_1,#4477e9,,일치,미확인
+Web,light,디자인 시스템,색상,agent_2,#1db6ad,,일치,미확인
+Web,light,디자인 시스템,색상,agent_3,#e971a5,,일치,미확인
+Web,light,디자인 시스템,색상,agent_4,#9472e1,,일치,미확인
+Web,light,디자인 시스템,색상,agent_5,#ef8662,,일치,미확인
+Web,light,디자인 시스템,색상,agent_6,#4abf8e,,일치,미확인
+Web,light,디자인 시스템,색상,agent_7,#f3bc44,,일치,미확인
+Web,light,디자인 시스템,색상,brand,#2757d9,,일치,미확인
+Web,light,디자인 시스템,색상,brandInk,#ffffff,,일치,미확인
+Web,light,디자인 시스템,색상,brandHover,#1e49be,,일치,미확인
+Web,light,디자인 시스템,색상,brandPressed,#193c9e,,일치,미확인
+Web,light,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Web,light,디자인 시스템,색상,mintSoft,#def7f0,,일치,미확인
+Web,light,디자인 시스템,색상,mintInk,#08685b,,일치,미확인
+Web,light,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Web,light,디자인 시스템,색상,canvas,#ffffff,,일치,미확인
+Web,light,디자인 시스템,색상,sidebar,#f6f8fb,,일치,미확인
+Web,light,디자인 시스템,색상,stroke,#d6dee9,,일치,미확인
+Web,light,디자인 시스템,색상,outline,#adbacd,,일치,미확인
+Web,light,디자인 시스템,색상,soft,#56647a,,일치,미확인
+Web,light,디자인 시스템,색상,hover,#e9eef5,,일치,미확인
+Web,light,디자인 시스템,색상,quiet,#eef2f7,,일치,미확인
+Web,light,디자인 시스템,색상,selected,#e3ecff,,일치,미확인
+Web,light,디자인 시스템,색상,selectedInk,#1f4ab4,,일치,미확인
+Web,light,디자인 시스템,색상,chat,#edf2fc,,일치,미확인
+Web,light,디자인 시스템,색상,success,#08725e,,일치,미확인
+Web,light,디자인 시스템,색상,switchOff,#77859b,,일치,미확인
+Web,light,디자인 시스템,색상,stage_0,#e5edfc,,일치,미확인
+Web,light,디자인 시스템,색상,stage_1,#edf1f7,,일치,미확인
+Web,light,디자인 시스템,색상,stage_2,#dff5ef,,일치,미확인
+Web,light,디자인 시스템,색상,stage_3,#e4f3f8,,일치,미확인
+Web,light,디자인 시스템,색상,stage_4,#e6ebf8,,일치,미확인
+Web,light,디자인 시스템,색상,stage_5,#ebf2fb,,일치,미확인
+Web,light,디자인 시스템,색상,stage_6,#ebeff6,,일치,미확인
+Web,light,디자인 시스템,색상,stage_7,#dff3ef,,일치,미확인
+Web,light,디자인 시스템,색상,stage_8,#e6edfc,,일치,미확인
+Web,light,디자인 시스템,색상,warning,#95500b,,일치,미확인
+Web,light,디자인 시스템,색상,warningSoft,#fff3de,,일치,미확인
+Web,light,디자인 시스템,색상,danger,#ad3048,,일치,미확인
+Web,light,디자인 시스템,색상,dangerSoft,#ffe9ed,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,glass,"rgba(255,255,255,.92)",,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,edge,#ffffffb3,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,shine,#ffffff99,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,shade,#101c361c,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,blur,16px,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,saturation,112%,,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,panel,"rgba(255,255,255,.95)",,일치,미확인
+Web,light,디자인 시스템,리퀴드 글라스,shadow,#17233e0a,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_hero,40px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_hero,44px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_display,27px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_display,34px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_title,15.5px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_title,22px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_body,14px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_body,22px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_ui,12.5px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_ui,18px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_xs2,11px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_xs2,15px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_xs3,10px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_xs3,13px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Web,light,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Web,light,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Web,light,디자인 시스템,간격,s1u,4px,,일치,미확인
+Web,light,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Web,light,디자인 시스템,간격,s2u,8px,,일치,미확인
+Web,light,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Web,light,디자인 시스템,간격,s3u,12px,,일치,미확인
+Web,light,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Web,light,디자인 시스템,간격,s4u,16px,,일치,미확인
+Web,light,디자인 시스템,간격,s5u,20px,,일치,미확인
+Web,light,디자인 시스템,간격,s6u,24px,,일치,미확인
+Web,light,디자인 시스템,간격,s7u,32px,,일치,미확인
+Web,light,디자인 시스템,간격,s8u,48px,,일치,미확인
+Web,light,디자인 시스템,간격,s9u,72px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_xs,5px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_sm,7px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_md,9px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_lg,12px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_xl,16px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_xxl,22px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Web,light,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Web,light,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Web,light,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Web,light,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Web,light,디자인 시스템,크기,control_sm,28px,,일치,미확인
+Web,light,디자인 시스템,크기,control_md,34px,,일치,미확인
+Web,light,디자인 시스템,크기,control_lg,44px,,일치,미확인
+Web,light,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Web,light,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_button,36px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_compact_button,40px,,일치,미확인
+Web,light,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,disabledInk,#5d697e,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,disabledFill,#e7ecf3,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Web,light,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Web,light,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Web,light,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Web,light,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Web,light,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Web,light,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Web,light,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Web,light,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Web,light,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Web,light,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Web,light,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Web,light,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Web,light,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Web,light,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Web,light,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Web,light,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Web,light,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Web,light,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Web,light,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Web,light,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Web,light,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Web,light,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Web,light,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Web,light,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Web,light,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+Web,dark,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Web,dark,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Web,dark,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Web,dark,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Web,dark,컴포넌트,메시지 입력창,기본,606 × 108,6,일치,미확인
+Web,dark,컴포넌트,메시지 입력창,작성중,606 × 108,6,일치,미확인
+Web,dark,컴포넌트,메시지 입력창,첨부,606 × 133.5,6,일치,미확인
+Web,dark,컴포넌트,메시지 입력창,전송중,606 × 108,6,일치,미확인
+Web,dark,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Web,dark,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Web,dark,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Web,dark,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Web,dark,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Web,dark,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Web,dark,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Web,dark,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Web,dark,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Web,dark,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Web,dark,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Web,dark,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Web,dark,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Web,dark,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Web,dark,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Web,dark,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Web,dark,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Web,dark,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Web,dark,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Web,dark,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Web,dark,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Web,dark,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Web,dark,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Web,dark,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Web,dark,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Web,dark,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Web,dark,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Web,dark,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Web,dark,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Web,dark,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Web,dark,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Web,dark,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Web,dark,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Web,dark,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Web,dark,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Web,dark,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Web,dark,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Web,dark,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Web,dark,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Web,dark,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Web,dark,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Web,dark,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Web,dark,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Web,dark,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Web,dark,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Web,dark,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Web,dark,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Web,dark,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Web,dark,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Web,dark,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Web,dark,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Web,dark,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Web,dark,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Web,dark,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Web,dark,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Web,dark,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Web,dark,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Web,dark,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Web,dark,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Web,dark,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Web,dark,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Web,dark,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Web,dark,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Web,dark,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Web,dark,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Web,dark,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Web,dark,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Web,dark,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Web,dark,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Web,dark,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Web,dark,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Web,dark,디자인 시스템,색상,bg,#10141c,,일치,미확인
+Web,dark,디자인 시스템,색상,sunk,#0c1017,,일치,미확인
+Web,dark,디자인 시스템,색상,s1,#19212d,,일치,미확인
+Web,dark,디자인 시스템,색상,s2,#202938,,일치,미확인
+Web,dark,디자인 시스템,색상,s3,#253042,,일치,미확인
+Web,dark,디자인 시스템,색상,fg,#f1f5fc,,일치,미확인
+Web,dark,디자인 시스템,색상,fg2,#d6dfed,,일치,미확인
+Web,dark,디자인 시스템,색상,fg3,#adbbcf,,일치,미확인
+Web,dark,디자인 시스템,색상,fg4,#96a6bd,,일치,미확인
+Web,dark,디자인 시스템,색상,hl,oklch(1 0 0 / 7%),,일치,미확인
+Web,dark,디자인 시스템,색상,hl2,oklch(1 0 0 / 10%),,일치,미확인
+Web,dark,디자인 시스템,색상,line,#394557,,일치,미확인
+Web,dark,디자인 시스템,색상,line2,#555b65,,일치,미확인
+Web,dark,디자인 시스템,색상,ember,#e2e5ea,,일치,미확인
+Web,dark,디자인 시스템,색상,ember_ink,#12151a,,일치,미확인
+Web,dark,디자인 시스템,색상,action,#91b7ff,,일치,미확인
+Web,dark,디자인 시스템,색상,action_ink,#091b3b,,일치,미확인
+Web,dark,디자인 시스템,색상,ring,#95bdff,,일치,미확인
+Web,dark,디자인 시스템,색상,tile_bg,#21385d,,일치,미확인
+Web,dark,디자인 시스템,색상,tile_fg,#bed6ff,,일치,미확인
+Web,dark,디자인 시스템,색상,running,#bed6ff,,일치,미확인
+Web,dark,디자인 시스템,색상,needs,oklch(0.805 0.155 73),,일치,미확인
+Web,dark,디자인 시스템,색상,done,#6fe1c5,,일치,미확인
+Web,dark,디자인 시스템,색상,failed,oklch(0.685 0.2 22),,일치,미확인
+Web,dark,디자인 시스템,색상,idle,oklch(0.56 0.014 266),,일치,미확인
+Web,dark,디자인 시스템,색상,refusal,oklch(0.705 0.05 250),,일치,미확인
+Web,dark,디자인 시스템,색상,sealed,oklch(0.74 0.12 255),,일치,미확인
+Web,dark,디자인 시스템,색상,human,oklch(0.735 0.145 212),,일치,미확인
+Web,dark,디자인 시스템,색상,merged,#7ce7cf,,일치,미확인
+Web,dark,디자인 시스템,색상,taint,oklch(0.72 0.16 5),,일치,미확인
+Web,dark,디자인 시스템,색상,diff_add,oklch(0.755 0.155 152),,일치,미확인
+Web,dark,디자인 시스템,색상,diff_del,oklch(0.705 0.185 24),,일치,미확인
+Web,dark,디자인 시스템,색상,agent_1,#79a2ff,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_2,#56dbca,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_3,#ff9cc3,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_4,#ba9cfb,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_5,#ffa381,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_6,#79dfb3,,일치,미확인
+Web,dark,디자인 시스템,색상,agent_7,#ffce6a,,일치,미확인
+Web,dark,디자인 시스템,색상,brand,#91b7ff,,일치,미확인
+Web,dark,디자인 시스템,색상,brandInk,#091b3b,,일치,미확인
+Web,dark,디자인 시스템,색상,brandHover,#a9c7ff,,일치,미확인
+Web,dark,디자인 시스템,색상,brandPressed,#77a6ff,,일치,미확인
+Web,dark,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Web,dark,디자인 시스템,색상,mintSoft,#133d39,,일치,미확인
+Web,dark,디자인 시스템,색상,mintInk,#7ce7cf,,일치,미확인
+Web,dark,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Web,dark,디자인 시스템,색상,canvas,#10141c,,일치,미확인
+Web,dark,디자인 시스템,색상,sidebar,#161c26,,일치,미확인
+Web,dark,디자인 시스템,색상,stroke,#394557,,일치,미확인
+Web,dark,디자인 시스템,색상,outline,#60718b,,일치,미확인
+Web,dark,디자인 시스템,색상,soft,#a9b8cc,,일치,미확인
+Web,dark,디자인 시스템,색상,hover,#253042,,일치,미확인
+Web,dark,디자인 시스템,색상,quiet,#202938,,일치,미확인
+Web,dark,디자인 시스템,색상,selected,#21385d,,일치,미확인
+Web,dark,디자인 시스템,색상,selectedInk,#bed6ff,,일치,미확인
+Web,dark,디자인 시스템,색상,chat,#1f2e46,,일치,미확인
+Web,dark,디자인 시스템,색상,success,#6fe1c5,,일치,미확인
+Web,dark,디자인 시스템,색상,switchOff,#8697b0,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_0,#1e3252,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_1,#202938,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_2,#143833,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_3,#183241,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_4,#222f49,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_5,#1d3148,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_6,#232e40,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_7,#173735,,일치,미확인
+Web,dark,디자인 시스템,색상,stage_8,#1f304a,,일치,미확인
+Web,dark,디자인 시스템,색상,warning,#ffc579,,일치,미확인
+Web,dark,디자인 시스템,색상,warningSoft,#422f1f,,일치,미확인
+Web,dark,디자인 시스템,색상,danger,#ffabb9,,일치,미확인
+Web,dark,디자인 시스템,색상,dangerSoft,#482833,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,glass,"rgba(32,36,44,.94)",,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,edge,#ffffff1c,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,shine,#ffffff0f,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,shade,#0000004a,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,blur,18px,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,saturation,108%,,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,panel,"rgba(32,36,44,.96)",,일치,미확인
+Web,dark,디자인 시스템,리퀴드 글라스,shadow,#0002,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_hero,40px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_hero,44px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_display,27px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_display,34px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_title,15.5px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_title,22px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_body,14px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_body,22px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_ui,12.5px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_ui,18px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_xs2,11px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_xs2,15px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_xs3,10px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_xs3,13px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Web,dark,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Web,dark,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Web,dark,디자인 시스템,간격,s1u,4px,,일치,미확인
+Web,dark,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Web,dark,디자인 시스템,간격,s2u,8px,,일치,미확인
+Web,dark,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Web,dark,디자인 시스템,간격,s3u,12px,,일치,미확인
+Web,dark,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Web,dark,디자인 시스템,간격,s4u,16px,,일치,미확인
+Web,dark,디자인 시스템,간격,s5u,20px,,일치,미확인
+Web,dark,디자인 시스템,간격,s6u,24px,,일치,미확인
+Web,dark,디자인 시스템,간격,s7u,32px,,일치,미확인
+Web,dark,디자인 시스템,간격,s8u,48px,,일치,미확인
+Web,dark,디자인 시스템,간격,s9u,72px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_xs,5px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_sm,7px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_md,9px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_lg,12px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_xl,16px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_xxl,22px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Web,dark,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Web,dark,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Web,dark,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Web,dark,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Web,dark,디자인 시스템,크기,control_sm,28px,,일치,미확인
+Web,dark,디자인 시스템,크기,control_md,34px,,일치,미확인
+Web,dark,디자인 시스템,크기,control_lg,44px,,일치,미확인
+Web,dark,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Web,dark,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_button,36px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_compact_button,40px,,일치,미확인
+Web,dark,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,disabledInk,#a8b5c8,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,disabledFill,#2f3a4b,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Web,dark,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Web,dark,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Web,dark,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Web,dark,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Web,dark,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Web,dark,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Web,dark,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Web,dark,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Web,dark,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Web,dark,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Web,dark,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Web,dark,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Web,dark,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Web,dark,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Web,dark,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Web,dark,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Web,dark,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Web,dark,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Web,dark,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Web,dark,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Web,dark,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Web,dark,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Web,dark,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Web,dark,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Web,dark,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+iOS,light,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+iOS,light,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+iOS,light,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+iOS,light,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+iOS,light,컴포넌트,메시지 입력창,기본,606 × 114,6,일치,미확인
+iOS,light,컴포넌트,메시지 입력창,작성중,606 × 114,6,일치,미확인
+iOS,light,컴포넌트,메시지 입력창,첨부,606 × 141.5,6,일치,미확인
+iOS,light,컴포넌트,메시지 입력창,전송중,606 × 114,6,일치,미확인
+iOS,light,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+iOS,light,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+iOS,light,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+iOS,light,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+iOS,light,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+iOS,light,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+iOS,light,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+iOS,light,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+iOS,light,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+iOS,light,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+iOS,light,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+iOS,light,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+iOS,light,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+iOS,light,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+iOS,light,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+iOS,light,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+iOS,light,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+iOS,light,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+iOS,light,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+iOS,light,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+iOS,light,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+iOS,light,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+iOS,light,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+iOS,light,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+iOS,light,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+iOS,light,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+iOS,light,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+iOS,light,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+iOS,light,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+iOS,light,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+iOS,light,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+iOS,light,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+iOS,light,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+iOS,light,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+iOS,light,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+iOS,light,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+iOS,light,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+iOS,light,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+iOS,light,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+iOS,light,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+iOS,light,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+iOS,light,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+iOS,light,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+iOS,light,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+iOS,light,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+iOS,light,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+iOS,light,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+iOS,light,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+iOS,light,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+iOS,light,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+iOS,light,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+iOS,light,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+iOS,light,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+iOS,light,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+iOS,light,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+iOS,light,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+iOS,light,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+iOS,light,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+iOS,light,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+iOS,light,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+iOS,light,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+iOS,light,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+iOS,light,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+iOS,light,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+iOS,light,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+iOS,light,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+iOS,light,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+iOS,light,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+iOS,light,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+iOS,light,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+iOS,light,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+iOS,light,디자인 시스템,색상,bg,#f6f8fb,,일치,미확인
+iOS,light,디자인 시스템,색상,sunk,#eef2f7,,일치,미확인
+iOS,light,디자인 시스템,색상,s1,#ffffff,,일치,미확인
+iOS,light,디자인 시스템,색상,s2,#eef2f7,,일치,미확인
+iOS,light,디자인 시스템,색상,s3,#e9eef5,,일치,미확인
+iOS,light,디자인 시스템,색상,fg,#132039,,일치,미확인
+iOS,light,디자인 시스템,색상,fg2,#34435b,,일치,미확인
+iOS,light,디자인 시스템,색상,fg3,#526078,,일치,미확인
+iOS,light,디자인 시스템,색상,fg4,#606d80,,일치,미확인
+iOS,light,디자인 시스템,색상,hl,#FFFFFFe6,,일치,미확인
+iOS,light,디자인 시스템,색상,hl2,#FFFFFF,,일치,미확인
+iOS,light,디자인 시스템,색상,line,#d6dee9,,일치,미확인
+iOS,light,디자인 시스템,색상,line2,#A3A8B1,,일치,미확인
+iOS,light,디자인 시스템,색상,ember,#292E36,,일치,미확인
+iOS,light,디자인 시스템,색상,ember_ink,#FFFFFF,,일치,미확인
+iOS,light,디자인 시스템,색상,action,#2757d9,,일치,미확인
+iOS,light,디자인 시스템,색상,action_ink,#ffffff,,일치,미확인
+iOS,light,디자인 시스템,색상,ring,#2757d9,,일치,미확인
+iOS,light,디자인 시스템,색상,tile_bg,#e3ecff,,일치,미확인
+iOS,light,디자인 시스템,색상,tile_fg,#1f4ab4,,일치,미확인
+iOS,light,디자인 시스템,색상,running,#1f4ab4,,일치,미확인
+iOS,light,디자인 시스템,색상,needs,#814712,,일치,미확인
+iOS,light,디자인 시스템,색상,done,#08725e,,일치,미확인
+iOS,light,디자인 시스템,색상,failed,#B91C22,,일치,미확인
+iOS,light,디자인 시스템,색상,idle,#5D6573,,일치,미확인
+iOS,light,디자인 시스템,색상,refusal,#3D526B,,일치,미확인
+iOS,light,디자인 시스템,색상,sealed,#2C4F9C,,일치,미확인
+iOS,light,디자인 시스템,색상,human,#006885,,일치,미확인
+iOS,light,디자인 시스템,색상,merged,#08685b,,일치,미확인
+iOS,light,디자인 시스템,색상,taint,#A3214B,,일치,미확인
+iOS,light,디자인 시스템,색상,diff_add,#0D6E3B,,일치,미확인
+iOS,light,디자인 시스템,색상,diff_del,#B91C22,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_1,#4477e9,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_2,#1db6ad,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_3,#e971a5,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_4,#9472e1,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_5,#ef8662,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_6,#4abf8e,,일치,미확인
+iOS,light,디자인 시스템,색상,agent_7,#f3bc44,,일치,미확인
+iOS,light,디자인 시스템,색상,brand,#2757d9,,일치,미확인
+iOS,light,디자인 시스템,색상,brandInk,#ffffff,,일치,미확인
+iOS,light,디자인 시스템,색상,brandHover,#1e49be,,일치,미확인
+iOS,light,디자인 시스템,색상,brandPressed,#193c9e,,일치,미확인
+iOS,light,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+iOS,light,디자인 시스템,색상,mintSoft,#def7f0,,일치,미확인
+iOS,light,디자인 시스템,색상,mintInk,#08685b,,일치,미확인
+iOS,light,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+iOS,light,디자인 시스템,색상,canvas,#ffffff,,일치,미확인
+iOS,light,디자인 시스템,색상,sidebar,#f6f8fb,,일치,미확인
+iOS,light,디자인 시스템,색상,stroke,#d6dee9,,일치,미확인
+iOS,light,디자인 시스템,색상,outline,#adbacd,,일치,미확인
+iOS,light,디자인 시스템,색상,soft,#56647a,,일치,미확인
+iOS,light,디자인 시스템,색상,hover,#e9eef5,,일치,미확인
+iOS,light,디자인 시스템,색상,quiet,#eef2f7,,일치,미확인
+iOS,light,디자인 시스템,색상,selected,#e3ecff,,일치,미확인
+iOS,light,디자인 시스템,색상,selectedInk,#1f4ab4,,일치,미확인
+iOS,light,디자인 시스템,색상,chat,#edf2fc,,일치,미확인
+iOS,light,디자인 시스템,색상,success,#08725e,,일치,미확인
+iOS,light,디자인 시스템,색상,switchOff,#77859b,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_0,#e5edfc,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_1,#edf1f7,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_2,#dff5ef,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_3,#e4f3f8,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_4,#e6ebf8,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_5,#ebf2fb,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_6,#ebeff6,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_7,#dff3ef,,일치,미확인
+iOS,light,디자인 시스템,색상,stage_8,#e6edfc,,일치,미확인
+iOS,light,디자인 시스템,색상,warning,#95500b,,일치,미확인
+iOS,light,디자인 시스템,색상,warningSoft,#fff3de,,일치,미확인
+iOS,light,디자인 시스템,색상,danger,#ad3048,,일치,미확인
+iOS,light,디자인 시스템,색상,dangerSoft,#ffe9ed,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,glass,"rgba(255,255,255,.92)",,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,edge,#ffffffb3,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,shine,#ffffff99,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,shade,#101c361c,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,blur,16px,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,saturation,112%,,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,panel,"rgba(255,255,255,.95)",,일치,미확인
+iOS,light,디자인 시스템,리퀴드 글라스,shadow,#17233e0a,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_hero,34px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_hero,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_display,28px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_display,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_h2,20px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_h2,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_title,16px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_title,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_body,16px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_body,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_ui,15px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_ui,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_xs2,13px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_xs2,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_xs3,12px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_xs3,normal,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+iOS,light,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+iOS,light,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+iOS,light,디자인 시스템,간격,s1u,4px,,일치,미확인
+iOS,light,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+iOS,light,디자인 시스템,간격,s2u,8px,,일치,미확인
+iOS,light,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+iOS,light,디자인 시스템,간격,s3u,12px,,일치,미확인
+iOS,light,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+iOS,light,디자인 시스템,간격,s4u,16px,,일치,미확인
+iOS,light,디자인 시스템,간격,s5u,20px,,일치,미확인
+iOS,light,디자인 시스템,간격,s6u,24px,,일치,미확인
+iOS,light,디자인 시스템,간격,s7u,32px,,일치,미확인
+iOS,light,디자인 시스템,간격,s8u,48px,,일치,미확인
+iOS,light,디자인 시스템,간격,s9u,72px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_xs,8px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_sm,10px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_md,15px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_lg,18px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_xl,20px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_xxl,28px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+iOS,light,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+iOS,light,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+iOS,light,디자인 시스템,크기,icon_md,16px,,일치,미확인
+iOS,light,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+iOS,light,디자인 시스템,크기,control_sm,32px,,일치,미확인
+iOS,light,디자인 시스템,크기,control_md,48px,,일치,미확인
+iOS,light,디자인 시스템,크기,control_lg,48px,,일치,미확인
+iOS,light,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+iOS,light,디자인 시스템,크기,avatar_md,34px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_button,44px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_compact_button,44px,,일치,미확인
+iOS,light,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,disabledInk,#5d697e,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,disabledFill,#e7ecf3,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+iOS,light,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+iOS,light,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+iOS,light,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+iOS,light,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+iOS,light,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+iOS,light,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+iOS,light,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+iOS,light,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+iOS,light,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+iOS,light,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+iOS,light,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+iOS,light,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+iOS,light,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+iOS,light,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+iOS,light,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+iOS,light,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+iOS,light,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+iOS,light,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+iOS,light,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+iOS,light,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+iOS,light,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+iOS,light,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+iOS,light,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+iOS,light,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+iOS,light,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+iOS,dark,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+iOS,dark,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+iOS,dark,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+iOS,dark,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+iOS,dark,컴포넌트,메시지 입력창,기본,606 × 114,6,일치,미확인
+iOS,dark,컴포넌트,메시지 입력창,작성중,606 × 114,6,일치,미확인
+iOS,dark,컴포넌트,메시지 입력창,첨부,606 × 141.5,6,일치,미확인
+iOS,dark,컴포넌트,메시지 입력창,전송중,606 × 114,6,일치,미확인
+iOS,dark,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+iOS,dark,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+iOS,dark,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+iOS,dark,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+iOS,dark,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+iOS,dark,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+iOS,dark,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+iOS,dark,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+iOS,dark,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+iOS,dark,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+iOS,dark,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+iOS,dark,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+iOS,dark,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+iOS,dark,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+iOS,dark,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+iOS,dark,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+iOS,dark,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+iOS,dark,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+iOS,dark,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+iOS,dark,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+iOS,dark,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+iOS,dark,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+iOS,dark,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+iOS,dark,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+iOS,dark,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+iOS,dark,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+iOS,dark,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+iOS,dark,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+iOS,dark,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+iOS,dark,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+iOS,dark,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+iOS,dark,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+iOS,dark,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+iOS,dark,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+iOS,dark,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+iOS,dark,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+iOS,dark,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+iOS,dark,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+iOS,dark,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+iOS,dark,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+iOS,dark,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+iOS,dark,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+iOS,dark,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+iOS,dark,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+iOS,dark,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+iOS,dark,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+iOS,dark,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+iOS,dark,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+iOS,dark,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+iOS,dark,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+iOS,dark,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+iOS,dark,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+iOS,dark,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+iOS,dark,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+iOS,dark,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+iOS,dark,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+iOS,dark,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+iOS,dark,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+iOS,dark,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+iOS,dark,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+iOS,dark,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+iOS,dark,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+iOS,dark,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+iOS,dark,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+iOS,dark,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+iOS,dark,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+iOS,dark,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+iOS,dark,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+iOS,dark,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+iOS,dark,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+iOS,dark,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+iOS,dark,디자인 시스템,색상,bg,#10141c,,일치,미확인
+iOS,dark,디자인 시스템,색상,sunk,#0c1017,,일치,미확인
+iOS,dark,디자인 시스템,색상,s1,#19212d,,일치,미확인
+iOS,dark,디자인 시스템,색상,s2,#202938,,일치,미확인
+iOS,dark,디자인 시스템,색상,s3,#253042,,일치,미확인
+iOS,dark,디자인 시스템,색상,fg,#f1f5fc,,일치,미확인
+iOS,dark,디자인 시스템,색상,fg2,#d6dfed,,일치,미확인
+iOS,dark,디자인 시스템,색상,fg3,#adbbcf,,일치,미확인
+iOS,dark,디자인 시스템,색상,fg4,#96a6bd,,일치,미확인
+iOS,dark,디자인 시스템,색상,hl,#FFFFFF0d,,일치,미확인
+iOS,dark,디자인 시스템,색상,hl2,#FFFFFF17,,일치,미확인
+iOS,dark,디자인 시스템,색상,line,#394557,,일치,미확인
+iOS,dark,디자인 시스템,색상,line2,#555b65,,일치,미확인
+iOS,dark,디자인 시스템,색상,ember,#E2E5EA,,일치,미확인
+iOS,dark,디자인 시스템,색상,ember_ink,#12151a,,일치,미확인
+iOS,dark,디자인 시스템,색상,action,#91b7ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,action_ink,#091b3b,,일치,미확인
+iOS,dark,디자인 시스템,색상,ring,#95bdff,,일치,미확인
+iOS,dark,디자인 시스템,색상,tile_bg,#21385d,,일치,미확인
+iOS,dark,디자인 시스템,색상,tile_fg,#bed6ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,running,#bed6ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,needs,#EFBC86,,일치,미확인
+iOS,dark,디자인 시스템,색상,done,#6fe1c5,,일치,미확인
+iOS,dark,디자인 시스템,색상,failed,#FF8B90,,일치,미확인
+iOS,dark,디자인 시스템,색상,idle,#9AA2AE,,일치,미확인
+iOS,dark,디자인 시스템,색상,refusal,#A6CAFD,,일치,미확인
+iOS,dark,디자인 시스템,색상,sealed,#9DBAFF,,일치,미확인
+iOS,dark,디자인 시스템,색상,human,#65CCDF,,일치,미확인
+iOS,dark,디자인 시스템,색상,merged,#7ce7cf,,일치,미확인
+iOS,dark,디자인 시스템,색상,taint,#F290A6,,일치,미확인
+iOS,dark,디자인 시스템,색상,diff_add,#6DD4A0,,일치,미확인
+iOS,dark,디자인 시스템,색상,diff_del,#FF8B90,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_1,#79a2ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_2,#56dbca,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_3,#ff9cc3,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_4,#ba9cfb,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_5,#ffa381,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_6,#79dfb3,,일치,미확인
+iOS,dark,디자인 시스템,색상,agent_7,#ffce6a,,일치,미확인
+iOS,dark,디자인 시스템,색상,brand,#91b7ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,brandInk,#091b3b,,일치,미확인
+iOS,dark,디자인 시스템,색상,brandHover,#a9c7ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,brandPressed,#77a6ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+iOS,dark,디자인 시스템,색상,mintSoft,#133d39,,일치,미확인
+iOS,dark,디자인 시스템,색상,mintInk,#7ce7cf,,일치,미확인
+iOS,dark,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+iOS,dark,디자인 시스템,색상,canvas,#10141c,,일치,미확인
+iOS,dark,디자인 시스템,색상,sidebar,#161c26,,일치,미확인
+iOS,dark,디자인 시스템,색상,stroke,#394557,,일치,미확인
+iOS,dark,디자인 시스템,색상,outline,#60718b,,일치,미확인
+iOS,dark,디자인 시스템,색상,soft,#a9b8cc,,일치,미확인
+iOS,dark,디자인 시스템,색상,hover,#253042,,일치,미확인
+iOS,dark,디자인 시스템,색상,quiet,#202938,,일치,미확인
+iOS,dark,디자인 시스템,색상,selected,#21385d,,일치,미확인
+iOS,dark,디자인 시스템,색상,selectedInk,#bed6ff,,일치,미확인
+iOS,dark,디자인 시스템,색상,chat,#1f2e46,,일치,미확인
+iOS,dark,디자인 시스템,색상,success,#6fe1c5,,일치,미확인
+iOS,dark,디자인 시스템,색상,switchOff,#8697b0,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_0,#1e3252,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_1,#202938,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_2,#143833,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_3,#183241,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_4,#222f49,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_5,#1d3148,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_6,#232e40,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_7,#173735,,일치,미확인
+iOS,dark,디자인 시스템,색상,stage_8,#1f304a,,일치,미확인
+iOS,dark,디자인 시스템,색상,warning,#ffc579,,일치,미확인
+iOS,dark,디자인 시스템,색상,warningSoft,#422f1f,,일치,미확인
+iOS,dark,디자인 시스템,색상,danger,#ffabb9,,일치,미확인
+iOS,dark,디자인 시스템,색상,dangerSoft,#482833,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,glass,"rgba(32,36,44,.94)",,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,edge,#ffffff1c,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,shine,#ffffff0f,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,shade,#0000004a,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,blur,18px,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,saturation,108%,,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,panel,"rgba(32,36,44,.96)",,일치,미확인
+iOS,dark,디자인 시스템,리퀴드 글라스,shadow,#0002,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_hero,34px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_hero,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_display,28px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_display,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_h2,20px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_h2,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_title,16px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_title,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_body,16px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_body,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_ui,15px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_ui,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_xs2,13px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_xs2,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_xs3,12px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_xs3,normal,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+iOS,dark,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+iOS,dark,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s1u,4px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s2u,8px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s3u,12px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s4u,16px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s5u,20px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s6u,24px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s7u,32px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s8u,48px,,일치,미확인
+iOS,dark,디자인 시스템,간격,s9u,72px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_xs,8px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_sm,10px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_md,15px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_lg,18px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_xl,20px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_xxl,28px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+iOS,dark,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+iOS,dark,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+iOS,dark,디자인 시스템,크기,icon_md,16px,,일치,미확인
+iOS,dark,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+iOS,dark,디자인 시스템,크기,control_sm,32px,,일치,미확인
+iOS,dark,디자인 시스템,크기,control_md,48px,,일치,미확인
+iOS,dark,디자인 시스템,크기,control_lg,48px,,일치,미확인
+iOS,dark,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+iOS,dark,디자인 시스템,크기,avatar_md,34px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_button,44px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_compact_button,44px,,일치,미확인
+iOS,dark,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,disabledInk,#a8b5c8,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,disabledFill,#2f3a4b,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+iOS,dark,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+iOS,dark,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+iOS,dark,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+iOS,dark,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+iOS,dark,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+iOS,dark,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+iOS,dark,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+iOS,dark,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+iOS,dark,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+iOS,dark,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+iOS,dark,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+iOS,dark,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+iOS,dark,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+iOS,dark,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+iOS,dark,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+iOS,dark,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+iOS,dark,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+iOS,dark,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+iOS,dark,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+iOS,dark,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+iOS,dark,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+iOS,dark,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+iOS,dark,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+iOS,dark,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+iOS,dark,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+Android,light,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Android,light,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Android,light,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Android,light,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Android,light,컴포넌트,메시지 입력창,기본,606 × 114,6,일치,미확인
+Android,light,컴포넌트,메시지 입력창,작성중,606 × 114,6,일치,미확인
+Android,light,컴포넌트,메시지 입력창,첨부,606 × 141.5,6,일치,미확인
+Android,light,컴포넌트,메시지 입력창,전송중,606 × 114,6,일치,미확인
+Android,light,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Android,light,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Android,light,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Android,light,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Android,light,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Android,light,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Android,light,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Android,light,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Android,light,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Android,light,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Android,light,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Android,light,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Android,light,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Android,light,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Android,light,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Android,light,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Android,light,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Android,light,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Android,light,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Android,light,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Android,light,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Android,light,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Android,light,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Android,light,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Android,light,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Android,light,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Android,light,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Android,light,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Android,light,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Android,light,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Android,light,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Android,light,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Android,light,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Android,light,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Android,light,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Android,light,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Android,light,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Android,light,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Android,light,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Android,light,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Android,light,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Android,light,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Android,light,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Android,light,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Android,light,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Android,light,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Android,light,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Android,light,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Android,light,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Android,light,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Android,light,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Android,light,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Android,light,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Android,light,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Android,light,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Android,light,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Android,light,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Android,light,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Android,light,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Android,light,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Android,light,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Android,light,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Android,light,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Android,light,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Android,light,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Android,light,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Android,light,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Android,light,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Android,light,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Android,light,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Android,light,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Android,light,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Android,light,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Android,light,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Android,light,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Android,light,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Android,light,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Android,light,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Android,light,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Android,light,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Android,light,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Android,light,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Android,light,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Android,light,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Android,light,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Android,light,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Android,light,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Android,light,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Android,light,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Android,light,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Android,light,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Android,light,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Android,light,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Android,light,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Android,light,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Android,light,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Android,light,디자인 시스템,색상,bg,#f6f8fb,,일치,미확인
+Android,light,디자인 시스템,색상,sunk,#eef2f7,,일치,미확인
+Android,light,디자인 시스템,색상,s1,#ffffff,,일치,미확인
+Android,light,디자인 시스템,색상,s2,#eef2f7,,일치,미확인
+Android,light,디자인 시스템,색상,s3,#e9eef5,,일치,미확인
+Android,light,디자인 시스템,색상,fg,#132039,,일치,미확인
+Android,light,디자인 시스템,색상,fg2,#34435b,,일치,미확인
+Android,light,디자인 시스템,색상,fg3,#526078,,일치,미확인
+Android,light,디자인 시스템,색상,fg4,#606d80,,일치,미확인
+Android,light,디자인 시스템,색상,hl,#FFFFFFE6,,일치,미확인
+Android,light,디자인 시스템,색상,hl2,#FFFFFFFF,,일치,미확인
+Android,light,디자인 시스템,색상,line,#d6dee9,,일치,미확인
+Android,light,디자인 시스템,색상,line2,#A3A8B1,,일치,미확인
+Android,light,디자인 시스템,색상,ember,#292e36,,일치,미확인
+Android,light,디자인 시스템,색상,ember_ink,#FFFFFF,,일치,미확인
+Android,light,디자인 시스템,색상,action,#2757d9,,일치,미확인
+Android,light,디자인 시스템,색상,action_ink,#ffffff,,일치,미확인
+Android,light,디자인 시스템,색상,ring,#2757d9,,일치,미확인
+Android,light,디자인 시스템,색상,tile_bg,#e3ecff,,일치,미확인
+Android,light,디자인 시스템,색상,tile_fg,#1f4ab4,,일치,미확인
+Android,light,디자인 시스템,색상,running,#1f4ab4,,일치,미확인
+Android,light,디자인 시스템,색상,needs,#9A5300,,일치,미확인
+Android,light,디자인 시스템,색상,done,#08725e,,일치,미확인
+Android,light,디자인 시스템,색상,failed,#C61D25,,일치,미확인
+Android,light,디자인 시스템,색상,idle,#5D6573,,일치,미확인
+Android,light,디자인 시스템,색상,refusal,#3F5A78,,일치,미확인
+Android,light,디자인 시스템,색상,sealed,#2F55A8,,일치,미확인
+Android,light,디자인 시스템,색상,human,#007190,,일치,미확인
+Android,light,디자인 시스템,색상,merged,#08685b,,일치,미확인
+Android,light,디자인 시스템,색상,taint,#B02450,,일치,미확인
+Android,light,디자인 시스템,색상,diff_add,#007736,,일치,미확인
+Android,light,디자인 시스템,색상,diff_del,#C61D25,,일치,미확인
+Android,light,디자인 시스템,색상,agent_1,#4477e9,,일치,미확인
+Android,light,디자인 시스템,색상,agent_2,#1db6ad,,일치,미확인
+Android,light,디자인 시스템,색상,agent_3,#e971a5,,일치,미확인
+Android,light,디자인 시스템,색상,agent_4,#9472e1,,일치,미확인
+Android,light,디자인 시스템,색상,agent_5,#ef8662,,일치,미확인
+Android,light,디자인 시스템,색상,agent_6,#4abf8e,,일치,미확인
+Android,light,디자인 시스템,색상,agent_7,#f3bc44,,일치,미확인
+Android,light,디자인 시스템,색상,brand,#2757d9,,일치,미확인
+Android,light,디자인 시스템,색상,brandInk,#ffffff,,일치,미확인
+Android,light,디자인 시스템,색상,brandHover,#1e49be,,일치,미확인
+Android,light,디자인 시스템,색상,brandPressed,#193c9e,,일치,미확인
+Android,light,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Android,light,디자인 시스템,색상,mintSoft,#def7f0,,일치,미확인
+Android,light,디자인 시스템,색상,mintInk,#08685b,,일치,미확인
+Android,light,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Android,light,디자인 시스템,색상,canvas,#ffffff,,일치,미확인
+Android,light,디자인 시스템,색상,sidebar,#f6f8fb,,일치,미확인
+Android,light,디자인 시스템,색상,stroke,#d6dee9,,일치,미확인
+Android,light,디자인 시스템,색상,outline,#adbacd,,일치,미확인
+Android,light,디자인 시스템,색상,soft,#56647a,,일치,미확인
+Android,light,디자인 시스템,색상,hover,#e9eef5,,일치,미확인
+Android,light,디자인 시스템,색상,quiet,#eef2f7,,일치,미확인
+Android,light,디자인 시스템,색상,selected,#e3ecff,,일치,미확인
+Android,light,디자인 시스템,색상,selectedInk,#1f4ab4,,일치,미확인
+Android,light,디자인 시스템,색상,chat,#edf2fc,,일치,미확인
+Android,light,디자인 시스템,색상,success,#08725e,,일치,미확인
+Android,light,디자인 시스템,색상,switchOff,#77859b,,일치,미확인
+Android,light,디자인 시스템,색상,stage_0,#e5edfc,,일치,미확인
+Android,light,디자인 시스템,색상,stage_1,#edf1f7,,일치,미확인
+Android,light,디자인 시스템,색상,stage_2,#dff5ef,,일치,미확인
+Android,light,디자인 시스템,색상,stage_3,#e4f3f8,,일치,미확인
+Android,light,디자인 시스템,색상,stage_4,#e6ebf8,,일치,미확인
+Android,light,디자인 시스템,색상,stage_5,#ebf2fb,,일치,미확인
+Android,light,디자인 시스템,색상,stage_6,#ebeff6,,일치,미확인
+Android,light,디자인 시스템,색상,stage_7,#dff3ef,,일치,미확인
+Android,light,디자인 시스템,색상,stage_8,#e6edfc,,일치,미확인
+Android,light,디자인 시스템,색상,warning,#95500b,,일치,미확인
+Android,light,디자인 시스템,색상,warningSoft,#fff3de,,일치,미확인
+Android,light,디자인 시스템,색상,danger,#ad3048,,일치,미확인
+Android,light,디자인 시스템,색상,dangerSoft,#ffe9ed,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,glass,"rgba(255,255,255,.92)",,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,edge,#ffffffb3,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,shine,#ffffff99,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,shade,#101c361c,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,blur,16px,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,saturation,112%,,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,panel,"rgba(255,255,255,.95)",,일치,미확인
+Android,light,디자인 시스템,리퀴드 글라스,shadow,#17233e0a,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_hero,36px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_hero,42px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_display,25px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_display,31px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_title,15px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_title,21px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_body,16px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_body,25px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_ui,14px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_ui,20px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_xs2,12px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_xs2,17px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_xs3,11px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_xs3,15px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Android,light,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Android,light,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Android,light,디자인 시스템,간격,s1u,4px,,일치,미확인
+Android,light,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Android,light,디자인 시스템,간격,s2u,8px,,일치,미확인
+Android,light,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Android,light,디자인 시스템,간격,s3u,12px,,일치,미확인
+Android,light,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Android,light,디자인 시스템,간격,s4u,16px,,일치,미확인
+Android,light,디자인 시스템,간격,s5u,20px,,일치,미확인
+Android,light,디자인 시스템,간격,s6u,24px,,일치,미확인
+Android,light,디자인 시스템,간격,s7u,32px,,일치,미확인
+Android,light,디자인 시스템,간격,s8u,48px,,일치,미확인
+Android,light,디자인 시스템,간격,s9u,72px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_xs,6px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_sm,8px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_md,12px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_lg,15px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_xl,20px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_xxl,24px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Android,light,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Android,light,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Android,light,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Android,light,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Android,light,디자인 시스템,크기,control_sm,32px,,일치,미확인
+Android,light,디자인 시스템,크기,control_md,48px,,일치,미확인
+Android,light,디자인 시스템,크기,control_lg,50px,,일치,미확인
+Android,light,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Android,light,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_button,44px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_compact_button,44px,,일치,미확인
+Android,light,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,disabledInk,#5d697e,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,disabledFill,#e7ecf3,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Android,light,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Android,light,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Android,light,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Android,light,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Android,light,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Android,light,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Android,light,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Android,light,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Android,light,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Android,light,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Android,light,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Android,light,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Android,light,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Android,light,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Android,light,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Android,light,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Android,light,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Android,light,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Android,light,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Android,light,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Android,light,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Android,light,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Android,light,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Android,light,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Android,light,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
+Android,dark,컴포넌트,버튼,기본,606 × 52,1,일치,미확인
+Android,dark,컴포넌트,버튼,보조,606 × 52,1,일치,미확인
+Android,dark,컴포넌트,버튼,비활성,606 × 52,1,일치,미확인
+Android,dark,컴포넌트,버튼,처리중,606 × 52,1,일치,미확인
+Android,dark,컴포넌트,메시지 입력창,기본,606 × 114,6,일치,미확인
+Android,dark,컴포넌트,메시지 입력창,작성중,606 × 114,6,일치,미확인
+Android,dark,컴포넌트,메시지 입력창,첨부,606 × 141.5,6,일치,미확인
+Android,dark,컴포넌트,메시지 입력창,전송중,606 × 114,6,일치,미확인
+Android,dark,컴포넌트,탭 바,홈,606 × 73.1875,4,일치,미확인
+Android,dark,컴포넌트,탭 바,프로젝트,606 × 73.1875,4,일치,미확인
+Android,dark,컴포넌트,탭 바,봇,606 × 73.1875,4,일치,미확인
+Android,dark,컴포넌트,탭 바,일정,606 × 73.1875,4,일치,미확인
+Android,dark,컴포넌트,봇 아바타,캐릭터,606 × 56,0,일치,미확인
+Android,dark,컴포넌트,봇 아바타,온라인,606 × 76,0,일치,미확인
+Android,dark,컴포넌트,봇 아바타,대기중,606 × 76,0,일치,미확인
+Android,dark,컴포넌트,봇 아바타,오프라인,606 × 76,0,일치,미확인
+Android,dark,컴포넌트,토글 스위치,기본,606 × 36,2,일치,미확인
+Android,dark,컴포넌트,토글 스위치,켜짐,606 × 36,1,일치,미확인
+Android,dark,컴포넌트,토글 스위치,꺼짐,606 × 36,1,일치,미확인
+Android,dark,컴포넌트,토글 스위치,비활성,606 × 36,1,일치,미확인
+Android,dark,컴포넌트,토스트 알림,성공,606 × 58,0,일치,미확인
+Android,dark,컴포넌트,토스트 알림,오류,606 × 58,0,일치,미확인
+Android,dark,컴포넌트,토스트 알림,안내,606 × 58,0,일치,미확인
+Android,dark,컴포넌트,검색창,기본,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,검색창,입력,606 × 52,2,일치,미확인
+Android,dark,컴포넌트,검색창,결과없음,606 × 52,2,일치,미확인
+Android,dark,컴포넌트,모델 선택,기본,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,모델 선택,펼침,606 × 138,3,일치,미확인
+Android,dark,컴포넌트,모델 선택,선택,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,상태 배지,전체,606 × 31.5,0,일치,미확인
+Android,dark,컴포넌트,상태 배지,진행중,606 × 31.5,0,일치,미확인
+Android,dark,컴포넌트,상태 배지,완료,606 × 31.5,0,일치,미확인
+Android,dark,컴포넌트,상태 배지,실패,606 × 31.5,0,일치,미확인
+Android,dark,컴포넌트,아이콘 버튼,기본,606 × 48,3,일치,미확인
+Android,dark,컴포넌트,아이콘 버튼,선택,606 × 48,3,일치,미확인
+Android,dark,컴포넌트,아이콘 버튼,비활성,606 × 48,3,일치,미확인
+Android,dark,컴포넌트,세그먼트 컨트롤,일간,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,세그먼트 컨트롤,주간,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,세그먼트 컨트롤,월간,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,진행률,진행중,606 × 82,0,일치,미확인
+Android,dark,컴포넌트,진행률,완료,606 × 82,0,일치,미확인
+Android,dark,컴포넌트,진행률,대기,606 × 82,0,일치,미확인
+Android,dark,컴포넌트,체크박스,선택,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,체크박스,미선택,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,체크박스,비활성,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,라디오 버튼,확인,606 × 98,2,일치,미확인
+Android,dark,컴포넌트,라디오 버튼,자동,606 × 98,2,일치,미확인
+Android,dark,컴포넌트,텍스트 필드,기본,606 × 112,1,일치,미확인
+Android,dark,컴포넌트,텍스트 필드,입력,606 × 112,1,일치,미확인
+Android,dark,컴포넌트,텍스트 필드,오류,606 × 147.5,1,일치,미확인
+Android,dark,컴포넌트,전송 버튼,기본,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,전송 버튼,전송중,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,전송 버튼,비활성,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,필터 칩,전체,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,필터 칩,진행중,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,필터 칩,완료,606 × 58,3,일치,미확인
+Android,dark,컴포넌트,뒤로 가기,기본,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,뒤로 가기,비활성,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,경로 표시,목록,606 × 56,3,일치,미확인
+Android,dark,컴포넌트,경로 표시,프로젝트,606 × 56,3,일치,미확인
+Android,dark,컴포넌트,경로 표시,작업,606 × 56,3,일치,미확인
+Android,dark,컴포넌트,사이드바,홈,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,사이드바,확인,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,사이드바,연결·채널,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,사이드바,작업흐름,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,사이드바,일정,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,사이드바,운영점검,606 × 509.59375,0,일치,미확인
+Android,dark,컴포넌트,메시지 말풍선,요청,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,메시지 말풍선,응답,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,메시지 말풍선,실패,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,멘션 목록,기본,606 × 98,2,일치,미확인
+Android,dark,컴포넌트,멘션 목록,선택,606 × 98,2,일치,미확인
+Android,dark,컴포넌트,첨부 파일,기본,606 × 69.5,1,일치,미확인
+Android,dark,컴포넌트,첨부 파일,업로드,606 × 69.5,1,일치,미확인
+Android,dark,컴포넌트,첨부 파일,오류,606 × 69.5,1,일치,미확인
+Android,dark,컴포넌트,컨텍스트 사용량,기본,606 × 60,0,일치,미확인
+Android,dark,컴포넌트,컨텍스트 사용량,임박,606 × 60,0,일치,미확인
+Android,dark,컴포넌트,컨텍스트 사용량,압축,606 × 60,0,일치,미확인
+Android,dark,컴포넌트,사용량 차트,주간,606 × 126,0,일치,미확인
+Android,dark,컴포넌트,사용량 차트,월간,606 × 126,0,일치,미확인
+Android,dark,컴포넌트,작업 카드,진행중,606 × 57.5,0,일치,미확인
+Android,dark,컴포넌트,작업 카드,완료,606 × 57.5,0,일치,미확인
+Android,dark,컴포넌트,작업 카드,실패,606 × 57.5,0,일치,미확인
+Android,dark,컴포넌트,일정 선택,월,606 × 63.78125,5,일치,미확인
+Android,dark,컴포넌트,일정 선택,화,606 × 63.78125,5,일치,미확인
+Android,dark,컴포넌트,일정 선택,수,606 × 63.78125,5,일치,미확인
+Android,dark,컴포넌트,일정 선택,목,606 × 63.78125,5,일치,미확인
+Android,dark,컴포넌트,일정 선택,금,606 × 63.78125,5,일치,미확인
+Android,dark,컴포넌트,빈 화면,기록,606 × 82,0,일치,미확인
+Android,dark,컴포넌트,빈 화면,검색,606 × 82,0,일치,미확인
+Android,dark,컴포넌트,불러오기,대기,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,불러오기,진행,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,불러오기,완료,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,경고 배너,연결,606 × 56,1,일치,미확인
+Android,dark,컴포넌트,경고 배너,권한,606 × 56,1,일치,미확인
+Android,dark,컴포넌트,확인 대화상자,요청,606 × 90.890625,2,일치,미확인
+Android,dark,컴포넌트,확인 대화상자,승인,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,확인 대화상자,취소,606 × 50,0,일치,미확인
+Android,dark,컴포넌트,추가 메뉴,파일,606 × 138,3,일치,미확인
+Android,dark,컴포넌트,추가 메뉴,봇,606 × 138,3,일치,미확인
+Android,dark,컴포넌트,추가 메뉴,스킬,606 × 138,3,일치,미확인
+Android,dark,컴포넌트,도움말,열림,606 × 83.5,1,일치,미확인
+Android,dark,컴포넌트,도움말,닫힘,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,하단 시트,기본,606 × 117,1,일치,미확인
+Android,dark,컴포넌트,하단 시트,선택,606 × 117,1,일치,미확인
+Android,dark,컴포넌트,작업 제어,실행중,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,작업 제어,일시정지,606 × 48,1,일치,미확인
+Android,dark,컴포넌트,그룹 대화,기본,606 × 76,0,일치,미확인
+Android,dark,컴포넌트,그룹 대화,답장,606 × 76,0,일치,미확인
+Android,dark,디자인 시스템,색상,bg,#10141c,,일치,미확인
+Android,dark,디자인 시스템,색상,sunk,#0c1017,,일치,미확인
+Android,dark,디자인 시스템,색상,s1,#19212d,,일치,미확인
+Android,dark,디자인 시스템,색상,s2,#202938,,일치,미확인
+Android,dark,디자인 시스템,색상,s3,#253042,,일치,미확인
+Android,dark,디자인 시스템,색상,fg,#f1f5fc,,일치,미확인
+Android,dark,디자인 시스템,색상,fg2,#d6dfed,,일치,미확인
+Android,dark,디자인 시스템,색상,fg3,#adbbcf,,일치,미확인
+Android,dark,디자인 시스템,색상,fg4,#96a6bd,,일치,미확인
+Android,dark,디자인 시스템,색상,hl,#FFFFFF0D,,일치,미확인
+Android,dark,디자인 시스템,색상,hl2,#FFFFFF14,,일치,미확인
+Android,dark,디자인 시스템,색상,line,#394557,,일치,미확인
+Android,dark,디자인 시스템,색상,line2,#555B65,,일치,미확인
+Android,dark,디자인 시스템,색상,ember,#E2E5EA,,일치,미확인
+Android,dark,디자인 시스템,색상,ember_ink,#12151a,,일치,미확인
+Android,dark,디자인 시스템,색상,action,#91b7ff,,일치,미확인
+Android,dark,디자인 시스템,색상,action_ink,#091b3b,,일치,미확인
+Android,dark,디자인 시스템,색상,ring,#95bdff,,일치,미확인
+Android,dark,디자인 시스템,색상,tile_bg,#21385d,,일치,미확인
+Android,dark,디자인 시스템,색상,tile_fg,#bed6ff,,일치,미확인
+Android,dark,디자인 시스템,색상,running,#bed6ff,,일치,미확인
+Android,dark,디자인 시스템,색상,needs,#EFBC86,,일치,미확인
+Android,dark,디자인 시스템,색상,done,#6fe1c5,,일치,미확인
+Android,dark,디자인 시스템,색상,failed,#FF7B82,,일치,미확인
+Android,dark,디자인 시스템,색상,idle,#9AA2AE,,일치,미확인
+Android,dark,디자인 시스템,색상,refusal,#A6CAFD,,일치,미확인
+Android,dark,디자인 시스템,색상,sealed,#9DBAFF,,일치,미확인
+Android,dark,디자인 시스템,색상,human,#65CCDF,,일치,미확인
+Android,dark,디자인 시스템,색상,merged,#7ce7cf,,일치,미확인
+Android,dark,디자인 시스템,색상,taint,#F290A6,,일치,미확인
+Android,dark,디자인 시스템,색상,diff_add,#62D99B,,일치,미확인
+Android,dark,디자인 시스템,색상,diff_del,#FF7B82,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_1,#79a2ff,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_2,#56dbca,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_3,#ff9cc3,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_4,#ba9cfb,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_5,#ffa381,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_6,#79dfb3,,일치,미확인
+Android,dark,디자인 시스템,색상,agent_7,#ffce6a,,일치,미확인
+Android,dark,디자인 시스템,색상,brand,#91b7ff,,일치,미확인
+Android,dark,디자인 시스템,색상,brandInk,#091b3b,,일치,미확인
+Android,dark,디자인 시스템,색상,brandHover,#a9c7ff,,일치,미확인
+Android,dark,디자인 시스템,색상,brandPressed,#77a6ff,,일치,미확인
+Android,dark,디자인 시스템,색상,mint,#36d7b9,,일치,미확인
+Android,dark,디자인 시스템,색상,mintSoft,#133d39,,일치,미확인
+Android,dark,디자인 시스템,색상,mintInk,#7ce7cf,,일치,미확인
+Android,dark,디자인 시스템,색상,navy,#101e3a,,일치,미확인
+Android,dark,디자인 시스템,색상,canvas,#10141c,,일치,미확인
+Android,dark,디자인 시스템,색상,sidebar,#161c26,,일치,미확인
+Android,dark,디자인 시스템,색상,stroke,#394557,,일치,미확인
+Android,dark,디자인 시스템,색상,outline,#60718b,,일치,미확인
+Android,dark,디자인 시스템,색상,soft,#a9b8cc,,일치,미확인
+Android,dark,디자인 시스템,색상,hover,#253042,,일치,미확인
+Android,dark,디자인 시스템,색상,quiet,#202938,,일치,미확인
+Android,dark,디자인 시스템,색상,selected,#21385d,,일치,미확인
+Android,dark,디자인 시스템,색상,selectedInk,#bed6ff,,일치,미확인
+Android,dark,디자인 시스템,색상,chat,#1f2e46,,일치,미확인
+Android,dark,디자인 시스템,색상,success,#6fe1c5,,일치,미확인
+Android,dark,디자인 시스템,색상,switchOff,#8697b0,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_0,#1e3252,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_1,#202938,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_2,#143833,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_3,#183241,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_4,#222f49,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_5,#1d3148,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_6,#232e40,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_7,#173735,,일치,미확인
+Android,dark,디자인 시스템,색상,stage_8,#1f304a,,일치,미확인
+Android,dark,디자인 시스템,색상,warning,#ffc579,,일치,미확인
+Android,dark,디자인 시스템,색상,warningSoft,#422f1f,,일치,미확인
+Android,dark,디자인 시스템,색상,danger,#ffabb9,,일치,미확인
+Android,dark,디자인 시스템,색상,dangerSoft,#482833,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,glass,"rgba(32,36,44,.94)",,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,edge,#ffffff1c,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,shine,#ffffff0f,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,shade,#0000004a,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,blur,18px,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,saturation,108%,,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,panel,"rgba(32,36,44,.96)",,일치,미확인
+Android,dark,디자인 시스템,리퀴드 글라스,shadow,#0002,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_hero,36px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_hero,42px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_display,25px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_display,31px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_h2,19px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_h2,26px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_title,15px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_title,21px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_body,16px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_body,25px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_ui,14px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_ui,20px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_xs2,12px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_xs2,17px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_xs3,11px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_xs3,15px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,type_message,16px,,일치,미확인
+Android,dark,디자인 시스템,타이포그래피,line_message,1.65,,일치,미확인
+Android,dark,디자인 시스템,간격,s0_5u,2px,,일치,미확인
+Android,dark,디자인 시스템,간격,s1u,4px,,일치,미확인
+Android,dark,디자인 시스템,간격,s1_5u,6px,,일치,미확인
+Android,dark,디자인 시스템,간격,s2u,8px,,일치,미확인
+Android,dark,디자인 시스템,간격,s2_5u,10px,,일치,미확인
+Android,dark,디자인 시스템,간격,s3u,12px,,일치,미확인
+Android,dark,디자인 시스템,간격,s3_5u,14px,,일치,미확인
+Android,dark,디자인 시스템,간격,s4u,16px,,일치,미확인
+Android,dark,디자인 시스템,간격,s5u,20px,,일치,미확인
+Android,dark,디자인 시스템,간격,s6u,24px,,일치,미확인
+Android,dark,디자인 시스템,간격,s7u,32px,,일치,미확인
+Android,dark,디자인 시스템,간격,s8u,48px,,일치,미확인
+Android,dark,디자인 시스템,간격,s9u,72px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_xs,6px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_sm,8px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_md,12px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_lg,15px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_xl,20px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_xxl,24px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_pill,999px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,border_hairline,1px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,border_thick,2px,,일치,미확인
+Android,dark,디자인 시스템,모서리와 테두리,r_button,12px,,일치,미확인
+Android,dark,디자인 시스템,크기,icon_sm,13px,,일치,미확인
+Android,dark,디자인 시스템,크기,icon_md,16px,,일치,미확인
+Android,dark,디자인 시스템,크기,icon_lg,20px,,일치,미확인
+Android,dark,디자인 시스템,크기,control_sm,32px,,일치,미확인
+Android,dark,디자인 시스템,크기,control_md,48px,,일치,미확인
+Android,dark,디자인 시스템,크기,control_lg,50px,,일치,미확인
+Android,dark,디자인 시스템,크기,avatar_sm,24px,,일치,미확인
+Android,dark,디자인 시스템,크기,avatar_md,32px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_max_width,780px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_min_height,108px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_radius,16px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_button,44px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_compact_button,44px,,일치,미확인
+Android,dark,디자인 시스템,크기,composer_panel,342px,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_1,120ms,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_2,180ms,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_3,260ms,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_4,420ms,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,tint_bg,0.15,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,tint_border,0.3,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,disabled,0.36,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,muted,0.45,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,scrim,0.68,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,press_scale,0.985,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,disabledInk,#a8b5c8,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,disabledFill,#2f3a4b,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_enter,220ms,,일치,미확인
+Android,dark,디자인 시스템,동작 및 투명도,dur_exit,150ms,,일치,미확인
+Android,dark,프로젝트 설정,demo,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,demo,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,demo,home,코드 리뷰 평가,9,일치,미확인
+Android,dark,프로젝트 설정,demo,candidates,결함 후보,9,일치,미확인
+Android,dark,프로젝트 설정,demo,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,demo,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,demo,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,demo,detail,결함 후보 상세,5,일치,미확인
+Android,dark,프로젝트 설정,live,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,live,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,live,home,코드 리뷰 평가,5,일치,미확인
+Android,dark,프로젝트 설정,live,candidates,결함 후보,5,일치,미확인
+Android,dark,프로젝트 설정,live,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,live,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,live,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,empty,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,empty,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,empty,home,코드 리뷰 평가,5,일치,미확인
+Android,dark,프로젝트 설정,empty,candidates,결함 후보,5,일치,미확인
+Android,dark,프로젝트 설정,empty,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,empty,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,empty,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,busy,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,busy,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,busy,home,코드 리뷰 평가,4,일치,미확인
+Android,dark,프로젝트 설정,busy,candidates,결함 후보,4,일치,미확인
+Android,dark,프로젝트 설정,busy,editor,평가 세트 편집,4,일치,미확인
+Android,dark,프로젝트 설정,busy,models,모델별 비교,4,일치,미확인
+Android,dark,프로젝트 설정,busy,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,error,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,error,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,error,home,코드 리뷰 평가,5,일치,미확인
+Android,dark,프로젝트 설정,error,candidates,결함 후보,5,일치,미확인
+Android,dark,프로젝트 설정,error,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,error,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,error,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,stale,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,stale,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,stale,home,코드 리뷰 평가,9,일치,미확인
+Android,dark,프로젝트 설정,stale,candidates,결함 후보,9,일치,미확인
+Android,dark,프로젝트 설정,stale,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,stale,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,stale,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,stale,detail,결함 후보 상세,5,일치,미확인
+Android,dark,프로젝트 설정,offline,settings,프로젝트 설정,2,일치,미확인
+Android,dark,프로젝트 설정,offline,code,코드 리뷰,7,일치,미확인
+Android,dark,프로젝트 설정,offline,home,코드 리뷰 평가,9,일치,미확인
+Android,dark,프로젝트 설정,offline,candidates,결함 후보,9,일치,미확인
+Android,dark,프로젝트 설정,offline,editor,평가 세트 편집,5,일치,미확인
+Android,dark,프로젝트 설정,offline,models,모델별 비교,5,일치,미확인
+Android,dark,프로젝트 설정,offline,daily,일일 집계,6,일치,미확인
+Android,dark,프로젝트 설정,offline,detail,결함 후보 상세,5,일치,미확인
