@@ -346,3 +346,59 @@ async fn real_server_desk_client_reads_effective_write_scope() {
         );
     }
 }
+
+#[tokio::test]
+async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
+    use desk_protocol::bot_pages::PageView;
+    let root_guard = temp_dir("stored-slides");
+    let root = &root_guard.0;
+    let dirs = [root.join("data"), root.join("lock"), root.join("user-home")];
+    for dir in &dirs {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let srv = spawn_isolated_server(root, &dirs[0], &dirs[1], &dirs[2], None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let bot = client
+        .create_bot(&create_request("slides-view", "claude", "read_only"))
+        .await
+        .unwrap();
+    let other = client
+        .create_bot(&create_request("other-view", "claude", "read_only"))
+        .await
+        .unwrap();
+    let page = "release-deck";
+    let body = serde_json::json!({"pageId":page,"title":"배포","sourceKind":"page_blocks_v1","blocks":[{"kind":"SlideDeck","title":"변경","slides":[{"id":"first","heading":"검토","body":"첫 번째"},{"id":"second","heading":"승인","body":"두 번째"}]}]});
+    reqwest::Client::new()
+        .post(format!("{}/api/bots/{}/pages", srv.base_url, bot.bot_id))
+        .bearer_auth(TEST_TOKEN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let PageView::Library(items) = client.read_bot_pages(&bot.bot_id, None).await else {
+        panic!("missing library")
+    };
+    assert_eq!(items, [(page.to_owned(), "배포".to_owned())]);
+    let PageView::Preview(preview) = client.read_bot_pages(&bot.bot_id, Some(page)).await else {
+        panic!("missing page")
+    };
+    assert_eq!(preview.cards.len(), 1);
+    assert_eq!(preview.cards[0].kind, "SlideDeck");
+    assert_eq!(
+        preview.cards[0]
+            .rows
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
+        ["검토", "승인"]
+    );
+    assert!(matches!(
+        client.read_bot_pages(&other.bot_id, Some(page)).await,
+        PageView::Failed(Some(404))
+    ));
+    for name in ["claude", "agy", "codex"] {
+        assert!(!root.join(format!("escape-{name}")).exists());
+    }
+}

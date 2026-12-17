@@ -4195,6 +4195,10 @@ impl DeskApp {
                     );
                 }
             }));
+            let pages = backend.clone();
+            pane.on_pages = Some(Arc::new(move |bot, page, serial| {
+                pages.load_bot_pages(bot, page, serial)
+            }));
             let backend_for_skill_import = backend.clone();
             pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
                 backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
@@ -10653,6 +10657,15 @@ impl DeskApp {
                     self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
                 }
                 cx.notify();
+            }
+            BackendMsg::BotPagesLoaded {
+                bot_id,
+                serial,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.receive_pages(&bot_id, serial, result, cx)
+                });
             }
             BackendMsg::BotSkillsLoaded { bot_id, skills } => {
                 self.bots_pane.update(cx, |pane, cx| {

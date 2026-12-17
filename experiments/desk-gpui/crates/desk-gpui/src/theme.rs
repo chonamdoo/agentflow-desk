@@ -426,6 +426,13 @@ pub mod settings_layout {
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
+pub mod stored_page_layout {
+    pub const GRID_MIN: f32 = 760.0;
+    pub const TITLE_MIN_WIDTH: f32 = 200.0;
+    pub const CHART_MAX_HEIGHT: f32 = 64.0;
+    pub const COLUMN_MIN_WIDTH: f32 = 60.0;
+}
+
 pub mod project_home_layout {
     pub const CONTENT_MAX: f32 = super::thread_layout::READING_MAX_WIDTH_PX;
     pub const STARTER_HEIGHT: f32 = 112.0;
