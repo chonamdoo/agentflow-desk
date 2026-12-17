@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("reclaim-merged.py")
 API = runpy.run_path(str(SCRIPT))
@@ -191,6 +192,31 @@ class Refusals(Base):
         rows, _ = self.run_tool("--apply")
         self.assertEqual(rows[str(path)]["reason"], "dirty-1")
         self.assertTrue(path.exists())
+
+    def test_failed_status_keeps_the_tree_and_its_evidence(self):
+        path = self.tree("unreadable", "MERGED", 39)
+        evidence = path / "run.log"
+        evidence.write_text("retained")
+        broken = self.base / "invalid-index"
+        broken.write_bytes(b"invalid")
+        rows, _ = self.run_tool()
+        self.assertEqual(rows[str(path)]["decision"], "reclaim")
+        self.assertEqual(rows[str(path)]["evidence"], ["run.log"])
+
+        original_git = API["git"]
+
+        def git(args, cwd, check=True):
+            if args[0] == "status" and ("--ignored" in args) == ignored:
+                with patch.dict(os.environ, GIT_INDEX_FILE=str(broken)):
+                    return original_git(args, cwd, check)
+            return original_git(args, cwd, check)
+
+        for ignored, reason in [(False, "git-status-failed"), (True, "evidence-scan-failed")]:
+            with self.subTest(reason=reason), patch.dict(RUN.__globals__, git=git):
+                rows, _ = self.run_tool()
+                row = rows[str(path)]
+                self.assertEqual((row["decision"], row["reason"]), ("keep", reason))
+                self.assertEqual(evidence.read_text(), "retained")
 
     def test_open_pr_is_kept(self):
         path = self.tree("opened", "OPEN", 21)
