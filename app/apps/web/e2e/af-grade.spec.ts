@@ -3,6 +3,7 @@ import { appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, makeTempRepo, startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 const BEST_EFFORT_TEXT =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
@@ -81,7 +82,7 @@ test.describe("M4 C23 Grade Header Badge & Best-Effort E2E", () => {
       await expect(stop).toHaveText(language === "ko" ? "작업 끝내기 · 잠금" : "Stop and lock");
       const html = page.locator("html");
       if ((await html.evaluate((el) => el.classList.contains("dark"))) !== (theme === "dark")) {
-        await page
+        await (await openSidebarActions(page))
           .getByRole("button", {
             name:
               language === "ko"

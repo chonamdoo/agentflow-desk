@@ -501,16 +501,23 @@ async fn assert_empty_project_layout(
         })
     })
     .expect("install project layout probe");
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .expect("install sidebar layout probe");
     #[cfg(feature = "gallery-observe")]
     capture_product(cx, app, window, "project").await;
     {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
         assert_eq!(DESKTOP_RAIL_MIN, 970.0, "desktop rail threshold");
         for (viewport, expected) in [
-            (1024.0, 270.0),
-            (1280.0, 270.0),
-            (1440.0, 302.4),
-            (1600.0, 312.0),
+            (1024.0, 240.0),
+            (1280.0, 243.2),
+            (1440.0, 272.0),
+            (1600.0, 272.0),
         ] {
             assert!(
                 (rail_width(viewport) - expected).abs() <= 0.05,
@@ -548,7 +555,7 @@ async fn assert_empty_project_layout(
                 0.
             }
         } else if sidebar {
-            270.
+            243.2
         } else {
             0.
         };
@@ -557,6 +564,15 @@ async fn assert_empty_project_layout(
             "{width}x{height}: workspace rail width"
         );
         let geometry = probe.lock().expect("read geometry");
+        if rail > 0. {
+            let footer = geometry
+                .get("sidebar-footer")
+                .expect("visible sidebar footer");
+            assert!(
+                (f32::from(footer.size.width) + crate::theme::border::HAIRLINE - rail).abs() < 1.
+            );
+            assert_eq!(footer.size.height, px(55.), "footer without a subscription");
+        }
         let visible = |key| {
             let b = *geometry
                 .get(key)
@@ -720,10 +736,107 @@ async fn assert_empty_project_layout(
         .update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))
         .expect("restore wide window");
     app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
         app.thread_pane
             .update(cx, |pane, _| pane.layout_probe = None)
     })
     .expect("remove layout probe");
+}
+
+async fn assert_settings_layout(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let key = |cx: &mut gpui::AsyncApp, shortcut: &str| {
+        window
+            .update(cx, |_, w, cx| {
+                w.dispatch_keystroke(gpui::Keystroke::parse(shortcut).expect("settings key"), cx);
+            })
+            .expect("dispatch settings key");
+    };
+    app.read_with(cx, |app, _| {
+        app.backend
+            .ui_tx
+            .try_send(BackendMsg::NavigateSettings)
+            .expect("navigate from sidebar settings button");
+    })
+    .expect("send settings navigation");
+    wait_for_ui(cx, app, "sidebar settings opened", |cx| {
+        app.read_with(cx, |app, _| app.center_mode == CenterMode::Settings)
+            .expect("check settings navigation")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    let sidebar: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(sidebar.clone());
+            cx.notify();
+        });
+    })
+    .expect("install settings rail probe");
+    for (width, height, index) in [
+        (900., 640., false),
+        (721., 640., false),
+        (720., 640., true),
+        (900., 540., true),
+        (640., 640., true),
+    ] {
+        let target = size(px(width), px(height));
+        window
+            .update(cx, |_, w, _| w.resize(target))
+            .expect("resize settings");
+        wait_for_ui(cx, app, "settings viewport resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == target)
+                .expect("settings viewport")
+        })
+        .await;
+        sidebar.lock().expect("clear settings geometry").clear();
+        settle_and_draw(cx, window).await;
+        let footer = sidebar.lock().expect("settings geometry")["sidebar-footer"];
+        assert_eq!(
+            footer.size.width + px(crate::theme::border::HAIRLINE),
+            px(240.)
+        );
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.center_mode, CenterMode::Settings, "{width}x{height}");
+            assert_eq!(app.workspace_rail_width(width), 240., "{width}x{height}");
+            assert_eq!(app.show_settings_index(), index);
+        })
+        .expect("check settings layout");
+    }
+    for (shortcut, index) in [("secondary-f", true), ("enter", false), ("escape", true)] {
+        key(cx, shortcut);
+        settle_and_draw(cx, window).await;
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.center_mode, CenterMode::Settings, "{shortcut}");
+            assert_eq!(app.show_settings_index(), index, "{shortcut}");
+            assert_eq!(
+                app.workspace_rail_width(640.),
+                if index { 240. } else { 0. }
+            );
+        })
+        .expect("check settings search and back");
+    }
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
+        app.settings_pane.update(cx, |pane, cx| {
+            pane.app_update.guide_open = true;
+            cx.notify();
+        });
+    })
+    .expect("simulate a hidden installation guide");
+    settle_and_draw(cx, window).await;
+    key(cx, "escape");
+    settle_and_draw(cx, window).await;
+    app.read_with(cx, |app, _| {
+        assert!(app.center_mode == CenterMode::Project);
+        assert_eq!(app.workspace_rail_width(640.), 0.);
+    })
+    .expect("return to compact project");
+    println!("SETTINGS_SPLIT_AND_INDEX search=true back=true");
 }
 
 fn read_thread_draft(
@@ -1306,6 +1419,7 @@ pub fn run() {
                         "stale Home warning leaked into the selected project");
                 }).expect("inspect selected project notices");
                 assert_empty_project_layout(cx, &app_entity, any_win, &session_a_flow).await;
+                assert_settings_layout(cx, &app_entity, any_win).await;
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

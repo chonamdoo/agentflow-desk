@@ -3,7 +3,7 @@ use crate::icons::provider_mark;
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, StatusBarQuotaWindow,
 };
-use crate::theme::{ThemePalette, component_size, dim, radius, space, type_scale};
+use crate::theme::{ThemePalette, border, component_size, dim, radius, space, type_scale};
 use crate::ui_components::{
     build_room_hint_tooltip, format_provider_display_name, quota_period_name, render_quota_meter,
     render_row_between, render_secondary_button, render_wrap_row_between_fit, usage_ring,
@@ -175,8 +175,9 @@ fn popup_position(
 }
 
 pub(super) fn visible_services(width: f32, count: usize) -> usize {
-    let capacity =
-        (((width - space::both_sides(INSET) + GAP) / (HIT + GAP)).floor() as usize).max(1);
+    let capacity = (((width - border::HAIRLINE - space::both_sides(INSET) + GAP) / (HIT + GAP))
+        .floor() as usize)
+        .max(1);
     if count > capacity {
         capacity - 1
     } else {
@@ -999,10 +1000,10 @@ mod tests {
     }
     #[test]
     fn subscription_rail_reserves_overflow_only_when_needed() {
-        let width = space::both_sides(INSET) + 3. * HIT + 2. * GAP;
+        let width = border::HAIRLINE + space::both_sides(INSET) + 3. * HIT + 2. * GAP;
         assert_eq!(visible_services(width, 3), 3);
         assert_eq!(visible_services(width, 4), 2);
-        assert_eq!(visible_services(width - space::S1U, 3), 1);
+        assert_eq!(visible_services(width - border::HAIRLINE, 3), 1);
         assert_eq!(visible_services(HIT + space::both_sides(INSET), 2), 0);
     }
 }

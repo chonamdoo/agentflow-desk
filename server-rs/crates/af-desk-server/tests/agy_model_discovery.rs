@@ -408,6 +408,9 @@ fn write_fake_acp_8_models_script(
         bin_dir,
         &format!(
             "#!/bin/sh\n\
+if [ \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = \"1\" ]; then\n\
+  [ \"$HOME\" = \"$AGY_HOME\" ] || exit 1\n\
+fi\n\
 printf '%s\\n' \"$*\" >> '{}'\n\
 if [ \"$1\" = \"models\" ]; then\n\
   printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'\n\
@@ -1216,7 +1219,15 @@ async fn model_discovery_refuses_unexpected_permissions_and_reads_no_credential_
         write_fake_acp_8_models_script(&bin_dir, &argv_log, &rpc_log, &env_log, &mode_file);
     let path = isolated_path_str(&bin_dir);
     let mut extra_env = BTreeMap::new();
-    extra_env.insert("AGY_HOME".to_string(), agy_dir.display().to_string());
+    let profile = root.join("data/profiles/test-models");
+    fs::create_dir_all(&profile).unwrap();
+    let managed = af_desk_server::agy_account::isolated_acp_home(&profile).unwrap();
+    assert!(managed.starts_with(root.join("data/agy-gated")));
+    extra_env.insert("AGY_HOME".to_string(), profile.display().to_string());
+    extra_env.insert(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+        "1".to_string(),
+    );
     let opts = AgyModelDiscoveryOptions::for_test(true, Duration::from_secs(5));
 
     let models = discover_agy_models_for_isolated_path(
@@ -1230,11 +1241,41 @@ async fn model_discovery_refuses_unexpected_permissions_and_reads_no_credential_
     .expect("models with refused permission");
     assert_eq!(models.len(), 8);
 
+    assert!(fs::read_to_string(&argv_log).unwrap().contains(&format!(
+        "--gemini-dir {} --app-data-dir review",
+        managed.display()
+    )));
     let rpc_text = fs::read_to_string(&rpc_log).expect("rpc log");
     assert!(rpc_text.contains("\"id\":701"));
     assert!(rpc_text.contains("-32601"));
     assert!(!rpc_text.contains("allow_once"));
     assert!(!rpc_text.contains("session/prompt"));
+
+    let cli_options = AgyModelDiscoveryOptions::for_test(false, Duration::from_secs(5));
+    let cli = discover_agy_models_for_isolated_path(
+        &agy_bin,
+        &path,
+        home_dir.clone(),
+        Some(&extra_env),
+        &cli_options,
+    )
+    .await
+    .expect("fallback must use the same HOME");
+    assert_eq!(cli.len(), 2);
+    let before = fs::read_to_string(&argv_log).unwrap();
+    extra_env.remove("AGY_HOME");
+    assert!(
+        discover_agy_models_for_isolated_path(
+            &agy_bin,
+            &path,
+            home_dir.clone(),
+            Some(&extra_env),
+            &cli_options,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&argv_log).unwrap(), before);
 
     let _ = fs::set_permissions(&oauth_cred, fs::Permissions::from_mode(0o600));
     let _ = fs::remove_dir_all(&root);

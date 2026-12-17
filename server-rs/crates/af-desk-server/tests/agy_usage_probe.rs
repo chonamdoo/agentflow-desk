@@ -1243,6 +1243,7 @@ if [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n\
   printf '%s|%s\\n' \"$AGY_HOME\" \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" >> '{}'\n\
   case \"$AGY_HOME\" in\n\
     *acc-isolated*)\n\
+      [ \"$HOME\" = \"$AGY_HOME\" ] || exit 2\n\
       echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"g\",\"buckets\":[{{\"id\":\"iso-5h\",\"window\":\"5h\",\"remaining_fraction\":0.12}}]}}]}}}}}}'\n\
       ;;\n\
     *)\n\
@@ -1336,6 +1337,7 @@ exit 1\n",
     assert!((default_a1[0].used_percent.expect("used") - 12.0).abs() < 1e-6);
     assert!((default_a2[0].used_percent.expect("used") - 12.0).abs() < 1e-6);
 
+    fs::create_dir_all(data_dir.join("profiles/acc-isolated")).unwrap();
     let isolated_account = json!({
         "id": "acc-isolated",
         "providerKind": "agy",

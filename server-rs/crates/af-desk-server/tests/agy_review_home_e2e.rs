@@ -123,6 +123,20 @@ def flag(name, default):
 gemini_dir = flag("--gemini-dir", __USER_GEMINI__)
 app_dir = os.path.join(gemini_dir, flag("--app-data-dir", "antigravity-cli"))
 os.makedirs(app_dir, exist_ok=True)
+label_path = os.path.join(app_dir, "test-account-label")
+if "--login" in argv:
+    if os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") != "1":
+        sys.exit(61)
+    for key in ("HOME", "AGY_HOME"):
+        if os.path.realpath(os.environ.get(key, "")) != os.environ["TEST_EXPECTED_HOME"]:
+            sys.exit(62)
+    with open(label_path, "x", encoding="utf-8") as f:
+        f.write(os.environ["TEST_ACCOUNT_LABEL"])
+    sys.exit(0)
+label = None
+if os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == "1":
+    with open(label_path, encoding="utf-8") as f:
+        label = f.read()
 with open(__ARGV_LOG__, "a", encoding="utf-8") as f:
     f.write(json.dumps(argv) + "\n")
 tool_permission = "agent-decides"
@@ -171,7 +185,7 @@ for raw in sys.stdin:
         session_id = "agy-fake-%d" % time.time_ns()
         with open(store, "a", encoding="utf-8") as f:
             f.write(session_id + "\n")
-        log_rpc({"method": method, "sessionId": session_id, "gemini": gemini_dir})
+        log_rpc({"method": method, "sessionId": session_id, "gemini": gemini_dir, "home": os.getenv("HOME"), "label": label})
         result = dict(setup)
         result["sessionId"] = session_id
         send({"jsonrpc": "2.0", "id": rid, "result": result})
@@ -330,12 +344,17 @@ impl Fixture {
     }
 
     async fn create_session(&self, autonomy: &str) -> String {
+        self.create_account_session(autonomy, None).await
+    }
+
+    async fn create_account_session(&self, autonomy: &str, account_id: Option<&str>) -> String {
         let (st, created) = send_json(
             self.port,
             "POST",
             "/api/sessions",
             Some(&json!({
                 "provider": "agy",
+                "accountId": account_id,
                 "role": "worker",
                 "autonomy": autonomy,
                 "cwd": self.workspace.to_str().unwrap(),
@@ -576,6 +595,194 @@ async fn switching_auto_to_supervised_reseeds_a_new_review_session() {
         "fallback reseed must carry the earlier turn: {text}"
     );
 
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}
+
+#[tokio::test]
+async fn isolated_accounts_use_their_own_login_in_auto_and_supervised_turns() {
+    let stage = Stage::new("isolated");
+    let fx = Fixture::start("isolated user's $HOME", stage.fake_agy.clone()).await;
+    let mut all_roots = std::collections::BTreeSet::new();
+    for id in ["isolated-a", "isolated-b"] {
+        let (st, account) = send_json(
+            fx.port,
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": id, "providerKind": "agy", "label": id,
+                "authMode": "subscription_cli", "profileIsolation": "isolated_dir"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{account}");
+        let profile = fx
+            .data_dir
+            .join("profiles")
+            .join(id)
+            .canonicalize()
+            .unwrap();
+        let (status, login) = send_json(
+            fx.port,
+            "POST",
+            &format!("/api/provider-accounts/{id}/login-command"),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{login}");
+        let argv: Vec<String> = serde_json::from_value(login["argv"].clone()).unwrap();
+        let env: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(login["env"].clone()).unwrap();
+        let mut cmd = if id == "isolated-a" {
+            let mut cmd = std::process::Command::new(&stage.fake_agy);
+            cmd.env_clear().args(&argv[1..]).envs(env);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.env_clear()
+                .arg("-c")
+                .arg(login["command"].as_str().unwrap())
+                .env("HOME", &stage.user_gemini)
+                .env("AGY_HOME", &stage.user_gemini)
+                .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "0");
+            cmd
+        };
+        let result = cmd
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    stage.fake_agy.parent().unwrap().display()
+                ),
+            )
+            .env("TEST_EXPECTED_HOME", &profile)
+            .env("TEST_ACCOUNT_LABEL", id)
+            .status()
+            .unwrap();
+        assert!(result.success());
+        let expected = PathBuf::from(flag_value(&argv, "--gemini-dir").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert!(all_roots.insert(expected.clone()));
+        for mode in ["supervised", "auto", "supervised"] {
+            let sid = fx.create_account_session(mode, Some(id)).await;
+            fx.send_message(&sid, "write one file").await;
+            if mode == "supervised" {
+                fx.deny_pending_write(&sid).await;
+            }
+            let snap = fx.wait_turns_done(&sid, 1).await;
+            assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+            let runs = stage.argv_runs();
+            let args = runs.last().unwrap();
+            assert_eq!(args.iter().filter(|a| *a == "--gemini-dir").count(), 1);
+            let state = PathBuf::from(flag_value(args, "--gemini-dir").unwrap());
+            assert_eq!(state.canonicalize().unwrap(), expected);
+            assert_eq!(args.iter().filter(|a| *a == "--app-data-dir").count(), 1);
+            assert_eq!(
+                flag_value(args, "--app-data-dir"),
+                flag_value(&argv, "--app-data-dir")
+            );
+            let log = stage.rpcs();
+            let start = log
+                .iter()
+                .rev()
+                .find(|r| r["method"] == "session/new")
+                .unwrap();
+            assert_eq!(
+                PathBuf::from(start["home"].as_str().unwrap())
+                    .canonicalize()
+                    .unwrap(),
+                profile
+            );
+            assert_eq!(start["label"], id);
+            let prompt = log
+                .iter()
+                .rev()
+                .find(|r| r["method"] == "session/prompt")
+                .unwrap();
+            assert_eq!(prompt["toolPermission"], "request-review");
+            let reply = log
+                .iter()
+                .rev()
+                .find(|r| r["method"] == "permission_reply")
+                .unwrap();
+            if mode == "supervised" {
+                assert_eq!(reply["optionId"], "opt-reject-once");
+                assert!(!stage.marker.exists());
+            } else {
+                assert_eq!(reply["optionId"], "opt-allow-once");
+                assert_eq!(
+                    fs::read_to_string(&stage.marker).unwrap(),
+                    "written-after-approval"
+                );
+                fs::remove_file(&stage.marker).expect("auto allowed write");
+            }
+        }
+    }
+    assert_eq!(stage.user_settings(), USER_SETTINGS);
+    fx.finish().await;
+    let _ = fs::remove_dir_all(&stage.root);
+}
+
+#[tokio::test]
+async fn isolated_login_and_turn_refuse_redirected_state_dirs() {
+    let stage = Stage::new("redirect");
+    let fx = Fixture::start("redirect", stage.fake_agy.clone()).await;
+    let id = "redirected";
+    let (st, account) = send_json(
+        fx.port,
+        "POST",
+        "/api/provider-accounts",
+        Some(&json!({
+            "id": id, "providerKind": "agy", "label": id,
+            "authMode": "subscription_cli", "profileIsolation": "isolated_dir"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{account}");
+    for supplied_id in [None, Some("other-account")] {
+        let (status, result) = send_json(
+            fx.port,
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({
+                "id": supplied_id, "providerKind": "agy", "label": "other-account",
+                "authMode": "subscription_cli", "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{id}")
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert_eq!(result["error"]["code"], "invalid_profile_dir");
+    }
+    let profile = fx.data_dir.join("profiles").join(id);
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let state = af_desk_server::agy_account::isolated_acp_home(&profile).unwrap();
+    assert!(state.starts_with(fx.data_dir.join("agy-gated")));
+    for link in [
+        fx.data_dir.join("agy-gated"),
+        state.clone(),
+        state.join("review"),
+    ] {
+        let sid = fx.create_account_session("supervised", Some(id)).await;
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let (status, login) = send_json(
+            fx.port,
+            "POST",
+            &format!("/api/provider-accounts/{id}/login-command"),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{login}");
+        assert!(login.to_string().contains("invalid_profile_dir"), "{login}");
+        fx.send_message(&sid, "write one file").await;
+        let snap = fx.wait_turns_done(&sid, 1).await;
+        assert_eq!(snap["turns"][0]["status"], "failed", "{snap}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        fs::remove_file(link).unwrap();
+    }
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage.root);
 }
