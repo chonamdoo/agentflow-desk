@@ -2326,7 +2326,9 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = crate::ui_components::render_section_stack().flex_shrink_0().pt(px(crate::theme::workspace_content::SECTION_TOP))
+    let mut providers_card = crate::ui_components::render_section_stack()
+        .flex_shrink_0()
+        .pt(px(crate::theme::workspace_content::SECTION_TOP))
         .child(
             div()
                 .flex()
@@ -2352,10 +2354,8 @@ fn render_provider_accounts_settings_observed_internal(
             .id(("provider-toggle-row", idx))
             .w_full()
             .min_w_0()
-            .p(px(space::S2_5U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.s2))
-            .border_1()
+            .py(px(space::S2_5U))
+            .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
@@ -2371,6 +2371,10 @@ fn render_provider_accounts_settings_observed_internal(
                     .items_center()
                     .flex_wrap()
                     .gap(px(space::S1_5U))
+                    .child(crate::icons::provider_mark(
+                        &item.id,
+                        crate::theme::component_size::ICON_MD,
+                    ))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))

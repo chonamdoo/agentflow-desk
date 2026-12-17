@@ -1,4 +1,5 @@
 use super::{CenterMode, DeskApp};
+use crate::icons::provider_mark;
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, StatusBarQuotaWindow,
 };
@@ -10,7 +11,6 @@ use crate::ui_components::{
 use desk_protocol::ProviderAccountAuthMode;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Selection {
@@ -170,36 +170,6 @@ pub(super) fn visible_services(width: f32, count: usize) -> usize {
         capacity - 1
     } else {
         count
-    }
-}
-
-fn mark(id: &str, size: f32) -> gpui::AnyElement {
-    macro_rules! logo {
-        ($kind:ident,$name:literal) => {{
-            static IMAGE: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
-                Arc::new(gpui::Image::from_bytes(
-                    gpui::ImageFormat::$kind,
-                    include_bytes!(concat!(
-                        "../../../../../design/ui/agentflow/assets/brands/",
-                        $name
-                    ))
-                    .to_vec(),
-                ))
-            });
-            gpui::img(Arc::clone(&IMAGE))
-                .size(px(size))
-                .into_any_element()
-        }};
-    }
-    match id {
-        "claude" => logo!(Png, "Claude.png"),
-        "agy" => logo!(Png, "AGY.png"),
-        "codex" => logo!(Webp, "Codex.webp"),
-        "gemini" => logo!(Png, "Gemini.png"),
-        _ => div()
-            .text_size(px(type_scale::XS2))
-            .child(id.chars().take(1).collect::<String>().to_uppercase())
-            .into_any_element(),
     }
 }
 
@@ -512,7 +482,10 @@ impl DeskApp {
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(mark(&service.id, component_size::ICON_MD + space::S0_5U))
+                    .child(provider_mark(
+                        &service.id,
+                        component_size::ICON_MD + space::S0_5U,
+                    ))
                     .child(
                         div()
                             .relative()
@@ -616,7 +589,7 @@ impl DeskApp {
             .gap(px(GAP))
             .px(px(INSET))
             .pb(px(space::S2U))
-            .bg(rgb(palette.sunk));
+            .bg(palette.sidebar_bg());
         self.subscription_focus
             .rail
             .retain(|key, _| !key.selected(groups, visible).is_empty());
@@ -695,7 +668,7 @@ impl DeskApp {
                                 palette,
                             ),
                         ))
-                        .child(mark(&group.id, component_size::ICON_MD)),
+                        .child(provider_mark(&group.id, component_size::ICON_MD)),
                 );
         }
         if groups.len() > visible {
@@ -820,7 +793,7 @@ impl DeskApp {
                             .min_w_0()
                             .gap(px(space::S2U))
                             .when(single, |row| {
-                                row.child(mark(&groups[0].id, component_size::ICON_MD))
+                                row.child(provider_mark(&groups[0].id, component_size::ICON_MD))
                             })
                             .child(
                                 div()

@@ -1857,6 +1857,42 @@ pub fn render_secondary_button(
     render_secondary_button_frame(id, palette).child(label.into())
 }
 
+pub(crate) fn render_navigation_item(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    selected: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let ink = if selected {
+        palette.selected_ink()
+    } else {
+        rgb(palette.text_primary)
+    };
+    div()
+        .id(id)
+        .tab_index(0)
+        .w_full()
+        .min_h(px(component_size::CONTROL_LG))
+        .flex()
+        .items_center()
+        .gap(px(space::S2_5U))
+        .px(px(space::S3U))
+        .py(px(space::S1U))
+        .rounded(px(radius::MD))
+        .border(px(border::HAIRLINE))
+        .border_color(crate::theme::transparent())
+        .text_size(px(type_scale::BODY))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(ink)
+        .when(selected, |d| d.bg(palette.selected_surface()))
+        .when(!selected, |d| d.hover(|s| s.bg(palette.sidebar_hover_bg())))
+        .focus(|s| s.border_color(rgb(palette.ring)))
+        .cursor_pointer()
+        .child(icon_svg(icon, component_size::ICON_LG, Hsla::from(ink)))
+        .child(div().flex_1().min_w_0().child(label))
+}
+
 pub(crate) fn render_settings_button(
     id: &'static str,
     title: &'static str,

@@ -17,8 +17,10 @@ pub(crate) struct ShellMetrics {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SidebarMetrics {
     pub logo: f32,
+    pub max_width: f32,
 }
 
 impl ShellMetrics {
@@ -43,6 +45,33 @@ pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
     std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../../../design/tokens/web-shell.json"))
             .expect("invalid shared shell dimensions")
+    });
+
+struct ShellColors {
+    sidebar: u32,
+    canvas: u32,
+}
+
+static SHELL_COLORS: std::sync::LazyLock<(ShellColors, ShellColors)> =
+    std::sync::LazyLock::new(|| {
+        let tokens: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../design/tokens/preview.json"))
+                .expect("invalid shared shell palette");
+        let read = |mode: &str| {
+            let color = |key: &str| {
+                let value = tokens[mode][key]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('#'))
+                    .filter(|s| s.len() == 6)
+                    .expect("missing shell RGB");
+                u32::from_str_radix(value, 16).expect("invalid shell RGB")
+            };
+            ShellColors {
+                sidebar: color("sidebar"),
+                canvas: color("canvas"),
+            }
+        };
+        (read("dark"), read("light"))
     });
 
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
@@ -435,7 +464,6 @@ pub mod workspace_content {
         pub inset: f32,
     }
 
-    pub const RAIL: f32 = 272.0;
     pub const SECTION_SPACE: f32 = space::S6U + space::S0_5U;
     pub const SECTION_TOP: f32 = space::S5U + space::S0_5U;
     pub const REPORT_HEADER_GAP: f32 = space::S4U + space::S0_5U;
@@ -468,7 +496,7 @@ pub mod settings_layout {
 }
 
 pub mod stored_page_layout {
-    pub const CALLOUT_INSET: f32 = super::space::S2_5U - super::border::HAIRLINE / 2.0;
+    pub const CALLOUT_HEADER_GAP: f32 = super::space::S1_5U - super::border::HAIRLINE;
     pub const GRID_MIN: f32 = 760.0;
     pub const TITLE_MIN_WIDTH: f32 = 200.0;
     pub const CHART_MAX_HEIGHT: f32 = 64.0;
@@ -1134,6 +1162,25 @@ impl ThemePalette {
 
     pub fn selected_surface(&self) -> Rgba {
         rgb(self.brand_tile_bg)
+    }
+
+    fn shell(&self) -> &'static ShellColors {
+        match self.mode {
+            ThemeMode::Dark => &SHELL_COLORS.0,
+            ThemeMode::Light => &SHELL_COLORS.1,
+        }
+    }
+
+    pub fn sidebar_bg(&self) -> Rgba {
+        rgb(self.shell().sidebar)
+    }
+
+    pub fn workspace_header_bg(&self, settings: bool) -> Rgba {
+        rgb(if settings {
+            self.bg
+        } else {
+            self.shell().canvas
+        })
     }
 
     pub fn sidebar_active_bg(&self) -> Rgba {
@@ -2067,6 +2114,31 @@ mod tests {
             }
             assert_ne!(p.surface_elevated, p.surface_popover);
         }
+    }
+
+    #[test]
+    fn workspace_content_navigation_uses_shared_surface_and_readable_ink() {
+        for palette in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert_eq!(palette.workspace_header_bg(true), rgb(palette.bg));
+            assert_ne!(palette.sidebar_bg(), rgb(palette.sunk));
+            for surface in [
+                palette.sidebar_bg(),
+                palette.workspace_header_bg(false),
+                palette.workspace_header_bg(true),
+            ] {
+                assert!(contrast_ratio(rgb(palette.text_primary), surface) >= 4.5);
+                assert!(contrast_ratio(rgb(palette.text_secondary), surface) >= 4.5);
+                assert!(contrast_ratio(rgb(palette.ring), surface) >= 3.0);
+            }
+        }
+        assert_eq!(
+            LIGHT_PALETTE.workspace_header_bg(false),
+            rgb(LIGHT_PALETTE.surface_card)
+        );
+        assert_eq!(
+            DARK_PALETTE.workspace_header_bg(false),
+            rgb(DARK_PALETTE.bg)
+        );
     }
 
     #[test]

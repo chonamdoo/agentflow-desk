@@ -350,6 +350,23 @@ impl SettingsLink {
         }
     }
 
+    fn icon(&self) -> IconName {
+        match self.page {
+            SettingsPage::Native(SettingsTab::General) => IconName::Settings,
+            SettingsPage::Native(SettingsTab::Models) => IconName::Sessions,
+            SettingsPage::Native(SettingsTab::CodeReview) => IconName::Diff,
+            SettingsPage::Native(SettingsTab::Environment) => IconName::Shield,
+            SettingsPage::Native(SettingsTab::Media) => IconName::Alert,
+            SettingsPage::Native(SettingsTab::UpdatesNetwork) => IconName::Download,
+            SettingsPage::Native(SettingsTab::Shortcuts) => IconName::Terminal,
+            SettingsPage::ReviewOutcomes => IconName::Check,
+            SettingsPage::Flow => IconName::Play,
+            SettingsPage::Usage => IconName::Calendar,
+            SettingsPage::Bots => IconName::Bots,
+            SettingsPage::Connections => IconName::Link,
+        }
+    }
+
     fn shares_workspace_header(&self, viewport: f32, rail: f32) -> bool {
         self.page == SettingsPage::Native(SettingsTab::Models)
             && rail > 0.
@@ -15002,7 +15019,7 @@ impl DeskApp {
             if !visible {
                 0.
             } else if self.center_mode == CenterMode::Settings {
-                theme::workspace_content::RAIL
+                theme::SHELL_METRICS.sidebar.max_width
             } else {
                 rail_width(viewport)
             }
@@ -15010,7 +15027,7 @@ impl DeskApp {
             && self.center_mode == CenterMode::Bots
             && viewport >= DESKTOP_RAIL_MIN
         {
-            theme::workspace_content::RAIL
+            theme::SHELL_METRICS.sidebar.max_width
         } else if self.show_sidebar {
             SIDEBAR_WIDTH_PX
         } else {
@@ -15643,7 +15660,7 @@ impl DeskApp {
             .gap(px(space::S3U))
             .pl(px(header_pad_left))
             .pr(px(space::S4U))
-            .bg(rgb(palette.surface_card))
+            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
             .child(left)
@@ -18335,25 +18352,49 @@ impl DeskApp {
             .border_t_1()
             .border_color(rgba(palette.line))
             .child(
-                ui_components::render_settings_button(
+                ui_components::render_navigation_item(
                     "settings-workspace",
                     "작업으로 돌아가기",
+                    IconName::Home,
+                    false,
                     palette,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switch_session_submode(this.last_workspace_mode, window, cx);
-                })),
+                }))
+                .on_key_down(cx.listener(
+                    |this, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.switch_session_submode(this.last_workspace_mode, window, cx);
+                            cx.stop_propagation();
+                        }
+                    },
+                )),
             )
             .child(
                 div()
-                    .pt(px(space::S2U))
-                    .text_size(px(type_scale::BODY))
+                    .pb(px(space::S2U))
+                    .px(px(space::S2U))
+                    .text_size(px(type_scale::H2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("설정"),
             )
             .child(
-                ui_components::render_settings_button("settings-rail-find", "설정 검색", palette)
-                    .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
+                ui_components::render_navigation_item(
+                    "settings-rail-find",
+                    "설정 검색",
+                    IconName::Search,
+                    false,
+                    palette,
+                )
+                .border_color(rgba(palette.line2))
+                .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.find_settings(cx);
+                        cx.stop_propagation();
+                    }
+                })),
             );
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
@@ -18371,41 +18412,32 @@ impl DeskApp {
                 group = link.group;
                 nav = nav.child(
                     div()
-                        .pt(px(space::S3U))
+                        .pt(px(space::S4U))
                         .pb(px(space::S1U))
                         .px(px(space::S2U))
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.text_secondary))
                         .child(group),
                 );
             }
             nav = nav.child(
-                div()
-                    .id(link.title)
-                    .tab_index(0)
-                    .w_full()
-                    .px(px(space::S2U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .text_size(px(type_scale::BODY))
-                    .text_color(rgb(palette.fg))
-                    .when(page == link.page, |d| {
-                        d.bg(palette.selected_surface())
-                            .text_color(palette.selected_ink())
-                    })
-                    .when(page != link.page, |d| d.hover(|s| s.bg(rgb(palette.s2))))
-                    .focus(|s| s.border_1().border_color(palette.active_border()))
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
-                    )
-                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                        if matches!(e.keystroke.key.as_str(), "enter" | "space") {
-                            this.choose_settings_page(link.page, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(link.title),
+                ui_components::render_navigation_item(
+                    link.title,
+                    link.title,
+                    link.icon(),
+                    page == link.page,
+                    palette,
+                )
+                .gap(px(space::S4U))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
+                )
+                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                        this.choose_settings_page(link.page, cx);
+                        cx.stop_propagation();
+                    }
+                })),
             );
         }
         nav
@@ -25438,7 +25470,7 @@ mod tests {
     #[test]
     fn workspace_content_models_keep_navigation_when_the_toolbar_cannot_show_it() {
         let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
-        let rail = theme::workspace_content::RAIL;
+        let rail = theme::SHELL_METRICS.sidebar.max_width;
         let split = theme::workspace_content::WIDE_HEADER_MIN + rail;
         assert!(models.shares_workspace_header(split, rail));
         assert!(!models.shares_workspace_header(split - space::S1U, rail));
@@ -25450,7 +25482,8 @@ mod tests {
     #[test]
     fn workspace_content_caps_settings_without_a_visible_navigation_rail() {
         let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
-        let width = theme::workspace_content::WIDE_HEADER_MIN + theme::workspace_content::RAIL;
+        let width =
+            theme::workspace_content::WIDE_HEADER_MIN + theme::SHELL_METRICS.sidebar.max_width;
         let frame = |page: &SettingsLink, rail| {
             theme::workspace_content::settings(page.shares_workspace_header(width, rail))
         };
@@ -25459,13 +25492,13 @@ mod tests {
             theme::settings_layout::CARD_MAX_WIDTH_PX
         );
         assert_eq!(
-            frame(models, theme::workspace_content::RAIL).width,
+            frame(models, theme::SHELL_METRICS.sidebar.max_width).width,
             theme::thread_layout::READING_MAX_WIDTH_PX
         );
         assert_eq!(
             frame(
                 SettingsLink::current(SettingsPage::Usage),
-                theme::workspace_content::RAIL
+                theme::SHELL_METRICS.sidebar.max_width
             )
             .width,
             theme::settings_layout::CARD_MAX_WIDTH_PX

@@ -437,6 +437,8 @@ fn render_card(
                 .justify_center()
                 .items_end()
                 .p(px(space::S3U))
+                .border_1()
+                .border_color(rgba(p.line))
                 .bg(rgb(p.s1))
                 .rounded(px(radius::LG));
             for (idx, item) in card.rows.iter().enumerate() {
@@ -509,31 +511,46 @@ fn render_card(
             }
             panel.child(group)
         }
-        "Callout" => panel.child(
+        "Callout" => panel.gap(px(stored_page_layout::CALLOUT_HEADER_GAP)).child(
             div()
                 .rounded(px(radius::LG))
-                .bg(p.tint_bg(p.running))
+                .bg(p.selected_surface())
+                .text_color(p.selected_ink())
                 .border(px(crate::theme::border::HAIRLINE))
                 .border_color(p.tint_border(p.running))
                 .px(px(space::S3U))
-                .py(px(stored_page_layout::CALLOUT_INSET))
+                .py(px(space::S2_5U))
                 .line_height(px(type_scale::LH_BODY))
                 .child(card.rows[0][0].clone()),
         ),
         "DataTable" => {
+            let mut table = div()
+                .flex()
+                .flex_col()
+                .rounded(px(radius::MD))
+                .border_1()
+                .border_color(rgba(p.line));
             for (n, row) in card.rows.iter().enumerate() {
-                panel = panel.child(
+                table = table.child(
                     div()
                         .flex()
                         .w_full()
                         .flex_wrap()
                         .gap(px(space::S2U))
-                        .border_b_1()
-                        .border_color(rgba(p.line))
+                        .when(n + 1 < card.rows.len(), |r| {
+                            r.border_b_1().border_color(rgba(p.line))
+                        })
                         .p(px(space::S2U))
                         .text_size(px(type_scale::UI))
                         .bg(rgb(p.s1))
-                        .when(n == 0, |d| d.bg(rgb(p.s2)).font_weight(FontWeight::BOLD))
+                        .when(n == 0, |d| {
+                            d.rounded_t(px(radius::MD - crate::theme::border::HAIRLINE))
+                                .bg(rgb(p.s2))
+                                .font_weight(FontWeight::BOLD)
+                        })
+                        .when(n + 1 == card.rows.len(), |d| {
+                            d.rounded_b(px(radius::MD - crate::theme::border::HAIRLINE))
+                        })
                         .children(row.iter().map(|cell| {
                             div()
                                 .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
@@ -543,7 +560,7 @@ fn render_card(
                         })),
                 );
             }
-            panel
+            panel.child(table)
         }
         _ => {
             let paged = nav.is_some();
@@ -552,7 +569,9 @@ fn render_card(
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
-                    .p(px(space::S4U))
+                    .p(px(space::S4U - crate::theme::border::HAIRLINE))
+                    .border_1()
+                    .border_color(rgba(p.line))
                     .rounded(px(radius::MD))
                     .bg(rgb(p.s1))
                     .text_size(px(type_scale::UI))
