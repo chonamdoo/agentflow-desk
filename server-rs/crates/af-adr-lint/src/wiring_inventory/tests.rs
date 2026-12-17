@@ -2012,6 +2012,36 @@ export function Page() {
     };
     check(hook, ui, true, true);
     for (before, after) in [
+        (
+            "const gate = recallGate",
+            r#"id = "other.available"; const gate = recallGate"#,
+        ),
+        ("const state =", r#"id = "other.available"; const state ="#),
+        ("useRecallGate(id)", "useRecallGate(other)"),
+        (
+            "recallGate(capabilities, id, connection)",
+            "recallGate(capabilities, other, connection)",
+        ),
+        ("const state =", "const id = other; const state ="),
+    ] {
+        assert!(hook.contains(before));
+        check(&hook.replace(before, after), ui, false, false);
+    }
+    for extra in [
+        "const send = api.notes.add; send();",
+        "const send = getClient().notes.add; send();",
+        "const notes = getClient().notes; const send = notes.add; send();",
+        "let notes; notes = client.notes; const send = notes.add; send();",
+        "const notes = client.notes, send = notes.add; send();",
+        "const notes = client.notes; const send = notes.add; send();",
+        "const notes = client.notes; notes.add();",
+        "const notes = client.notes; const more = notes; const send = more.add; send();",
+        "function sibling() { notes.add(); } const notes = client.notes;",
+        "const notes = client.notes; function sibling() { const send = notes.add; send(); }",
+    ] {
+        check(hook, &format!("{ui} {extra}"), true, false);
+    }
+    for (before, after) in [
         ("return gate;", "return { ok: true };"),
         ("return gate;", "gate.ok = true; return gate;"),
         ("function useRecallGate", "function unrelated"),

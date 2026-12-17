@@ -111,18 +111,39 @@ pub(super) fn analyze_web_sources(
     Ok(())
 }
 
-fn checks_recall_gate(name: &str, body: &[WebTok]) -> bool {
-    let (binding, success) = match name {
+fn checks_recall_gate(name: &str, signature: &[WebTok], body: &[WebTok]) -> bool {
+    let (expected, binding, success): (&[&str], &str, &str) = match name {
         "recallGate" => (
+            &["capabilities", "id", "connection"],
             r#"const state = capabilityState(capabilities, id); if (state.state === "available")"#,
             "return { ok: true, capability: id };",
         ),
         "useRecallGate" => (
+            &["id"],
             "const gate = recallGate(snapshot.capabilities, id, connection);",
             "return gate;",
         ),
         _ => return false,
     };
+    let Some(open) = signature.iter().position(|tok| tok.is_punct(b'(')) else {
+        return false;
+    };
+    let Some(close) = matching_delim(signature, open, b'(', b')') else {
+        return false;
+    };
+    let params: Vec<_> = split_top_level(&signature[open + 1..close], b',', false)
+        .into_iter()
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    if params.len() != expected.len()
+        || params.iter().zip(expected).any(|(arg, &id)| {
+            tok_ident(arg, 0) != Some(id)
+                || (arg.len() > 1 && !tok_punct(arg, 1, b':'))
+                || arg.iter().any(|t| t.is_punct(b'='))
+        })
+    {
+        return false;
+    }
     let pattern = |code| extract_web_calls_with_offsets(code, "guard.ts").map(|f| f.toks);
     let (Ok(binding), Ok(success)) = (pattern(binding), pattern(success)) else {
         return false;
@@ -142,6 +163,12 @@ fn checks_recall_gate(name: &str, body: &[WebTok]) -> bool {
     let Some(start) = (0..body.len()).find(|&i| starts(&body[i..], &binding)) else {
         return false;
     };
+    if body[..start]
+        .iter()
+        .any(|tok| matches!(tok.ident(), Some("id" | "capabilityState" | "recallGate")))
+    {
+        return false;
+    }
     let after = start + binding.len();
     let mut guarded = false;
     for (i, tok) in body.iter().enumerate() {
@@ -197,7 +224,8 @@ fn collect_file_exports(
     let mut i = 0usize;
     while i < toks.len() {
         if let Some((name, start, end, next_i, is_default)) = parse_top_web_fn(toks, i) {
-            if rel_path.ends_with("/lib/recall.ts") && checks_recall_gate(&name, &toks[start..end])
+            if rel_path.ends_with("/lib/recall.ts")
+                && checks_recall_gate(&name, &toks[i..start], &toks[start..end])
             {
                 exports
                     .recall_checks
@@ -327,6 +355,43 @@ fn client_methods(pf: &mut ParsedWebFile, web_fns: &mut BTreeMap<FnKey, Vec<Site
     }
 }
 
+fn module_client_groups(toks: &[WebTok], module: &[usize]) -> BTreeMap<String, Option<WebVal>> {
+    let mut groups = BTreeMap::new();
+    for &i in module {
+        let Some(name) = tok_ident(toks, i) else {
+            continue;
+        };
+        if is_prop_access(toks, i) {
+            continue;
+        }
+        let eq = if i > 0 && matches!(tok_ident(toks, i - 1), Some("const" | "let" | "var")) {
+            skip_type_ann(toks, i + 1)
+        } else {
+            i + 1
+        };
+        if !tok_punct(toks, eq, b'=') || tok_punct(toks, eq + 1, b'=') {
+            continue;
+        }
+        let decl = &toks[eq + 1..find_decl_end(toks, eq + 1)];
+        let rhs = strip_outer_parens_and_ts(&decl[..find_top_level_stop(decl, 0, b",", false)]);
+        let group = match rhs {
+            [_, .., last] if is_prop_access(rhs, rhs.len() - 1) => {
+                last.ident().map(|s| WebVal::ClientGroup(s.into()))
+            }
+            [alias] => alias
+                .ident()
+                .and_then(|id| groups.get(id))
+                .cloned()
+                .flatten(),
+            _ => None,
+        };
+        if let Some(group) = group {
+            groups.insert(name.to_string(), Some(group));
+        }
+    }
+    groups
+}
+
 fn analyze_web_file(
     mut pf: ParsedWebFile,
     rel_path: &str,
@@ -348,30 +413,47 @@ fn analyze_web_file(
         })
         .collect();
     let mut tr = Tracker::new(keyed_calls, false);
+    let mut functions = Vec::new();
+    let mut module = Vec::new();
     let mut i = 0usize;
     while i < pf.toks.len() {
-        let Some((fn_name, b_start, b_close, next_i, _)) = parse_top_web_fn(&pf.toks, i) else {
-            if tok_ident(&pf.toks, i) == Some("client")
-                && is_member_dot(&pf.toks, i + 1)
-                && is_member_dot(&pf.toks, i + 3)
-                && let (Some(group), Some(member)) =
-                    (tok_ident(&pf.toks, i + 2), tok_ident(&pf.toks, i + 4))
-            {
-                let line = pf.lex.line_of_offset(pf.toks[i].offset);
-                add_sites(
-                    web_fns,
-                    rel_path,
-                    "<module>".into(),
-                    vec![(
-                        line,
-                        CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
-                        vec![],
-                    )],
-                );
-            }
+        if let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) {
+            functions.push((name, start, end));
+            i = next;
+        } else {
+            module.push(i);
             i += 1;
+        }
+    }
+    let groups = module_client_groups(&pf.toks, &module);
+    for i in module {
+        if !is_member_dot(&pf.toks, i + 1) {
+            continue;
+        }
+        let (Some(receiver), Some(member)) = (tok_ident(&pf.toks, i), tok_ident(&pf.toks, i + 2))
+        else {
             continue;
         };
+        let group = if is_prop_access(&pf.toks, i) {
+            receiver
+        } else if let Some(Some(WebVal::ClientGroup(group))) = groups.get(receiver) {
+            group
+        } else {
+            continue;
+        };
+        let line = pf.lex.line_of_offset(pf.toks[i].offset);
+        add_sites(
+            web_fns,
+            rel_path,
+            "<module>".into(),
+            vec![(
+                line,
+                CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
+                vec![],
+            )],
+        );
+    }
+    for (fn_name, b_start, b_close) in functions {
         let body = &pf.toks[b_start..b_close];
         let is_component = is_jsx_file && body_has_jsx(body);
         tr.sites.clear();
@@ -386,7 +468,7 @@ fn analyze_web_file(
             imports: &imports,
             ns_imports: &ns_imports,
             exports,
-            scopes: vec![BTreeMap::new()],
+            scopes: vec![groups.clone(), BTreeMap::new()],
             local_handlers: BTreeSet::new(),
             is_component,
             is_jsx_file,
@@ -395,7 +477,6 @@ fn analyze_web_file(
         ctx.scan_block_or_expr(body, true);
         let sites = std::mem::take(&mut ctx.tr.sites);
         add_sites(ctx.fns, rel_path, fn_name, sites);
-        i = next_i;
     }
     let mod_sites = tr.finish();
     if !mod_sites.is_empty() {
@@ -875,15 +956,12 @@ impl WebCtx<'_> {
                 .eval_cap(&toks[open + 1..toks.len() - 1])
                 .map(WebVal::Val);
         }
-        if toks.len() == 3 && is_member_dot(toks, 1) {
-            if tok_ident(toks, 0) == Some("client") {
-                return Some(WebVal::ClientGroup(tok_ident(toks, 2)?.into()));
-            }
-            if tok_ident(toks, 2) == Some("ok")
-                && let Some(WebVal::Gate(cap)) = self.eval_web(&toks[..1])
-            {
-                return Some(WebVal::Val(CapVal::single(cap, true)));
-            }
+        if toks.len() == 3
+            && is_member_dot(toks, 1)
+            && tok_ident(toks, 2) == Some("ok")
+            && let Some(WebVal::Gate(cap)) = self.eval_web(&toks[..1])
+        {
+            return Some(WebVal::Val(CapVal::single(cap, true)));
         }
         if toks.len() == 4
             && tok_ident(toks, 0) == Some("useRecallGate")
@@ -910,6 +988,12 @@ impl WebCtx<'_> {
         }
         if let Some(val) = match_ts_cap_expr(toks) {
             return Some(val);
+        }
+        if toks.len() >= 3
+            && is_prop_access(toks, toks.len() - 1)
+            && let Some(group) = tok_ident(toks, toks.len() - 1)
+        {
+            return Some(WebVal::ClientGroup(group.into()));
         }
         if toks.len() == 1
             && let Some(id) = tok_ident(toks, 0)
