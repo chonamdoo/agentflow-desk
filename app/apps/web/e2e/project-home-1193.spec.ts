@@ -129,9 +129,11 @@ async function expectStartComposer(page: Page, project?: string) {
   expect(overflow, "Page and start area must not scroll sideways").toEqual([0, 0]);
   const frame = await readableBox(composer);
   await expect(composer.getByTestId("execution-location-bar")).toHaveCount(0);
-  await expect(composer.getByText(/읽기 전용|^\/ 스킬$|^@ 멘션$/)).toHaveCount(0);
+  await expect(composer.getByText(/읽기 전용/)).toHaveCount(0);
+  await expect(composer.getByRole("button", { name: "@ 멘션" })).toBeVisible();
+  await expect(composer.getByRole("button", { name: "/ 스킬" })).toBeVisible();
   await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
-  const hint = composer.getByTestId("role-first-message-hint");
+  const hint = start.getByTestId("role-first-message-hint");
   await expect(hint).toHaveText(
     `메시지를 보내면 ${project ? "프로젝트" : "홈 대화"}가 시작됩니다.`,
   );
@@ -158,8 +160,10 @@ async function expectStartComposer(page: Page, project?: string) {
       )
       .toBeLessThanOrEqual(4);
   }
+  expect(guidance.top).toBeGreaterThanOrEqual(frame.bottom);
+  expect(guidance.left).toBeGreaterThanOrEqual(frame.left);
+  expect(guidance.right).toBeLessThanOrEqual(frame.right);
   for (const content of [
-    guidance,
     await visibleBox(composer.locator(".message-body")),
     await readableBox(composer.locator(".message-tools")),
   ]) {
@@ -199,12 +203,23 @@ async function expectSelectedCandidate(list: Locator) {
 async function expectToolbarRow(tools: Locator) {
   const frame = await readableBox(tools);
   const buttonRow = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
-    nodes.map((node) => {
-      const r = node.getBoundingClientRect();
-      return { center: r.y + r.height / 2, left: r.left, right: r.right };
-    }),
+    nodes
+      .filter((node) => !node.closest(".message-shortcuts"))
+      .map((node) => {
+        const r = node.getBoundingClientRect();
+        return { center: r.y + r.height / 2, left: r.left, right: r.right, top: r.top };
+      }),
   );
   expect(buttonRow.length).toBeGreaterThanOrEqual(2);
+  const shortcuts = tools.locator(".message-shortcuts button");
+  await expect(shortcuts).toHaveCount(2);
+  const mention = await touchBox(shortcuts.first());
+  const slash = await touchBox(shortcuts.last());
+  expect(mention.right).toBeLessThanOrEqual(slash.left);
+  expect(mention.top).toBeCloseTo(slash.top);
+  const first = buttonRow[0];
+  if (!first) throw new Error("Missing composer controls");
+  expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
   for (const [index, control] of buttonRow.entries()) {
     expect(Math.abs(control.center - (buttonRow[0]?.center ?? Number.NaN))).toBeLessThanOrEqual(1);
     expect(control.left).toBeGreaterThanOrEqual(buttonRow[index - 1]?.right ?? frame.left);
