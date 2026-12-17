@@ -230,7 +230,7 @@ struct PreferenceControls: View {
             Button("봇 목록 열기") { router.botsPath.removeAll(); router.selectedTab = .bots }
             Button("봇 카탈로그") { router.push(.botCatalog) }
         case .flow:
-            Button("예약 작업") { router.push(.schedules) }
+            EmptyView()
         case .device:
             let installed = InstalledAppIdentity.current()
             Button {
