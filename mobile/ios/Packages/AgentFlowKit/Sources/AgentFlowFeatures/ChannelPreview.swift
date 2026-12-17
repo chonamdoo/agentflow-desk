@@ -159,10 +159,10 @@ struct ChannelManagementPreview: View {
                     Image(systemName: "xmark").frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                 }.accessibilityLabel("미리보기 닫기")
             }
-            .padding(.leading, AgentFlowSpace.u4)
+            .padding(.horizontal, AgentFlowSpace.u3_5 + AgentFlowBorder.hairline)
             .padding(.vertical, AgentFlowSpace.u1_5)
             Divider()
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
                 HStack {
                     Image(systemName: "link")
                         .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
@@ -205,7 +205,8 @@ struct ChannelManagementPreview: View {
                     }
                 }
             }
-            .padding(AgentFlowSpace.u3_5)
+            .padding(.horizontal, AgentFlowSpace.u3_5 + AgentFlowBorder.hairline)
+            .padding(.vertical, AgentFlowSpace.u3_5)
         }.agentFlowCard(cornerRadius: AgentFlowRadius.lg)
     }
 

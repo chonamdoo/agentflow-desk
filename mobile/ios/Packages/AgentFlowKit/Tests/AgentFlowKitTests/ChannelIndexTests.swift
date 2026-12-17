@@ -33,6 +33,18 @@ final class ChannelIndexTests: XCTestCase {
         XCTAssertEqual(ChannelIndex(status: .active).filter(rows).map(\.id), ["installed-ok"])
     }
 
+    func testCardsDistinguishCatalogEntriesFromAccountStateAndActualBotAssignments() {
+        let guide = ChannelIndex.Entry.service("Gmail")
+        let account = ChannelIndex.Entry.channel(ConnectorHealthSummary(id: "g", kind: "gmail", label: "Inbox", transportMode: "oauth_polling", state: "disconnected"))
+        let disabled = ChannelIndex.Entry.installed(McpInstallSummary(installId: "a", titleKo: "Tool", transport: "stdio", riskTier: "read_only", pinnedVersion: "1", enabled: false, targetBotIds: ["x", "y"], lastTestOk: true))
+        XCTAssertEqual(account.name, guide.name)
+        XCTAssertTrue(guide.caption.contains("목록"))
+        XCTAssertTrue(account.caption.contains("미연결"))
+        XCTAssertEqual(account.summary, "Inbox · OAuth 동기화")
+        XCTAssertTrue(disabled.caption.contains("미연결"))
+        XCTAssertEqual(disabled.summary, "stdio · 연결된 봇 2개")
+    }
+
     func testSameProfileWithDifferentEnvironmentDoesNotShareChannelSheet() {
         let url = URL(fileURLWithPath: "/host")
         func scope(_ name: String) -> DirectoryScope {
