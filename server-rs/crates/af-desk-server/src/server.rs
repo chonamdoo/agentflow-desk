@@ -3391,6 +3391,7 @@ async fn handle_http_request(
         }
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
+                owner: crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor),
                 parts: &parts,
                 decoded_path: &auth_parts.decoded_path,
                 set_cookie: auth_parts.set_cookie.as_deref(),

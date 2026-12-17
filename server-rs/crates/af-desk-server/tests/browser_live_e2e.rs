@@ -134,6 +134,14 @@ fetch('/wait-otp-arm').then(() => {
 </form>"#,
                         ),
                         "/next" => ("Next Fixture", "<main><p>Navigated page body</p></main>"),
+                        "/decision" => (
+                            "Decision",
+                            r#"<main>Choose</main><script>
+fetch('/wait-otp-arm').then(()=>{document.body.style.background='green';requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/otp-armed')))});
+let pressed=false;
+onkeydown=e=>{pressed=e.key==='ArrowRight' && e.keyCode===39};
+onkeyup=e=>{if(pressed && e.key==='ArrowRight' && e.keyCode===39)fetch('/clicked-green');pressed=false}</script>"#,
+                        ),
                         "/color-click" => (
                             "Color Click Fixture",
                             "<main style=\"margin:0;width:100vw;height:100vh;background:#1d4ed8\" onclick=\"this.style.background='#16a34a';fetch('/clicked-green')\"><h1 style=\"margin:0;padding:24px;color:#ffffff\">Blue</h1></main>",
@@ -1211,6 +1219,148 @@ async fn recv_matching_frame(
         }
     }
     None
+}
+
+async fn decision_msg(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    value: Value,
+) -> Value {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+    loop {
+        let msg = next_ws_json(ws).await;
+        if matches!(
+            msg["type"].as_str(),
+            Some("decision.observed" | "decision.applied" | "error")
+        ) {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test]
+async fn visual_decision_delivers_only_the_current_choice_once() {
+    let h = TestHarness::start("wb-decision").await;
+    let fixture = FixtureServer::start().await;
+
+    let proj_dir = h.root.join("proj-decision");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+    let (st, proj) = h
+        .json_req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "WB Decision", "path": proj_dir })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, s1) = h
+        .json_req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({ "projectId": project_id, "title": "WB Decision Session" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{s1}");
+    let sid = s1["session"]["id"].as_str().expect("sid").to_string();
+
+    let (st, open_resp) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/open"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{open_resp}");
+
+    let (st, nav_resp) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/navigate"),
+            Some(json!({ "url": fixture.url("/decision") })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{nav_resp}");
+    let url = format!("/ws/browser?sessionId={sid}&native=1");
+    let mut ws = h.connect_ws(&url).await;
+    let mut other = h.connect_ws(&url).await;
+    let observe = || json!({"type":"decision.observe"});
+    let apply = |ticket: &Value, answer: &str| {
+        json!({
+            "type":"decision.apply","observationId":ticket["observationId"],"answer":answer
+        })
+    };
+    let right = r#"{"choice":"right"}"#;
+    let first = decision_msg(&mut ws, observe()).await;
+    assert_eq!(first["type"], "decision.observed", "{first}");
+    assert_eq!(first["mediaType"], "image/png");
+    let second = decision_msg(&mut other, observe()).await;
+    assert_eq!(second["type"], "decision.observed");
+    let stale = decision_msg(&mut ws, apply(&first, right)).await;
+    assert_eq!(stale["code"], "stale_observation");
+    let bad = decision_msg(
+        &mut other,
+        apply(&second, r#"{"choice":"left","choice":"right"}"#),
+    )
+    .await;
+    assert_eq!(bad["code"], "invalid_visual_decision");
+    let interrupted = decision_msg(&mut ws, observe()).await;
+    other
+        .send(Message::Text(
+            json!({"type":"input","input":{"type":"key.up","key":"Shift","code":"ShiftLeft"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let barrier = decision_msg(&mut other, json!({"type":"decision.apply"})).await;
+    assert_eq!(barrier["code"], "stale_observation");
+    let stale = decision_msg(&mut ws, apply(&interrupted, right)).await;
+    assert_eq!(stale["code"], "stale_observation");
+    let before = decision_msg(&mut ws, observe()).await;
+    fixture.arm_otp.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), fixture.otp_armed.notified())
+        .await
+        .expect("page changed without navigation");
+    let stale = decision_msg(&mut ws, apply(&before, right)).await;
+    assert_eq!(stale["code"], "stale_observation", "{stale}");
+    for answer in [r#"{"choice":"stop"}"#, r#"{"choice":"wait"}"#] {
+        let frame = decision_msg(&mut ws, observe()).await;
+        let result = decision_msg(&mut ws, apply(&frame, answer)).await;
+        assert_eq!(result["sent"], false, "{result}");
+    }
+    assert_eq!(fixture.clicked_green.load(Ordering::Relaxed), 0);
+    let frame = decision_msg(&mut ws, observe()).await;
+    let result = decision_msg(&mut ws, apply(&frame, right)).await;
+    assert_eq!(result["sent"], true, "{result}");
+    let replay = decision_msg(&mut ws, apply(&frame, right)).await;
+    assert_eq!(replay["code"], "stale_observation");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.clicked_green.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("ArrowRight reached the page");
+    assert_eq!(fixture.clicked_green.load(Ordering::Relaxed), 1);
+    let (status, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/navigate"),
+            Some(json!({"url":fixture.url("/login")})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let blocked = decision_msg(&mut ws, observe()).await;
+    assert_eq!(blocked["code"], "sensitive_page");
+    assert!(blocked.get("data").is_none());
+    drop((ws, other));
+    h.shutdown().await;
 }
 
 #[tokio::test]

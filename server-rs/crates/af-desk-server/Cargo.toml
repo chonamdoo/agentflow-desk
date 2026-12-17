@@ -33,6 +33,7 @@ futures-util = { version = "0.3", features = ["sink", "std"] }
 getrandom = { version = "0.4", features = ["std"] }
 http = "1"
 http-body-util = "0.1"
+icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 idna = "1"

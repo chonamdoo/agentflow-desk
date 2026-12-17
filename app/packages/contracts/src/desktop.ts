@@ -314,6 +314,7 @@ export type NativeBrowserShortcut = z.infer<typeof NativeBrowserShortcut>;
  * Alt: typing in the page is never taken away.
  */
 export const NATIVE_BROWSER_APP_SHORTCUTS = [
+  "mod+1",
   "mod+k",
   "mod+shift+l",
   "mod+,",

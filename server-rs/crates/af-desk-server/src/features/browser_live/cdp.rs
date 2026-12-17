@@ -1,3 +1,5 @@
+pub(super) mod boxing;
+pub(super) mod decision;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -130,6 +132,7 @@ struct TabInternal {
 }
 
 struct SharedCdpState {
+    decision_epoch: u64,
     tabs: Vec<TabInternal>,
     next_tab_num: u64,
     dialogs: BTreeMap<String, BrowserDialogDto>,
@@ -147,6 +150,7 @@ struct ActiveScreencast {
 }
 
 struct CdpCommand {
+    decision: Option<decision::KeyDecision>,
     method: &'static str,
     params: Value,
     session: Option<String>,
@@ -183,6 +187,7 @@ impl LiveCdpClient {
         let (ack_tx, ack_rx) = mpsc::channel(64);
         let (events, _) = broadcast::channel(64);
         let shared = Arc::new(Mutex::new(SharedCdpState {
+            decision_epoch: 0,
             tabs: Vec::new(),
             next_tab_num: 1,
             dialogs: BTreeMap::new(),
@@ -220,10 +225,26 @@ impl LiveCdpClient {
         params: Value,
         session: Option<String>,
     ) -> LiveBrowserResult<Value> {
+        if method.starts_with("Input.")
+            || matches!(
+                method,
+                "Target.activateTarget"
+                    | "Target.closeTarget"
+                    | "Target.createTarget"
+                    | "Page.navigate"
+                    | "Page.navigateToHistoryEntry"
+                    | "Page.reload"
+                    | "Page.handleJavaScriptDialog"
+                    | "Emulation.setDeviceMetricsOverride"
+            )
+        {
+            self.shared.lock().await.decision_epoch += 1;
+        }
         tokio::time::timeout(CDP_TIMEOUT, async {
             let (reply, response) = oneshot::channel();
             self.commands
                 .send(CdpCommand {
+                    decision: None,
                     method,
                     params,
                     session,
@@ -1176,21 +1197,20 @@ impl CdpConnection {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { return };
-                    let result = tokio::time::timeout(CDP_TIMEOUT, self.exchange(&command)).await;
+                    let result = self.execute(&command).await;
                     match result {
-                        Ok(Ok(payload)) => {
+                        Ok(payload) => {
                             let res = payload
                                 .get("result")
                                 .cloned()
                                 .ok_or_else(|| LiveBrowserError::gateway(format!("Browser command failed: {}", command.method)));
                             let _ = command.reply.send(res);
                         }
-                        Ok(Err(err)) => {
+                        Err(err) if err.code == "stale_observation" => {
                             let _ = command.reply.send(Err(err));
-                            return;
                         }
-                        Err(_) => {
-                            let _ = command.reply.send(Err(LiveBrowserError::timeout("Browser command timed out")));
+                        Err(err) => {
+                            let _ = command.reply.send(Err(err));
                             return;
                         }
                     }
@@ -1246,6 +1266,15 @@ impl CdpConnection {
         };
         let params = &value["params"];
         let event_session = value.get("sessionId").and_then(Value::as_str);
+        if matches!(
+            method,
+            "Page.frameNavigated"
+                | "Page.navigatedWithinDocument"
+                | "Page.javascriptDialogOpening"
+                | "Target.detachedFromTarget"
+        ) {
+            self.shared.lock().await.decision_epoch += 1;
+        }
         match method {
             "Page.screencastFrame" => {
                 let Some(data) = params.get("data").and_then(Value::as_str) else {

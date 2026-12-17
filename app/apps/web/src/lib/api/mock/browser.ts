@@ -112,6 +112,7 @@ export function mockBrowserApi(): BrowserApi {
           l("open");
           return () => {};
         },
+        decision: () => false,
         input: () => b.tick(),
         watch: () => {},
         unwatch: () => {},

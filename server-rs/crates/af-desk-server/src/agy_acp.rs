@@ -3560,6 +3560,10 @@ async fn build_acp_prompt_blocks(
     blocks
 }
 
+fn has_one_inline_image(blocks: &[Value]) -> bool {
+    matches!(blocks,[text,image] if text["type"]=="text" && image["type"]=="image" && image["data"].as_str().is_some_and(|data|!data.is_empty()))
+}
+
 fn acp_initialize_params() -> Value {
     json!({
         "protocolVersion": ACP_PROTOCOL_VERSION,
@@ -3615,6 +3619,12 @@ where
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_blocks =
         build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await;
+    if matches!(plan.routing, Some(RoutingToolset::Boxing)) && !has_one_inline_image(&prompt_blocks)
+    {
+        return Err(AcpFailure::Protocol(
+            "Boxing requires an inline image".to_owned(),
+        ));
+    }
     let prompt_params = json!({
         "sessionId": opened.session_id,
         "prompt": prompt_blocks,
@@ -4240,7 +4250,8 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
-    state.has_attachments = !request.plan.attachments.is_empty();
+    state.has_attachments = !request.plan.attachments.is_empty()
+        && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
@@ -4615,6 +4626,52 @@ mod tests {
                 { "optionId": "reject-1", "kind": "reject_once" }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn boxing_grants_only_the_session_control_tool() {
+        let server = RoutingMcpServer::start(RoutingToolset::Boxing)
+            .await
+            .unwrap();
+        let mut state = TurnState::new(
+            ToolProfile::NoTools,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("bout".into());
+        state.capture_updates = true;
+        state.routing = Some(RoutingAttachment::new(&server));
+        let decide = |call: Value| {
+            let params = json!({"sessionId":"bout","toolCall":call,"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]});
+            let reply: Value = serde_json::from_str(&state.answer_request(
+                &json!(1),
+                "session/request_permission",
+                &params,
+            ))
+            .unwrap();
+            reply["result"]["outcome"]["optionId"].clone()
+        };
+        for kind in ["read", "edit", "execute", "fetch", "web"] {
+            assert_eq!(
+                decide(
+                    json!({"toolCallId":"1","kind":kind,"title":"Run mcp_afdesk_submit_boxing_moves"})
+                ),
+                "no"
+            );
+        }
+        for (tool, expected) in [
+            ("submit_boxing_moves", "yes"),
+            ("delegate_subagents", "no"),
+            ("room_route", "no"),
+        ] {
+            assert_eq!(
+                decide(
+                    json!({"toolCallId":"2","_meta":{"is_mcp_tool_call":true,"mcp":{"server":"afdesk","tool":tool}}})
+                ),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -8284,6 +8341,8 @@ done
                 .unwrap_or_default()
                 .contains(&png_path.display().to_string())
         );
+        assert!(has_one_inline_image(&blocks_supported));
+        assert!(!has_one_inline_image(&blocks_supported[..1]));
         assert_eq!(blocks_supported[1]["type"], "image");
         assert_eq!(blocks_supported[1]["mimeType"], "image/png");
         assert_eq!(blocks_supported[1]["data"], encode_base64(&png_bytes));

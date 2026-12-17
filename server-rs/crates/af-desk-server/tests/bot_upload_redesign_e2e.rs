@@ -29,6 +29,10 @@ impl Fixture {
     }
 
     async fn open(root: PathBuf) -> Self {
+        Self::open_with_discovery(root, true).await
+    }
+
+    async fn open_with_discovery(root: PathBuf, disable_discovery: bool) -> Self {
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create lock dir");
         let server = spawn_server_with_isolated_discovery(
@@ -52,7 +56,7 @@ impl Fixture {
             },
             root.join("home"),
             root.join("bin"),
-            true,
+            disable_discovery,
         )
         .await
         .expect("start server");
@@ -499,4 +503,74 @@ async fn g15_recovery_counterexample_real_server_restart_preserves_reoccupied_an
     assert!(!blocked_q.exists());
 
     fixture.finish().await;
+}
+
+#[tokio::test]
+async fn visual_decision_needs_a_subscription_and_forces_read_only() {
+    let root = std::env::temp_dir().join(format!("af-choice-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    let bin = root.join("bin/codex");
+    fs::write(&bin, r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *initialize*) echo '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"test"}}' ;;
+    *account/read*) echo '{"jsonrpc":"2.0","id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;
+    *model/list*) echo '{"jsonrpc":"2.0","id":2,"result":{"data":[{"model":"gpt-5.4","displayName":"Test","isDefault":true}],"nextCursor":null}}'; break ;;
+  esac
+done
+"#).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let f = Fixture::open_with_discovery(root, false).await;
+    let script = f.root.join("fake-cli.sh");
+    fs::write(&script,r#"#!/bin/sh
+case " $* " in
+    *" --sandbox read-only "*) ;;
+    *) exit 12 ;;
+esac
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--output-schema" ] && [ -s "$2" ]; then
+        echo '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"choice\":\"left\"}"}}'
+        exit 0
+    fi
+    shift
+done
+exit 13
+"#).unwrap();
+    let (status,bot) = f.request(Method::POST,"/api/bots",json!({"botId":"vision","slug":"vision","displayName":"Vision","agentHarness":"codex","writeMode":"workspace_write"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let path = "/api/bots/vision/messages";
+    let mut body = json!({"visualDecision":"horizontal","content":"Choose","clientMessageId":"choice-one","modelSelection":{"provider":"codex","model":"gpt-5.4"},"attachments":[{"name":"test.png","mimeType":"image/png","dataBase64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF7sAAAAASUVORK5CYII="}]});
+    let (status, error) = f.request(Method::POST, path, body.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_visual_decision");
+    assert_eq!(f.snapshot_counts(), (0, 0, 0, 0, 0, 0));
+    let (_, catalog) = f
+        .request(Method::GET, "/api/bots/vision/chat-models", Value::Null)
+        .await;
+    body["modelSelection"]["accountId"] = json!("host:codex");
+    let (status, posted) = f.request(Method::POST, path, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{posted} {catalog}");
+    let id = &posted["assistantMessage"]["messageId"];
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let (_, messages) = f.request(Method::GET, path, Value::Null).await;
+            let reply = messages["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["messageId"] == *id)
+                .unwrap();
+            if reply["isFinal"] == true {
+                assert_eq!(reply["phase"], "done", "{reply}");
+                assert_eq!(reply["content"], r#"{"choice":"left"}"#);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.finish().await;
 }

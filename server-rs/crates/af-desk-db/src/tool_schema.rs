@@ -45,6 +45,25 @@ pub fn validate_args(args: &Value, input_schema: &Value) -> Result<(), ToolSchem
     }
 }
 
+pub fn computer_click_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["bundleId"],
+        "properties": {
+            "bundleId": { "type": "string", "minLength": 1 },
+            "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+            "refId": { "type": "string", "minLength": 1 },
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "button": { "type": "string", "enum": ["left", "right"] },
+            "doubleClick": { "type": "boolean" },
+            "backgroundButton": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "restorePreviousApp": { "type": "boolean" }
+        },
+        "additionalProperties": false
+    })
+}
+
 pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
     match tool_name {
         "get_qa_request" => Some(json!({
@@ -97,21 +116,7 @@ pub fn builtin_tool_input_schema(tool_name: &str) -> Option<Value> {
             },
             "additionalProperties": false
         })),
-        "computer_click" => Some(json!({
-            "type": "object",
-            "required": ["bundleId"],
-            "properties": {
-                "bundleId": { "type": "string", "minLength": 1 },
-                "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                "refId": { "type": "string", "minLength": 1 },
-                "x": { "type": "number" },
-                "y": { "type": "number" },
-                "button": { "type": "string", "enum": ["left", "right"] },
-                "doubleClick": { "type": "boolean" },
-                "restorePreviousApp": { "type": "boolean" }
-            },
-            "additionalProperties": false
-        })),
+        "computer_click" => Some(computer_click_input_schema()),
         "computer_set_value" => Some(json!({
             "type": "object",
             "required": ["bundleId", "refId", "value"],

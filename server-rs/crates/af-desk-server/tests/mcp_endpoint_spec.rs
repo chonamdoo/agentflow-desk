@@ -246,6 +246,15 @@ async fn mcp_tools_list_schemas_and_initialize_capabilities_conform() {
         );
     }
 
+    let click = tools
+        .iter()
+        .find(|t| t["name"] == "computer_click")
+        .unwrap();
+    assert_eq!(
+        click["inputSchema"]["properties"]["backgroundButton"]["type"],
+        "string"
+    );
+
     for expected_desk_tool in [
         "desk.snapshot",
         "desk.projects.list",
@@ -784,6 +793,59 @@ async fn mcp_tool_failures_return_is_error_true_and_qa_mobile_rejects_bad_bot_id
         blocked_computer_json["result"]["structuredContent"]["status"],
         "denied"
     );
+
+    for (params, valid) in [
+        (
+            json!({"windowId": 17, "backgroundButton": "새로고침"}),
+            true,
+        ),
+        (json!({"backgroundButton": "새로고침"}), false),
+        (json!({"windowId": 17, "backgroundButton": "  "}), false),
+        (json!({"windowId": 0, "backgroundButton": "A"}), false),
+        (json!({"windowId": 2.5, "backgroundButton": "A"}), false),
+        (
+            json!({"windowId": 17, "backgroundButton": "A\u{200b}B"}),
+            false,
+        ),
+        (
+            json!({"windowId": 17, "backgroundButton": "A".repeat(257)}),
+            false,
+        ),
+        (
+            json!({"windowId": 17, "backgroundButton": "새로고침", "approvalId": "test"}),
+            true,
+        ),
+        (
+            json!({"windowId": 17, "backgroundButton": "새로고침", "refId": "n1"}),
+            false,
+        ),
+        (
+            json!({"windowId": 17, "backgroundButton": "새로고침", "x": 1, "y": 2}),
+            false,
+        ),
+    ] {
+        let mut arguments = params;
+        arguments["botId"] = json!(bot_id);
+        arguments["bundleId"] = json!("com.1password.1password");
+        let reply = post_json(
+            port,
+            Some(TEST_TOKEN),
+            &json!({
+                "jsonrpc": "2.0", "id": 108, "method": "tools/call",
+                "params": {"name": "computer_click", "arguments": arguments}
+            }),
+        )
+        .await
+        .json();
+        if valid {
+            assert_eq!(
+                reply["result"]["structuredContent"]["status"], "denied",
+                "{reply}"
+            );
+        } else {
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        }
+    }
 
     let bad_png =
         build_qa_mobile_screenshot_output("ios", "SIM-1", b"not-a-png").into_tool_call_result();

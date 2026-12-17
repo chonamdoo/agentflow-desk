@@ -16,6 +16,8 @@ import { type CodeDenClient, useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { LOCAL_CONFLICT_PREFIX } from "@/lib/new-session";
 
+export class StaleConflictAttemptError extends Error {}
+
 const startedBy = {
   user: "You",
   orchestrator: "The orchestrator",
@@ -104,7 +106,10 @@ export function ConflictCard({
         });
       }
     },
-    onError: (e) => toast.error("Couldn't resolve the conflict", { description: e.message }),
+    onError: (error, _decision, origin) => {
+      if (error instanceof StaleConflictAttemptError || active.current !== origin?.id) return;
+      toast.error("Couldn't resolve the conflict", { description: error.message });
+    },
   });
   const choose = (decision: ConflictDecision) => {
     if (queryClient.isMutating({ mutationKey })) return;

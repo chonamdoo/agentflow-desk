@@ -30,6 +30,10 @@ struct ViewerSettings {
 }
 
 struct ViewerLoopState {
+    owner: bool,
+    round: super::cdp::decision::Round,
+    previous: Option<super::cdp::boxing::Move>,
+    observation: Option<super::cdp::decision::Observation>,
     session_id: String,
     viewer_id: String,
     wants_watch: bool,
@@ -59,6 +63,7 @@ impl Drop for ViewerRegistrationGuard {
 
 pub async fn serve_workbench_browser_ws(
     upgraded: Upgraded,
+    owner: bool,
     db: Arc<DeskDb>,
     manager: Option<Arc<LiveBrowserManager>>,
     raw_query: Option<String>,
@@ -103,6 +108,10 @@ pub async fn serve_workbench_browser_ws(
     let open_on_connect = query.get("open").map(String::as_str) == Some("1");
     let native = query.get("native").map(String::as_str) == Some("1");
     let mut viewer = ViewerLoopState {
+        owner,
+        round: Default::default(),
+        previous: None,
+        observation: None,
         session_id: session_id.clone(),
         viewer_id: format!("ui-{}", Uuid::new_v4()),
         wants_watch: !native,
@@ -270,7 +279,36 @@ async fn handle_client_message(
     let Some(msg_type) = msg.get("type").and_then(Value::as_str) else {
         return send_error(ws, "bad_message", "Missing message type").await;
     };
+    let pending = viewer.observation.take();
     match msg_type {
+        "decision.observe" | "decision.apply" => {
+            let Some(cdp) = slot.active_cdp().await else {
+                return send_error(ws, "browser_not_open", "Session browser is not open").await;
+            };
+            let result = if msg_type == "decision.observe" {
+                let mode = msg.get("game").map(|v| v.as_str().unwrap_or(""));
+                if mode.is_some() && !viewer.owner {
+                    return send_error(ws, "owner_required", "Owner required").await;
+                }
+                cdp.observe_decision(mode, viewer.previous, &mut viewer.round)
+                    .await
+                    .map(|(ticket, payload)| {
+                        if mode != Some("prepare") {
+                            viewer.observation = Some(ticket);
+                        }
+                        payload
+                    })
+            } else {
+                cdp.apply_decision(pending, msg).await.inspect(|result| {
+                    viewer.previous = serde_json::from_value(result["choice"].clone()).ok();
+                    viewer.round.confirm(result);
+                })
+            };
+            match result {
+                Ok(payload) => send_json(ws, &payload).await,
+                Err(err) => send_error(ws, err.code, &err.message).await,
+            }
+        }
         "open" => {
             let url = msg
                 .get("url")

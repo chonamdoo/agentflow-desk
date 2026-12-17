@@ -111,6 +111,11 @@ public final class RPCDispatcher: Sendable {
         let bundleId = try requiredString(params, key: "bundleId")
         try SafetyGuards.ensureAppAllowed(bundleId: bundleId)
 
+        if params.objectValue?["backgroundButton"] != nil {
+            let request = try BackgroundButton(params)
+            return try JSONValue.fromEncodable(driver.pressBackgroundButton(bundleId: bundleId, request: request))
+        }
+
         let rawRefId = params.string(forKey: "refId")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let refId = (rawRefId?.isEmpty ?? true) ? nil : rawRefId
         let xValue = params.double(forKey: "x")

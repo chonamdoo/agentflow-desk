@@ -5908,6 +5908,34 @@ async fn handle_bot_subroute(
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
+            if let Some(mode) = body.get("visualDecision") {
+                if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                    return Some(ctx.err(
+                        StatusCode::FORBIDDEN,
+                        "owner_required",
+                        "Owner required",
+                    ));
+                }
+                if mode
+                    != (if selection.as_ref().is_some_and(|m| {
+                        m.provider == crate::providers::SupportedProvider::Agy.id()
+                    }) {
+                        "boxing"
+                    } else {
+                        "horizontal"
+                    })
+                    || !selection.as_ref().is_some_and(
+                        crate::bot_chat_runner::visual_decision::supported_subscription,
+                    )
+                    || !matches!(uploads.files(), [image] if image.is_image)
+                {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_visual_decision",
+                        "Expected a matching decision mode, one image and a supported subscription model",
+                    ));
+                }
+            }
             let bid_check = bot_id.clone();
             let sel_prov_check = selection.as_ref().map(|s| s.provider.clone());
             let body_check = body.clone();

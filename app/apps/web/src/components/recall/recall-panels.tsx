@@ -360,7 +360,7 @@ export function QuoteDraftBanner({
     >
       {blocked && (
         <div role="alert" data-testid="recall-send-blocked" data-reason={blocked}>
-          <p className="font-medium text-[var(--needs)]">{copy.quoteBlocked}</p>
+          <p className="font-medium text-[var(--needs)]">{copy.sendBlocked}</p>
           <p className="text-[var(--fg2)]">{copy.reasons[blocked]}</p>
         </div>
       )}

@@ -97,6 +97,7 @@ export function openBrowserSocket(
       listener(state);
       return () => states.delete(listener);
     },
+    decision: (command) => send(command, false),
     input: (input) => send({ type: "input", input }, false),
     watch: (settings) => send({ type: "watch", settings }, true),
     unwatch: () => send({ type: "unwatch" }, true),

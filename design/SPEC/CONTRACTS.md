@@ -2447,30 +2447,45 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 47. 개인 대화 말투 제안 Phase 1 — 직접 예문 MVP 서버 계약 (`#1082` 선택지 (가))
 
-이 절은 `#1082`의 Phase 1 범위만 정한다. 서버가 허용된 신호만 집계하고, 규칙으로 제안 여부를 정하고, 한 기기에만 표시 권리를 주고, 사용자가 직접 입력한 예문만 저장한다. 화면 설계는 `#1401`이 다룬다.
+이 절은 `#1082`의 직접 예문 범위와 `#1748`의 서버 완성 신호를 정한다. 서버가 허용된 신호만 집계하고, 규칙으로 제안 여부를 정하고, 한 기기에만 표시 권리를 주고, 사용자가 직접 입력한 예문만 저장한다. 화면 설계는 `#1401`이 다룬다.
 
 ### 47.1 범위와 Phase 2 이연
 
-- **포함:** 신호 기록, 규칙 기반 제안 판정, 24시간 전역 상한, 기능별 7일 재노출 금지, 단일 기기 표시 권리, 소유자 전용 직접 예문 저장·삭제·철회.
-- **Phase 2로 미룸:** 메일 보낸편지함 커넥터 범위(목록 조회·선택 본문 분석 동의), AI 선택과 무추천·규칙·AI A/B 비교 실험, 웹·Mac·Android·iOS 4플랫폼 UI.
+- **포함:** 신호 기록, 규칙 기반 제안 판정, 24시간 전역 상한, 기능별 7일 재노출 금지, 단일 기기 표시 권리, 본인 계정에 연결된 기기의 직접 예문 저장·삭제·철회와 기기별 접근 승인·취소.
+- **Phase 2로 미룸:** 메일 보낸편지함 커넥터 범위(목록 조회·선택 본문 분석 동의), AI 선택과 무추천·규칙·AI A/B 비교 실험, 예문 관리·기기 권한 이외의 추천 카드 UI.
 - **하지 않음:** 메일·주소록·키 입력·그룹 기록 수집, 원문 저장, 발송 API 호출, 모델 호출. 추천 카드에서 발송하지 않는다.
 
 ### 47.2 기능 표지와 접근 권한
 
 1. 표지는 §28의 `personal_assist.reply_style`(`CapabilityId::PersonalAssistReplyStyle`)이다. 기본 `disabled`이면 모든 `/api/personal-assist/**` 요청은 작업 없이 `503 capability_unavailable`(`reason: "disabled"`)이다. 핸들러도 같은 표지를 다시 확인한다.
-2. 표지가 `available`이어도 소유자 행위자(`desktop_owner:*`, `ssh_attach:*`)만 쓸 수 있다. 그 밖의 행위자(`mobile:*`, 봇, QA 노드 등)는 `403 owner_required`다.
-3. 판정 순서: 표지(503) → 소유자(403) → 본문 형식(400) → 값 검증(422) → 상태 충돌(404·409·410).
+2. 표지가 `available`이면 웹·Mac·Android·iOS에 같은 계정 경계를 적용한다. 서버가 인증한 소유자 세션(`desktop_owner:*`·`ssh_attach:*`)과 소유자가 본인 계정에 연결한 쓰기 가능한 `mobile:standard` 세션만 해당 계정의 판정·표시·피드백·선호와 예문 조회·저장·삭제·철회를 허용한다. 모바일 범위만으로 소유자를 추정하지 않는다. 읽기 전용·봇·QA·미연결 기기는 `403 owner_required`다. 이 허용은 다른 소유자 전용 기능과 신호 신고에 적용하지 않는다.
+   - 서버는 유효한 세션에서 연결한 계정과 기기 식별자를 구한다. 요청의 `accountId`나 `deviceId`는 권한 근거가 아니다. 연결이 확인되지 않거나 다른 계정을 지정하면 조회와 변경을 거절한다. 식별자로 찾은 예문과 제안도 현재 계정에 속해야 한다. 다른 계정의 항목은 없는 항목과 같은 404다.
+   - 서버는 기기 접근 승인 취소·연결 해제와 읽기·쓰기 확정을 직렬화한다. 취소 전에 시작한 요청도 확정과 응답 직전에 같은 승인 세대인지 다시 확인한다. 취소 후 재허용해도 예전 세대의 결과는 폐기한다. 새 승인은 현재 연결에서 가능하다. 기기 연결 해제 후에는 새 세션이 필요하다.
+3. 전환이 끝나지 않았거나 실패하면 모든 §47 요청은 503이다. 전환 성공 후 폐기된 신고는 표지 비활성 503, 인증된 소유자 이외 403, 소유자 405 순서로 본문을 읽지 않고 종료한다. 활성 경로는 표지(503), §47.2 2항의 허용 주체(403), 본문 형식(400), 값 검증(422), 인증 주체에 연결된 본인 계정 일치(403), 상태 충돌(404·409·410) 순서다. 식별자로 찾는 다른 계정의 자료는 404로 숨긴다.
+
+4. **기기별 확인.** 서버는 설치 소유자의 개인 계정에 서버가 발급한 영속 식별자를 쓴다. 모델 제공자 계정, 이름, 장치 이름, 클라이언트가 보낸 ID로 추정하지 않는다. 신뢰할 수 있는 소유자 연결이 없으면 403으로 닫는다. 로컬 소유자 로그인과 인증한 원격 소유자 로그인은 서버가 해당 소유자에 연결한 범위에서만 사용한다.
+   - 플랫폼과 사용자 입력으로 주체를 정하지 않는다. 서버가 로컬 접속으로 인증한 웹·Mac의 `desktop_owner:local-human`만 로컬 소유자다. 유효한 `ssh_attach:*`로 인증한 원격 웹·Mac은 원격 소유자다. 두 소유자 모두 서버가 확인한 설치 소유자 계정에서만 별도 모바일 승인 없이 §47.2 2항을 쓴다. 두 소유자는 모바일 승인 대상이 아니다. 원격 소유자는 기기 승인 조회·변경을 할 수 없다. 그 밖의 원격 연결에 소유자 지위를 부여하지 않는다.
+   - 웹·Mac·Android·iOS 중 어느 앱이든 페어링 세션이면 모바일 범위를 따른다. 신규·기존 `mobile:standard`는 기본 미승인이다. 로컬 소유자만 본인 계정과 기기 정보·연결 시각을 확인하고 기기별로 허용한다. 미확인 기기는 해제 후 새로 페어링한다. 자기 승인과 일괄 승인은 금지한다. 기존 일반 대화 권한은 유지한다.
+   - 서버는 확인 시 현재 계정과 유효한 기기 세션을 재검사하고 그 조합에만 접근을 허용한다. 미승인에서 승인으로 바뀔 때마다 서버가 새 승인 세대를 발급한다. 동일 결정의 반복은 세대를 바꾸지 않는다. 요청 접수 시 서버가 확인한 세대를 읽기·쓰기 확정 직전과 응답 직전에 현 세대와 대조한다. 클라이언트가 세대를 지정할 수 없다. 취소와 확정을 직렬화해 이전 세대의 미확정 쓰기를 거부하고 이전 응답을 폐기한다. 같은 연결을 즉시 다시 허용해도 같다. 개별 승인 취소는 해당 세션의 §47 접근 승인만 무효화한다. 세션과 일반 대화는 유지한다. 개별 연결 해제·세션 종료나 만료는 해당 세션과 그 접근 승인을 함께 무효화한다. 전체 연결 해제는 모든 페어링 세션을 무효화한다. 소유 계정 전환은 이전 계정의 모든 접근 승인을 무효화한다. 재연결·재시작·복원으로 무효화한 승인을 되살리지 않는다. 계정에 저장된 예문은 유지한다.
+   - `GET /api/personal-assist/context`는 본인 확인을 마친 현재 연결에만 `200 {accountId,deviceId}`를 반환한다. 쿼리나 본문으로 계정·기기를 선택하지 않는다. 응답은 캐시하지 않는다. 표지 비활성은 503, 인증 만료·해제는 기존 인증 단계의 401, 미확인 연결은 403이다. 재조회가 끝날 때까지 이전 값을 표시하지 않는다.
+   - `GET`과 `PUT /api/personal-assist/devices/:deviceId/access`는 인증된 로컬 소유자만 호출한다. 대상 ID는 기기 목록의 활성 `mobile:standard` 세션 ID다. 같은 물리 기기라도 새 세션에 이전 ID를 재사용하지 않는다. GET은 본문과 쿼리 없이 현재 계정의 권한을 조회하며 응답은 캐시하지 않는다. PUT 본문은 `{accountId,allowed:boolean}`이다. 본인 계정 외 요청과 원격 호출은 403, 사라진 대상은 404, 성공은 `200 {allowed}`다. 반복된 같은 결정은 중복 권리를 만들지 않는다. 승인 취소는 일반 대화 연결을 유지하고 이 기능의 접근만 즉시 차단한다.
+   - 두 GET 경로의 쿼리나 본문은 인증·권한 확인 뒤 `400 invalid_request`로 거부한다. 두 GET 응답은 `Cache-Control: no-store`다. 기기 관리 GET·PUT은 호출자가 로컬 소유자가 아니면 `403 owner_required`다. 현재 설치에 페어링한 미승인 세션도 승인 대상에 포함한다. 다른 계정에 바인딩된 세션·비활성·읽기 전용·봇·QA·소유자 등 대상 밖의 ID에는 동일한 `404 device_not_found`를 반환한다.
+   - 서버는 접근 취소 즉시 해당 세션의 개인 자료 전송을 중단한다. 인증된 `/ws`의 개인 알림은 계정과 세션을 확인한 단독 전달만 허용한다. 전체 방송과 재생은 금지한다. 개별 승인 취소 또는 소유 계정 전환 시 이전 권한으로 연결된 각 해당 세션에 `personal_assist.access_revoked`를 단독 전송하고 이전 세대의 개인 알림을 차단한다. 같은 세션을 다시 허용하면 서버는 기존 `/ws`에서 새 승인 세대의 개인 알림만 즉시 재개한다. 재접속은 필요 없다. 연결 해제 시에는 통신을 종료한다. 취소 알림 수신 여부와 무관하게 서버는 이후 접근을 거부한다.
+   - 네 앱은 접근 취소·연결 해제·인증 실패·로그아웃·계정 전환·연결 상실 시 즉시 예문·임시 입력·카드를 지우고 진행 중인 요청을 취소한다. 이전 세대의 응답은 폐기한다. 권한을 다시 확인할 때까지 조회와 변경을 차단한다.
 
 ### 47.3 HTTP 엔드포인트
 
-모든 식별자(`accountId`, `requestId`, `deviceId`, `suggestionId`, `exampleId`)는 앞뒤 공백을 지운 뒤 1–128자 영숫자·`-`·`_`·`.`·`:`만 허용한다. 위반은 `422 invalid_<필드>_id`다. 본문이 JSON 객체가 아니거나, 필수 문자열이 없거나 문자열이 아니거나, 표에 없는 필드가 있으면 `400 invalid_request`이며 0건을 바꾼다. 시각은 모두 서버 기준 Unix 밀리초다.
+모든 식별자(`accountId`, `requestId`, `deviceId`, `suggestionId`, `exampleId`)는 앞뒤 공백을 지운 뒤 1–128자 영숫자·`-`·`_`·`.`·`:`만 허용한다. 위반은 `422 invalid_<필드>_id`다. 본문을 받는 경로에서 본문이 JSON 객체가 아니거나, 필수 필드가 없거나 형식이 다르거나, 표에 없는 필드가 있으면 `400 invalid_request`이며 0건을 바꾼다. 시각은 모두 서버 기준 Unix 밀리초다.
 
 | 메서드·경로 | 요청 | 성공 응답 | 오류 |
 |---|---|---|---|
-| `POST /api/personal-assist/signals` | `{accountId, requestId, taskKind:"personal_reply", outcome:"succeeded"\|"failed"\|"cancelled"}` | `200 {recorded, duplicate}` | `422 unsupported_task_kind`, `422 invalid_outcome` |
-| `POST /api/personal-assist/suggestions/evaluate` | `{accountId, deviceId, requestId}` | `200 {decision:"show", reused, suggestion}` 또는 `200 {decision:"none", reason}` | — |
+| `GET /api/personal-assist/context` | — | `200 {accountId,deviceId}` | `403 owner_required` |
+| `GET /api/personal-assist/devices/:deviceId/access` | — | `200 {allowed:boolean}` | `403 owner_required`, `404 device_not_found` |
+| `PUT /api/personal-assist/devices/:deviceId/access` | `{accountId,allowed:boolean}` | `200 {allowed:boolean}` | `403 owner_required`, `404 device_not_found` |
+| `POST /api/personal-assist/signals` | 폐기. 본문을 읽지 않는다 | 없음 | §47.2 표지·소유자 검사 후 `405 method_not_allowed`. 신호·표시 권리 변경 0건 |
+| `POST /api/personal-assist/suggestions/evaluate` | `{accountId, deviceId, requestId}` | `200 {decision:"show", reused, suggestion}` 또는 `200 {decision:"none", reason}` | `403 device_mismatch` |
 | `POST /api/personal-assist/suggestions/:id/shown` | `{deviceId}` | `200 {suggestion}` | `404 suggestion_not_found`, `409 suggestion_claimed_by_other_device`, `409 suggestion_closed`, `410 suggestion_expired` |
-| `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed`, `410 suggestion_expired` |
+| `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `409 suggestion_claimed_by_other_device`, `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed`, `410 suggestion_expired` |
 | `GET /api/personal-assist/preferences?accountId=` | — | `200 {preferences}` | — |
 | `POST /api/personal-assist/preferences/opt-in` | `{accountId}` | `200 {preferences}` | — |
 | `GET /api/personal-assist/style?accountId=` | — | `200 {accountId, styleActive, examples}` | — |
@@ -2485,13 +2500,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 47.4 신호와 제안 규칙
 
-1. **신호.** `(accountId, requestId)`당 한 행이다. 같은 키의 재수신은 `recorded:false, duplicate:true`이며 아무것도 바꾸지 않는다. 완성 시각은 서버 수신 시각이다. 원문은 받지 않는다.
-2. **집계.** 서버 시각 `now` 기준 `(now-7일, now]`에 완성한 같은 계정의 서로 다른 `succeeded` 요청 수다. 실패·취소·중복·다른 계정은 세지 않는다.
+1. **서버 신호.** 서버가 허용된 개인 대화의 기본 답장 초안 생성 작업을 시작할 때 계정과 작업 종류를 확정하고 불투명한 `requestId`를 부여한다. 재시도와 실행기 전환도 같은 키를 쓴다. 요청 본문이나 응답 문구로 작업 종류를 추정하지 않는다.
+   - 기본 초안의 최종 결과를 저장할 때 표지·권한·계정·작업 연결을 다시 확인한다. 불명확하면 기록하지 않는다. 성공한 초안은 `succeeded`, 최종 실패는 `failed`, 최종 취소는 `cancelled`를 기록한다. 중간 응답, 재시도 중 오류, 일반·그룹 대화, 일정, 말투 적용, 발송과 이벤트 재생은 제외한다.
+   - 서버가 결과를 확정한 시각과 신호를 받은 시각을 구분한다. 신호에 원문을 담지 않는다. 기본 초안 저장을 취소하면 신호도 남기지 않는다. 신호 저장만 실패하면 초안은 유지하고 제안을 생략한다. 초안을 다시 생성하거나 신호를 사후 보충하지 않는다.
+   - `(accountId, requestId)`당 한 행이다. 같은 키의 재수신은 내부 결과 `recorded:false, duplicate:true`이며 결과·시각을 바꾸지 않는다.
+2. **집계.** 같은 계정의 서로 다른 `personal_reply` 성공 중 §47.7의 수신 기록이 있고 `now - 7일 < completed_at_ms <= received_at_ms <= now`인 요청만 센다. 지연 도착한 신호로 과거 판정을 고치지 않는다.
 3. **판정 순서**(한 트랜잭션, `reason` 값):
    1. 같은 `(accountId, reply_style, requestId)`에 이미 권리가 있으면, 같은 기기이고 열린 상태(`shown` 또는 만료 전 `reserved`)일 때만 같은 `suggestion`을 `reused:true`로 돌려준다. 그 밖은 `already_claimed`다.
    2. 끄기 상태이면 `opted_out`.
    3. 저장된 예문이 하나라도 있으면 `style_exists`.
-   4. 기준 요청이 그 계정의 `succeeded` 신호가 아니면 `unknown_request`.
+   4. 기준 요청이 위 집계에 포함되지 않으면 `unknown_request`.
    5. `now < snoozedUntilMs`이거나 기준 요청 완성 시각이 `dismissedAtMs` 이하이면 `cooldown`.
    6. 집계가 3 미만이면 `insufficient_signals`.
    7. 같은 계정에서 `claimedAtMs > now-24시간`인 권리 중 `shownAtMs`가 있거나 만료 전 `reserved`인 것이 있으면 `daily_cap`.
@@ -2503,10 +2521,15 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 47.5 단일 기기 표시 권리
 
+- 인증·권한 확인 후 판정 요청의 `deviceId`가 세션 기기와 다르면 `403 device_mismatch`다. 표시는 기존 §47.3대로 요청 기기와 세션 기기가 다르거나 다른 기기가 점유했으면 `409 suggestion_claimed_by_other_device`다. 피드백은 서버가 세션에서 기기를 구하며 다른 기기가 점유했으면 같은 409다. 기기 접근 승인을 취소하면 `403 owner_required`, 세션 해제는 인증 단계에서 401이다. 다른 계정의 항목은 점유 확인 전에 404로 숨긴다. 무효화한 표시 권리는 양도하지 않는다.
+
 - 판정과 권리 생성은 SQLite `BEGIN IMMEDIATE` 한 트랜잭션에서 한다. `(account_id, feature, request_id)` 유일 제약이 함께 막는다. 따라서 두 기기가 동시에 같은 기준 요청을 판정해도 권리는 정확히 1개다. 늦은 기기는 `already_claimed`를 받는다.
 - 권리를 가진 기기만 `shown`을 기록할 수 있다. 다른 기기는 `409 suggestion_claimed_by_other_device`, 만료된 예약은 `410 suggestion_expired`다. 표시 없이 만료된 예약의 `feedback`도 `410 suggestion_expired`다.
 
 ### 47.6 직접 예문 말투 저장
+
+- 웹·Mac·Android·iOS 모두 같은 계정의 저장된 예문을 조회·저장·삭제·철회한다. 작성 중인 예문은 현재 화면의 메모리에만 둔다. 저장을 직접 누르기 전에는 전송·동기화·분석·로그 기록을 하지 않는다. 서버가 저장을 확인한 후에만 다른 기기에서 사용할 수 있다.
+- 예문 저장·삭제·철회가 확정되면 변경을 요청한 연결을 포함해 현재 계정에서 접근 권한이 유효한 모든 로컬·원격 소유자 연결과 승인된 모바일 연결에만 인증된 `/ws`로 `personal_assist.style_changed`를 보낸다. 두 개인 알림의 데이터는 빈 객체 `{}`다. 전송 직전에 권한을 재확인한다. 변경 알림·재연결·화면 복귀 시 이전 표시를 지우고 현재 권한을 확인한 뒤 다시 조회한다. 개별 승인 취소·계정 전환·예문 철회 전에 요청한 응답은 재허용 뒤에도 폐기한다. 발신 앱은 성공 응답과 변경 알림의 도착 순서에 관계없이 변경을 한 번만 반영한다. 알림은 재조회만 유발하며 변경 요청을 다시 보내지 않는다.
 
 - 사용자가 직접 입력한 예문만 저장한다. 메일·대화 원문을 읽어 채우지 않는다.
 - NUL(`\0`)과 C0·C1 제어 문자는 거부한다(`422 style_example_invalid_char`). 줄바꿈 `\n`, 탭 `\t`, 복귀 `\r`만 허용한다.
@@ -2520,19 +2543,37 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 테이블 | 키·제약 |
 |---|---|
 | `personal_assist_signals` | PK `(account_id, request_id)`, `task_kind IN ('personal_reply')`, `outcome IN ('succeeded','failed','cancelled')` |
+| `personal_assist_server_receipts` | 기본 키 `(account_id, request_id)`는 `personal_assist_signals`의 같은 키를 참조한다. `received_at_ms INTEGER NOT NULL` |
 | `personal_assist_feature_prefs` | PK `(account_id, feature)`, `feature IN ('reply_style')`, `opted_out IN (0,1)` |
 | `personal_assist_exposures` | PK `suggestion_id`, UNIQUE `(account_id, feature, request_id)`, `status IN ('reserved','shown','dismissed','opted_out','invalidated')`, `evidence_count >= 0`, `lease_expires_at_ms > claimed_at_ms` |
 | `personal_assist_style_examples` | PK `example_id`, `length(text) BETWEEN 1 AND 1000` |
 
+서버는 신호를 새로 넣을 때만 같은 트랜잭션에서 수신 기록을 추가한다. 두 행은 함께 저장하거나 함께 취소한다. 기존 신고에 수신 기록을 소급해 붙이지 않는다. 서버는 전환 트랜잭션을 완료한 뒤에만 §47 요청을 처리한다. 전환 중이거나 실패한 경우 서버의 다른 기능은 유지하고 모든 §47 요청에 §47.2의 표지·권한·본문 검사보다 먼저 503을 반환한다. 전환 중 수신 기록이 없는 요청의 열린 표시 권리만 `invalidated`로 바꾼다. 이 권리의 표시·피드백은 `409 suggestion_closed`이며 재사용하지 않는다. 이 권리의 이력은 통계에 보존하되 재제안 제한이나 일일 상한에는 넣지 않는다. 예문·선호·표시 이력은 보존한다.
+
 ### 47.8 검증
 
+- #1748은 [실제 초안 생성과 전환 시험](notes/issue-1748-server-reply-signal-proposal.md)의 §5를 적용한다. 계정 A의 성공 2건과 재시작·재수신, 계정 B의 성공 1건에서는 카드 0장이다. A의 새 성공 1건 뒤 두 기기 중 하나에만 1장을 표시한다. 직접 신고는 잘못된 본문도 503·403·405 순서로 검사하며 집계하지 않는다. 시험용 HTTP 신고 경로를 두지 않는다.
+- 전환 중이거나 전환에 실패하면 인증 주체와 본문에 관계없이 모든 §47 경로에서 503을 확인한다. 무효화한 권리의 표시·피드백은 `409 suggestion_closed`이며 재제안 제한과 일일 상한 계산에서 제외한다.
+- 전환 직후와 재시작 뒤 과거 신고 집계 0건, 열린 권리 무효화, 예문·선호·표시 이력 보존을 확인한다. 초안 저장 취소 시 신호 0건, 신호 저장 실패 시 초안 유지·카드 0건이어야 한다.
+
+- #1749는 격리한 실제 서버와 웹·Mac·Android·iOS 앱에서 같은 계정으로 기기마다 저장과 철회를 번갈아 검증한다. 저장 전 다른 기기 노출 0건, 두 기기 동시 판정의 표시 권리 1건, 다른 기기의 표시와 피드백 거절, 연결 해제와 경합하는 변경·늦은 응답의 노출 0건을 확인한다. 읽기 전용과 봇·QA는 403을 유지한다.
+
 - `af-desk-db` 단위 시험: 7일 경계, 24시간 상한, 7일 재노출 금지, 끄기 유지, 순차·동시(별도 연결 2개) 표시 권리, 예문 상한과 철회 뒤 0행, 제어 문자·비밀값 거부 뒤 0행, 만료 예약 `feedback` 거부와 상한 미사용.
-- `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 비소유자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회, `422 style_example_invalid_char`, `400 secret_detected`, 만료 예약 `feedback`의 `410`, `GET /style`의 공백 제거된 `accountId`. CI Stage 8은 `routes_personal_assist::tests::` 필터로 이 시험을 돈다.
-- 실기기, 4플랫폼 화면, 실제 계정 재생은 이 절의 검증 범위가 아니다(`#1082` 남은 수락 항목).
+- `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 허용되지 않은 행위자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회, `422 style_example_invalid_char`, `400 secret_detected`, 만료 예약 `feedback`의 `410`, `GET /style`의 공백 제거된 `accountId`. CI Stage 8은 `routes_personal_assist::tests::` 필터로 이 시험을 돈다.
+- #1749 실서버에서 로컬·원격 소유자의 본인 계정 접근과 승인 대상 제외, 원격·모바일의 기기 관리 거절, 대상 밖 ID 404, 새 기기·기존 기기 기본 차단, 개별 허용·취소·재허용, 재페어링·전체 해제·계정 전환·재시작·복원 뒤 무효화 유지와 일반 대화 유지를 확인한다.
+- 같은 서버에서 `/context`의 200·401·403·503, 두 GET의 비캐시와 쿼리·본문 거부, 다른 계정 지정 403과 항목 404, 기기 위조 판정 403과 표시 409, 승인된 모바일의 신고·다른 소유자 전용 기능 403을 확인한다. 모바일에서 저장·철회하면 변경을 요청한 모바일 연결을 포함해 같은 계정에서 접근 권한이 유효한 모든 로컬·원격 소유자 연결과 승인된 모바일 연결만 변경 알림을 받는지 확인한다. 발신 앱의 응답과 알림 순서가 뒤바뀌거나 알림이 중복돼도 저장·삭제·철회는 한 번만 수행한다. 개별 취소와 계정 전환 시 이전 세대의 취소 알림, 네 앱의 입력 폐기, 이후 변경 알림·개인 응답 노출 0건을 확인한다. 같은 연결에서 취소 직후 재승인해도 이전 세대의 미확정 쓰기와 늦은 응답 노출이 각각 0건이어야 한다. 승인만 취소했다가 재허용하면 일반 대화는 이어지고 기존 `/ws`는 새 세대의 변경 알림만 수신해야 한다. 별도로 기기 연결 자체를 해제하면 세션이 종료되고 이전 세션의 변경 알림·응답 노출이 각각 0건이며 네 앱이 예문·카드·임시 입력을 지우고 진행 중 요청을 취소하는지 확인한다. 실제 계정 재생은 #1082에서 따로 확인한다.
 
 ---
 
 ## 변경 기록
+
+### 2026-12-17 · #1748
+
+§47에서 클라이언트 신고가 제안 횟수를 늘리지 않도록 서버가 확정한 기본 초안의 수신 기록을 요구한다. 영향 범위는 af-desk-db, af-desk-server이다.
+
+### 2026-12-17 · #1749
+
+§47에서 같은 계정의 네 앱에 예문 저장과 철회를 허용하고 기기 연결 해제 시 접근을 차단한다. 영향 범위는 af-desk-server, af-desk-db, 웹, Mac, Android, iOS이다.
 
 ### 2026-12-17, 설계 변경 (§47 개인 대화 말투 제안 Phase 1 직접 예문 MVP와 §28 `personal_assist.reply_style` 표지, `#1082` 선택지 (가))
 

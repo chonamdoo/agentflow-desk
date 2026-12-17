@@ -5,12 +5,20 @@ import type {
   RecallMemory,
   StartSessionResponse,
 } from "@codeden/contracts";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { isRecallSendError, recallErrorReason, recallGate, sendableExcludes } from "@/lib/recall";
+import {
+  isRecallSendError,
+  recallErrorReason,
+  recallGate,
+  sendableExcludes,
+  verifyRecallForSend,
+} from "@/lib/recall";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
 import { SettingsPage } from "@/routes/settings";
@@ -655,3 +663,167 @@ const conflictResult: StartSessionResponse = {
     },
   ],
 };
+
+describe("send-time recall checks", () => {
+  const check = {
+    refs: [ref, { ...ref, itemId: "second" }],
+    excludes: [],
+    quoteGate: { ok: true, capability: "sessions.conversation_quote" },
+    memoryGate: { ok: true, capability: "sessions.approved_recall" },
+    memoryState: "ready",
+  } as const;
+  it("returns offline before starting any network lookup when the connection drops", async () => {
+    const recall = recallFake();
+    const previous = onlineManager.isOnline();
+    try {
+      onlineManager.setOnline(false);
+      const denied = await verifyRecallForSend(clientWith(null, recall), new QueryClient(), check);
+      expect(denied).toBe("offline");
+      expect(
+        await verifyRecallForSend(clientWith(null, recall), new QueryClient(), {
+          ...check,
+          refs: [],
+        }),
+      ).toBeNull();
+      expect(recall.source).not.toHaveBeenCalled();
+    } finally {
+      onlineManager.setOnline(previous);
+    }
+  });
+
+  it("checks all quotes together and reports the first failure in draft order", async () => {
+    const first = Promise.withResolvers<OwnerItemSource>();
+    const lookup = vi
+      .fn<Recall["source"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new ApiRequestError(500, "database_error", "server"));
+    const result = verifyRecallForSend(
+      clientWith(null, recallFake({ source: lookup })),
+      new QueryClient(),
+      check,
+    );
+    expect(lookup).toHaveBeenCalledTimes(2);
+    first.resolve({ ...source, contentRevision: 99 });
+    expect(await result).toBe("revision_changed");
+  });
+
+  it("checks new revisions on immediate retry while an earlier source is pending", async () => {
+    const late = Promise.withResolvers<OwnerItemSource>();
+    const lookup = vi
+      .fn<Recall["source"]>()
+      .mockResolvedValueOnce({ ...source, contentRevision: 99 })
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(source)
+      .mockResolvedValueOnce({ ...source, itemId: "second", contentRevision: 99 });
+    const client = clientWith(null, recallFake({ source: lookup }));
+    const cache = new QueryClient();
+    expect(await verifyRecallForSend(client, cache, check)).toBe("revision_changed");
+    const retry = verifyRecallForSend(client, cache, check);
+    late.resolve({ ...source, itemId: "second" });
+    expect(await retry).toBe("revision_changed");
+    expect(lookup).toHaveBeenCalledTimes(4);
+  });
+
+  it("returns a confirmed failure while a later lookup is still pending", async () => {
+    const late = Promise.withResolvers<OwnerItemSource>();
+    const lookup = vi
+      .fn<Recall["source"]>()
+      .mockResolvedValueOnce({ ...source, contentRevision: 99 })
+      .mockReturnValueOnce(late.promise);
+    const completed = vi.fn();
+    const result = verifyRecallForSend(
+      clientWith(null, recallFake({ source: lookup })),
+      new QueryClient(),
+      check,
+    ).then(completed);
+    try {
+      await waitFor(() => expect(completed).toHaveBeenCalledWith("revision_changed"));
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      late.reject(new ApiRequestError(500, "database_error", "late"));
+      await result;
+    }
+    expect(completed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["current", "removed quote", "edited text", "late server error"])(
+    "reports conflict refusal only for the original draft (%s)",
+    async (mode) => {
+      const error = vi.spyOn(toast, "error").mockImplementation(() => "toast");
+      try {
+        const response = Promise.withResolvers<StartSessionResponse>();
+        const start = vi.fn<Start>(async (req) =>
+          req.conflict ? response.promise : conflictResult,
+        );
+        useNewSessionStore.getState().setWorkKey(PROJECT, "issue:9");
+        useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
+        const box = await openDraft(
+          clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
+        );
+        await screen.findByTestId("recall-quote-text");
+        await sendText(box, "충돌 확인");
+        const card = await screen.findByTestId("conflict-card");
+        const wait = within(card).getByRole("button", { name: "Wait" });
+        fireEvent.click(wait);
+        await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+        if (mode === "removed quote")
+          act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
+        if (mode === "edited text" || mode === "late server error")
+          fireEvent.change(box, { target: { value: "수정한 초안" } });
+        await act(async () =>
+          response.reject(
+            mode === "late server error"
+              ? new ApiRequestError(500, "database_error", "server")
+              : new ApiRequestError(409, "cross_scope_recall_forbidden", "no"),
+          ),
+        );
+        await waitFor(() => expect(wait).toHaveProperty("disabled", false));
+        if (mode === "current") {
+          await screen.findByTestId("recall-send-blocked");
+          expect(error).toHaveBeenCalledWith("Couldn't resolve the conflict", {
+            description: expect.stringContaining("another project"),
+          });
+        } else {
+          expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
+          expect(error).not.toHaveBeenCalled();
+        }
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
+
+  it("does not apply an old refusal after removing the quote", async () => {
+    const response = Promise.withResolvers<StartSessionResponse>();
+    const start = vi.fn<Start>().mockReturnValueOnce(response.promise);
+    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
+    const box = await openDraft(
+      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
+    );
+    await screen.findByTestId("recall-quote-text");
+    await sendText(box, "보내기");
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
+    await act(async () =>
+      response.reject(new ApiRequestError(409, "cross_scope_recall_forbidden", "no")),
+    );
+    expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
+  });
+  it("does not label a memory refusal as a quote error", async () => {
+    const start = vi.fn<Start>(async () => {
+      throw new ApiRequestError(503, "capability_unavailable", "disabled", {
+        capability: "sessions.approved_recall",
+        capabilityReason: "disabled",
+      });
+    });
+    useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
+    const box = await openDraft(
+      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
+    );
+    await screen.findByTestId("recall-memory-mem-2");
+    await sendText(box, "보내기");
+    const blocked = await screen.findByTestId("recall-send-blocked");
+    expect(blocked.textContent).toContain("This chat can't start yet");
+    expect(blocked.textContent).toContain("Turned off on the server");
+  });
+});
