@@ -3861,7 +3861,7 @@
     min-width: 0;
   }
 
-  @container role-model (width >= 155px) {
+  @container role-model (width >= 9.6875rem) {
     .message-tools button[data-composer-picker="model"] {
       justify-content: flex-end;
     }

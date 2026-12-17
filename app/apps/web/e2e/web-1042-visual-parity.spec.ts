@@ -118,7 +118,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     .locator(".message-box")
     .first()
     .evaluate((box) => box.getBoundingClientRect().width);
-  expect(panelWidth).toBeCloseTo(594.83, 1);
+  expect(panelWidth).toBe(594.828125);
   await expect(frame).toHaveCSS("height", "146px");
   expect((await requireBox(frame, "session composer")).y).toBeCloseTo(568, 1);
   const sessionInput = frame.locator(".message-body");
@@ -135,6 +135,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   await page.setViewportSize({ width: 1440, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "444");
+  await expect.poll(async () => (await requireBox(frame, "wide composer")).width).toBe(676.171875);
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   expect(Math.round(sessionTextareaBox.height)).toBe(
