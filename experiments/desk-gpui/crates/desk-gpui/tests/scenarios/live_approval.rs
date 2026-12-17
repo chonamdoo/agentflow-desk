@@ -37,9 +37,12 @@ pub(crate) fn blocked(backend: &Arc<BackendController>, bot: Option<&str>) -> bo
     })
 }
 
-pub(crate) fn delivered(backend: &Arc<BackendController>) {
+pub(crate) fn delivered(backend: &Arc<BackendController>, bot: Option<&str>) {
     PROBE.with_borrow_mut(|p| {
-        if p.observer.ptr_eq(&Arc::downgrade(backend)) && p.received.is_some() {
+        if p.observer.ptr_eq(&Arc::downgrade(backend))
+            && p.received.is_some()
+            && bot.is_none_or(|id| id == APPROVAL_BOT_ID)
+        {
             p.delivered = true;
         }
     });
