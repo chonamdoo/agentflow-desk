@@ -2476,6 +2476,13 @@ impl StopEnforceError {
                         skip_csp,
                     )
                 }
+                DbError::CapabilityUnavailable {
+                    capability,
+                    reason,
+                    message,
+                } => crate::capability::unavailable_response_with_message(
+                    capability, reason, &message, csp_host, skip_csp,
+                ),
                 other => {
                     log_stop_state_unavailable(&other);
                     crate::routes_wave0::json_error_opts(

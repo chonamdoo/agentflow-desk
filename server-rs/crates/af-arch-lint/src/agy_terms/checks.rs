@@ -820,6 +820,7 @@ impl Walker<'_> {
                     || low == GOOGLE_OAUTH_TOKEN_URL
                     || is_gmail_scope(low)
             }
+            DIRECT_API_BINDING_PATH => low == GOOGLE_DIRECT_API_HOST,
             _ => false,
         }
     }
