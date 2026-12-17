@@ -45,16 +45,27 @@ public enum AppRoute: Hashable, Sendable {
 @Observable
 public final class AppRouter {
     private var botsOrigin: AppTab = .home
+    private var presentationID = UUID()
     public var selectedTab: AppTab = .home {
         didSet {
-            if selectedTab == .bots && oldValue != .bots { botsOrigin = oldValue }
+            guard selectedTab != oldValue else { return }
+            presentationID = UUID()
+            if selectedTab == .bots { botsOrigin = oldValue }
         }
     }
-    public var homePath: [AppRoute] = []
-    public var confirmationsPath: [AppRoute] = []
+    public var homePath: [AppRoute] = [] {
+        didSet { if selectedTab == .home && oldValue != homePath { presentationID = UUID() } }
+    }
+    public var confirmationsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .confirmations && oldValue != confirmationsPath { presentationID = UUID() } }
+    }
     var projectDetailId: String?
-    public var projectsPath: [AppRoute] = []
-    public var botsPath: [AppRoute] = []
+    public var projectsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
+    }
+    public var botsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
+    }
     public var isPairingPresented: Bool = false
     public var pendingDeepLinkURI: String?
 
@@ -141,14 +152,10 @@ public final class AppRouter {
     }
 
     func dismissal(for route: AppRoute) -> () -> Void {
-        let tab = selectedTab
-        let path = self[keyPath: selectedPath]
-        var pending = true
+        let presentation = presentationID
         return { [weak self] in
-            guard pending else { return }
-            pending = false
-            guard let self, self.selectedTab == tab, path.last == route,
-                  self[keyPath: self.selectedPath] == path else { return }
+            guard let self, self.presentationID == presentation,
+                  self[keyPath: self.selectedPath].last == route else { return }
             self.pop()
         }
     }

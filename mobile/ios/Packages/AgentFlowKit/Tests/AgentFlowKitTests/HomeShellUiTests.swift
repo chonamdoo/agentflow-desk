@@ -311,6 +311,43 @@ final class HomeShellUiTests: XCTestCase {
     }
 
     @MainActor
+    func testFirstDelayedDismissDoesNotCloseAReopenedDestination() {
+        for tab in [AppTab.bots, .home, .projects, .confirmations] {
+            for route in [AppRoute.appUpdates, .hostModeResume] {
+                let router = AppRouter()
+                router.selectedTab = tab
+                router.push(route)
+                let previous = router.dismissal(for: route)
+                router.pop()
+                router.push(route)
+                let current = router.dismissal(for: route)
+                previous()
+                XCTAssertEqual(router.shellDepth, .task)
+                XCTAssertEqual(router.selectedTab, tab)
+                current()
+                XCTAssertEqual(router.shellDepth, tab == .bots ? .botDirectory : .root)
+            }
+        }
+    }
+
+    @MainActor
+    func testNativeBackReopeningAndOtherTabChangesKeepCurrentDismissal() {
+        let router = AppRouter()
+        router.selectedTab = .bots
+        router.botsPath = [.settings, .appUpdates]
+        let previous = router.dismissal(for: .appUpdates)
+        router.botsPath.removeLast()
+        router.botsPath.append(.appUpdates)
+        previous()
+        XCTAssertEqual(router.botsPath, [.settings, .appUpdates])
+        let current = router.dismissal(for: .appUpdates)
+        router.homePath = [.usage]
+        router.botsPath = [.settings, .appUpdates]
+        current()
+        XCTAssertEqual(router.botsPath, [.settings])
+    }
+
+    @MainActor
     func testDelayedDismissalCannotLeaveBotsOrCloseAnotherScreen() {
         for route in [AppRoute.hostModeResume, .appUpdates] {
             let router = AppRouter()

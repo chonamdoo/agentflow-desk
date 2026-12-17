@@ -11,6 +11,7 @@ private struct WindowControlsInset: UIViewRepresentable {
 
     final class Reader: UIView {
         var report: ((CGFloat) -> Void)?
+        private var measuredInset: CGFloat?
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -34,19 +35,23 @@ private struct WindowControlsInset: UIViewRepresentable {
                 screen: scene.screen.bounds.size,
                 top: window.safeAreaInsets.top
             )
-            Task { @MainActor [weak self] in self?.report?(value) }
+            guard measuredInset != value else { return }
+            measuredInset = value
+            Task { @MainActor [weak self] in
+                guard let self, self.measuredInset == value else { return }
+                self.report?(value)
+            }
         }
     }
 
     func makeUIView(context: Context) -> Reader {
         let reader = Reader()
         reader.isUserInteractionEnabled = false
-        reader.report = { if inset != $0 { inset = $0 } }
         return reader
     }
 
     func updateUIView(_ reader: Reader, context: Context) {
-        reader.setNeedsLayout()
+        reader.report = { if inset != $0 { inset = $0 } }
     }
 }
 #endif

@@ -88,7 +88,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         scheduleBar.buttons["BackButton"].tap()
         XCTAssertTrue(schedules.waitForExistence(timeout: 5))
         let homeTab = app.buttons["main-tab-home"].firstMatch
-        if UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 600 {
+        if UIDevice.current.userInterfaceIdiom == .pad && app.windows.firstMatch.frame.width >= 600 {
             XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
             homeTab.tap()
         } else {

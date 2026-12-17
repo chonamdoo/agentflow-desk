@@ -52,7 +52,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
         let drawer = app.buttons["home-drawer-button"]
         XCTAssertTrue(drawer.waitForExistence(timeout: 12))
         let tabs = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).allElementsBoundByIndex
-        let wideTablet = UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 600
+        let wideTablet = UIDevice.current.userInterfaceIdiom == .pad && app.windows.firstMatch.frame.width >= 600
         let expected = ["main-tab-home", "main-tab-confirmations", "main-tab-projects"] + (wideTablet ? ["main-tab-bots"] : [])
         XCTAssertEqual(tabs.map(\.identifier), expected)
         XCTAssertTrue(tabs.allSatisfy { $0.isHittable && $0.frame.width >= 44 && $0.frame.height >= 44 })
