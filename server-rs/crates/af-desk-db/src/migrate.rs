@@ -282,7 +282,22 @@ fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool,
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
     crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;
     crate::write::migrate_legacy_filesystem_mcp_risk_tier_on_conn(conn)?;
-    Ok(crate::personal_assist::ensure_personal_assist_schema(conn).is_ok())
+    match crate::personal_assist::ensure_personal_assist_schema(conn) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            match err {
+                DbError::Sqlite(err) => eprintln!(
+                    "personal assist schema unavailable: sqlite code {:?}",
+                    err.sqlite_error_code()
+                ),
+                DbError::ForeignKeyCheck(_) => {
+                    eprintln!("personal assist schema unavailable: receipt integrity check failed")
+                }
+                _ => eprintln!("personal assist schema unavailable: initialization failed"),
+            }
+            Ok(false)
+        }
+    }
 }
 
 fn has_table(conn: &Connection, name: &str) -> Result<bool, DbError> {

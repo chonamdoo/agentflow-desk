@@ -315,7 +315,7 @@ impl DeskDb {
                     &job.request_id,
                     kind,
                     at,
-                    chrono::Utc::now().timestamp_millis(),
+                    at,
                 )
                 .is_ok()
                 {
@@ -368,10 +368,16 @@ impl DeskDb {
 
     pub fn expire_personal_drafts(&self, now: i64) -> Result<(), DbError> {
         self.draft_transaction(|tx| {
-            tx.execute(
-                &format!("{EXPIRE} AND closed_at_ms<=?1"),
-                [now.saturating_sub(DRAFT_LIFETIME_MS)],
+            let cutoff = now.saturating_sub(DRAFT_LIFETIME_MS);
+            tx.execute(&format!("{EXPIRE} AND closed_at_ms<=?1"), [cutoff])?;
+            let remaining: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_reply_drafts WHERE status='succeeded' AND closed_at_ms<=?1)",
+                [cutoff],
+                |row| row.get(0),
             )?;
+            if remaining {
+                return Err(store_error());
+            }
             Ok(())
         })
     }

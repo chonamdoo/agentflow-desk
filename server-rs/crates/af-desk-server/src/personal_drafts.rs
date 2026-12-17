@@ -92,7 +92,7 @@ fn db_error(req: &PersonalAssistRequest<'_>, err: DbError) -> Reply {
     }
 }
 
-fn reply(req: &PersonalAssistRequest<'_>, res: DraftResult) -> Reply {
+fn reply(csp_host: Option<&str>, skip_csp: bool, res: DraftResult) -> Reply {
     let (status, code) = match res {
         DraftResult::Success {
             request_id,
@@ -102,8 +102,8 @@ fn reply(req: &PersonalAssistRequest<'_>, res: DraftResult) -> Reply {
             return json_response_opts(
                 StatusCode::OK,
                 &json!({"requestId":request_id,"draft":draft}),
-                req.csp_host,
-                req.skip_csp,
+                csp_host,
+                skip_csp,
             );
         }
         DraftResult::Success { .. } | DraftResult::Expired => (StatusCode::GONE, "draft_expired"),
@@ -116,7 +116,26 @@ fn reply(req: &PersonalAssistRequest<'_>, res: DraftResult) -> Reply {
             (StatusCode::INTERNAL_SERVER_ERROR, "draft_store_failed")
         }
     };
-    error(req, status, code)
+    json_error_opts(
+        status,
+        code,
+        "Could not create personal reply draft.",
+        csp_host,
+        skip_csp,
+    )
+}
+
+fn access_lost(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::Forbidden {
+            code: "owner_required" | "session_expired",
+            ..
+        } | DbError::Conflict {
+            code: "capability_unavailable",
+            ..
+        }
+    )
 }
 
 fn invalidated() -> DbError {
@@ -167,51 +186,71 @@ async fn complete<A: DraftAccess>(
     let worker = grant.clone();
     let active = job.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        if worker.confirm(|| verify(&worker, &active.scope)).is_err() || now() >= deadline {
-            return DraftCompletion::Cancelled;
+        worker.confirm(|| verify(&worker, &active.scope))?;
+        if now() >= deadline {
+            return Ok(DraftCompletion::Cancelled);
         }
-        executor(worker, active, input, rx)
+        Ok(executor(worker, active, input, rx))
     });
     let outcome = loop {
         tokio::select! {
-            res=&mut task=>break res.unwrap_or(DraftCompletion::Failed),
+            res=&mut task=>break res.unwrap_or(Ok(DraftCompletion::Failed)),
             _=tokio::time::sleep(Duration::from_millis(250))=>{
                 let guard=grant.clone();
                 let scope=job.scope.clone();
-                if now()>=deadline || run_db(&db,move|_|guard.confirm(||verify(&guard,&scope))).await.is_err(){
+                if now()>=deadline {
                     let _=tx.send(());
-                    break DraftCompletion::Cancelled
+                    break Ok(DraftCompletion::Cancelled)
+                }
+                if let Err(err) = run_db(&db,move|_|guard.confirm(||verify(&guard,&scope))).await {
+                    let _=tx.send(());
+                    break Err(err)
                 }
             }
         }
     };
     let res = run_db(&db, move |db| {
-        let result = grant.confirm(|| {
-            verify(&grant, &job.scope)?;
-            db.finish_personal_draft(&job, outcome, now(), || verify(&grant, &job.scope).is_ok())
+        let result = outcome.and_then(|outcome| {
+            grant.confirm(|| {
+                verify(&grant, &job.scope)?;
+                db.finish_personal_draft(&job, outcome, now(), || {
+                    verify(&grant, &job.scope).is_ok()
+                })
+            })
         });
-        if result.is_err() {
+        if result.as_ref().is_err_and(access_lost) {
             let _ = db.finish_personal_draft(&job, DraftCompletion::Cancelled, now(), || false);
         }
         result
     })
     .await?;
     if let DraftResult::Success { expires_at_ms, .. } = &res {
-        let expires = *expires_at_ms;
-        let weak = Arc::downgrade(&db);
-        tokio::spawn(async move {
-            while now() < expires {
-                tokio::time::sleep(Duration::from_millis(
-                    expires.saturating_sub(now()).max(1) as u64
-                ))
-                .await;
-            }
-            if let Some(db) = weak.upgrade() {
-                let _ = run_db(&db, |db| db.expire_personal_drafts(now())).await;
-            }
-        });
+        tokio::spawn(expire_at(Arc::downgrade(&db), *expires_at_ms));
     }
     Ok(res)
+}
+
+async fn expire_at(weak: std::sync::Weak<DeskDb>, expires: i64) {
+    let mut retry = Duration::from_millis(250);
+    loop {
+        let remaining = expires.saturating_sub(now());
+        if remaining > 0 {
+            tokio::time::sleep(Duration::from_millis(remaining as u64)).await;
+            continue;
+        }
+        let Some(db) = weak.upgrade() else {
+            return;
+        };
+        if run_db(&db, move |db| db.expire_personal_drafts(now().max(expires)))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        drop(db);
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(Duration::from_secs(30));
+    }
 }
 
 async fn dispatch<A: DraftAccess>(
@@ -265,17 +304,23 @@ async fn dispatch<A: DraftAccess>(
         }
     });
     let result = task.await.unwrap_or(Ok(DraftResult::StoreFailed));
-    let response = access.confirm(|| {
-        verify(&access, &scope)?;
-        Ok(match result {
-            Ok(result) => reply(req, result),
-            Err(err) => db_error(req, err),
+    let host = req.csp_host.map(str::to_owned);
+    let skip_csp = req.skip_csp;
+    let response_scope = scope.clone();
+    let response = run_db(req.db, move |_| {
+        access.confirm(|| {
+            verify(&access, &response_scope)?;
+            Ok(result.map(|value| reply(host.as_deref(), skip_csp, value)))
         })
-    });
+    })
+    .await;
     match response {
-        Ok(resp) => resp,
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => db_error(req, err),
         Err(err) => {
-            let _ = run_db(req.db, move |db| db.purge_personal_draft_scope(&scope)).await;
+            if access_lost(&err) {
+                let _ = run_db(req.db, move |db| db.purge_personal_draft_scope(&scope)).await;
+            }
             db_error(req, err)
         }
     }

@@ -59,7 +59,8 @@ pub async fn handle_batch3(
     };
     let mut reply = match grant {
         Some(Ok(grant))
-            if req.db.personal_assist_ready()
+            if state == State::Available
+                && req.db.personal_assist_ready()
                 && *method == Method::POST
                 && trimmed_path.trim_end_matches('/') == "/personal-assist/drafts" =>
         {

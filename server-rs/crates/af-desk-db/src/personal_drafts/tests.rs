@@ -71,6 +71,18 @@ fn duplicate_scope_precedence_expiry_and_deletion() {
     db.finish_personal_draft(&job, DraftCompletion::Success("draft".into()), at, || true)
         .unwrap();
     assert_eq!(counts(&db), (1, 1, 1, 1));
+    let timestamps: (i64, i64) = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT completed_at_ms,received_at_ms FROM personal_assist_signals
+             JOIN personal_assist_server_receipts USING(account_id,request_id)
+             WHERE request_id=?1",
+                [&job.request_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(timestamps, (at, at));
     assert!(
         matches!(retry(&db,&scope,Some("hash"),at+DRAFT_LIFETIME_MS-1),
         DraftResult::Success{request_id,draft,..} if request_id==job.request_id && draft=="draft")

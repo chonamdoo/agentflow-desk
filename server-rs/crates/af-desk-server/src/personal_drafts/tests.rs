@@ -338,3 +338,142 @@ async fn revocation_after_commit_keeps_receipt_but_returns_no_body() {
         StatusCode::GONE
     );
 }
+
+#[tokio::test]
+async fn expiry_retries_after_storage_failure_without_another_request() {
+    let db = test_db();
+    let request_id = success(&db, "a", "due").await;
+    let due = now();
+    let before = db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE personal_reply_drafts SET closed_at_ms=?1",
+                [due - DRAFT_LIFETIME_MS],
+            )?;
+            let before: i64 = conn.query_row("SELECT total_changes()", [], |r| r.get(0))?;
+            conn.execute_batch(&format!(
+                "CREATE TEMP TABLE cleanup_attempt(n INTEGER);
+             CREATE TEMP TRIGGER fail_first_cleanup BEFORE UPDATE OF status ON personal_reply_drafts
+             WHEN NEW.status='expired' AND total_changes()={before}
+             BEGIN
+                 INSERT INTO cleanup_attempt VALUES(1);
+                 SELECT RAISE(FAIL, 'temporary failure');
+             END;"
+            ))?;
+            Ok(before)
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), expire_at(Arc::downgrade(&db), due))
+        .await
+        .unwrap();
+    assert_receipt_state(&db, &request_id, "expired");
+    let changes: i64 = db
+        .with_conn(|conn| Ok(conn.query_row("SELECT total_changes()", [], |row| row.get(0))?))
+        .unwrap();
+    assert_eq!(changes, before + 2);
+}
+
+#[derive(Clone)]
+struct LastReadFails(Access, Arc<AtomicBool>, Arc<DeskDb>, bool);
+
+impl DraftAccess for LastReadFails {
+    fn scope(&self) -> Result<DraftScope, DbError> {
+        self.0.scope()
+    }
+
+    fn confirm<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+        if self.1.swap(self.3, Ordering::AcqRel) {
+            self.2.with_conn(|conn| {
+                conn.execute_batch("SELECT * FROM missing_owner_table")?;
+                Ok(())
+            })?;
+        }
+        self.0.confirm(f)
+    }
+}
+
+#[tokio::test]
+async fn late_storage_error_hides_reply_and_preserves_other_drafts() {
+    let db = test_db();
+    let first = success(&db, "a", "first").await;
+    let other = success(&db, "a", "other").await;
+    let input = |label: &str| {
+        json!({
+            "clientRequestId": Uuid::new_v5(&Uuid::NAMESPACE_OID, label.as_bytes()).to_string(),
+            "input": "답장 작성"
+        })
+    };
+    let raw = serde_json::to_vec(&input("first")).unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: "desktop_owner:test",
+        body: &raw,
+        raw_query: None,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let grant = LastReadFails(
+        Access::new("a"),
+        Arc::new(AtomicBool::new(false)),
+        db.clone(),
+        true,
+    );
+    let response = submit(&req, grant, |_, _, _, _| panic!("unexpected model call")).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["error"]["code"], "draft_store_failed");
+    assert!(!error.to_string().contains("확인했어요"));
+    for (label, expected) in [("first", first), ("other", other)] {
+        let (status, value) = request(&db, Access::new("a"), input(label), no_model).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["requestId"], expected);
+        assert_eq!(value["draft"], "확인했어요");
+    }
+}
+
+#[tokio::test]
+async fn storage_error_at_commit_cannot_become_a_cancellation_on_retry() {
+    let db = test_db();
+    let input = json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"answer"});
+    let raw = serde_json::to_vec(&input).unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: "desktop_owner:test",
+        body: &raw,
+        raw_query: None,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let grant = LastReadFails(
+        Access::new("a"),
+        Arc::new(AtomicBool::new(false)),
+        db.clone(),
+        false,
+    );
+    let response = submit(&req, grant, |grant, _, _, _| {
+        grant.1.store(true, Ordering::Release);
+        DraftCompletion::Success("private".to_string())
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    for _ in 0..2 {
+        let (status, response) = request(&db, Access::new("a"), input.clone(), no_model).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response["error"]["code"], "draft_store_failed");
+        assert!(!response.to_string().contains("private"));
+    }
+    db.with_conn(|c| {
+        let no_writes: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM personal_reply_drafts
+            WHERE status='store_failed' AND input_mac IS NULL AND draft IS NULL)
+            AND NOT EXISTS(SELECT 1 FROM personal_assist_signals)
+            AND NOT EXISTS(SELECT 1 FROM personal_assist_server_receipts)",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(no_writes);
+        Ok(())
+    })
+    .unwrap();
+}
