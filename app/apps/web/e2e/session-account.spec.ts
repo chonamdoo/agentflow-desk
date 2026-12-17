@@ -1,61 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { providerBin } from "./support/account-probe";
 import { startE2eServer } from "./support/server";
-
-function providerBin(base: string, provider: string, log: string) {
-  const script = join(base, "account-probe.mjs");
-  const home =
-    provider === "claude" ? "CLAUDE_CONFIG_DIR" : provider === "codex" ? "CODEX_HOME" : "AGY_HOME";
-  writeFileSync(
-    script,
-    `
-import { appendFileSync } from "node:fs";
-import { basename } from "node:path";
-import { createInterface } from "node:readline";
-const id = basename(process.env[${JSON.stringify(home)}] ?? "unbound");
-const record = () => appendFileSync(${JSON.stringify(log)}, id + "\\n");
-const out = (value) => console.log(JSON.stringify(value));
-const limited = id.endsWith("-1");
-const text = "confirmed-" + id;
-const error = "You've hit your limit · resets 2099-01-01T00:00:00Z";
-if (${JSON.stringify(provider)} === "agy") {
-  for await (const line of createInterface({input:process.stdin})) {
-    const {method,id:rid} = JSON.parse(line);
-    const rpc = {jsonrpc:"2.0", id:rid};
-    const reply = result => out({...rpc,result});
-    if (method === "initialize") reply({protocolVersion:1});
-    else if (method === "session/new") reply({sessionId:id,modes:{availableModes:[{id:"default"},{id:"plan"}]},configOptions:[]});
-    else if (method === "session/set_mode") reply({modeId:"plan"});
-    else if (method === "session/prompt") {
-      record();
-      if(limited) out({...rpc,error:{code:-32000,message:"RESOURCE_EXHAUSTED: " + error}});
-      else {
-        out({jsonrpc:"2.0",method:"session/update",params:{sessionId:id,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
-        reply({stopReason:"end_turn"});
-      }
-    } else if (method === "session/close") { reply({}); break; }
-    else if (rid !== undefined) reply({});
-  }
-} else if (process.argv.includes("exec")) {
-  record();
-  if (limited) { console.error("HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z"); process.exitCode = 1; }
-  else {
-    out({type:"thread.started",thread_id:id});
-    out({type:"item.completed",item:{id:"m1",type:"agent_message",text}});
-    out({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}});
-  }
-} else if (process.argv.includes("--print") || process.argv.includes("-p")) {
-  record();
-  out(limited ? {type:"result",is_error:true,result:error} : {type:"result",subtype:"success",session_id:id,result:text});
-}
-`,
-  );
-  const bin = join(base, "account-probe");
-  const cmd = [process.execPath, script].map((x) => `'${x.replaceAll("'", "'\\''")}'`).join(" ");
-  writeFileSync(bin, `#!/bin/sh\nexec ${cmd} "$@"\n`, { mode: 0o755 });
-  return bin;
-}
 
 for (const provider of ["claude", "codex", "agy"]) {
   test(`${provider} explicit profile change is persisted before sending, automatic failover stays off`, async ({
@@ -145,7 +91,7 @@ for (const provider of ["claude", "codex", "agy"]) {
       expect((await restricted()).status).toBe(401);
       expect((await detail()).session.accountId).toBe(second);
       await page.goto(`${server.url}${path}`);
-      const trigger = page.getByRole("button", { name: /Provider and model:/ });
+      const trigger = page.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ });
       const select = page.getByLabel("프로바이더 계정 선택");
       await trigger.click();
       await expect(select).toHaveValue(second);
