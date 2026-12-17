@@ -2250,6 +2250,14 @@ pub fn link_incident_cohort(
     let mut regression_tests: HashSet<String> = HashSet::new();
     let mut linked_prs: HashSet<String> = HashSet::new();
 
+    let eligible_runs: BTreeSet<_> = input
+        .started_runs
+        .iter()
+        .filter(|run| matches!(run.status.as_str(), "done" | "aborted") && run.verify_error == 0)
+        .map(|run| run.run_id.trim())
+        .collect();
+    let mut groups: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
+    let mut excluded_candidates = 0usize;
     let mut confirmed_recurrence_count = 0u64;
     let mut misclassified_or_duplicate_count = 0u64;
     let mut unobserved_count = 0u64;
@@ -2277,6 +2285,22 @@ pub fn link_incident_cohort(
         match incident.classification.as_str() {
             "confirmed_recurrence" => {
                 confirmed_recurrence_count += 1;
+                match (
+                    incident.linked_issue_id.as_deref().map(str::trim),
+                    incident.linked_regression_test_id.as_deref().map(str::trim),
+                ) {
+                    (Some(issue), Some(test))
+                        if is_valid_project_id(issue)
+                            && is_valid_project_id(test)
+                            && eligible_runs.contains(clean_run_id.as_str()) =>
+                    {
+                        groups
+                            .entry((issue, test))
+                            .or_default()
+                            .insert(clean_run_id.clone());
+                    }
+                    _ => excluded_candidates += 1,
+                }
                 confirmed_incident_run_ids.insert(clean_run_id);
                 if let Some(issue) = &incident.linked_issue_id {
                     confirmed_issues.insert(sanitize_safe_identifier(issue, "linkedIssueId")?);
@@ -2394,6 +2418,15 @@ pub fn link_incident_cohort(
         _ => None,
     };
 
+    let candidates: Vec<Value> = groups
+        .into_iter()
+        .filter(|(_, runs)| runs.len() >= 2)
+        .map(|((issue, test), runs)| {
+            let deployed = runs.intersection(&verified_deployed_set).count();
+            json!({"issueId":issue,"regressionTestId":test,"distinctTerminalRuns":runs.len(),
+                "inDeployedSample":deployed,"outsideDeployedSample":runs.len()-deployed})
+        })
+        .collect();
     let verified_deployed: Vec<String> = verified_deployed_set.into_iter().collect();
     let effect_status = if after.terminal_run_count == 0 {
         "unverified_no_deployed_sample"
@@ -2414,6 +2447,11 @@ pub fn link_incident_cohort(
             "active": active,
             "includesNonDoneRuns": aborted > 0 || active > 0,
             "linkedRunCount": linked_run_ids.len(),
+        },
+        "regressionReview":{
+            "requiresHumanReview":true,
+            "excludedConfirmedIncidents":excluded_candidates,
+            "candidates":candidates,
         },
         "incidentBreakdown": {
             "confirmedRecurrenceCount": confirmed_recurrence_count,
@@ -2473,6 +2511,8 @@ pub fn link_incident_cohort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod interventions;
 
     fn sample_retro_json(recommendations: Value) -> Value {
         json!({
@@ -3218,4 +3258,6 @@ mod tests {
             "prop_legacy_untyped"
         );
     }
+
+    mod recurrence;
 }

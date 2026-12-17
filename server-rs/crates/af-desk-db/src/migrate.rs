@@ -44,6 +44,12 @@ pub enum DbError {
     Gone { code: &'static str, message: String },
     #[error("insufficient storage: {code}: {message}")]
     InsufficientStorage { code: &'static str, message: String },
+    #[error("capability unavailable: {}: {message}", .capability.id())]
+    CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId,
+        reason: af_protocol::capabilities::CapabilityUnavailableReason,
+        message: String,
+    },
     #[error("database mutex poisoned")]
     Poisoned,
 }
@@ -250,6 +256,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
+    crate::personal_assist::ensure_personal_assist_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;

@@ -915,24 +915,141 @@ fn mention_boundary(ch: char) -> bool {
         )
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum BotSelectionGate {
+    Unchanged,
+    InstalledConflict,
+    Unavailable(
+        af_protocol::capabilities::CapabilityId,
+        af_protocol::capabilities::CapabilityUnavailableReason,
+    ),
+}
+
+pub fn binding_selection_conflict_error() -> DbError {
+    DbError::Conflict {
+        code: af_desk_db::direct_api_binding::BINDING_SELECTION_CONFLICT,
+        message: "The bot's provider preference and its binding select different direct API runtimes, models, or accounts".to_string(),
+    }
+}
+
+pub fn direct_api_selection_gate(
+    db: &DeskDb,
+    bot_id: &str,
+    disabled: Option<&[String]>,
+) -> Result<BotSelectionGate, DbError> {
+    let selection = match db.bot_runtime_selection(bot_id)? {
+        af_desk_db::direct_api_binding::BotRuntimeSelection::Unchanged => {
+            return Ok(BotSelectionGate::Unchanged);
+        }
+        af_desk_db::direct_api_binding::BotRuntimeSelection::InstalledConflict => None,
+        af_desk_db::direct_api_binding::BotRuntimeSelection::DirectApi(selection) => {
+            Some(selection)
+        }
+    };
+    crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+        host_mode: af_protocol::host_mode::HostMode::Normal,
+        estop: crate::policy_shadow::read_estop_fail_closed(db),
+        scope_paused: crate::policy_shadow::is_bot_scope_paused(db, bot_id),
+        project_paused: false,
+    })
+    .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    let Some(selection) = selection else {
+        return Ok(BotSelectionGate::InstalledConflict);
+    };
+    let stored_disabled;
+    let disabled = match disabled {
+        Some(list) => list,
+        None => {
+            stored_disabled = db
+                .data_dir()
+                .map(read_disabled_providers)
+                .unwrap_or_default();
+            stored_disabled.as_slice()
+        }
+    };
+    af_protocol::policy::provider_decision(&selection.harness, disabled)
+        .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    if let Some((capability, reason)) =
+        crate::capability::direct_api_runtime_unavailable(&selection.harness)
+    {
+        return Ok(BotSelectionGate::Unavailable(capability, reason));
+    }
+    if !af_desk_db::direct_api_binding::direct_api_host_allowed(db.data_dir(), &selection.harness) {
+        return Err(DbError::Conflict {
+            code: af_desk_db::direct_api_binding::DIRECT_API_HOST_NOT_ALLOWED,
+            message: format!(
+                "Runtime {} needs its fixed host in providers.httpEndpointHosts",
+                selection.harness
+            ),
+        });
+    }
+    if selection.conflict {
+        return Err(binding_selection_conflict_error());
+    }
+    Err(DbError::Conflict {
+        code: "provider_contract_unsupported",
+        message: format!(
+            "Runtime {} has no model transport on this server",
+            selection.harness
+        ),
+    })
+}
+
+fn direct_api_unavailable_db_error(
+    capability: af_protocol::capabilities::CapabilityId,
+    reason: af_protocol::capabilities::CapabilityUnavailableReason,
+) -> DbError {
+    DbError::CapabilityUnavailable {
+        capability,
+        reason,
+        message: format!(
+            "Direct API runtime {} is unavailable ({})",
+            capability.id(),
+            reason.as_str()
+        ),
+    }
+}
+
+fn gated_bot_provider(
+    db: &DeskDb,
+    bot_id: &str,
+    disabled: Option<&[String]>,
+    resolve: impl FnOnce() -> Result<(String, Option<String>, Option<String>), DbError>,
+) -> Result<(String, Option<String>, Option<String>), DbError> {
+    match direct_api_selection_gate(db, bot_id, disabled)? {
+        BotSelectionGate::Unchanged => resolve(),
+        BotSelectionGate::InstalledConflict => {
+            resolve()?;
+            Err(binding_selection_conflict_error())
+        }
+        BotSelectionGate::Unavailable(capability, reason) => {
+            Err(direct_api_unavailable_db_error(capability, reason))
+        }
+    }
+}
+
 pub fn resolve_bot_provider(
     db: &DeskDb,
     bot_id: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
-    let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
     let disabled = db
         .data_dir()
         .map(read_disabled_providers)
         .unwrap_or_default();
-    resolve_bot_provider_with(db, pref, &disabled)
+    gated_bot_provider(db, bot_id, Some(disabled.as_slice()), || {
+        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        resolve_bot_provider_with(db, pref, &disabled)
+    })
 }
 
 pub fn resolve_bot_provider_target(
     db: &DeskDb,
     bot_id: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
-    let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
-    resolve_bot_provider_target_with(db, pref)
+    gated_bot_provider(db, bot_id, None, || {
+        let pref = db.get_bot_provider_preference(bot_id)?.unwrap_or_default();
+        resolve_bot_provider_target_with(db, pref)
+    })
 }
 
 fn resolve_bot_provider_target_with(
@@ -1070,6 +1187,17 @@ fn bot_provider_rejection_for_bot(
         Some(p) => p.to_string(),
         None => match resolve_bot_provider(db, bid) {
             Ok((id, _, _)) => id,
+            Err(DbError::CapabilityUnavailable {
+                capability,
+                reason,
+                message,
+            }) => {
+                return Ok(Some(ProviderError::CapabilityUnavailable {
+                    capability,
+                    reason,
+                    message,
+                }));
+            }
             Err(DbError::Conflict {
                 code: "provider_disabled",
                 ..

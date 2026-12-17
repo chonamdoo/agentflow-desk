@@ -473,7 +473,7 @@ fn validate_memory_id(raw: &str, field: &str) -> Result<String, DbError> {
     Ok(raw.to_string())
 }
 
-fn validate_memory_title(title: &str) -> Result<String, DbError> {
+pub(crate) fn validate_memory_title(title: &str) -> Result<String, DbError> {
     if title.trim().is_empty() || title.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(DbError::InvalidInput {
             code: "invalid_memory_title",
@@ -490,7 +490,7 @@ fn validate_memory_title(title: &str) -> Result<String, DbError> {
     Ok(title.to_string())
 }
 
-fn validate_memory_body(body: &str) -> Result<String, DbError> {
+pub(crate) fn validate_memory_body(body: &str) -> Result<String, DbError> {
     if body.trim().is_empty() || body.contains('\0') {
         return Err(DbError::InvalidInput {
             code: "invalid_memory_body",
@@ -507,7 +507,10 @@ fn validate_memory_body(body: &str) -> Result<String, DbError> {
     Ok(body.to_string())
 }
 
-fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<String>, DbError> {
+pub(crate) fn validate_opt_memory_ref(
+    val: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, DbError> {
     let Some(s) = val else {
         return Ok(None);
     };
@@ -521,7 +524,11 @@ fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<Stri
     Ok(Some(s.to_string()))
 }
 
-fn bump_memory_generation_on_conn(tx: &Connection, bot_id: &str, now: i64) -> Result<i64, DbError> {
+pub(crate) fn bump_memory_generation_on_conn(
+    tx: &Connection,
+    bot_id: &str,
+    now: i64,
+) -> Result<i64, DbError> {
     tx.execute(
         "UPDATE bots \
          SET memory_generation = MAX( \

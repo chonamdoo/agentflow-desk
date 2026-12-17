@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
 import { snapshotKey } from "@/lib/queries";
+import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { Markdown } from "../markdown";
 
@@ -113,9 +114,10 @@ export function PlanApprovalCard({
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !busy) {
+              if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
-                keepPlanning();
+                if (e.repeat) return;
+                if (!busy) keepPlanning();
               }
             }}
             placeholder="What should change in the plan? (optional)"

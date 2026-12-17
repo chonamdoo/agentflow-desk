@@ -1803,9 +1803,22 @@ async fn check_bot_agy_read_only(
 }
 
 fn agy_ro_conflict(err: &crate::providers::ProviderError) -> af_desk_db::DbError {
-    af_desk_db::DbError::Conflict {
-        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: err.message(),
+    match err {
+        crate::providers::ProviderError::CapabilityUnavailable {
+            capability,
+            reason,
+            message,
+        } if *capability != crate::capability::Capability::ProvidersAgyReadOnly => {
+            af_desk_db::DbError::CapabilityUnavailable {
+                capability: *capability,
+                reason: *reason,
+                message: message.clone(),
+            }
+        }
+        _ => af_desk_db::DbError::Conflict {
+            code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            message: err.message(),
+        },
     }
 }
 
@@ -4662,6 +4675,22 @@ pub async fn handle(
                     .await,
             );
         }
+        (&Method::POST, "/backups/memory-restore/preview") => {
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_preview_backup_forgotten_memory(
+                    ctx, &b1,
+                )
+                .await,
+            );
+        }
+        (&Method::POST, "/backups/memory-restore/unforget") => {
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_unforget_backup_memory(
+                    ctx, &b1,
+                )
+                .await,
+            );
+        }
         _ => {}
     }
 
@@ -4702,6 +4731,15 @@ pub async fn handle(
                     ctx.csp_host,
                     ctx.skip_csp,
                 ));
+            }
+            let check_bid = binding_id.to_string();
+            let check_body = body.clone();
+            if let Err(err) = run_db(ctx.db, move |db| {
+                db.check_direct_api_binding(&check_bid, &check_body)
+            })
+            .await
+            {
+                return Some(db_error_response(err, &b1));
             }
         }
         let bid = binding_id.to_string();

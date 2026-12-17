@@ -4428,3 +4428,131 @@ fn cli_conform_and_judge_enforce_configured_max_rounds_one() {
         .expect("run judge cap mismatch");
     assert_eq!(judge_mismatch.status.code(), Some(2));
 }
+
+#[test]
+fn location_agreement_does_not_decide_reproduction() {
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Reproduced,
+        NotObserved,
+        Inconclusive,
+        NotApplicable,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Observation<'a> {
+        environment: &'a str,
+        control_passed: bool,
+        failure: Option<(&'a str, &'a str)>,
+    }
+
+    let submission = |model: &str, session: &str, line: u32, message: &str| {
+        let mut sub = reviewed_submission("tested-head", 1, &["src/inbox.rs"]);
+        sub.reviewer.model = model.into();
+        sub.reviewer.session = session.into();
+        sub.verdict = Verdict::RequestChanges;
+        sub.findings.push(Finding {
+            severity: Severity::Major,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            path: Some("src/inbox.rs".into()),
+            line: Some(line),
+            side: Side::New,
+            snippet: None,
+            class: Some("approval".into()),
+            message: message.into(),
+        });
+        sub
+    };
+    let first = submission("alpha", "one", 12, "stale card");
+    let baseline = Observation {
+        environment: "two windows, approve X",
+        control_passed: true,
+        failure: Some(("after-decision", "stale card")),
+    };
+    let evaluate = |other: &ReviewSubmission, run: Option<Observation<'_>>| {
+        let evidence = corroborate_dual_submissions(&first, other, 0);
+        let agreement = evidence.dual_agreed_findings > 0;
+        let votes = if agreement { 1 } else { 0 };
+        assert_eq!(
+            evidence.per_submission_counts,
+            vec![vec![votes], vec![votes]]
+        );
+        assert_eq!(first.verdict, Verdict::RequestChanges);
+        let result = match run {
+            _ if other.findings[0].kind != FindingKind::Defect => Outcome::NotApplicable,
+            None => Outcome::Inconclusive,
+            Some(r)
+                if !r.control_passed
+                    || r.environment != baseline.environment
+                    || first.head_sha != other.head_sha =>
+            {
+                Outcome::Inconclusive
+            }
+            Some(r) if r.failure == baseline.failure => Outcome::Reproduced,
+            Some(_) => Outcome::NotObserved,
+        };
+        eprintln!(
+            "finding={} location_agreement={agreement} replay={result:?}",
+            compute_finding_id(&first.findings[0])
+        );
+        (agreement, result)
+    };
+    let same_line = submission("beta", "two", 12, "badge did not decrease");
+    let different_line = submission("beta", "two", 21, "stale card");
+    let same_family = submission("test/alpha", "three", 12, "stale card");
+    assert_eq!(
+        evaluate(
+            &same_line,
+            Some(Observation {
+                failure: Some(("after-decision", "stale badge")),
+                ..baseline
+            })
+        ),
+        (true, Outcome::NotObserved)
+    );
+    assert_eq!(
+        evaluate(&different_line, Some(baseline)),
+        (false, Outcome::Reproduced)
+    );
+    assert_eq!(
+        evaluate(&same_family, Some(baseline)),
+        (false, Outcome::Reproduced)
+    );
+    for changed in [
+        Observation {
+            control_passed: false,
+            ..baseline
+        },
+        Observation {
+            environment: "one window",
+            ..baseline
+        },
+    ] {
+        assert_eq!(
+            evaluate(&same_line, Some(changed)),
+            (true, Outcome::Inconclusive)
+        );
+    }
+    assert_eq!(
+        evaluate(
+            &same_line,
+            Some(Observation {
+                failure: None,
+                ..baseline
+            })
+        ),
+        (true, Outcome::NotObserved)
+    );
+    assert_eq!(evaluate(&same_line, None), (true, Outcome::Inconclusive));
+    let mut advice = submission("beta", "four", 12, "style preference");
+    advice.findings[0].kind = FindingKind::Style;
+    advice.findings[0].severity = Severity::Minor;
+    assert_eq!(evaluate(&advice, Some(baseline)).1, Outcome::NotApplicable);
+    let mut newer = different_line;
+    newer.head_sha = "different-head".into();
+    assert_eq!(
+        evaluate(&newer, Some(baseline)),
+        (false, Outcome::Inconclusive)
+    );
+}

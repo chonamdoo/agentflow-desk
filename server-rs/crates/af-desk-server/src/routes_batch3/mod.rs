@@ -1135,6 +1135,9 @@ pub async fn try_handle_batch3_with_headers(
     if trimmed == "/recall/memories" || trimmed.starts_with("/recall/memories/") {
         return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;
     }
+    if crate::routes_personal_assist::is_personal_assist_path(trimmed) {
+        return crate::routes_personal_assist::handle_batch3(method, trimmed, ctx).await;
+    }
     if trimmed == "/schedules/calendar" {
         return crate::schedule::handle_calendar_route(method, ctx).await;
     }

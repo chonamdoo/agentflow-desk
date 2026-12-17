@@ -190,6 +190,7 @@ SERVER_TEST_TARGETS=(
   "review_entitlement_race"
   "review_round_parallel_merge_gate"
   "lsp_manager_ls7_e2e"
+  "personal_assist_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -216,6 +217,7 @@ SERVER_LIB_TEST_FILTERS=(
   "policy_shadow"
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
+  "routes_personal_assist::tests::"
 )
 
 G1_SERVER_PKGS=(
@@ -234,7 +236,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
   "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite --test provider_account_api_key"
-  "af-review-gate|--test attribute --test calibrate --test shadow_and_breaker --test eval_b8"
+  "af-review-gate|--lib --test attribute --test calibrate --test shadow_and_breaker --test eval_b8"
 )
 
 G1_SERVER_PKGS_SUMMARY="$(join_by '+' ${G1_SERVER_PKGS[@]+"${G1_SERVER_PKGS[@]}"})"

@@ -2568,6 +2568,10 @@ fn render_primary_sidebar_row(
         );
 
     if let Some((count_text, tone)) = badge {
+        #[cfg(all(unix, feature = "test-support"))]
+        if id == "sidebar-nav-confirm" {
+            crate::scenarios::state_journey_real_server::live_approval::badge(&count_text);
+        }
         let count_color = rgb(palette.tone_hex(tone));
         row = row.child(
             div()
