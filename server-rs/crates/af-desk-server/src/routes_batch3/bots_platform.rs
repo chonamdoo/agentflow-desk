@@ -2330,17 +2330,25 @@ pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSen
             return None;
         }
         Some(verified.session_id)
-    } else if crate::triangulation::is_triangulation_owner_actor(ctx.actor)
-        && !ctx.actor.ends_with(':')
+    } else if ctx.actor == "desktop_owner:local-human"
+        || ctx
+            .actor
+            .strip_prefix("ssh_attach:")
+            .is_some_and(|id| !id.is_empty())
     {
         None
     } else {
         return None;
     };
     let binding = serde_json::to_vec(&("room-send-v1", ctx.actor, session, room)).ok()?;
+    let principal = af_desk_db::write::sha256_lower_hex(&binding);
+    let owner = crate::triangulation::is_triangulation_owner_actor(ctx.actor);
+    if owner && !current_room_owner(ctx.state, room, &principal) {
+        return None;
+    }
     Some(RoomSender {
-        owner: crate::triangulation::is_triangulation_owner_actor(ctx.actor),
-        principal: af_desk_db::write::sha256_lower_hex(&binding),
+        owner,
+        principal,
         scope: crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(
             ctx.install_token.as_bytes(),
             &binding,
@@ -2452,6 +2460,7 @@ impl RoomSender {
     pub(super) fn enqueue(
         self,
         db: &af_desk_db::DeskDb,
+        state: &crate::routes_batch3::Batch3State,
         room: &str,
         mut body: Value,
         flags: &af_desk_db::room_summary::RoomGrantFlags,
@@ -2468,8 +2477,14 @@ impl RoomSender {
         let mut source = self.normalize(&mut body)?;
         source.queue_only = true;
         body["sendMode"] = json!("queue");
-        let sent =
-            db.send_verified_room_request(room, &body, flags, key.as_ref(), None, &source)?;
+        let sent = db.send_verified_room_request(
+            room,
+            &body,
+            flags,
+            key.as_ref(),
+            None,
+            (&source, &|actor| current_room_owner(state, room, actor)),
+        )?;
         let sent = self.expose(db, room, sent)?;
         Ok(json!({
             "ok":true, "queueItem":sent["queueItem"], "queue":db.list_p4_room_queue(room)?,
@@ -2629,11 +2644,8 @@ async fn room_delivery_action(
                     &id,
                     proof,
                     |bytes| crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(&key, bytes),
-                    |actor| {
-                        permitted
-                            && current_room_owner(&runtime.state, &room_id, actor)
-                            && !has_active_room_run(&runtime.state, &room_id)
-                    },
+                    |actor| permitted && current_room_owner(&runtime.state, &room_id, actor),
+                    || has_active_room_run(&runtime.state, &room_id),
                 )
             };
             let mut held = lookup(None)?;
@@ -2687,7 +2699,8 @@ async fn room_delivery_action(
                 HeldAction::Reserved => return Ok(json!({"status":"reserved"})),
                 HeldAction::Blocked => return Ok(json!({"status":"unknown"})),
             }
-            let state = db.room_delivery(&room_id, &sender.principal, &id)?;
+            let authorized = |actor: &str| current_room_owner(&runtime.state, &room_id, actor);
+            let state = db.room_delivery(&room_id, &sender.principal, &id, authorized)?;
             let candidate = match state {
                 RoomDelivery::Candidate(c) => c,
                 _ if resume => return Err(delivery_changed()),
@@ -2778,7 +2791,8 @@ async fn room_delivery_action(
                     grant,
                 },
             )?;
-            let claim = db.resume_delivery(&room_id, &sender.principal, &id, &candidate)?;
+            let claim =
+                db.resume_delivery(&room_id, &sender.principal, &id, &candidate, authorized)?;
             crate::room_runner::spawn_room_run_with_queue(
                 runtime,
                 RoomRunRequest {
@@ -3304,6 +3318,7 @@ async fn handle_rooms_route(
                 }
                 let flags =
                     crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
+                let current = |actor: &str| current_room_owner(&runtime.state, &rid_for_db, actor);
                 let v = if pending.has_uploads() {
                     db.send_verified_room_request(
                         &rid_for_db,
@@ -3311,7 +3326,7 @@ async fn handle_rooms_route(
                         &flags,
                         key.as_ref(),
                         Some(&mut |tx| pending.publish_room(tx, &rid_for_db)),
-                        &source,
+                        (&source, &current),
                     )?
                 } else {
                     db.send_verified_room_request(
@@ -3320,7 +3335,7 @@ async fn handle_rooms_route(
                         &flags,
                         key.as_ref(),
                         None,
-                        &source,
+                        (&source, &current),
                     )?
                 };
                 let v = sender.expose(db, &rid_for_db, v)?;

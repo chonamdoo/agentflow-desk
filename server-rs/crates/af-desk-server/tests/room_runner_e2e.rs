@@ -5938,3 +5938,211 @@ async fn corrected_sender_readonly_cannot_claim_owner_or_trigger_a_run() {
     assert_eq!(fixture.call_count(), 0);
     fixture.finish().await;
 }
+
+#[tokio::test]
+async fn corrected_sender_recovers_capacity_after_targets_are_removed() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+               "roomId":"held-mobile","memberBotIds":["bot-a","bot-b"],
+               "mode":"coordinator","coordinatorBotId":"bot-a"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/held-mobile";
+    let (_, issued) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({"allowLoopback":true,"scope":"mobile:standard"}),
+        )
+        .await;
+    let (st,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+        "code":issued["code"],"env":issued["environmentId"],"deviceId":"test-phone","deviceName":"test-phone","platform":"ios"
+    })).await;
+    assert_eq!(st, StatusCode::OK);
+    let token = session["sessionToken"].as_str().unwrap();
+    let (st, room) = fixture
+        .request_as(token, Method::GET, path, Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let scope = &room["roomSendScope"];
+
+    let post = format!("{path}/messages");
+    let mut seq = Value::Null;
+    for n in 0..50 {
+        let (st,sent)=fixture.request_as(token,Method::POST,&post,json!({
+            "roomSendScope":scope,"clientMessageId":format!("expired-{n}"),"authorBotId":"bot-b",
+            "content":"Retain this record","replyTarget":{"mode":"bot","botId":"bot-b"}
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        seq = sent["turnSeq"].clone();
+    }
+    let body = json!({"roomSendScope":scope,"clientMessageId":"next","authorBotId":"bot-b",
+        "content":"Next request","replyTarget":{"mode":"bot","botId":"bot-a"}});
+    let (st, full) = fixture
+        .request_as(token, Method::POST, &post, body.clone())
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{full}");
+    let (st, updated) = fixture
+        .request(
+            Method::PATCH,
+            path,
+            json!({"memberBotIds":["bot-a"],"turnSeq":seq}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    let (st, sent) = fixture.request_as(token, Method::POST, &post, body).await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    assert_eq!(sent["message"]["executionHold"]["clientMessageId"], "next");
+    for (id, expected) in [("expired-0", "unknown"), ("next", "resumable")] {
+        let (st, status) = fixture
+            .request_as(
+                token,
+                Method::POST,
+                &format!("{path}/delivery-status"),
+                json!({"roomSendScope":scope,"clientMessageId":id}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{status}");
+        assert_eq!(status["status"], expected);
+    }
+    assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn corrected_sender_preserves_unbound_and_expired_queue_without_blocking_live_work() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+               "roomId":"held-mobile","memberBotIds":["bot-a","bot-b"],
+               "mode":"coordinator","coordinatorBotId":"bot-a"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/held-mobile";
+    let (_, issued) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({"allowLoopback":true,"scope":"mobile:standard"}),
+        )
+        .await;
+    let (st,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+        "code":issued["code"],"env":issued["environmentId"],"deviceId":"test-phone","deviceName":"test-phone","platform":"ios"
+    })).await;
+    assert_eq!(st, StatusCode::OK);
+    let token = session["sessionToken"].as_str().unwrap();
+    let (st, room) = fixture
+        .request_as(token, Method::GET, path, Value::Null)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let scope = &room["roomSendScope"];
+
+    let queue = format!("{path}/queue");
+    let messages = format!("{path}/messages");
+    let status = format!("{path}/delivery-status");
+    let db = fixture.open_db();
+    db.enqueue_p4_room_queue(
+        "held-mobile",
+        &json!({"content":"legacy","targetBotId":"bot-a"}),
+    )
+    .unwrap();
+    let (st,queued)=fixture.request_as(token,Method::POST,&queue,json!({"roomSendScope":scope,"clientMessageId":"expired","content":"expired","targetBotId":"bot-a"})).await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    let id = session["sessionId"].as_str().unwrap();
+    let (st, revoked) = fixture
+        .request(
+            Method::DELETE,
+            &format!("/api/mobile/devices/{id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+    let (_, owner) = fixture.request(Method::GET, path, json!({})).await;
+    let query = json!({"roomSendScope":owner["roomSendScope"],"clientMessageId":"live-hold"});
+    let (st,held)=fixture.request(Method::POST,&messages,json!({"roomSendScope":owner["roomSendScope"],"clientMessageId":"live-hold","originClass":"guest","content":"Explicit only"})).await;
+    assert_eq!(st, StatusCode::OK, "{held}");
+    let (_, ready) = fixture.request(Method::POST, &status, query.clone()).await;
+    assert_eq!(ready["status"], "resumable", "{ready}");
+    let (st, queued) = fixture
+        .request(
+            Method::POST,
+            &queue,
+            json!({"content":"live","targetBotId":"bot-a"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    let (_, waiting) = fixture.request(Method::POST, &status, query.clone()).await;
+    assert_eq!(waiting["status"], "reserved", "{waiting}");
+    let (st, started) = fixture
+        .request(
+            Method::POST,
+            &messages,
+            json!({"content":"start","replyTarget":{"mode":"bot","botId":"bot-a"}}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let rows = db.list_p4_room_queue("held-mobile").unwrap();
+        if rows.len() == 2 {
+            assert_eq!(rows[0]["content"], "legacy");
+            assert_eq!(rows[1]["content"], "expired");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{rows:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    fixture
+        .wait_for_room_state("held-mobile", "COMPLETED")
+        .await;
+    assert_eq!(fixture.call_count(), 2);
+    let (_, ready) = fixture.request(Method::POST, &status, query).await;
+    assert_eq!(ready["status"], "resumable", "{ready}");
+    drop(db);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn corrected_sender_pipeline_handoff_cannot_open_a_turn() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId":"pipeline-hold","memberBotIds":["bot-a","bot-b"], "mode":"pipeline"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/pipeline-hold";
+    let (_, before) = fixture.request(Method::GET, path, json!({})).await;
+    let (st, posted) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"Post only","handoff":true,"handoffToBotId":"bot-b"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{posted}");
+    let (_, after) = fixture.request(Method::GET, path, json!({})).await;
+    assert_eq!(after["state"], before["state"]);
+    assert_eq!(after["turnSeq"], before["turnSeq"]);
+    assert!(posted["message"].get("executionHold").is_none());
+    assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}

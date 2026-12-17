@@ -338,6 +338,36 @@ pub(crate) fn save_room_queue_tx(
     }
 }
 
+fn eligible_sender(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    item: &Value,
+    current: &dyn Fn(&str) -> bool,
+) -> Result<bool, DbError> {
+    let Some(id) = item["queueId"].as_str() else {
+        return Ok(false);
+    };
+    let source = crate::rooms::sender::sender_for(conn, room_id, id)?;
+    Ok(match source {
+        Some(source) => source.may_start() && current(&source.principal),
+        None => current(""),
+    })
+}
+
+pub(crate) fn eligible_head(
+    conn: &rusqlite::Connection,
+    room_id: &str,
+    items: &[Value],
+    current: &dyn Fn(&str) -> bool,
+) -> Result<Option<usize>, DbError> {
+    for (index, item) in items.iter().enumerate() {
+        if eligible_sender(conn, room_id, item, current)? {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn push_room_queue_tx(
     tx: &rusqlite::Connection,
     room_id: &str,
@@ -345,10 +375,19 @@ pub(crate) fn push_room_queue_tx(
     target_bot_id: Option<&str>,
     reply_target: Option<&Value>,
     deep_drill: bool,
-    now_ms: i64,
+    current: &dyn Fn(&str) -> bool,
 ) -> Result<(Value, Vec<Value>), DbError> {
+    let now_ms = now_millis();
     let mut items = load_room_queue_on_conn(tx, room_id)?;
+    let mut live = 0;
     if items.len() >= MAX_ROOM_QUEUE_LEN {
+        for item in &items {
+            if eligible_sender(tx, room_id, item, current)? {
+                live += 1;
+            }
+        }
+    }
+    if live >= MAX_ROOM_QUEUE_LEN {
         return Err(DbError::Conflict {
             code: "room_queue_full",
             message: format!("Room queue is full (max {MAX_ROOM_QUEUE_LEN} messages)"),
@@ -489,6 +528,7 @@ fn delivery_on_conn(
     room_id: &str,
     actor: &str,
     id: &str,
+    current: &dyn Fn(&str) -> bool,
 ) -> Result<RoomDelivery, DbError> {
     let room = load_room_row(conn, room_id)?;
     let queue_id = match crate::rooms::room_send_queue(conn, room_id, actor, id)? {
@@ -497,7 +537,7 @@ fn delivery_on_conn(
         Some(Some(q)) => q,
     };
     if !crate::rooms::sender::sender_for(conn, room_id, &queue_id)?
-        .is_some_and(|s| s.may_start() && s.principal == actor)
+        .is_some_and(|s| s.may_start() && s.principal == actor && current(actor))
     {
         return Ok(RoomDelivery::Unknown);
     }
@@ -535,9 +575,8 @@ fn delivery_on_conn(
             RoomDelivery::Reserved
         });
     }
-    let Some(item) = items
-        .into_iter()
-        .next()
+    let Some(item) = eligible_head(conn, room_id, &items, current)?
+        .map(|index| items[index].clone())
         .filter(|v| v["queueId"] == queue_id && v["requestId"] == record.request_id)
     else {
         return Ok(RoomDelivery::Unknown);
@@ -652,7 +691,7 @@ impl DeskDb {
                     target_bot_id.as_deref(),
                     reply_target.as_ref(),
                     deep_drill,
-                    now,
+                    &|_| true,
                 )?;
                 if let Some(flags) = grant_flags {
                     record_room_queue_flag_tx(tx, flags, &pair.0, now)?;
@@ -897,7 +936,7 @@ impl DeskDb {
                     });
                 }
                 let items = load_room_queue_on_conn(tx, room_id)?;
-                let Some(item) = items.first() else {
+                let Some(item) = eligible_head(tx,room_id,&items,&current)?.map(|index| &items[index]) else {
                     return Ok(RoomBotLaunchAdmission::Denied);
                 };
                 if item["queueId"] != record.queue_id {
@@ -1195,10 +1234,18 @@ impl DeskDb {
         &self,
         room_id: &str,
     ) -> Result<Option<(Value, Value)>, DbError> {
-        self.pop_verified_room_queue(room_id, |_| true)
+        self.pop_room_queue_inner(room_id, |_| true)
     }
 
     pub fn pop_verified_room_queue(
+        &self,
+        room_id: &str,
+        current: impl Fn(&str) -> bool,
+    ) -> Result<Option<(Value, Value)>, DbError> {
+        self.pop_room_queue_inner(room_id, |actor| !actor.is_empty() && current(actor))
+    }
+
+    fn pop_room_queue_inner(
         &self,
         room_id: &str,
         current: impl Fn(&str) -> bool,
@@ -1220,8 +1267,9 @@ impl DeskDb {
         room_id: &str,
         actor: &str,
         id: &str,
+        current: impl Fn(&str) -> bool,
     ) -> Result<RoomDelivery, DbError> {
-        self.with_conn(|conn| delivery_on_conn(conn, room_id, actor, id))
+        self.with_conn(|conn| delivery_on_conn(conn, room_id, actor, id, &current))
     }
 
     pub fn resume_delivery(
@@ -1230,11 +1278,12 @@ impl DeskDb {
         actor: &str,
         id: &str,
         expected: &RoomResume,
+        current: impl Fn(&str) -> bool,
     ) -> Result<QueueLaunchRecord, DbError> {
         self.claim_queue_turn(
             room_id,
             Some((actor, id, expected)),
-            |principal| principal == actor,
+            current,
             |_, _, record| Ok(record),
         )?
         .ok_or_else(stale_delivery)
@@ -1251,7 +1300,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let popped = with_write_tx(conn, |tx| {
                 if let Some((actor, id, original)) = expected {
-                    let RoomDelivery::Candidate(current) = delivery_on_conn(tx, room_id, actor, id)? else {
+                    let RoomDelivery::Candidate(current) = delivery_on_conn(tx, room_id, actor, id,&current)? else {
                         return Err(stale_delivery());
                     };
                     if current.as_ref() != original {
@@ -1266,10 +1315,15 @@ impl DeskDb {
                     return Ok(None);
                 }
                 let mut items = load_room_queue_on_conn(tx, room_id)?;
-                if items.is_empty() {
+                let Some(index) = eligible_head(tx,room_id,&items,&current)? else {
+                    if expected.is_some() { return Err(stale_delivery()); }
                     return Ok(None);
+                };
+                let mut next_item = items.remove(index);
+                if let Some((_,_,original)) = expected
+                    && original.item != next_item {
+                    return Err(stale_delivery());
                 }
-                let mut next_item = items.remove(0);
                 let id = next_item["queueId"].as_str().ok_or_else(stale_delivery)?;
                 let sender = crate::rooms::sender::sender_for(tx, room_id, id)?;
                 if !sender.as_ref().map_or_else(

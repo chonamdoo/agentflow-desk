@@ -476,10 +476,12 @@ async fn handle_room_queue(
                     "Room sender session expired",
                 ));
             };
+            let state = std::sync::Arc::clone(ctx.state);
             let queue_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 sender.enqueue(
                     db,
+                    &state,
                     &rid,
                     body,
                     &crate::policy_shadow::room_turn_grant_flags(&rid, queue_grant),

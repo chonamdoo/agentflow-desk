@@ -3347,7 +3347,7 @@ impl DeskDb {
         grant_flags: &crate::room_summary::RoomGrantFlags,
         key: Option<&RoomSendKey>,
         publish: Option<RoomSendPublishHook<'_>>,
-        sender: &sender::VerifiedPost,
+        sender: sender::VerifiedRequest<'_>,
     ) -> Result<Value, DbError> {
         self.send_p4_room_message_inner(
             room_id,
@@ -3366,8 +3366,12 @@ impl DeskDb {
         grant_flags: Option<&crate::room_summary::RoomGrantFlags>,
         key: Option<&RoomSendKey>,
         publish: Option<RoomSendPublishHook<'_>>,
-        sender: Option<&sender::VerifiedPost>,
+        verified: Option<sender::VerifiedRequest<'_>>,
     ) -> Result<Value, DbError> {
+        let (sender, current) = match verified {
+            Some((post, check)) => (Some(post), check),
+            None => (None, &(|_: &str| true) as &dyn Fn(&str) -> bool),
+        };
         if key.is_none() && body.get("clientMessageId").is_some_and(|id| !id.is_null()) {
             return Err(DbError::InvalidInput {
                 code: "invalid_client_message_id",
@@ -3484,8 +3488,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let apply = |tx: &Connection| {
                 let mut room = load_room_row(tx, room_id)?;
-                let pipeline_handoff = room.mode == "pipeline" && send_mode != RoomSendMode::Queue;
-                if let Some(source) = sender.filter(|source| source.post_only(pipeline_handoff)) {
+                if let Some(source) = sender.filter(|source| !source.may_start()) {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                     if room.archived_at.is_some() || matches!(room.state.as_str(), "ARCHIVED" | "ESTOPPED") {
                         return Err(DbError::Conflict {
@@ -3512,7 +3515,7 @@ impl DeskDb {
                     let msg = insert_room_message_tx(
                         tx, room_id, Some(&chain), &origin_class, &author_ref, content, now, &meta,
                     )?;
-                    sender::record_hold(tx, &room, source, body, &msg, to_bot_req.as_deref())?;
+                    sender::record_hold(tx, &room, source, body, &msg, to_bot_req.as_deref(), current)?;
                     emit_room_message_event_tx(tx, room_id, Some(&chain), &room.state, room.turn_seq, &msg)?;
                     emit_room_updated_event_tx(tx, room_id)?;
                     return Ok((msg, false, None));
@@ -3532,7 +3535,7 @@ impl DeskDb {
                 if origin_class == "owner" && send_mode == RoomSendMode::Queue
                     && (in_flight || sender.is_some_and(|s| s.queue_only))
                 {
-                    if matches!(room.state.as_str(), "ARCHIVED" | "ESTOPPED") {
+                    if room.archived_at.is_some() || matches!(room.state.as_str(), "ARCHIVED" | "ESTOPPED") {
                         return Err(DbError::Conflict {
                             code: "room_not_active",
                             message: "Room cannot accept messages".into(),
@@ -3556,7 +3559,7 @@ impl DeskDb {
                         to_bot_req.as_deref(),
                         persisted_rt,
                         deep_drill,
-                        now,
+                        current,
                     )?;
                     if let Some(flags) = grant_flags {
                         crate::room_summary::record_room_queue_flag_tx(tx, flags, &q_item, now)?;

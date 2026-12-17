@@ -1,6 +1,8 @@
 use super::*;
 use crate::room_summary::{QueueAuthorityScope, load_room_queue_on_conn};
 
+pub type VerifiedRequest<'a> = (&'a VerifiedPost, &'a dyn Fn(&str) -> bool);
+
 const HOLDS: &str = "sender-holds";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -17,10 +19,6 @@ pub struct VerifiedPost {
 impl VerifiedPost {
     pub fn may_start(&self) -> bool {
         self.owner && (!self.corrected || self.resumed) && self.auto_run && !self.handoff
-    }
-
-    pub(super) fn post_only(&self, pipeline_handoff: bool) -> bool {
-        !self.owner || self.corrected || !self.auto_run || self.handoff && !pipeline_handoff
     }
 
     pub(crate) fn bind(&self, tx: &Connection, room: &str, key: &str) -> Result<(), DbError> {
@@ -72,6 +70,7 @@ pub(super) fn record_hold(
     body: &Value,
     message: &Value,
     explicit: Option<&str>,
+    authorized: &dyn Fn(&str) -> bool,
 ) -> Result<(), DbError> {
     let Some(id) = body["clientMessageId"].as_str() else {
         return Ok(());
@@ -101,6 +100,29 @@ pub(super) fn record_hold(
     };
     let mut items = holds(tx, &room.room_id)?;
     if items.len() >= crate::room_summary::MAX_ROOM_QUEUE_LEN {
+        let mut live = Vec::new();
+        for item in items {
+            let actor = &item.sender.principal;
+            if authorized(actor) && item.current(tx, room, actor)? {
+                live.push(item);
+            } else {
+                let suffix = room_send_suffix(actor, &item.client_id)?;
+                set_room_meta_tx(
+                    tx,
+                    &room.room_id,
+                    &format!("inactive-hold:{suffix}"),
+                    Some(&serde_json::to_string(&item)?),
+                )?;
+            }
+        }
+        items = live;
+    }
+    if items
+        .iter()
+        .filter(|item| item.sender.principal == sender.principal)
+        .count()
+        >= crate::room_summary::MAX_ROOM_QUEUE_LEN
+    {
         return Err(DbError::Conflict {
             code: "room_queue_full",
             message: "Room queue is full".into(),
@@ -212,6 +234,7 @@ impl DeskDb {
         token: Option<&str>,
         sign: impl Fn(&[u8]) -> String,
         authorized: impl Fn(&str) -> bool,
+        running: impl Fn() -> bool,
     ) -> Result<HeldAction, DbError> {
         self.with_conn(|conn| {
             let decide = |tx: &Connection| {
@@ -219,6 +242,10 @@ impl DeskDb {
                 let Some(index) = items.iter().position(|item| {
                     item.sender.principal == principal && item.client_id == id
                 }) else {
+                    let suffix = room_send_suffix(principal, id)?;
+                    if load_room_meta(tx,room_id,&format!("inactive-hold:{suffix}"))?.is_some() {
+                        return Ok(HeldAction::Blocked);
+                    }
                     return Ok(HeldAction::Missing);
                 };
                 let item = &items[index];
@@ -228,11 +255,11 @@ impl DeskDb {
                 }
                 for prior in &items[..index] {
                     let actor = &prior.sender.principal;
-                    if authorized(actor) && prior.current(tx, &room, actor)? {
+                    if actor == principal && prior.current(tx, &room, actor)? {
                         return Ok(HeldAction::Reserved);
                     }
                 }
-                if !load_room_queue_on_conn(tx, room_id)?.is_empty()
+                if running() || crate::room_summary::eligible_head(tx, room_id, &load_room_queue_on_conn(tx, room_id)?, &authorized)?.is_some()
                     || !matches!(room.state.as_str(), "IDLE" | "COMPLETED")
                     || load_room_meta(tx, room_id, "active_queue_launch")?.is_some()
                 {
@@ -273,7 +300,7 @@ impl DeskDb {
                 let Some(token) = token else {
                     return Ok(HeldAction::Ready(signature, run));
                 };
-                if token != signature || !authorized(principal) {
+                if token != signature || !authorized(principal) || running() {
                     return Ok(HeldAction::Blocked);
                 }
                 let now = now_millis();
