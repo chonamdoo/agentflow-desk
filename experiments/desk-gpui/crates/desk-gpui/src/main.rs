@@ -2323,6 +2323,7 @@ pub struct DeskApp {
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
+    subscription_focus: subscription_rail::SubscriptionFocus,
     subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
@@ -5126,6 +5127,7 @@ impl DeskApp {
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
             subscription_anchor: Default::default(),
+            subscription_focus: subscription_rail::SubscriptionFocus::new(cx),
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -19152,7 +19154,7 @@ impl DeskApp {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    if this.open_subscription.take().is_some() {
+                    if this.dismiss_subscription(window) {
                         cx.notify();
                     } else if this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
@@ -20779,7 +20781,7 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.open_subscription.take().is_some() {
+                if event.keystroke.key == "escape" && this.dismiss_subscription(window) {
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -20787,9 +20789,20 @@ impl Render for DeskApp {
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
-                    && this.starter_surface_visible(cx)
                     && !this.root_modal_open()
                 {
+                    if this.open_subscription == Some(subscription_rail::Selection::All) {
+                        this.subscription_focus.cycle(window, tab_mods.shift);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let models = this.center_mode == CenterMode::Settings
+                        && this.settings_page == SettingsPage::Native(SettingsTab::Models)
+                        && this.settings_focus.contains_focused(window, cx)
+                        && this.settings_pane.read(cx).active_field.is_none();
+                    if !models && !this.starter_surface_visible(cx) {
+                        return;
+                    }
                     if event.keystroke.modifiers.shift {
                         window.focus_prev();
                     } else {

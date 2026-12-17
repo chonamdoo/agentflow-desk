@@ -8,7 +8,7 @@ use crate::ui_components::{
     render_row_between, render_secondary_button, render_wrap_row_between_fit, usage_ring,
 };
 use desk_protocol::ProviderAccountAuthMode;
-use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +29,39 @@ impl Selection {
             Self::Overflow => &groups[visible..],
             Self::All => groups,
         }
+    }
+}
+
+pub(super) struct SubscriptionFocus {
+    trigger: FocusHandle,
+    close: FocusHandle,
+    report: FocusHandle,
+    manage: FocusHandle,
+}
+
+fn next_action(current: Option<usize>, reverse: bool) -> usize {
+    match (current, reverse) {
+        (None | Some(0), true) => 2,
+        (Some(index), true) => index - 1,
+        (None | Some(2), false) => 0,
+        (Some(index), false) => index + 1,
+    }
+}
+
+impl SubscriptionFocus {
+    pub(super) fn new(cx: &mut Context<DeskApp>) -> Self {
+        Self {
+            trigger: cx.focus_handle().tab_stop(true),
+            close: cx.focus_handle(),
+            report: cx.focus_handle(),
+            manage: cx.focus_handle(),
+        }
+    }
+
+    pub(super) fn cycle(&self, window: &mut Window, reverse: bool) {
+        let actions = [&self.close, &self.report, &self.manage];
+        let current = actions.iter().position(|h| h.is_focused(window));
+        actions[next_action(current, reverse)].focus(window);
     }
 }
 
@@ -260,6 +293,16 @@ impl Service {
 }
 
 impl DeskApp {
+    pub(super) fn dismiss_subscription(&mut self, window: &mut Window) -> bool {
+        let Some(selection) = self.open_subscription.take() else {
+            return false;
+        };
+        if selection == Selection::All {
+            self.subscription_focus.trigger.focus(window);
+        }
+        true
+    }
+
     pub(super) fn settings_subscriptions(
         &self,
         palette: &'static ThemePalette,
@@ -292,7 +335,8 @@ impl DeskApp {
             .min_h(px(component_size::COMPOSER_COMPACT_BUTTON))
             .rounded(px(radius::MD))
             .cursor_pointer()
-            .tab_stop(true)
+            .track_focus(&self.subscription_focus.trigger)
+            .focus(|s| s.bg(rgb(palette.s3)))
             .hover(|style| style.bg(rgb(palette.s2)))
             .tooltip(build_room_hint_tooltip(
                 "전체 구독 보기".to_string(),
@@ -332,6 +376,7 @@ impl DeskApp {
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS3))
+                                    .text_color(rgb(palette.fg))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(
                                         percent
@@ -343,7 +388,13 @@ impl DeskApp {
             );
         }
         if services.len() > 3 {
-            row = row.child(format!("+{}", services.len() - 3));
+            row = row.child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("+{}", services.len() - 3)),
+            );
         }
         let anchor = self.subscription_anchor.clone();
         Some(
@@ -502,9 +553,12 @@ impl DeskApp {
                 details = details.child(account_view(service, m, palette));
             }
         }
-        let nav = |id: &'static str, label: &'static str| {
+        let nav = |id: &'static str, label: &'static str, handle: &FocusHandle| {
             render_row_between()
                 .id(id)
+                .when(all, |d| {
+                    d.track_focus(handle).focus(|s| s.bg(rgb(palette.s3)))
+                })
                 .cursor_pointer()
                 .h(px(HIT))
                 .px(px(space::S3U))
@@ -596,12 +650,15 @@ impl DeskApp {
                             ),
                     )
                     .child(
-                        render_secondary_button("subscription-close", "닫기", palette).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.open_subscription = None;
+                        render_secondary_button("subscription-close", "닫기", palette)
+                            .when(all, |d| {
+                                d.track_focus(&self.subscription_focus.close)
+                                    .focus(|s| s.border_color(palette.active_border()))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_subscription(window);
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             )
             .child(
@@ -619,23 +676,29 @@ impl DeskApp {
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .child(
-                        nav("subscription-report", "전체 사용량 리포트").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.open_subscription = None;
-                                this.switch_session_submode(CenterMode::Reports, window, cx);
-                            },
-                        )),
+                        nav(
+                            "subscription-report",
+                            "전체 사용량 리포트",
+                            &self.subscription_focus.report,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_subscription = None;
+                            this.switch_session_submode(CenterMode::Reports, window, cx);
+                        })),
                     )
                     .child(
-                        nav("subscription-manage", "계정 관리").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.open_subscription = None;
-                                this.navigate_to_settings(
-                                    Some(crate::settings_pane::SettingsTab::Models),
-                                    cx,
-                                );
-                            },
-                        )),
+                        nav(
+                            "subscription-manage",
+                            "계정 관리",
+                            &self.subscription_focus.manage,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_subscription = None;
+                            this.navigate_to_settings(
+                                Some(crate::settings_pane::SettingsTab::Models),
+                                cx,
+                            );
+                        })),
                     ),
             )
     }
@@ -644,6 +707,18 @@ impl DeskApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscription_rail_tab_stays_inside_the_popup_in_both_directions() {
+        for (reverse, expected) in [(false, [0, 1, 2, 0]), (true, [2, 1, 0, 2])] {
+            let mut current = None;
+            for index in expected {
+                let actual = next_action(current, reverse);
+                assert_eq!(actual, index);
+                current = Some(actual);
+            }
+        }
+    }
+
     #[test]
     fn subscription_rail_preserves_five_hour_precedence_and_unknowns() {
         let mut meter = StatusBarQuotaMeter {
