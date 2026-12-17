@@ -12,6 +12,7 @@
   "startHeadingSize": 20,
   "statusDotSize": 7,
   "statusDotBorder": 2,
+  "connectionCardInset": 15,
   "iosStartCardHeight": 60,
   "startHeadingMax": 26,
   "startHeadingWidthPermille": 55,

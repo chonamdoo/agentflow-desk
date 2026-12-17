@@ -80,6 +80,120 @@ final class LiveRepositoryContractTests: XCTestCase {
         return (LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: signer), profileStore)
     }
 
+    func testProjectInspectionBindsSessionAndPublishesOnlyMatchedCommandAndGitData() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let client = repo.workspace(for: try XCTUnwrap(current))
+        let session = ProjectSessionSummary(id: "s1", projectId: "p1", title: "대화", status: "idle")
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "GET")
+            let body = url.path.hasSuffix("/git/status")
+                ? #"{"branch":"main","ahead":1,"behind":2,"clean":false,"truncated":true,"files":[{"path":"draft.txt"}]}"#
+                : #"{"session":{"id":"s1","projectId":"p1"},"items":[{"sessionId":"s1","item":{"type":"command_execution"}},{"item":{"type":"message"}},{"item":{"type":"commandExecution"}}]}"#
+            return (try self.response(url, 200), Data(body.utf8))
+        }
+        let snapshot = try await client.projectInspection(projectID: "p1", session: session)
+        XCTAssertEqual(snapshot.branch, "main")
+        XCTAssertEqual(snapshot.ahead, 1)
+        XCTAssertEqual(snapshot.behind, 2)
+        XCTAssertEqual(snapshot.changes.label, "있음 (일부만 확인)")
+        XCTAssertEqual(snapshot.commandCount, 2)
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, ["/api/sessions/s1", "/api/sessions/s1/git/status"])
+        do {
+            _ = try await client.projectInspection(projectID: "p2", session: session)
+            XCTFail("다른 프로젝트의 대화를 요청했습니다.")
+        } catch DomainError.invalidInput {}
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 2)
+    }
+
+    func testProjectInspectionDistinguishesTruncationWithoutConfirmedFiles() {
+        typealias Changes = WorkspaceClient.ProjectInspection.Changes
+        XCTAssertEqual(Changes(clean: false, truncated: true, hasFiles: false).label, "일부만 확인")
+        XCTAssertEqual(Changes(clean: false, truncated: true, hasFiles: true).label, "있음 (일부만 확인)")
+        XCTAssertEqual(Changes(clean: false, truncated: false, hasFiles: true).label, "있음")
+        XCTAssertEqual(Changes(clean: true, truncated: false, hasFiles: false).label, "없음")
+    }
+
+    func testProjectInspectionRejectsMismatchedResponsesBeforeGitRead() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let client = repo.workspace(for: try XCTUnwrap(current))
+        let session = ProjectSessionSummary(id: "s1", projectId: "p1", title: "대화", status: "idle")
+        for body in [
+            #"{"session":{"id":"s1","projectId":"p2"},"items":[]}"#,
+            #"{"session":{"id":"s2","projectId":"p1"},"items":[]}"#,
+            #"{"session":{"id":"s1","projectId":"p1"},"items":[{"sessionId":"s2","item":{"type":"commandExecution"}}]}"#
+        ] {
+            MockDeskURLProtocol.configure { request in
+                (try self.response(XCTUnwrap(request.url), 200), Data(body.utf8))
+            }
+            do {
+                _ = try await client.projectInspection(projectID: "p1", session: session)
+                XCTFail("일치하지 않는 자료를 사용했습니다.")
+            } catch DomainError.invalidInput {}
+            XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 1)
+        }
+    }
+
+    func testProjectInspectionRejectsPartialResponseOnEitherAuthorizationFailure() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let client = repo.workspace(for: try XCTUnwrap(current))
+        let session = ProjectSessionSummary(id: "s1", projectId: "p1", title: "대화", status: "idle")
+        for denySecond in [false, true] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                if url.path.hasSuffix("/git/status") == denySecond {
+                    return (try self.response(url, 401), Data())
+                }
+                return (try self.response(url, 200), Data(#"{"session":{"id":"s1","projectId":"p1"},"items":[{"item":{"type":"commandExecution"}}]}"#.utf8))
+            }
+            do {
+                _ = try await client.projectInspection(projectID: "p1", session: session)
+                XCTFail("권한 거부 후 일부 결과가 노출됩니다.")
+            } catch DomainError.unauthorized {}
+            XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, denySecond ? 2 : 1)
+        }
+    }
+
+    func testProjectInspectionDropsCancelledAndReplacedRequests() async {
+        let first = ProjectInspectionRequest(
+            scope: DirectoryScope(ConnectionState()), projectID: "p1",
+            session: ProjectSessionSummary(id: "s1", projectId: "p1", title: "대화", status: "idle"),
+            active: true, revision: 0
+        )
+        let next = ProjectInspectionRequest(
+            scope: first.scope, projectID: first.projectID, session: first.session, active: true, revision: 1
+        )
+        var state = ProjectInspectionState()
+        state.begin(first)
+        state.finish(.failed, for: first)
+        XCTAssertNotNil(state.visible(for: first))
+        XCTAssertNil(state.visible(for: next))
+        state.begin(next)
+        state.finish(.failed, for: first)
+        XCTAssertNil(state.visible(for: next))
+        let cancelled = await Task { () -> Bool in
+            var local = ProjectInspectionState()
+            local.begin(first)
+            withUnsafeCurrentTask { $0?.cancel() }
+            local.finish(.failed, for: first)
+            return local.visible(for: first) == nil
+        }.value
+        XCTAssertTrue(cancelled)
+    }
+
+    func testProjectRoleDefaultsDecodeOrchestratorAndManagerIndependently() throws {
+        let settings = try JSONDecoder().decode(WorkspaceClient.ModelSettings.self, from: Data(
+            #"{"settings":{"providers":{"orchestrator":{"provider":"one","model":"a"},"pm":{"provider":"two","model":"b"}}}}"#.utf8
+        ))
+        XCTAssertEqual(settings.roles?.orchestrator?.model, "a")
+        XCTAssertEqual(settings.roles?.pm?.provider, "two")
+        let old = try JSONDecoder().decode(WorkspaceClient.ModelSettings.self, from: Data(#"{"settings":{}}"#.utf8))
+        XCTAssertNil(old.roles)
+    }
+
     func testSubscriptionMenuReadsOnlyLimitsAndRejectsChangedHost() async throws {
         let (_, store) = try await makeRepository()
         let config = URLSessionConfiguration.ephemeral

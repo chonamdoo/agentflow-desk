@@ -177,7 +177,7 @@ public struct RootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if RootShellVisibility.shouldShowTabBar(
+            if !router.isShowingSettings, RootShellVisibility.shouldShowTabBar(
                 keyboardVisible: keyboardVisible,
                 selectedTab: router.selectedTab,
                 botsPath: router.botsPath

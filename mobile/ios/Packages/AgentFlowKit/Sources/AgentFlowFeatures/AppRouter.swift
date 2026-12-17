@@ -30,6 +30,13 @@ public enum AppRoute: Hashable, Sendable {
     case capabilities
     case resultCodes
     case designReference(DesignReference)
+
+    fileprivate var isSettings: Bool {
+        switch self {
+        case .settings, .workflowSettings, .connectionSettings: true
+        default: false
+        }
+    }
 }
 
 @MainActor
@@ -44,6 +51,26 @@ public final class AppRouter {
     public var pendingDeepLinkURI: String?
 
     public init() {}
+
+    private var selectedPath: ReferenceWritableKeyPath<AppRouter, [AppRoute]> {
+        switch selectedTab {
+        case .home: \.homePath
+        case .confirmations: \.confirmationsPath
+        case .projects: \.projectsPath
+        case .bots: \.botsPath
+        }
+    }
+
+    var isShowingSettings: Bool {
+        self[keyPath: selectedPath].last?.isSettings == true
+    }
+
+    func closeSettings() {
+        guard isShowingSettings else { return }
+        var path = self[keyPath: selectedPath]
+        while path.last?.isSettings == true { path.removeLast() }
+        self[keyPath: selectedPath] = path
+    }
 
     public func push(_ route: AppRoute) {
         switch selectedTab {

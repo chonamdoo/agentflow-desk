@@ -1,0 +1,183 @@
+import AgentFlowData
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+struct ProjectWorkspaceTools: View {
+    let project: ProjectSummary
+    let connection: ConnectionStore
+    @State private var note = ""
+    @State private var panel: Panel?
+
+    private enum Panel: String, Identifiable {
+        case note, inspection
+        var id: String { rawValue }
+    }
+
+    var body: some View {
+        VStack(spacing: AgentFlowSpace.u2) {
+            Button { panel = .note } label: {
+                NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
+            }
+            .accessibilityIdentifier("project-local-note")
+            Divider()
+            Button { panel = .inspection } label: {
+                NavRowLabel(title: "Diff · PR", subtitle: "대화별 Git 상태와 터미널 명령 수")
+            }
+            .accessibilityIdentifier("project-session-inspection")
+        }
+        .buttonStyle(TactileCardButtonStyle())
+        .agentFlowCard()
+        .sheet(item: $panel) { panel in
+            switch panel {
+            case .note:
+                ProjectScratchpad(note: $note, draft: note)
+            case .inspection:
+                ProjectSessionInspector(project: project, connection: connection)
+            }
+        }
+    }
+}
+
+private struct ProjectScratchpad: View {
+    @Binding var note: String
+    @State var draft: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text("프로젝트 개요를 벗어나면 메모가 사라집니다. 서버에는 저장하지 않습니다.")
+                    .font(.footnote)
+                TextEditor(text: $draft)
+                    .accessibilityLabel("다음에 살펴볼 내용")
+                    .agentFlowCard()
+            }
+            .padding(AgentFlowSpace.u4)
+            .navigationTitle("생각 정리")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("저장") { note = draft; dismiss() }.disabled(draft == note)
+                }
+            }
+        }
+        .interactiveDismissDisabled(note != draft)
+    }
+}
+
+struct ProjectInspectionRequest: Equatable {
+    let scope: DirectoryScope
+    let projectID: String
+    let session: ProjectSessionSummary?
+    let active: Bool
+    let revision: Int
+}
+
+struct ProjectInspectionState {
+    enum Result {
+        case ready(WorkspaceClient.ProjectInspection)
+        case failed
+    }
+
+    private var current: ProjectInspectionRequest?
+    private var result: Result?
+
+    mutating func begin(_ request: ProjectInspectionRequest) {
+        current = request
+        result = nil
+    }
+
+    mutating func finish(_ value: Result, for request: ProjectInspectionRequest) {
+        guard !Task.isCancelled, current == request else { return }
+        result = value
+    }
+
+    func visible(for request: ProjectInspectionRequest) -> Result? {
+        current == request && request.active && request.session != nil ? result : nil
+    }
+}
+
+extension WorkspaceClient.ProjectInspection.Changes {
+    var label: String {
+        switch self {
+        case .clean: "없음"
+        case .modified: "있음"
+        case .partial: "일부만 확인"
+        case .partialWithChanges: "있음 (일부만 확인)"
+        }
+    }
+}
+
+private struct ProjectSessionInspector: View {
+    let project: ProjectSummary
+    let connection: ConnectionStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var selected: String?
+    @State private var revision = 0
+    @State private var state = ProjectInspectionState()
+
+    var body: some View {
+        let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
+        let session = sessions.first { $0.id == selected } ?? sessions.first
+        let request = ProjectInspectionRequest(
+            scope: DirectoryScope(connection.state), projectID: project.id, session: session,
+            active: phase == .active && connection.state.health?.ok != false, revision: revision
+        )
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                    SectionHeading(text: "Git · 터미널")
+                    if let session {
+                        Picker("대화", selection: Binding(get: { session.id }, set: { selected = $0 })) {
+                            ForEach(sessions) { Text($0.title).tag($0.id) }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("project-inspection-session")
+                        if !request.active || request.scope.profile == nil {
+                            Text("연결 상태를 확인하세요.")
+                        } else {
+                            switch state.visible(for: request) {
+                            case .ready(let snapshot):
+                                KeyValueCard(rows: [
+                                    ("브랜치", snapshot.branch ?? "정보 없음"),
+                                    ("앞섬", String(snapshot.ahead)),
+                                    ("뒤처짐", String(snapshot.behind)),
+                                    ("변경", snapshot.changes.label),
+                                    ("기록된 명령", "\(snapshot.commandCount)개")
+                                ])
+                            case .failed:
+                                Text("대화와 Git 상태를 함께 읽지 못했습니다. 연결과 권한을 확인하세요.")
+                            case nil:
+                                ProgressView("대화와 Git 상태 읽는 중")
+                            }
+                            Button("새로고침") { revision += 1 }
+                                .disabled(state.visible(for: request) == nil)
+                        }
+                    } else {
+                        Text("이 프로젝트에 확인할 대화가 없습니다.")
+                    }
+                }
+                .padding(AgentFlowSpace.u4)
+            }
+            .navigationTitle("Diff · PR")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } } }
+        }
+        .task(id: request) {
+            guard !Task.isCancelled else { return }
+            state.begin(request)
+            guard request.active, let session, let client = connection.state.workspace,
+                  request.scope == DirectoryScope(connection.state) else { return }
+            do {
+                let value = try await client.projectInspection(projectID: request.projectID, session: session)
+                guard request.scope == DirectoryScope(connection.state) else { return }
+                state.finish(.ready(value), for: request)
+            } catch {
+                guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
+                state.finish(.failed, for: request)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+}

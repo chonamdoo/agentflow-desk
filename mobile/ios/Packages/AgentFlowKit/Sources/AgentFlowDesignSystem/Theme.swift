@@ -361,6 +361,7 @@ public enum AgentFlowDuration {
 }
 
 public enum AgentFlowLayout {
+    public static let connectionCardInset = GeneratedAgentFlowShell.connectionCardInset
     public static let homeStarterRegularHeight: CGFloat = 456
     public static let drawerMaxWidth: CGFloat = 336
     public static let drawerBackdropWidth: CGFloat = 40
