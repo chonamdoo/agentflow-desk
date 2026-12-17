@@ -50,11 +50,13 @@ pub enum IconName {
     Link,
     Trash,
     Calendar,
+    History,
+    Dots,
     Download,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 38] = [
+    pub const ALL: [IconName; 40] = [
         IconName::Home,
         IconName::Folder,
         IconName::Settings,
@@ -92,6 +94,8 @@ impl IconName {
         IconName::Link,
         IconName::Trash,
         IconName::Calendar,
+        IconName::History,
+        IconName::Dots,
         IconName::Download,
     ];
 
@@ -144,6 +148,8 @@ impl IconName {
             IconName::Link => "icons/link.svg",
             IconName::Trash => "icons/trash.svg",
             IconName::Calendar => "icons/calendar.svg",
+            IconName::History => "icons/history.svg",
+            IconName::Dots => "icons/dots.svg",
             IconName::Download => "icons/download.svg",
         }
     }
@@ -189,6 +195,8 @@ impl IconName {
             IconName::Link => include_bytes!("../../../assets/icons/link.svg"),
             IconName::Trash => include_bytes!("../../../assets/icons/trash.svg"),
             IconName::Calendar => include_bytes!("../../../assets/icons/calendar.svg"),
+            IconName::History => include_bytes!("../../../assets/icons/history.svg"),
+            IconName::Dots => include_bytes!("../../../assets/icons/dots.svg"),
             IconName::Download => include_bytes!("../../../assets/icons/download.svg"),
         }
     }

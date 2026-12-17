@@ -228,7 +228,7 @@ class Ux4bDeepLinkRecreationTest {
         connectionState = ConnectionReducer.reduce(connectionState, ConnectionUiIntent.DismissPendingPairing).state
         assertNull(connectionState.pendingPairingConfirmation)
         backStack.clear()
-        backStack.add(AppDestination.Projects())
+        backStack.add(AppDestination.Projects)
         backStack.add(AppDestination.ProjectSession(sessionId = "sess-42", projectName = "agentflow-desk"))
 
         val savedState = Bundle()

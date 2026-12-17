@@ -118,7 +118,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     .locator(".message-box")
     .first()
     .evaluate((box) => box.getBoundingClientRect().width);
-  expect(panelWidth).toBeCloseTo(594.83, 1);
+  expect(panelWidth).toBe(594.828125);
   await expect(frame).toHaveCSS("height", "146px");
   expect((await requireBox(frame, "session composer")).y).toBeCloseTo(568, 1);
   const sessionInput = frame.locator(".message-body");
@@ -135,12 +135,59 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   await page.setViewportSize({ width: 1440, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "444");
+  await expect.poll(async () => (await requireBox(frame, "wide composer")).width).toBe(676.171875);
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   expect(Math.round(sessionTextareaBox.height)).toBe(
     panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
   );
 
+  const grip = await requireBox(panelGrip, "panel resize grip");
+  const pointerX = grip.x + grip.width / 2;
+  const pointerY = grip.y + grip.height / 2;
+  const more = frame.locator(".message-more");
+  const permission = frame.locator('[data-composer-picker="permissions"]');
+  const model = frame.locator('[data-composer-picker="model"]');
+  await expect(permission).toBeVisible();
+  await page.mouse.move(pointerX, pointerY);
+  await page.mouse.down();
+  for (const distance of [100, 195, 350]) {
+    await page.mouse.move(pointerX - distance, pointerY, { steps: 8 });
+    await expect(more).toBeVisible();
+    await expect(permission).toBeHidden();
+    const bounds = await requireBox(frame, "compressed composer");
+    const controls = await Promise.all(
+      [add, more, model, submit].map((button) => requireBox(button, "compact control")),
+    );
+    const first = controls[0];
+    if (!first) throw new Error("Missing attachment control");
+    let right = bounds.x;
+    for (const control of controls) {
+      expect(control.x).toBeGreaterThanOrEqual(right);
+      expect(control.y + control.height / 2).toBeCloseTo(first.y + first.height / 2, 0);
+      right = control.x + control.width;
+    }
+    expect(right).toBeLessThanOrEqual(bounds.x + bounds.width);
+  }
+  await page.mouse.up();
+  await more.click();
+  await expect(permission).toBeVisible();
+  await expect(frame.getByRole("button", { name: /^@ / })).toBeVisible();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
+  const narrowGrip = await requireBox(panelGrip, "compressed resize grip");
+  await page.mouse.move(narrowGrip.x + narrowGrip.width / 2, pointerY);
+  await page.mouse.down();
+  await page.mouse.move(pointerX, pointerY, { steps: 8 });
+  await page.mouse.up();
+  await expect(more).toBeHidden();
+  await expect(permission).toBeVisible();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
+
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await expect(more).toBeVisible();
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await expect(permission).toBeHidden();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
   const mobileTextarea = page.locator(".message-body").first();

@@ -1349,6 +1349,7 @@ public struct BotLiveRunView: View {
                     isRunning: state.isRunning,
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
+                    directoryTarget: .bot(botId),
                     attachments: $attachments,
                     onAttachmentError: { attachmentError = $0 },
                     modelConfig: modelRepository.map { repo in

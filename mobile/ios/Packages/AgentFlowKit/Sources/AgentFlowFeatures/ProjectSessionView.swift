@@ -483,6 +483,7 @@ public struct ProjectSessionView: View {
                     isStopping: state.isInterrupting,
                     onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
                     isFocused: $composerFocused,
+                    directoryTarget: .session(sessionId),
                     onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { store.state.attachments },

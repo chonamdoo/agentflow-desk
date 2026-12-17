@@ -61,9 +61,9 @@ class OfflineErrorLocalizationRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            assertTrue("Bottom tabs must appear after pairing", waitForNode("홈", 20_000L) && waitForNode("프로젝트", 20_000L))
+            assertTrue("Bottom tabs must appear after pairing", waitForNode("봇", 20_000L) && waitForNode("프로젝트", 20_000L))
 
-            composeRule.openBotsFromDrawer()
+            composeRule.onAllNodesWithText("봇").onFirst().assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             logSafeScreen("after_bots_tab_click")
             assertTrue(

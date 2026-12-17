@@ -123,6 +123,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
     }
 
     public enum IconTone: Sendable, Equatable {
+        case neutral
         case accent
         case done
         case running
@@ -156,7 +157,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
         HomeStarterItem(
             id: "polish-writing",
             title: "글 다듬기",
-            systemImage: "pencil.line",
+            systemImage: "square.and.pencil",
             trailingSystemImage: "arrow.up.right",
             iconTone: .accent,
             action: .fillPrompt("아래 초안을 읽는 사람이 바로 이해할 수 있게 문장을 다듬어 줘.")
@@ -174,7 +175,7 @@ public struct HomeStarterItem: Identifiable, Sendable, Equatable {
             title: "프로젝트 이어가기",
             systemImage: "folder",
             trailingSystemImage: "chevron.right",
-            iconTone: .running,
+            iconTone: .neutral,
             action: .openProjectPicker
         )
     ]

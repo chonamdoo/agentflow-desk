@@ -56,7 +56,7 @@ impl SettingsMetrics {
     }
 
     pub fn section_height(&self) -> f32 {
-        (type_scale::BODY * self.text_leading).ceil()
+        type_scale::BODY * self.text_leading
     }
 
     pub fn section_inset(&self) -> f32 {
@@ -97,6 +97,7 @@ pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
     });
 
 struct ShellColors {
+    switch_off: u32,
     sidebar: u32,
     canvas: u32,
 }
@@ -116,6 +117,7 @@ static SHELL_COLORS: std::sync::LazyLock<(ShellColors, ShellColors)> =
                 u32::from_str_radix(value, 16).expect("invalid shell RGB")
             };
             ShellColors {
+                switch_off: color("switchOff"),
                 sidebar: color("sidebar"),
                 canvas: color("canvas"),
             }
@@ -472,6 +474,7 @@ pub mod composer_layout {
     pub const ACTION_GAP: f32 = space::S1_5U;
     pub const INSET: f32 = space::S3_5U;
     pub const FULL: f32 = 557.0;
+    pub const INLINE_TOOLS: f32 = FULL + COMPACT_SEND * 4.0;
     pub const PERCENT: f32 = 337.0;
     pub const MODEL: f32 = 284.0;
     pub const PANEL: f32 = component_size::COMPOSER_PANEL;
@@ -539,6 +542,13 @@ pub mod workspace_content {
 }
 
 pub mod settings_layout {
+    pub const SWITCH_KNOB: f32 = super::component_size::ICON_MD;
+    pub const SWITCH_INSET: f32 = super::space::legacy::PX3;
+    pub const SWITCH_HEIGHT: f32 = SWITCH_KNOB + super::space::both_sides(SWITCH_INSET);
+    pub const SWITCH_WIDTH: f32 = SWITCH_HEIGHT + SWITCH_KNOB;
+    pub const ROLE_BUTTON_WIDTH: f32 = super::dim::legacy::D124;
+    pub const MENU_WIDTH: f32 = super::dim::legacy::D240;
+    pub const MENU_HEIGHT: f32 = super::dim::legacy::D280;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
@@ -547,6 +557,7 @@ pub mod stored_page_layout {
     pub const GRID_MIN: f32 = 760.0;
     pub const TITLE_MIN_WIDTH: f32 = 200.0;
     pub const CHART_MAX_HEIGHT: f32 = 64.0;
+    pub const PREVIEW_FRAME_MIN: f32 = super::dim::legacy::D120;
     pub const COLUMN_MIN_WIDTH: f32 = 60.0;
 }
 
@@ -1216,6 +1227,14 @@ impl ThemePalette {
             ThemeMode::Dark => &SHELL_COLORS.0,
             ThemeMode::Light => &SHELL_COLORS.1,
         }
+    }
+
+    pub fn switch_track(&self, enabled: bool) -> Rgba {
+        rgb(if enabled {
+            self.action_bg
+        } else {
+            self.shell().switch_off
+        })
     }
 
     pub fn sidebar_bg(&self) -> Rgba {
@@ -2187,6 +2206,10 @@ mod tests {
         );
         let room = metrics.navigation_fill() - component_size::ICON_LG;
         assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
+        assert_eq!(
+            metrics.section_height(),
+            type_scale::BODY * metrics.text_leading
+        );
         assert!(metrics.label_height() > metrics.hint_height());
         let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
         assert!(line >= component_size::CONTROL_LG);

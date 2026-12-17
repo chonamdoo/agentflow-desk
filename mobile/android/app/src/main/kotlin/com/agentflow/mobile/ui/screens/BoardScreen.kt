@@ -51,7 +51,6 @@ import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
-import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
 
@@ -69,7 +68,6 @@ fun BoardHeader(
     AgentFlowTopBar(
         title = title,
         modifier = modifier,
-        leading = { OpenBotsButton() },
         trailing = {
             Box(
                 modifier = Modifier

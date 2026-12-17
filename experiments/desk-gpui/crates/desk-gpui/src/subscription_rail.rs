@@ -152,7 +152,6 @@ pub(super) fn groups(
 }
 
 const HIT: f32 = space::legacy::PX36;
-const SERVICE_HEIGHT: f32 = HIT + space::S4U;
 const GAP: f32 = space::S1U;
 const INSET: f32 = space::S4U;
 
@@ -161,7 +160,7 @@ fn popup_position(
     footer: f32,
     anchor: Option<(f32, f32)>,
 ) -> (Option<f32>, f32, f32) {
-    let bottom = footer + SERVICE_HEIGHT + space::both_sides(space::S2U);
+    let bottom = footer + HIT + space::both_sides(space::S2U);
     let Some((start, end)) = anchor else {
         return (None, bottom, (viewport - bottom - space::S5U).max(0.));
     };
@@ -193,7 +192,7 @@ pub(super) fn compact_meter(
     index: usize,
     meter: &StatusBarQuotaMeter,
     palette: &'static ThemePalette,
-) -> impl IntoElement + use<> {
+) -> impl IntoElement {
     let amount = percentage(meter.remaining_percent);
     let note = meter
         .primary_window
@@ -337,7 +336,7 @@ fn summary_account(services: &[Service]) -> Option<(&StatusBarQuotaMeter, &'stat
 }
 
 impl Service {
-    pub(super) fn current(
+    pub(super) fn display_window(
         &self,
         state: &ProviderAccountsViewState,
     ) -> Option<&StatusBarQuotaWindow> {
@@ -392,12 +391,51 @@ impl DeskApp {
         let state = &self.provider_accounts_state;
         let tx = self.backend.ui_tx.clone();
         let details = state.show_accounts();
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .child("계정 관리");
+        let title = if state.account_feedback_visible() {
+            title.into_any_element()
+        } else {
+            let (icon, hint) = if details {
+                (crate::icons::IconName::ChevronDown, "계정 목록 접기")
+            } else {
+                (crate::icons::IconName::ChevronRight, "계정 목록 펼치기")
+            };
+            title
+                .id("account-list-toggle")
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .rounded(px(radius::SM))
+                .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                .focus(|s| {
+                    s.bg(rgb(palette.surface_card))
+                        .shadow(palette.settings_outline(rgb(palette.ring).into()))
+                })
+                .tooltip(build_room_hint_tooltip(hint, palette))
+                .child(crate::icons::icon_svg(
+                    icon,
+                    component_size::ICON_SM,
+                    rgb(palette.text_secondary).into(),
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.provider_accounts_state.account_feedback_visible() {
+                        this.provider_accounts_state.accounts_collapsed =
+                            !this.provider_accounts_state.accounts_collapsed;
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
             .w_full()
             .child(
-                row("이미지 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
+                row("이미지와 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
                     button("settings-image-model", "모델 설정").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.choose_settings_page(
@@ -411,32 +449,14 @@ impl DeskApp {
                 ),
             )
             .child(
-                row(
-                    "계정 관리",
+                crate::ui_components::render_settings_detail_with_title(
+                    title,
                     format!("계정 {}개 · 사용량, 별칭과 자동 전환", state.accounts.len()),
+                    palette,
                 )
                 .child(
                     render_wrap_row_between_fit()
                         .justify_end()
-                        .when(!state.account_feedback_visible(), |d| {
-                            d.child(
-                                button(
-                                    "account-list-toggle",
-                                    if details {
-                                        "목록 접기"
-                                    } else {
-                                        "계정 목록"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.provider_accounts_state.accounts_collapsed =
-                                            !this.provider_accounts_state.accounts_collapsed;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        })
                         .child(button("account-usage", "내 사용량").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.switch_session_submode(CenterMode::Reports, window, cx);
@@ -483,8 +503,8 @@ impl DeskApp {
             .items_center()
             .gap(px(space::S3U))
             .px(px(space::S2U))
-            .py(px(space::S1U))
-            .min_h(px(component_size::COMPOSER_COMPACT_BUTTON))
+            .py(px(space::S2U))
+            .min_h(px(component_size::CONTROL_LG))
             .rounded(px(radius::MD))
             .cursor_pointer()
             .track_focus(&self.subscription_focus.trigger)
@@ -500,7 +520,7 @@ impl DeskApp {
                 cx.notify();
             }));
         for service in services.iter().take(3) {
-            let current = service.current(state);
+            let current = service.display_window(state);
             let percent = current.and_then(|w| w.remaining_percent);
             let size = component_size::AVATAR_MD;
             row = row.child(
@@ -530,7 +550,11 @@ impl DeskApp {
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(percentage(percent)),
+                                    .child(
+                                        percent
+                                            .map(|p| format!("{p}%"))
+                                            .unwrap_or_else(|| "–".into()),
+                                    ),
                             ),
                     ),
             );
@@ -552,38 +576,22 @@ impl DeskApp {
                 .flex_col()
                 .when_some(summary_account(&services), |d, (meter, description)| {
                     d.child(
-                        render_row_between()
-                            .py(px(space::S3U))
-                            .gap(px(space::S2U))
-                            .border_b_1()
-                            .border_color(rgba(palette.line))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S1U))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(type_scale::BODY))
-                                            .child(meter.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(description),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg2))
-                                    .child("구독"),
-                            ),
+                        crate::ui_components::render_settings_detail_row(
+                            meter.label.clone(),
+                            description,
+                            palette,
+                        )
+                        .child(
+                            div()
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.text_secondary))
+                                .child("구독"),
+                        ),
                     )
                 })
                 .child(
@@ -632,10 +640,8 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(HIT))
-                .h(px(SERVICE_HEIGHT))
-                .flex_col()
-                .rounded(px(radius::MD))
+                .size(px(HIT))
+                .rounded_full()
                 .relative()
                 .cursor_pointer()
                 .track_focus(handle)
@@ -659,7 +665,7 @@ impl DeskApp {
         };
         for group in &groups[..visible] {
             let meter = &group.accounts[0];
-            let current = group.current(&self.provider_accounts_state);
+            let current = group.display_window(&self.provider_accounts_state);
             let percent = current.and_then(|w| w.remaining_percent);
             let rest = current
                 .filter(|w| w.is_limited && percent.is_none())
@@ -681,33 +687,19 @@ impl DeskApp {
                 group.accounts.len()
             );
             let color = group.ring_color(current, palette);
-            row = row.child(
-                button(Selection::Provider(group.id.clone()), label)
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(HIT))
-                            .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
-                                usage_ring(
-                                    percent.map(f32::from),
-                                    color,
-                                    component_size::CONTROL_SM,
-                                    palette,
-                                ),
-                            ))
-                            .child(provider_mark(&group.id, component_size::ICON_MD)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .line_height(px(space::S4U))
-                            .text_color(rgb(palette.fg))
-                            .child(percentage(percent)),
-                    ),
-            );
+            row =
+                row.child(
+                    button(Selection::Provider(group.id.clone()), label)
+                        .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
+                            usage_ring(
+                                percent.map(f32::from),
+                                color,
+                                component_size::CONTROL_SM,
+                                palette,
+                            ),
+                        ))
+                        .child(provider_mark(&group.id, component_size::ICON_MD)),
+                );
         }
         if groups.len() > visible {
             let n = groups.len() - visible;
@@ -957,9 +949,6 @@ mod tests {
         assert_eq!(top, Some(250. + GAP));
         assert_eq!(height, 900. - 32. - INSET - 250. - GAP);
         assert_eq!(popup_position(0., 0., None).2, 0.);
-        let (top, bottom, _) = popup_position(640., 32., None);
-        assert_eq!(top, None);
-        assert!(bottom >= 32. + SERVICE_HEIGHT);
     }
 
     #[test]

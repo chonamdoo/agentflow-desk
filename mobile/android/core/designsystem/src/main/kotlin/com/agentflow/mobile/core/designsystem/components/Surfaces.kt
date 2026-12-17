@@ -39,7 +39,6 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -77,10 +76,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -633,7 +630,7 @@ fun HeaderActionButton(
 }
 
 @Immutable
-data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0, val badgeDescription: String? = null)
+data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0)
 
 @Composable
 fun AgentFlowTabBar(
@@ -656,6 +653,9 @@ fun AgentFlowTabBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
+        val containerColor = tokens.s1
+        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -670,12 +670,14 @@ fun AgentFlowTabBar(
         ) {
             Row(
                 modifier = Modifier
+                    .widthIn(max = 420.dp)
                     .fillMaxWidth()
+                    .shadow(elevation = AgentFlowSpacing.s1u, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
                     .clip(capsuleShape)
-                    .background(tokens.s2, capsuleShape)
+                    .background(containerColor, capsuleShape)
                     .border(AgentFlowBorder.hairline, tokens.line, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
+                horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
@@ -719,11 +721,7 @@ private fun FloatingDockTabItem(
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
-            .border(AgentFlowBorder.hairline, if (selected) tokens.accent else Color.Transparent, itemShape)
-            .semantics {
-                this.selected = selected
-                if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"
-            }
+            .semantics { this.selected = selected }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -732,53 +730,39 @@ private fun FloatingDockTabItem(
             )
             .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3, Alignment.CenterVertically),
     ) {
-        AgentFlowTabIcon(tab, contentColor = contentColor)
+        if (tab.badgeCount > 0) {
+            BadgedBox(
+                badge = {
+                    Badge(
+                        containerColor = tokens.needs,
+                        contentColor = tokens.emberInk,
+                    ) {
+                        Text(
+                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                },
+            ) {
+                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
+            }
+        } else {
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
+        }
         Text(
             text = tab.label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = AgentFlowDockMetrics.labelSize,
-                lineHeight = AgentFlowDockMetrics.labelHeight,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             ),
             color = contentColor,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-fun AgentFlowTabIcon(
-    tab: TabSpec,
-    modifier: Modifier = Modifier,
-    contentColor: Color = LocalContentColor.current,
-) {
-    val tokens = AgentFlowTokens.colors
-    if (tab.badgeCount > 0) {
-        BadgedBox(
-            modifier = modifier,
-            badge = {
-                Badge(
-                    modifier = Modifier.clearAndSetSemantics {},
-                    containerColor = tokens.needs,
-                    contentColor = tokens.emberInk,
-                ) {
-                    Text(
-                        text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            },
-        ) {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
-        }
-    } else {
-        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(AgentFlowComponentSize.iconLg))
     }
 }
 

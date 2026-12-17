@@ -165,9 +165,11 @@ class McpReadOnlyRealServerE2eTest {
 
     private fun openBotThread() {
         waitForText("홈").assertIsSelected()
-        composeRule.openBotsFromDrawer()
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        val bots = composeRule.onNode(tab and hasText("봇"))
+        bots.assertIsDisplayed().assertIsEnabled().performClick()
         val bot = waitForText("MCP Verify Bot").performScrollTo().assertIsDisplayed().assertHasClickAction()
-        composeRule.onAllNodes(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)).assertCountEquals(0)
+        bots.assertIsSelected()
         capture("04-bot-tab-list", "MCP Verify Bot")
         bot.performClick()
         waitForText("전송 전 MCP 상태")

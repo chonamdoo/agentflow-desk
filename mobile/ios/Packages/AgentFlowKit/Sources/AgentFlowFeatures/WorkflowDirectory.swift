@@ -31,6 +31,21 @@ struct PlanningDraft: Equatable {
     }
 }
 
+enum WorkflowAction {
+    case conversation(String)
+    case schedules
+
+    func route(in bots: [BotSummary]) -> AppRoute? {
+        switch self {
+        case .conversation(let id):
+            guard let bot = bots.first(where: { $0.id == id }) else { return nil }
+            return .botThread(botId: id, botName: bot.displayName, runId: bot.activeRunId)
+        case .schedules:
+            return .schedules
+        }
+    }
+}
+
 struct WorkflowDirectory: View {
     let connection: ConnectionStore
     let bots: [BotSummary]
@@ -39,6 +54,7 @@ struct WorkflowDirectory: View {
     @State private var page: Page?
     @State private var draft = PlanningDraft()
     @State private var openChannels = false
+    @State private var pending: WorkflowAction?
 
     private enum Page: String, Identifiable {
         case plan = "작업 흐름"
@@ -57,12 +73,19 @@ struct WorkflowDirectory: View {
         DirectoryLink(title: "예약 작업", detail: "봇별 일정과 자동화", button: "자동화 관리") { router.push(.schedules) }
             .sheet(item: $page, onDismiss: {
                 if openChannels { openChannels = false; channels() }
+                if let action = pending {
+                    pending = nil
+                    if let route = action.route(in: bots) { router.push(route) }
+                }
             }) { destination in
                 NavigationStack {
                     Group {
                         switch destination {
                         case .plan:
-                            PlanBrowser(connection: connection, bots: bots, draft: $draft)
+                            PlanBrowser(connection: connection, bots: bots, draft: $draft) { action in
+                                pending = action
+                                page = nil
+                            }
                         case .agent:
                             AgentSettingsDirectory {
                                 openChannels = true
@@ -130,6 +153,7 @@ private struct PlanBrowser: View {
     let connection: ConnectionStore
     let bots: [BotSummary]
     @Binding var draft: PlanningDraft
+    let open: (WorkflowAction) -> Void
     @State private var tab = Panel.coding
     @State private var editing = false
     @State private var botID = ""
@@ -170,7 +194,13 @@ private struct PlanBrowser: View {
                         if selection == nil { Text("선택하세요").tag("") }
                         ForEach(bots) { bot in Text(bot.displayName).tag(bot.id) }
                     }.pickerStyle(.menu)
-                    if selection != nil {
+                    if let selection {
+                        if tab == .bots {
+                            ViewThatFits(in: .horizontal) {
+                                HStack { actions(for: selection) }
+                                VStack(alignment: .leading) { actions(for: selection) }
+                            }
+                        }
                         if loaded != request {
                             ProgressView()
                         } else if let error {
@@ -198,6 +228,13 @@ private struct PlanBrowser: View {
         }
         .sheet(isPresented: $editing) { PlanEditor(draft: $draft) }
         .task(id: request) { await load(request) }
+    }
+
+    @ViewBuilder private func actions(for bot: String) -> some View {
+        Button("대화 열기") { open(.conversation(bot)) }
+            .buttonStyle(SurfaceSecondaryButtonStyle())
+        Button("자동화 관리") { open(.schedules) }
+            .buttonStyle(SurfaceSecondaryButtonStyle())
     }
 
     private func load(_ request: Load) async {
@@ -234,7 +271,7 @@ private struct PlanBrowser: View {
             Text(draft.name).font(.headline)
             ForEach(draft.steps.indices, id: \.self) { i in
                 HStack {
-                    Text("\(i + 1). \(draft.steps[i])")
+                    Text("\(i + 1). \(draft.steps[i])").fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     move(i, -1)
                     move(i, 1)
@@ -247,7 +284,8 @@ private struct PlanBrowser: View {
     private func move(_ i: Int, _ direction: Int) -> some View {
         Button { draft.move(i, by: direction) } label: {
             Image(systemName: direction < 0 ? "arrow.up" : "arrow.down")
-                .frame(width: AgentFlowComponentSize.controlMd, height: AgentFlowComponentSize.controlMd)
+                .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                .contentShape(Rectangle())
         }
         .disabled(!draft.steps.indices.contains(i + direction))
         .accessibilityLabel("\(i + 1)단계 \(direction < 0 ? "위로" : "아래로")")
@@ -259,6 +297,7 @@ private struct PlanEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var text = ""
+    @State private var prepared = false
 
     var body: some View {
         let proposed = PlanningDraft(name: name, text: text)
@@ -269,12 +308,24 @@ private struct PlanEditor: View {
                 Text("설정 화면에서만 사용하는 초안입니다.")
             }
             .navigationTitle("작업 흐름 편집")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("초안 적용") { if let proposed { draft = proposed; dismiss() } }.disabled(proposed == nil)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("취소") { dismiss() }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    Button("초안 적용") { if let proposed { draft = proposed; dismiss() } }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(proposed == nil)
                 }
+                .padding(AgentFlowSpace.u3)
+                .background(.bar)
             }
-        }.onAppear { name = draft.name; text = draft.steps.joined(separator: "\n") }
+        }.onAppear {
+            guard !prepared else { return }
+            name = draft.name
+            text = draft.steps.joined(separator: "\n")
+            prepared = true
+        }
     }
 }

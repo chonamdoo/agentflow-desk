@@ -1,3 +1,5 @@
+#[path = "ui_components/choice_menu.rs"]
+pub(crate) mod choice_menu;
 #[path = "ui_components/factory_stop.rs"]
 pub(crate) mod factory_stop;
 #[path = "ui_components/home_project_request.rs"]
@@ -1867,8 +1869,47 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
         .child(title)
 }
 
+pub(crate) fn render_toolbar_icon_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .size(px(component_size::CONTROL_MD))
+        .rounded(px(radius::MD))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .focus(|s| {
+            s.bg(rgb(palette.surface_card))
+                .shadow(palette.settings_outline(rgb(palette.ring).into()))
+        })
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            label, palette,
+        ))
+        .child(icon_svg(
+            icon,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.text_secondary)),
+        ))
+}
+
 pub(crate) fn render_settings_detail_row(
-    title: &'static str,
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Div {
+    render_settings_detail_with_title(div().truncate().child(title.into()), hint, palette)
+}
+
+pub(crate) fn render_settings_detail_with_title(
+    title: impl IntoElement,
     hint: impl Into<SharedString>,
     palette: &ThemePalette,
 ) -> Div {
@@ -1961,6 +2002,53 @@ pub(crate) fn render_settings_button(
     render_secondary_button(id, title, palette)
         .tab_index(0)
         .focus(|style| style.border_color(palette.active_border()))
+}
+
+pub(crate) fn render_settings_switch(
+    id: impl Into<gpui::ElementId>,
+    title: &str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    use crate::theme::settings_layout::{SWITCH_HEIGHT, SWITCH_INSET, SWITCH_KNOB, SWITCH_WIDTH};
+    let action = if enabled { "끄기" } else { "켜기" };
+    div()
+        .id(id)
+        .focusable()
+        .tab_index(0)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(SWITCH_WIDTH))
+        .h(px(component_size::CONTROL_MD))
+        .cursor_pointer()
+        .rounded(px(radius::MD))
+        .focus(|s| {
+            s.bg(rgb(palette.surface_card))
+                .shadow(palette.settings_outline(rgb(palette.ring).into()))
+        })
+        .tooltip(build_room_hint_tooltip(
+            format!("{title} {action}"),
+            palette,
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .when(enabled, |d| d.justify_end())
+                .w(px(SWITCH_WIDTH))
+                .h(px(SWITCH_HEIGHT))
+                .px(px(SWITCH_INSET))
+                .rounded_full()
+                .bg(palette.switch_track(enabled))
+                .child(
+                    div()
+                        .rounded_full()
+                        .size(px(SWITCH_KNOB))
+                        .bg(rgb(palette.action_fg)),
+                ),
+        )
 }
 
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {

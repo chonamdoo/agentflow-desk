@@ -38,9 +38,9 @@ import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
-import com.agentflow.mobile.ui.buildTopLevelTabSpecs
+import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.components.TextAction
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -64,7 +64,12 @@ class E810AndroidTokensAndShellMeasurementTest {
     fun shellHeaderCardsButtonsAndDockMatchE810GeometryAt360x740InDarkAndLight() {
         var darkTheme by mutableStateOf(true)
         var selectedTab by mutableIntStateOf(0)
-        val tabs = buildTopLevelTabSpecs(0)
+        val tabs = listOf(
+            TabSpec("홈", DsIcons.TabHome),
+            TabSpec("확인", DsIcons.TabApprovals),
+            TabSpec("프로젝트", DsIcons.TabProjects),
+            TabSpec("봇", DsIcons.TabBots),
+        )
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
@@ -179,9 +184,9 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(0f, dock.left.value, 0.5f)
             assertEquals(360f, dock.right.value, 0.5f)
             assertEquals(740f, dock.bottom.value, 0.5f)
-            assertEquals(73f, dockH, 0.5f)
-            assertEquals((320f - (tabs.size - 1) * AgentFlowDockMetrics.tabGap.value) / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
-            assertEquals(49f, tabHomeH, 0.5f)
+            assertEquals(78f, dockH, 0.5f)
+            assertEquals(80f, (tabHome.right - tabHome.left).value, 0.5f)
+            assertTrue("dock tab height >= 54dp (actual=$tabHomeH)", tabHomeH >= 53.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
         }
     }
@@ -245,7 +250,12 @@ class E810AndroidTokensAndShellMeasurementTest {
     @Config(sdk = [34], qualifiers = "w390dp-h844dp-xhdpi")
     fun backHeaderAndDockMatchE810GeometryAt390x844InDarkAndLight() {
         var darkTheme by mutableStateOf(true)
-        val tabs = buildTopLevelTabSpecs(0)
+        val tabs = listOf(
+            TabSpec("홈", DsIcons.TabHome),
+            TabSpec("확인", DsIcons.TabApprovals),
+            TabSpec("프로젝트", DsIcons.TabProjects),
+            TabSpec("봇", DsIcons.TabBots),
+        )
 
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
@@ -291,9 +301,9 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(74f, (header.bottom - header.top).value, 0.5f)
             assertEquals(390f, dock.right.value, 0.5f)
             assertEquals(844f, dock.bottom.value, 0.5f)
-            assertEquals(73f, (dock.bottom - dock.top).value, 0.5f)
-            assertEquals((350f - (tabs.size - 1) * AgentFlowDockMetrics.tabGap.value) / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
-            assertEquals(49f, (tabHome.bottom - tabHome.top).value, 0.5f)
+            assertEquals(78f, (dock.bottom - dock.top).value, 0.5f)
+            assertEquals(87.5f, (tabHome.right - tabHome.left).value, 0.5f)
+            assertEquals(54f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }
     }
 

@@ -29,7 +29,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -200,7 +199,6 @@ fun ThreadsScreen(
     onOpenPairing: () -> Unit = {},
     onOpenBot: (ThreadBot) -> Unit,
     modifier: Modifier = Modifier,
-    onBack: (() -> Unit)? = null,
     onOpenCatalog: () -> Unit = {},
     onOpenSchedules: () -> Unit = {},
     onOpenHealthStudio: () -> Unit = {},
@@ -215,17 +213,7 @@ fun ThreadsScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item(key = "header", contentType = "title") {
-            AgentFlowTopBar(
-                title = "대화",
-                subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.",
-                leading = onBack?.let { back ->
-                    {
-                        IconButton(onClick = back) {
-                            Icon(DsIcons.Back, contentDescription = "뒤로", tint = tokens.fg2)
-                        }
-                    }
-                },
-            )
+            AgentFlowTopBar(title = "대화", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
         }
         if (!connected) {
             item(key = "unpaired", contentType = "empty") {

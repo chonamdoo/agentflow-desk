@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -72,10 +73,10 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -150,6 +151,7 @@ internal fun UnifiedChatComposer(
         onEdit = onEdit,
     )
     val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
+    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
@@ -228,12 +230,7 @@ internal fun UnifiedChatComposer(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(
-                start = AgentFlowComposerMetrics.horizontalInset,
-                end = AgentFlowComposerMetrics.horizontalInset,
-                top = AgentFlowSpacing.s2u,
-                bottom = AgentFlowComposerMetrics.bottomGap,
-            ),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
@@ -248,11 +245,17 @@ internal fun UnifiedChatComposer(
             modifier = Modifier
                 .widthIn(max = AgentFlowComponentSize.composerMaxWidth)
                 .fillMaxWidth()
-                .heightIn(min = AgentFlowComposerMetrics.minHeight)
+                .heightIn(min = AgentFlowComponentSize.composerMinHeight)
                 .testTag("composer-container")
                 .semantics {
                     stateDescription = if (isInputFocused) "focused" else "unfocused"
                 }
+                .shadow(
+                    elevation = AgentFlowSpacing.s2u,
+                    shape = cardShape,
+                    ambientColor = shadowColor,
+                    spotColor = shadowColor,
+                )
                 .clip(cardShape)
                 .background(tokens.s1, cardShape)
                 .then(
@@ -263,7 +266,11 @@ internal fun UnifiedChatComposer(
                             shape = cardShape,
                         )
                     } else {
-                        Modifier.border(AgentFlowBorder.hairline, tokens.line2, cardShape)
+                        Modifier.innerTopHighlight(
+                            highlightColor = tokens.hl2,
+                            shape = cardShape,
+                            borderColor = tokens.line2,
+                        )
                     },
                 ),
         ) {
@@ -316,22 +323,12 @@ internal fun UnifiedChatComposer(
                     }
                 }
             }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .testTag("composer-ask-row")
-                    .padding(
-                        start = AgentFlowComposerMetrics.controlInset,
-                        end = AgentFlowComposerMetrics.controlInset,
-                        top = AgentFlowComposerMetrics.topInset,
-                        bottom = AgentFlowComposerMetrics.controlInset,
-                    ),
-            ) {
+            Box(Modifier.fillMaxWidth().testTag("composer-ask-row").padding(AgentFlowSpacing.s2u)) {
                 val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
                 val minInputHeight = AgentFlowSpacing.s6u * fontScale
                 val maxInputHeight = minInputHeight * 4
 
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier

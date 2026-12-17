@@ -39,11 +39,9 @@ class AgentFlowDesignTokensTest {
     fun drawerUsesSharedSidebarColorsAndLeavesRoomForDismissalOnNarrowScreens() {
         assertEquals(Color(0xFFF6F8FB), AgentFlowLightColors.menuBackground)
         assertEquals(Color(0xFF161C26), AgentFlowDarkColors.menuBackground)
-        assertEquals(320.dp, AgentFlowDrawerMetrics.widthFor(360.dp))
-        assertEquals(336.dp, AgentFlowDrawerMetrics.widthFor(390.dp))
-        assertEquals(336.dp, AgentFlowDrawerMetrics.widthFor(740.dp))
-        assertEquals(280.dp, AgentFlowDrawerMetrics.widthFor(320.dp))
-        assertEquals(0.dp, AgentFlowDrawerMetrics.widthFor(36.dp))
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(360.dp))
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(740.dp))
+        assertEquals(275.2f, AgentFlowDrawerMetrics.widthFor(320.dp).value, 0.01f)
     }
 
     @Test

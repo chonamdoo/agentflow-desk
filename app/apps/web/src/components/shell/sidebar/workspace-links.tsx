@@ -63,7 +63,7 @@ export function SidebarFilter({
         data-testid="sidebar-filter-input"
         className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
         aria-label={label ?? t("nav.filterProjects")}
-        placeholder={label ?? t("nav.filterProjects")}
+        placeholder={t("nav.filterProjects")}
         value={filter}
         onChange={(event) => setFilter(event.target.value)}
       />

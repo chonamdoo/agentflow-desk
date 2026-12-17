@@ -2574,19 +2574,20 @@ fn render_provider_accounts_settings_observed_internal(
             let cb = on_action.clone();
             let pid = item.id.clone();
             let next_enabled = item.is_disabled;
-            let toggle_label = if item.is_disabled { "OFF" } else { "ON" };
-            row = row.child(toggle_chip(
-                palette,
-                ("provider-toggle-btn", idx),
-                toggle_label,
-                !item.is_disabled,
-                move || {
+            row = row.child(
+                crate::ui_components::render_settings_switch(
+                    ("provider-toggle-btn", idx),
+                    &item.display_name,
+                    !item.is_disabled,
+                    palette,
+                )
+                .on_click(move |_, _, _| {
                     cb(ProviderSettingsAction::ToggleProviderEnabled {
                         id: pid.clone(),
                         enabled: next_enabled,
                     });
-                },
-            ));
+                }),
+            );
         }
         providers_card = providers_card.child(row);
         if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
@@ -2971,24 +2972,6 @@ mod tests {
     }
 
     #[test]
-    fn subscription_rail_compact_management_keeps_errors_and_live_checks_visible() {
-        let mut state = ProviderAccountsViewState {
-            accounts_collapsed: true,
-            ..Default::default()
-        };
-        assert!(!state.show_accounts());
-        state.error_message = Some("failed".into());
-        assert!(state.show_accounts());
-        state.error_message = None;
-        state.probing_account_id = Some("probe".into());
-        assert!(state.show_accounts());
-        state.probing_account_id = None;
-        assert!(!state.show_accounts());
-        state.accounts_collapsed = false;
-        assert!(state.show_accounts());
-    }
-
-    #[test]
     fn subscription_rail_reads_host_without_registration_and_keeps_account_boundaries() {
         let mut state = ProviderAccountsViewState::default();
         let limits = serde_json::from_value(json!({
@@ -3016,7 +2999,9 @@ mod tests {
         assert_eq!(accounts[0].remaining_percent, Some(0));
         assert_eq!(accounts[0].windows[1].remaining_percent, Some(89));
         assert_eq!(
-            groups[0].current(&state).and_then(|w| w.remaining_percent),
+            groups[0]
+                .display_window(&state)
+                .and_then(|w| w.remaining_percent),
             Some(0)
         );
         assert_eq!(accounts[1].label, "Future Tool · 업무");
@@ -3058,6 +3043,24 @@ mod tests {
             assert_eq!(meter.status_label_ko.as_deref(), Some(caption));
             assert_eq!(meter.remaining_percent, None);
         }
+    }
+
+    #[test]
+    fn subscription_rail_compact_management_keeps_errors_and_live_checks_visible() {
+        let mut state = ProviderAccountsViewState {
+            accounts_collapsed: true,
+            ..Default::default()
+        };
+        assert!(!state.show_accounts());
+        state.error_message = Some("failed".into());
+        assert!(state.show_accounts());
+        state.error_message = None;
+        state.probing_account_id = Some("probe".into());
+        assert!(state.show_accounts());
+        state.probing_account_id = None;
+        assert!(!state.show_accounts());
+        state.accounts_collapsed = false;
+        assert!(state.show_accounts());
     }
 
     #[test]

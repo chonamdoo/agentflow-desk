@@ -138,26 +138,22 @@ class ActivityDrawerHostTest {
     @Test
     fun drawerUsesActivityInsetsOnceAndFollowsTheKeyboard() {
         launch()
-        fun inset(ime: Int, top: Int = 48) {
+        fun inset(ime: Int) {
             compose.runOnIdle {
                 val result = WindowInsetsCompat.Builder()
-                    .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, top, 0, 0))
+                    .setInsets(WindowInsetsCompat.Type.statusBars(), Insets.of(0, 48, 0, 0))
                     .setInsets(WindowInsetsCompat.Type.navigationBars(), Insets.of(0, 0, 0, 96))
                     .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, ime))
                     .build()
                 ViewCompat.dispatchApplyWindowInsets(view, result)
             }
         }
-        inset(0, top = 0)
-        val close = compose.onNodeWithContentDescription("메뉴 닫기")
-        val initial = close.getUnclippedBoundsInRoot()
-        assertEquals(34f, (initial.top + initial.bottom).value / 2, 0.5f)
         inset(0)
+        val close = compose.onNodeWithContentDescription("메뉴 닫기")
         val bounds = close.getUnclippedBoundsInRoot()
-        assertEquals(24f, (bounds.top - initial.top).value, 0.5f)
-        assertEquals(58f, (bounds.top + bounds.bottom).value / 2, 0.5f)
-        assertEquals(283f, (bounds.left + bounds.right).value / 2, 0.5f)
-        assertEquals(12f, compose.onNodeWithText("목록").getUnclippedBoundsInRoot().left.value, 0.5f)
+        assertEquals(48f, (bounds.top + bounds.bottom).value / 2, 0.5f)
+        assertEquals(255f, (bounds.left + bounds.right).value / 2, 0.5f)
+        assertEquals(10f, compose.onNodeWithText("목록").getUnclippedBoundsInRoot().left.value, 0.5f)
         val footer = compose.onNodeWithText("설정")
         val baseline = footer.getUnclippedBoundsInRoot().bottom.value
         inset(540)

@@ -13,8 +13,8 @@
     "minChatWidth": 320
   },
   "mobileDrawer": {
-    "maxWidth": 336,
-    "backdropWidth": 40
+    "maxWidth": 300,
+    "viewportShare": 0.86
   },
   "settings": {
     "navigationHeight": 43,

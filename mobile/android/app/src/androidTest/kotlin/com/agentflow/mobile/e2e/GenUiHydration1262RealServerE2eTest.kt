@@ -219,7 +219,7 @@ class GenUiHydration1262RealServerE2eTest {
                 composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
                 if (hasAnyNodeWithTag("home-drawer-button")) {
                     composeRule.onNodeWithTag("home-drawer-button").performClick()
-                    waitForTag("home-drawer-heading", timeoutMs = 10_000L)
+                    waitForText("빠른 이동", timeoutMs = 10_000L)
                     scrollToAndClick("봇 대화")
                     waitForScrollableText("다시 연결이 필요합니다", timeoutMs = 15_000L)
                     waitForScrollableText("기기 다시 연결", timeoutMs = 10_000L)
@@ -250,7 +250,7 @@ class GenUiHydration1262RealServerE2eTest {
     private fun openBotFromHome(botName: String) {
         waitForTag("home-drawer-button", timeoutMs = 25_000L)
         composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
-        waitForTag("home-drawer-heading", timeoutMs = 10_000L)
+        waitForText("빠른 이동", timeoutMs = 10_000L)
         scrollToAndClick("봇 대화")
         waitForScrollableText(botName, timeoutMs = 20_000L)
         scrollToAndClick(botName)

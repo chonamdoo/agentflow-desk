@@ -794,6 +794,7 @@ public struct NewProjectSessionView: View {
                         && (!trimmed.isEmpty || !viewModel.attachments.isEmpty),
                     isInputDisabled: viewModel.isSending || recallController.isVerifyingQuotes,
                     isFocused: $composerFocused,
+                    directoryTarget: .project(projectId),
                     onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { viewModel.attachments },

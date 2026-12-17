@@ -19,10 +19,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,10 +49,7 @@ import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
-import com.agentflow.mobile.navigation.ShellAction
-import com.agentflow.mobile.navigation.ShellUiState
 import com.agentflow.mobile.navigation.TopLevelTab
-import com.agentflow.mobile.ui.ShellNavigation
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ScreenList
 
@@ -130,17 +123,49 @@ private fun CapabilityRow(label: String, trailing: String?, allowed: Boolean, ac
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.tabs(ongoingText: String) {
-    item { ScreenTitle("탭 탐색") }
-    item { SectionLabel("선택 상태") }
-    items(TopLevelTab.entries.size) { index ->
-        var selected by rememberSaveable { mutableStateOf(TopLevelTab.entries[index]) }
-        ShellNavigation(
-            state = ShellUiState(selected, pendingConfirmCount = 0),
-            onAction = { if (it is ShellAction.SelectTab) selected = it.tab },
+    item { ScreenTitle("탭 네비게이션") }
+    item {
+        Text(
+            "24 격자로 다시 그린 아이콘입니다. Material 활성 인디케이터가 아이콘 뒤에 깔립니다.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = AgentFlowTokens.colors.fg2,
         )
+    }
+    item { SectionLabel("선택 상태") }
+    items(TopLevelTab.entries.size) { selected ->
+        val tokens = AgentFlowTokens.colors
+        DsCard {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                TopLevelTab.entries.forEachIndexed { index, tab ->
+                    val on = index == selected
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                        Box(
+                            Modifier
+                                .width(60.dp)
+                                .background(
+                                    if (on) tokens.fg.copy(alpha = 0.13f) else Color.Transparent,
+                                    RoundedCornerShape(AgentFlowRadius.pill),
+                                )
+                                .padding(vertical = AgentFlowSpacing.s1_5u),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(tabIcon(tab), null, tint = if (on) tokens.fg else tokens.fg4, modifier = Modifier.size(24.dp))
+                        }
+                        Text(tab.labelKo, style = MaterialTheme.typography.labelMedium, color = if (on) tokens.fg else tokens.fg3)
+                    }
+                }
+            }
+        }
     }
     item { SectionLabel("고정 알림") }
     item { DsCard { Text(ongoingText, style = MaterialTheme.typography.bodyLarge, color = AgentFlowTokens.colors.fg) } }
+}
+
+private fun tabIcon(tab: TopLevelTab) = when (tab) {
+    TopLevelTab.HOME -> DsIcons.TabHome
+    TopLevelTab.APPROVALS -> DsIcons.TabApprovals
+    TopLevelTab.PROJECTS -> DsIcons.TabProjects
+    TopLevelTab.BOTS -> DsIcons.TabBots
 }
 
 private fun androidx.compose.foundation.lazy.LazyListScope.badges() {

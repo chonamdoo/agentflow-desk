@@ -299,6 +299,7 @@ public struct BriefingView: View {
                         isSending: state.isSending
                     ),
                     isFocused: $composerFocused,
+                    directoryTarget: state.selectedProjectId.map { .project($0) } ?? .home,
                     candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
