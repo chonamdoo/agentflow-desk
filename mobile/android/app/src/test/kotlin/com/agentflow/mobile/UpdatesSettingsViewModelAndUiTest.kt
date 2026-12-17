@@ -1,6 +1,11 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -56,6 +61,7 @@ import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.ui.screens.ConnectionBrowser
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -211,6 +217,7 @@ class UpdatesSettingsViewModelAndUiTest {
     }
 
     private class FakeWorkspace : Workspace {
+        var edits = 0
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
         override suspend fun installs(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.InstalledTool>())
         override suspend fun connectors(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.ConnectorHealthSummary>())
@@ -221,7 +228,50 @@ class UpdatesSettingsViewModelAndUiTest {
         override suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>> =
             Result.success(WorkspacePage(emptyList(), null))
         override suspend fun vision(host: HostProfile, project: String): Result<String> = Result.success("")
-        override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> = Result.success("ok")
+        override suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String> {
+            edits++
+            return Result.success("ok")
+        }
+    }
+
+    @Test
+    fun channelPreviewsStayLocalAndClearAfterDiscardResetAndHostChange() {
+        val repository = FakeWorkspace()
+        val workspace = WorkspaceViewModel(repository, DevicePrefs(RuntimeEnvironment.getApplication()))
+        val host = mutableStateOf(hostProfile())
+        composeRule.setContent {
+            AgentFlowTheme {
+                ConnectionBrowser(host.value, workspace, emptyList(), emptyList(), {}, {}, {}, Modifier)
+            }
+        }
+        fun click(text: String) = composeRule.onNodeWithText(text).performScrollTo().performClick()
+        fun enter(label: String, text: String) = composeRule.onNodeWithContentDescription(label).performScrollTo().performTextInput(text)
+        click("연결 탐색")
+        click("승인 티켓")
+        click("발급 미리보기")
+        val example = composeRule.onNodeWithText("예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.")
+        example.assertIsDisplayed()
+        composeRule.onNodeWithText("표시할 티켓이 없습니다.").assertIsDisplayed()
+        click("예시 티켓 폐기")
+        example.assertDoesNotExist()
+        click("외부 수신")
+        val preview = composeRule.onNodeWithText("수신 미리보기")
+        preview.assertIsNotEnabled()
+        enter("발신자 ID", "operator")
+        enter("채널 ID", "chat-1")
+        enter("수신 메시지", "/board")
+        click("수신 미리보기")
+        val result = composeRule.onNodeWithText("Telegram · operator → chat-1\n/board")
+        result.performScrollTo().assertIsDisplayed()
+        click("입력 지우기")
+        result.assertDoesNotExist()
+        preview.assertIsNotEnabled()
+        enter("발신자 ID", "private-sender")
+        composeRule.runOnIdle { host.value = hostProfile(id = "host-2") }
+        composeRule.onNodeWithText("private-sender").assertDoesNotExist()
+        click("연결 찾기")
+        composeRule.onNodeWithText("연결 탐색").assertIsDisplayed()
+        assertEquals(0, repository.edits)
     }
 
     private fun sampleOverview(

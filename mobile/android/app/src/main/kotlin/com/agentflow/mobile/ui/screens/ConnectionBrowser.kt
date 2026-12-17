@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,6 +32,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -140,14 +142,20 @@ internal data class DirectoryFilter(
 }
 
 @Composable
-internal fun <T> ChoiceMenu(values: List<T>, title: String, label: (T) -> String, category: String = "선택", select: (T) -> Unit) {
+internal fun <T> ChoiceMenu(values: List<T>, title: String, label: (T) -> String, category: String = "선택", modifier: Modifier = Modifier, field: Boolean = false, select: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton({ open = true }, Modifier.semantics {
+        TextButton({ open = true }, modifier.semantics {
             contentDescription = "$category, $title"
             role = Role.DropdownList
         }) {
-            Text("$title ▾", Modifier.clearAndSetSemantics { }, style = MaterialTheme.typography.labelLarge, color = AgentFlowTokens.colors.fg)
+            Text(
+                if (field) title else "$title ▾",
+                (if (field) Modifier.weight(1f) else Modifier).clearAndSetSemantics { },
+                style = if (field) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
+                color = AgentFlowTokens.colors.fg,
+            )
+            if (field) Icon(DsIcons.ChevronDown, null, tint = AgentFlowTokens.colors.fg2)
         }
         DropdownMenu(open, { open = false }) {
             values.forEach { item ->
@@ -241,7 +249,9 @@ internal fun ConnectionBrowser(
         return
     }
     BackHandler { tab = "목록" }
-    key(tab) {
+    key(host, tab) {
+        var example by remember { mutableStateOf(false) }
+        var draft by remember { mutableStateOf(InboundDraft()) }
         ScreenList(modifier, spacing = AgentFlowSpacing.s2u) {
             item { BackHeader({ tab = "목록" }, label = "연결 · 채널", trailing = { TextButton({ refresh++ }) { ConnectionLabel("새로 고침") } }) }
             item {
@@ -251,11 +261,11 @@ internal fun ConnectionBrowser(
                         "기기 상태" -> devices()
                         else -> tab = it
                     }
-                })
+                }, navigation = true)
             }
             if (tab == "승인 티켓") {
-                item { ScreenTitle("승인 티켓", subtitle = "지정한 발신자가 한 번 사용할 수 있습니다.") }
-                item { NoticeBox("발급과 폐기는 데스크톱에서만", "발급하기 전에 발신자와 만료 시간을 확인하세요.") }
+                item { TicketPreview(example) { example = !example } }
+                item { SectionLabel("서버 티켓 · 발급과 폐기는 데스크톱에서만") }
                 when {
                     tickets == null -> item { ConnectionLabel("불러오는 중") }
                     tickets?.isFailure == true -> item { ConnectionLabel(connectionFailure(tickets?.exceptionOrNull())) }
@@ -265,9 +275,12 @@ internal fun ConnectionBrowser(
                     }
                 }
             } else if (tab == "외부 수신") {
-                item { ScreenTitle("웹훅 및 테스트") }
-                item { NoticeBox("웹훅 주소와 서명", "등록과 발신자 허용 여부 확인은 데스크톱에서 진행하세요.") }
-                item { SecondaryActionButton("연결 찾기", { tab = "탐색" }) }
+                item {
+                    InboundPreview(accounts, draft, { draft = it }) {
+                        filter = DirectoryFilter(query = draft.channel.labelKo, group = ServiceGroup.MAIL)
+                        tab = "탐색"
+                    }
+                }
                 item { SectionLabel("최근 수신 기록") }
                 val received = accounts?.getOrNull()?.filter { it.lastInboundAtEpochMs != null }?.sortedByDescending { it.lastInboundAtEpochMs }
                 if (received.isNullOrEmpty()) item {
