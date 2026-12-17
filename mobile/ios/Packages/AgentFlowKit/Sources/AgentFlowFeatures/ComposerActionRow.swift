@@ -62,14 +62,15 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
                     )
                     .composerDisabled(model.isDisabled)
                 } else {
+                    let fallbackTitle = ComposerModelFormatters.chipTitle(selection: model.selection.wrappedValue, current: model.currentModel)
                     ComposerModelControlLabel(
-                        title: model.selection.wrappedValue?.label ?? model.currentModel ?? "기본 모델",
+                        title: fallbackTitle,
                         compact: compact,
                         isDisabled: true
                     )
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("대화 모델")
-                    .accessibilityValue(model.selection.wrappedValue?.label ?? model.currentModel ?? "기본 모델")
+                    .accessibilityValue(fallbackTitle)
                     .accessibilityIdentifier("composer-model-chip")
                     .composerDisabled(true)
                 }

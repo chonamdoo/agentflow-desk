@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 extension XCUIApplication {
@@ -30,7 +31,9 @@ final class WorkspaceRealServerUITests: XCTestCase {
         let drawer = app.buttons["home-drawer-button"]
         XCTAssertTrue(drawer.waitForExistence(timeout: 12))
         let tabs = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).allElementsBoundByIndex
-        XCTAssertEqual(tabs.map(\.identifier), ["main-tab-home", "main-tab-confirmations", "main-tab-projects"])
+        let wideTablet = UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 600
+        let expected = ["main-tab-home", "main-tab-confirmations", "main-tab-projects"] + (wideTablet ? ["main-tab-bots"] : [])
+        XCTAssertEqual(tabs.map(\.identifier), expected)
         XCTAssertTrue(tabs.allSatisfy { $0.isHittable && $0.frame.width >= 44 && $0.frame.height >= 44 })
         let tools = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["composer-plus", "home-composer-plus"])).firstMatch
         XCTAssertTrue(tools.waitForExistence(timeout: 5))

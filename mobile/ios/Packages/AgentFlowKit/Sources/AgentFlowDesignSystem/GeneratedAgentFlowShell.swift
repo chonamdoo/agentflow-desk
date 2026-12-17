@@ -6,6 +6,7 @@ enum GeneratedAgentFlowShell {
     static let lightDrawer: (UInt8, UInt8, UInt8, UInt8) = (246, 248, 251, 255)
     static let lightCanvas: (UInt8, UInt8, UInt8, UInt8) = (255, 255, 255, 255)
     static let drawerShadow: (UInt8, UInt8, UInt8, UInt8) = (6, 23, 49, 34)
+    static let tabletMinWidth: CGFloat = 600
     static let tabHeight: CGFloat = 49
     static let tabHorizontalInset: CGFloat = 14
     static let tabGap: CGFloat = 2

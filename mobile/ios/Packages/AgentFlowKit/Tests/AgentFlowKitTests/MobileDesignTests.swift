@@ -13,6 +13,16 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertTrue(AppTab.allCases.contains(.bots))
     }
 
+    @MainActor
+    func testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone() {
+        let phone: [AppTab] = [.home, .confirmations, .projects]
+        let tablet = phone + [.bots]
+        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: false, width: 844), phone)
+        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 600), tablet)
+        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 599), phone)
+        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 1024), tablet)
+    }
+
     func testSvgPathParserHandlesLinesCurvesArcsAndClose() {
         let polygon = SvgPathParser.parse("M0 0L24 0 24 24H0V0Z")
         XCTAssertEqual(polygon.first, .move(.zero))

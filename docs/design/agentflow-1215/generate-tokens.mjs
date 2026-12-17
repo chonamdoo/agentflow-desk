@@ -103,7 +103,7 @@ const generated = html.replace(block, () => output).replace(keySource, () => vis
 const iosShell = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowShell.swift", import.meta.url);
 const mobileShell = read("mobile-shell");
 const shellKeys = [
-  "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
+  "tabletMinWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
   "composerHeight", "composerHorizontalInset", "composerTabGap", "iosStartCardHeight",
   "startHeadingSize", "startHeadingMax", "startHeadingWidthPermille", "startHeadingLinePercent",
   "statusDotSize", "statusDotBorder", "drawerShadowOffsetX", "drawerShadowBlur"

@@ -61,6 +61,24 @@ private struct StubComposerModelRepository: ComposerModelRepository {
 }
 
 final class AppUpdateAndComposerTests: XCTestCase {
+    func testComposerModelChipUsesResolvedLabelOrIDWithoutInventingASelection() {
+        let model = ComposerModel(accountId: "a", provider: "local", model: "m1", label: "  ")
+        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: model, current: "m2"), "m1")
+        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: nil, current: " m2 "), "m2")
+        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: nil, current: "  "), "기본 모델")
+    }
+
+    func testComposerToolGroupsKeepEveryAvailableActionExactlyOnce() {
+        for connected in [false, true] {
+            let items = HomeComposerStateHelper.quickActions(isConnected: connected)
+            let primary = items.filter(\.isComposerShortcut)
+            let secondary = items.filter { !$0.isComposerShortcut }
+            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots", "home-tool-choose-project"] : ["pair-device"])
+            XCTAssertEqual((primary + secondary).map(\.id).sorted(), items.map(\.id).sorted())
+            XCTAssertTrue(secondary.contains { $0.destination == .openProjects })
+        }
+    }
+
     func testChannelDetectionPrioritizesDebugOverSandboxReceipt() {
         XCTAssertEqual(
             InstalledAppIdentity.detectChannel(

@@ -84,11 +84,12 @@ enum ComposerLayoutMetrics {
     static let maxWidth = AgentFlowComponentSize.composerMaxWidth
     static let minHeight = AgentFlowLayout.composerHeight
     static let radius = AgentFlowRadius.lg
-    static let inputFontSize: CGFloat = 16
+    static let inputFontSize = AgentFlowTypeSize.body
     static let inputMinHeight: CGFloat = 24
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
+    static let toolInset = AgentFlowSpace.u2 + AgentFlowBorder.hairline
     static let modelLabelMinWidth = buttonTouchTarget * 6
     static let effortPickerMinWidth = buttonTouchTarget * 9
     static let buttonTextGap: CGFloat = 10
@@ -440,7 +441,7 @@ struct UnifiedChatComposer: View {
 
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette)
-                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .topLeading)
+                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
                 ComposerActionRow(
@@ -617,6 +618,7 @@ struct UnifiedChatComposer: View {
             .accessibilityHidden(true)
             .overlay(alignment: .topLeading) {
                 composerTextField(palette: palette)
+                    .padding(.horizontal, AgentFlowSpace.u1)
             }
             .background(
                 GeometryReader { proxy in
@@ -743,101 +745,84 @@ struct UnifiedChatComposer: View {
     }
 
     private func inputTools(palette: AgentFlowPalette, inRoom: Bool) -> some View {
-        NavigationStack {
-            List {
-                Section {
-                    if attachments != nil && !isInputDisabled {
-                        Button { selectTool(.file) } label: {
-                            Label("파일 추가", systemImage: "paperclip")
-                        }
-                        #if os(iOS)
-                        Button { selectTool(.photos) } label: {
-                            Label("사진 선택", systemImage: "photo.on.rectangle")
-                        }
-                        if CameraImagePickerSheet.isCameraAvailable {
-                            Button { selectTool(.camera) } label: {
-                                Label("카메라 촬영", systemImage: "camera")
-                            }
-                        }
-                        #endif
-                    }
-                    if canUseVoice {
-                        if candidateTitle != nil {
-                            Button { selectTool(.mention) } label: {
-                                HStack {
-                                    Label("봇 멘션", systemImage: "at")
-                                    Spacer()
-                                    Text("@").font(AgentFlowFont.mono).foregroundStyle(palette.fg3)
-                                }
-                            }
-                        }
-                        Button { selectTool(.voice) } label: {
-                            Label(voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
-                                  systemImage: voiceController.state.isActive ? "mic.slash" : "mic")
-                        }
-                        .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
-                    }
-                }
-                Section {
-                    ForEach(roomTools) { tool in
-                        Button { selectTool(.room(tool.id)) } label: {
-                            Label(tool.title, systemImage: tool.systemImage)
-                        }
-                        .accessibilityIdentifier(tool.id)
-                    }
-                    if onRecallQuote != nil, !isInputDisabled, !inRoom {
-                        Button { selectTool(.recall) } label: {
-                            Label("이전 지시 인용", systemImage: "text.quote")
-                        }
-                        .accessibilityIdentifier("composer-recall-quote-menu-item")
-                    }
-                    if onQuickAction != nil {
-                        ForEach(quickActions) { item in
-                            Button { selectTool(.quick(item.id)) } label: {
-                                Label(item.title, systemImage: item.systemImage)
-                            }
-                            .accessibilityIdentifier(item.id)
-                        }
-                    }
-                }
-                if let usageSource {
-                    Section {
-                        if let scope = usageScope {
-                            ComposerUsageButton(
-                                repository: usageSource.repository,
-                                compactionRepository: usageSource.compactionRepository,
-                                scope: scope,
-                                busy: isRunning || isSending,
-                                state: $usageState,
-                                canMutate: usageSource.canMutateCompaction,
-                                mutationDisabledReason: usageSource.mutationDisabledReason
-                            )
-                            .id(scope)
-                        }
-                        MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
-                    }
-                }
+        let shortcuts = onQuickAction == nil ? [] : quickActions.filter(\.isComposerShortcut)
+        let extraActions = onQuickAction == nil ? [] : quickActions.filter { !$0.isComposerShortcut }
+        let allowsFiles = attachments != nil && !isInputDisabled
+        let allowsRecall = onRecallQuote != nil && !isInputDisabled && !inRoom
+        return ComposerToolsPanel(close: { showingTools = false }) {
+            if allowsFiles {
+                ComposerToolRow(title: "파일 추가", icon: "paperclip") { selectTool(.file) }
             }
-            .tint(palette.fg)
-            .listStyle(.plain)
-            .navigationTitle("입력 도구")
+            if canUseVoice, candidateTitle != nil {
+                ComposerToolRow(title: "봇 멘션", icon: "at", shortcut: "@") { selectTool(.mention) }
+            }
             #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { showingTools = false } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("닫기")
-                    .accessibilityIdentifier("composer-tools-close")
+            if allowsFiles {
+                ComposerToolRow(title: "사진 선택", icon: "photo.on.rectangle") { selectTool(.photos) }
+                if CameraImagePickerSheet.isCameraAvailable {
+                    ComposerToolRow(title: "카메라 촬영", icon: "camera") { selectTool(.camera) }
                 }
             }
+            #endif
+            if canUseVoice {
+                ComposerToolRow(
+                    title: voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
+                    icon: voiceController.state.isActive ? "mic.slash" : "mic"
+                ) { selectTool(.voice) }
+                .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
+            }
+            if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
+                toolDivider(palette)
+            }
+            ForEach(roomTools) { tool in
+                ComposerToolRow(title: tool.title, icon: tool.systemImage) { selectTool(.room(tool.id)) }
+                    .accessibilityIdentifier(tool.id)
+            }
+            if allowsRecall {
+                ComposerToolRow(title: "이전 지시 인용", icon: "text.quote") { selectTool(.recall) }
+                    .accessibilityIdentifier("composer-recall-quote-menu-item")
+            }
+            quickToolRows(shortcuts)
+            if let usageSource {
+                if let scope = usageScope {
+                    ComposerUsageButton(
+                        repository: usageSource.repository,
+                        compactionRepository: usageSource.compactionRepository,
+                        scope: scope,
+                        busy: isRunning || isSending,
+                        state: $usageState,
+                        canMutate: usageSource.canMutateCompaction,
+                        mutationDisabledReason: usageSource.mutationDisabledReason
+                    )
+                    .id(scope)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: AgentFlowComponentSize.controlLg)
+                }
+                HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(width: AgentFlowComponentSize.iconLg)
+                        .accessibilityHidden(true)
+                    MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+            }
+            quickToolRows(extraActions)
         }
-        .presentationDetents([.fraction(AgentFlowLayout.composerToolsFraction), .large])
-        .presentationDragIndicator(.visible)
+    }
+
+    private func quickToolRows(_ actions: [HomeComposerQuickAction]) -> some View {
+        ForEach(actions) { item in
+            ComposerToolRow(title: item.title, icon: item.systemImage) { selectTool(.quick(item.id)) }
+                .accessibilityIdentifier(item.id)
+        }
+    }
+
+    private func toolDivider(_ palette: AgentFlowPalette) -> some View {
+        Rectangle()
+            .fill(palette.line)
+            .frame(height: AgentFlowBorder.hairline)
+            .padding(.vertical, AgentFlowSpace.u1_5)
     }
 
     @ViewBuilder

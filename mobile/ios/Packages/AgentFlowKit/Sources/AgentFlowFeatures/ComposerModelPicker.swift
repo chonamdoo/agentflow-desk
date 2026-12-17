@@ -3,6 +3,12 @@ import AgentFlowDomain
 import SwiftUI
 
 enum ComposerModelFormatters {
+    static func chipTitle(selection: ComposerModel?, current: String?) -> String {
+        let values = [selection?.label, selection?.model, current]
+        return values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "기본 모델"
+    }
+
     static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
         guard let selection else { return nil }
         if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
@@ -159,6 +165,13 @@ struct ComposerModelChipLabel: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
+            if !isEffort {
+                Image(systemName: "cpu")
+                    .font(.system(size: AgentFlowComponentSize.iconSm))
+                    .foregroundStyle(palette.fg2)
+                    .accessibilityHidden(true)
+                    .fixedSize()
+            }
             Text(title)
                 .font(AgentFlowFont.ui.weight(.semibold))
                 .foregroundStyle(isEmphasized ? palette.accentTintInk : palette.fg)
@@ -240,7 +253,7 @@ struct ComposerModelPicker: View {
     @State private var error: String?
 
     var body: some View {
-        let chipTitle = selection?.label ?? currentModel ?? "기본 모델"
+        let chipTitle = ComposerModelFormatters.chipTitle(selection: selection, current: currentModel)
         HStack(spacing: AgentFlowSpace.u1_5) {
             Button {
                 models = nil

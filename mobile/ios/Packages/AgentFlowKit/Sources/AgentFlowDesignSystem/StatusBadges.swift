@@ -1,5 +1,8 @@
 import AgentFlowDomain
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// card_state badge: glyph first, so the state reads without colour.
 public struct CardStateBadge: View {
@@ -370,6 +373,20 @@ public struct ResultButton: View {
 public struct AgentFlowTabBar: View {
     public static let items: [AppTab] = [.home, .confirmations, .projects]
 
+    public static func destinations(isTablet: Bool, width: CGFloat) -> [AppTab] {
+        isTablet && width >= AgentFlowLayout.tabletMinWidth ? items + [.bots] : items
+    }
+
+    private var isTablet: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        false
+        #endif
+    }
+
+    @State private var availableWidth: CGFloat = 0
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let selection: AppTab
@@ -394,7 +411,8 @@ public struct AgentFlowTabBar: View {
         let shadowY = AgentFlowElevation.lift1.shadowY()
 
         HStack(spacing: AgentFlowLayout.tabBarItemGap) {
-            ForEach(Self.items, id: \.self) { tab in
+            ForEach(Self.destinations(isTablet: isTablet, width: availableWidth), id: \.self) { tab in
+                let title = tab == .bots ? "내 봇과 그룹" : tab.title
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
@@ -417,7 +435,7 @@ public struct AgentFlowTabBar: View {
                                     .offset(x: 11, y: -5)
                             }
                         }
-                        Text(tab.title)
+                        Text(title)
                             .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? palette.tileFg : palette.fg3)
                             .lineLimit(1)
@@ -439,7 +457,7 @@ public struct AgentFlowTabBar: View {
                 .buttonStyle(TactilePillButtonStyle())
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
                 .accessibilityIdentifier("main-tab-\(tab.rawValue)")
-                .accessibilityLabel(badgeCount > 0 ? "\(tab.title), \(badgeCount)건" : tab.title)
+                .accessibilityLabel(badgeCount > 0 ? "\(title), \(badgeCount)건" : title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -452,6 +470,7 @@ public struct AgentFlowTabBar: View {
         .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)
         .padding(.top, AgentFlowLayout.tabBarTopPadding)
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
     }
 }
 

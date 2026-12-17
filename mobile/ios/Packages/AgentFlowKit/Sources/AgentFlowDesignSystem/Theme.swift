@@ -375,6 +375,7 @@ public enum AgentFlowLayout {
     public static let drawerShadowRadius = GeneratedAgentFlowShell.drawerShadowBlur / 2
     public static let drawerShadowOffsetX = GeneratedAgentFlowShell.drawerShadowOffsetX
     public static let composerBottomInset = AgentFlowSpace.u2
+    public static let tabletMinWidth = GeneratedAgentFlowShell.tabletMinWidth
     public static let tabBarTopPadding = GeneratedAgentFlowShell.composerTabGap - composerBottomInset
     public static let tabBarItemGap = GeneratedAgentFlowShell.tabGap
     public static let tabBarItemHeight = GeneratedAgentFlowShell.tabHeight

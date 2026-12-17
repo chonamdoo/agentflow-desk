@@ -1,4 +1,5 @@
 {
+  "tabletMinWidth": 600,
   "tabHeight": 49,
   "tabHorizontalInset": 14,
   "tabGap": 2,
