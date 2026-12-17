@@ -11,7 +11,7 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,21 @@ import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useResolvedTheme, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
+
+const TranscriptSearchDialog = lazy(() =>
+  import("@/routes/search").then((m) => ({ default: m.TranscriptSearchDialog })),
+);
+
+function useTranscriptDialog() {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dialog = open ? (
+    <Suspense fallback={null}>
+      <TranscriptSearchDialog trigger={trigger} onClose={() => setOpen(false)} />
+    </Suspense>
+  ) : null;
+  return { dialog, trigger, openSearch: () => setOpen(true) };
+}
 
 const actionClass =
   "h-auto min-h-[var(--sz-control-md)] justify-start rounded-[var(--r-md)] py-[var(--s1u)] text-left whitespace-normal pointer-coarse:min-h-[var(--sz-control-lg)]";
@@ -71,8 +86,8 @@ function RecentSessions({ close }: { close: () => void }) {
 export function SidebarHistory() {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const openPalette = useUiStore((s) => s.setPaletteOpen);
-  const trigger = useRef<HTMLButtonElement>(null);
+  const { trigger, dialog, openSearch } = useTranscriptDialog();
+
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -100,13 +115,14 @@ export function SidebarHistory() {
           className={actionClass}
           onClick={() => {
             setOpen(false);
-            openPalette(true, trigger.current);
+            openSearch();
           }}
         >
           <Search />
           {t("footer.search")}
         </Button>
       </PopoverContent>
+      {dialog}
     </Popover>
   );
 }
@@ -157,8 +173,8 @@ export function SidebarFooter({
   desktop?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const openPalette = useUiStore((s) => s.setPaletteOpen);
+
+  const { trigger, dialog, openSearch } = useTranscriptDialog();
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
   const setThemePreference = useThemeStore((s) => s.setPreference);
@@ -251,7 +267,7 @@ export function SidebarFooter({
             className={actionClass}
             onClick={() => {
               setOpen(false);
-              openPalette(true, trigger.current);
+              openSearch();
             }}
           >
             <Search />
@@ -273,6 +289,7 @@ export function SidebarFooter({
             {detail !== label && <div>{detail}</div>}
           </div>
         </PopoverContent>
+        {dialog}
       </Popover>
     );
   }
