@@ -340,3 +340,43 @@ package struct WorkspaceClient: Sendable {
         }
     }
 }
+
+extension WorkspaceClient {
+    package struct ToolCatalog: Decodable, Sendable {
+        package struct Entry: Decodable, Identifiable, Sendable {
+            package struct Command: Decodable, Sendable {
+                package let command: String
+                package let args: [String]
+            }
+
+            package let id: String
+            package let titleKo: String
+            package let summaryKo: String
+            package let publisher: String?
+            package let transport: String
+            package let riskTier: String
+            package let commandTemplate: Command?
+        }
+        package let entries: [Entry]
+    }
+
+    package func toolCatalog() async throws -> ToolCatalog {
+        try await execute { context in
+            try await api.get(baseURL: context.profile.baseURL, path: "/api/mcp-marketplace/catalog", bearerToken: context.token)
+        }
+    }
+
+    package func installedTools() async throws -> [McpInstallSummary] {
+        try await execute { context in
+            let dto: McpInstallsResponseDTO = try await api.get(baseURL: context.profile.baseURL, path: "/api/mcp-marketplace/installs", bearerToken: context.token)
+            return dto.installs.map(DtoMapper.mapMcpInstall)
+        }
+    }
+
+    package func channelAccounts() async throws -> [ConnectorHealthSummary] {
+        try await execute { context in
+            let dto: ConnectorsListResponseDTO = try await api.get(baseURL: context.profile.baseURL, path: "/api/connectors", bearerToken: context.token)
+            return dto.connectors.map(DtoMapper.mapConnector)
+        }
+    }
+}

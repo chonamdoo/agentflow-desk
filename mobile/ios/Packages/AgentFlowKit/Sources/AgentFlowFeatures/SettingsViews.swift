@@ -350,7 +350,15 @@ public struct SettingsView: View {
                     .equatable()
                     .id("settings-browse")
                 }
-                if page == nil || page == .connectors {
+                if page == .connectors {
+                    ConnectionDirectory(
+                        connection: connection,
+                        projects: projects?.state.projects ?? [],
+                        bots: bots?.state.bots ?? [],
+                        pair: onPair,
+                        device: { controls?.onSelectPage?(.device) }
+                    )
+                } else if page == nil {
                     SettingsMcpContainer(bots: bots, fallbackInstalls: mcpInstalls)
                     SettingsConnectorsContainer(
                         bots: bots,

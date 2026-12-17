@@ -1,0 +1,44 @@
+import AgentFlowDomain
+import Foundation
+import XCTest
+@testable import AgentFlowData
+@testable import AgentFlowFeatures
+
+final class ChannelIndexTests: XCTestCase {
+    func testDisconnectedAccountAndSearchGuideNeverAppearAsConnected() {
+        let gmail = ConnectorHealthSummary(id: "a", kind: "gmail", label: "Inbox", transportMode: "oauth_polling", state: "disconnected")
+        let entries: [ChannelIndex.Entry] = [.service("Slack"), .channel(gmail)]
+        XCTAssertEqual(ChannelIndex(query: " slack ").filter(entries).map(\.name), ["Slack"])
+        XCTAssertEqual(ChannelIndex(status: .inactive).filter(entries).map(\.name), ["Gmail"])
+        XCTAssertTrue(ChannelIndex(status: .active).filter(entries).isEmpty)
+        XCTAssertTrue(ChannelIndex(source: .desk, query: "slack").filter(entries).isEmpty)
+    }
+
+    func testInUseEntryExcludesDisconnectedAndErroredAccountsButManagementKeepsThem() {
+        func gmail(_ state: String) -> ChannelIndex.Entry {
+            .channel(ConnectorHealthSummary(id: state, kind: "gmail", label: "Inbox", transportMode: "oauth_polling", state: state))
+        }
+        let rows = [gmail("disconnected"), gmail("error"), gmail("connected"), .service("Gmail")]
+        XCTAssertEqual(ChannelDestination.installed.initialFilter.filter(rows).map(\.id), ["channel-connected"])
+        XCTAssertEqual(ChannelIndex.management.filter(rows).map(\.id), ["channel-disconnected", "channel-error", "channel-connected"])
+    }
+
+    func testInstalledDoesNotMeanHealthyOrAttached() {
+        func tool(_ id: String, _ tested: Bool?) -> ChannelIndex.Entry {
+            .installed(McpInstallSummary(installId: id, titleKo: "Tool", transport: "stdio", riskTier: "read_only", pinnedVersion: "1", enabled: true, targetBotIds: [], lastTestOk: tested))
+        }
+        let rows = [tool("error", false), tool("pending", nil), tool("ok", true)]
+        XCTAssertEqual(ChannelIndex(status: .issue).filter(rows).map(\.id), ["installed-error"])
+        XCTAssertEqual(ChannelIndex(status: .unknown).filter(rows).map(\.id), ["installed-pending"])
+        XCTAssertEqual(ChannelIndex(status: .active).filter(rows).map(\.id), ["installed-ok"])
+    }
+
+    func testSameProfileWithDifferentEnvironmentDoesNotShareChannelSheet() {
+        let url = URL(fileURLWithPath: "/host")
+        func scope(_ name: String) -> DirectoryScope {
+            let host = RemoteHostProfile(id: "p", label: "Desk", baseURL: url, environmentId: name)
+            return DirectoryScope(ConnectionState(profiles: [host], activeProfileId: host.id))
+        }
+        XCTAssertNotEqual(scope("alpha"), scope("beta"))
+    }
+}
