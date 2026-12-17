@@ -37,6 +37,7 @@ pub const ERR_STYLE_EXAMPLE_NOT_FOUND: &str = "style_example_not_found";
 pub const ERR_STYLE_EXAMPLE_EMPTY: &str = "style_example_empty";
 pub const ERR_STYLE_EXAMPLE_TOO_LONG: &str = "style_example_too_long";
 pub const ERR_STYLE_EXAMPLE_LIMIT: &str = "style_example_limit_reached";
+pub const ERR_STYLE_EXAMPLE_INVALID_CHAR: &str = "style_example_invalid_char";
 pub const ERR_UNSUPPORTED_TASK_KIND: &str = "unsupported_task_kind";
 pub const ERR_INVALID_OUTCOME: &str = "invalid_outcome";
 
@@ -213,6 +214,15 @@ pub fn validate_opaque_id(raw: &str, code: &'static str) -> Result<String, DbErr
 }
 
 pub fn validate_style_example_text(raw: &str) -> Result<String, DbError> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
+    {
+        return Err(DbError::InvalidInput {
+            code: ERR_STYLE_EXAMPLE_INVALID_CHAR,
+            message: "Example text must not contain NUL or control characters.".to_string(),
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(DbError::InvalidInput {
@@ -226,6 +236,7 @@ pub fn validate_style_example_text(raw: &str) -> Result<String, DbError> {
             message: format!("Example text must be at most {MAX_STYLE_EXAMPLE_CHARS} characters."),
         });
     }
+    crate::write_bots::inspect_text_clean(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -593,6 +604,12 @@ impl DeskDb {
             return Err(DbError::Conflict {
                 code: ERR_SUGGESTION_CLOSED,
                 message: "This suggestion is no longer open.".to_string(),
+            });
+        }
+        if existing.status == STATUS_RESERVED && existing.lease_expires_at_ms <= now_ms {
+            return Err(DbError::Gone {
+                code: ERR_SUGGESTION_EXPIRED,
+                message: "The display right for this suggestion expired.".to_string(),
             });
         }
         let status = match action {
@@ -1275,6 +1292,86 @@ mod tests {
                     .expect("eval")
             ),
             NONE_UNKNOWN_REQUEST
+        );
+    }
+
+    fn example_rows(db: &DeskDb, account: &str) -> i64 {
+        table_count(
+            db,
+            "SELECT COUNT(*) FROM personal_assist_style_examples WHERE account_id = ?1",
+            account,
+        )
+    }
+
+    #[test]
+    fn style_examples_reject_nul_and_control_chars_without_writing() {
+        let db = test_db();
+        for bad in [
+            "\0hello".to_string(),
+            "hi\0<hidden>".to_string(),
+            format!("ring{}bell", '\u{0007}'),
+            format!("csi{}seq", '\u{009B}'),
+        ] {
+            let err = db
+                .add_personal_style_example("acct-a", &bad, T0)
+                .expect_err("control char");
+            assert!(
+                matches!(err, DbError::InvalidInput { code, .. } if code == ERR_STYLE_EXAMPLE_INVALID_CHAR),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(example_rows(&db, "acct-a"), 0);
+        for ok in ["줄\n바꿈", "탭\t구분", "캐리지\r\n리턴"] {
+            let saved = db
+                .add_personal_style_example("acct-a", ok, T0)
+                .expect("whitespace controls stay allowed");
+            assert_eq!(saved.text, ok);
+        }
+        assert_eq!(example_rows(&db, "acct-a"), 3);
+    }
+
+    #[test]
+    fn style_examples_reject_secrets_without_writing() {
+        let db = test_db();
+        for secret in [
+            format!("토큰은 ghp_{} 이에요", "a".repeat(30)),
+            format!("key AKIA{} 입니다", "A1".repeat(8)),
+        ] {
+            let err = db
+                .add_personal_style_example("acct-a", &secret, T0)
+                .expect_err("secret");
+            assert!(
+                matches!(err, DbError::InvalidInput { code, .. } if code == "secret_detected"),
+                "{err:?}"
+            );
+        }
+        assert_eq!(example_rows(&db, "acct-a"), 0);
+    }
+
+    #[test]
+    fn feedback_on_expired_unshown_reservation_is_gone_and_frees_cap() {
+        let db = test_db();
+        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
+        let first = show(
+            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
+                .expect("eval"),
+        );
+        let after = T0 + EXPOSURE_LEASE_MS;
+        for action in [FeedbackAction::Dismiss, FeedbackAction::OptOut] {
+            let err = db
+                .record_personal_assist_feedback(&first.suggestion_id, action, after)
+                .expect_err("expired");
+            assert!(matches!(err, DbError::Gone { code, .. } if code == ERR_SUGGESTION_EXPIRED));
+        }
+        let prefs = db
+            .personal_assist_reply_style_prefs("acct-a")
+            .expect("prefs");
+        assert!(!prefs.opted_out);
+        assert_eq!(prefs.snoozed_until_ms, None);
+        seed_successes(&db, "acct-a", &["r4"], after);
+        show(
+            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r4", after)
+                .expect("eval"),
         );
     }
 }

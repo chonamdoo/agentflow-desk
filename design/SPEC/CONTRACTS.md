@@ -2450,11 +2450,11 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | `POST /api/personal-assist/signals` | `{accountId, requestId, taskKind:"personal_reply", outcome:"succeeded"\|"failed"\|"cancelled"}` | `200 {recorded, duplicate}` | `422 unsupported_task_kind`, `422 invalid_outcome` |
 | `POST /api/personal-assist/suggestions/evaluate` | `{accountId, deviceId, requestId}` | `200 {decision:"show", reused, suggestion}` 또는 `200 {decision:"none", reason}` | — |
 | `POST /api/personal-assist/suggestions/:id/shown` | `{deviceId}` | `200 {suggestion}` | `404 suggestion_not_found`, `409 suggestion_claimed_by_other_device`, `409 suggestion_closed`, `410 suggestion_expired` |
-| `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed` |
+| `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed`, `410 suggestion_expired` |
 | `GET /api/personal-assist/preferences?accountId=` | — | `200 {preferences}` | — |
 | `POST /api/personal-assist/preferences/opt-in` | `{accountId}` | `200 {preferences}` | — |
 | `GET /api/personal-assist/style?accountId=` | — | `200 {accountId, styleActive, examples}` | — |
-| `POST /api/personal-assist/style/examples` | `{accountId, text}` | `201 {example}` | `422 style_example_empty`, `422 style_example_too_long`, `422 style_example_limit_reached` |
+| `POST /api/personal-assist/style/examples` | `{accountId, text}` | `201 {example}` | `422 style_example_invalid_char`, `422 style_example_empty`, `422 style_example_too_long`, `400 secret_detected`, `422 secret_inspection_indeterminate`, `422 style_example_limit_reached` |
 | `DELETE /api/personal-assist/style/examples/:exampleId?accountId=` | — | `200 {deleted:true}` | `404 style_example_not_found` |
 | `POST /api/personal-assist/style/revoke` | `{accountId}` | `200 {revoked:true, deletedCount}` | — |
 
@@ -2476,7 +2476,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    6. 집계가 3 미만이면 `insufficient_signals`.
    7. 같은 계정에서 `claimedAtMs > now-24시간`인 권리 중 `shownAtMs`가 있거나 만료 전 `reserved`인 것이 있으면 `daily_cap`.
    8. 위를 모두 통과하면 `reserved` 권리를 만들고 `show`를 돌려준다. 예약 만료는 10분이다.
-4. **전역 상한.** 계정당 24시간에 제안 카드 1장이다. 표시 없이 만료된 예약은 상한에 넣지 않지만, 그 기준 요청은 다시 제안하지 않는다.
+4. **전역 상한.** 계정당 24시간에 제안 카드 1장이다. 표시 없이 만료된 예약은 상한에 넣지 않지만, 그 기준 요청은 다시 제안하지 않는다. 표시 없이 만료된 예약에 보낸 `feedback`은 `410 suggestion_expired`이며 아무것도 바꾸지 않는다. 따라서 그 예약은 상한을 쓰지 않는다.
 5. **나중에(`dismiss`).** 7일(`snoozedUntilMs = now + 7일`) 동안 숨긴다. 그 뒤에도 `dismissedAtMs` 뒤에 완성한 새 요청에서만 다시 판정한다.
 6. **끄기(`opt_out`).** `POST …/preferences/opt-in`을 부를 때까지 유지한다.
 7. **무효화.** 피드백은 해당 카드를 닫는다. 예문 저장과 철회는 그 계정의 열린 카드(`reserved`·`shown`)를 모두 `invalidated`로 바꾼다. 닫힌 카드의 `shown`·`feedback`은 `409 suggestion_closed`다.
@@ -2484,11 +2484,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ### 47.5 단일 기기 표시 권리
 
 - 판정과 권리 생성은 SQLite `BEGIN IMMEDIATE` 한 트랜잭션에서 한다. `(account_id, feature, request_id)` 유일 제약이 함께 막는다. 따라서 두 기기가 동시에 같은 기준 요청을 판정해도 권리는 정확히 1개다. 늦은 기기는 `already_claimed`를 받는다.
-- 권리를 가진 기기만 `shown`을 기록할 수 있다. 다른 기기는 `409 suggestion_claimed_by_other_device`, 만료된 예약은 `410 suggestion_expired`다.
+- 권리를 가진 기기만 `shown`을 기록할 수 있다. 다른 기기는 `409 suggestion_claimed_by_other_device`, 만료된 예약은 `410 suggestion_expired`다. 표시 없이 만료된 예약의 `feedback`도 `410 suggestion_expired`다.
 
 ### 47.6 직접 예문 말투 저장
 
 - 사용자가 직접 입력한 예문만 저장한다. 메일·대화 원문을 읽어 채우지 않는다.
+- NUL(`\0`)과 C0·C1 제어 문자는 거부한다(`422 style_example_invalid_char`). 줄바꿈 `\n`, 탭 `\t`, 복귀 `\r`만 허용한다.
+- 비밀값(토큰·키 등) 검사를 통과해야 저장한다. 비밀값이 보이면 `400 secret_detected`, 검사를 끝내지 못하면 `422 secret_inspection_indeterminate`이다. 어느 거부든 0행을 쓴다.
 - 앞뒤 공백을 지운 뒤 1–1000자(유니코드 문자 수)다. 계정당 최대 10개다. 상한 검사와 삽입은 한 `BEGIN IMMEDIATE` 트랜잭션이다.
 - 계정 범위 밖 예문은 보이지 않고 지울 수도 없다(`404 style_example_not_found`).
 - `revoke`는 그 계정의 예문 행을 즉시 모두 지운다(남는 행 0). 그 뒤 조회는 `styleActive:false`, `examples:[]`이고 말투 주입용 예문 조회는 "없음"을 돌려준다. 그룹·봇 공통 지침으로 전파하지 않는다.
@@ -2504,8 +2506,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 47.8 검증
 
-- `af-desk-db` 단위 시험: 7일 경계, 24시간 상한, 7일 재노출 금지, 끄기 유지, 순차·동시(별도 연결 2개) 표시 권리, 예문 상한과 철회 뒤 0행.
-- `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 비소유자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회.
+- `af-desk-db` 단위 시험: 7일 경계, 24시간 상한, 7일 재노출 금지, 끄기 유지, 순차·동시(별도 연결 2개) 표시 권리, 예문 상한과 철회 뒤 0행, 제어 문자·비밀값 거부 뒤 0행, 만료 예약 `feedback` 거부와 상한 미사용.
+- `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 비소유자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회, `422 style_example_invalid_char`, `400 secret_detected`, 만료 예약 `feedback`의 `410`, `GET /style`의 공백 제거된 `accountId`. CI Stage 8은 `routes_personal_assist::tests::` 필터로 이 시험을 돈다.
 - 실기기, 4플랫폼 화면, 실제 계정 재생은 이 절의 검증 범위가 아니다(`#1082` 남은 수락 항목).
 
 ---
@@ -2517,6 +2519,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | §47을 더했다: 신호 기록, 규칙 판정 순서, 계정당 24시간 1장, `dismiss` 7일·`opt_out` 유지, `BEGIN IMMEDIATE` 단일 기기 표시 권리, 직접 예문 저장(1–1000자, 최대 10개)과 철회 시 즉시 삭제, HTTP 10개 경로와 오류 코드, SQLite 4개 테이블 불변식. §28에 `personal_assist.reply_style`(기본 `disabled`, `/api/personal-assist/**`)을 더했다. 메일 보낸편지함 커넥터, AI A/B 실험, 4플랫폼 UI는 Phase 2로 미룬다 | 자동 노출 전에 빈도 제한·중복 노출 방지·철회를 서버 계약으로 먼저 고정하려고(`#1082` 선택지 (가)) | `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`, `app/apps/web` 생성 계약 |
+| 2 | §47.3·§47.6에 예문의 NUL·제어 문자 거부(`422 style_example_invalid_char`)와 비밀값 거부(`400 secret_detected`)를 더했다. §47.3·§47.4·§47.5에 표시 없이 만료된 예약의 `feedback`을 `410 suggestion_expired`로 거부하는 규칙을 더했다 | 예문은 말투 주입에 다시 쓰이므로 숨은 문자와 비밀값을 저장하지 않으려고. 만료 카드의 `feedback`이 24시간 상한을 쓰지 않게 하려고 | `af-desk-db`, `af-desk-server` |
 
 ### 2026-12-17, 설계 변경 (§26.4 철회 기억 복원 미리보기·소유자 항목별 복구, §28 `bots.memory_restore_review`, `#1420` 선택지 (가))
 

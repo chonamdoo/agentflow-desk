@@ -68,6 +68,9 @@ fn error(
 
 fn db_error_response(req: &PersonalAssistRequest<'_>, err: DbError) -> Response<Full<Bytes>> {
     match err {
+        DbError::InvalidInput { code, message } if code == "secret_detected" => {
+            error(req, StatusCode::BAD_REQUEST, code, &message)
+        }
         DbError::InvalidInput { code, message } => {
             error(req, StatusCode::UNPROCESSABLE_ENTITY, code, &message)
         }
@@ -193,7 +196,7 @@ macro_rules! try_resp {
     };
 }
 
-pub async fn handle_with_state(
+pub(crate) async fn handle_with_state(
     method: &Method,
     trimmed_path: &str,
     req: &PersonalAssistRequest<'_>,
@@ -306,7 +309,9 @@ pub async fn handle_with_state(
             respond(req, StatusCode::OK, res)
         }
         (&Method::GET, ["style"]) => {
-            let account_id = try_resp!(required_query(req, "accountId"));
+            let account_id = try_resp!(required_query(req, "accountId"))
+                .trim()
+                .to_string();
             let res = run_db(&db, move |db| {
                 db.list_personal_style_examples(&account_id)
                     .map(|examples| {
@@ -1193,5 +1198,132 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(resp["error"]["code"], "unsupported_task_kind");
         assert_eq!(total_rows(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn style_example_control_chars_return_422_and_secrets_return_400_without_writing() {
+        let db = test_db();
+        for bad in [
+            "\0hello".to_string(),
+            "hi\0<hidden>".to_string(),
+            format!("ring{}bell", '\u{0007}'),
+            format!("csi{}seq", '\u{009B}'),
+        ] {
+            let (status, body) = call(
+                &db,
+                Method::POST,
+                "/personal-assist/style/examples",
+                None,
+                json!({ "accountId": "acct-a", "text": bad }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "style_example_invalid_char");
+        }
+        for secret in [
+            format!("토큰은 ghp_{} 이에요", "a".repeat(30)),
+            format!("key AKIA{} 입니다", "A1".repeat(8)),
+        ] {
+            let (status, body) = call(
+                &db,
+                Method::POST,
+                "/personal-assist/style/examples",
+                None,
+                json!({ "accountId": "acct-a", "text": secret }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "secret_detected");
+        }
+        assert_eq!(total_rows(&db), 0);
+        for ok in ["줄\n바꿈", "탭\t구분", "캐리지\r\n리턴"] {
+            let (status, body) = call(
+                &db,
+                Method::POST,
+                "/personal-assist/style/examples",
+                None,
+                json!({ "accountId": "acct-a", "text": ok }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["example"]["text"], ok);
+        }
+        assert_eq!(
+            row_count(&db, "personal_assist_style_examples", "acct-a"),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn get_style_returns_trimmed_account_id() {
+        let db = test_db();
+        let (status, body) = call(
+            &db,
+            Method::POST,
+            "/personal-assist/style/examples",
+            None,
+            json!({ "accountId": "  acct-a  ", "text": "좋아요!" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["example"]["accountId"], "acct-a");
+        let (status, body) = call(
+            &db,
+            Method::GET,
+            "/personal-assist/style",
+            Some("accountId=%20%20acct-a%20%20"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["accountId"], "acct-a");
+        assert_eq!(body["styleActive"], true);
+        assert_eq!(body["examples"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn feedback_on_expired_unshown_reservation_returns_410_and_keeps_cap_free() {
+        let db = test_db();
+        let past = now_ms() - af_desk_db::personal_assist::EXPOSURE_LEASE_MS - 60_000;
+        for id in ["r1", "r2", "r3"] {
+            db.record_personal_assist_signal("acct-a", id, "personal_reply", "succeeded", past)
+                .expect("seed");
+        }
+        let stale = match db
+            .evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", past)
+            .expect("claim")
+        {
+            SuggestionDecision::Show { suggestion, .. } => suggestion,
+            SuggestionDecision::Quiet { reason } => panic!("expected show, got {reason}"),
+        };
+        for action in ["dismiss", "opt_out"] {
+            let (status, body) = call(
+                &db,
+                Method::POST,
+                &format!(
+                    "/personal-assist/suggestions/{}/feedback",
+                    stale.suggestion_id
+                ),
+                None,
+                json!({ "action": action }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::GONE, "{body}");
+            assert_eq!(body["error"]["code"], "suggestion_expired");
+        }
+        let (status, body) = call(
+            &db,
+            Method::GET,
+            "/personal-assist/preferences",
+            Some("accountId=acct-a"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["preferences"]["optedOut"], false);
+        assert_eq!(body["preferences"]["snoozedUntilMs"], Value::Null);
+        record_success(&db, "acct-a", "r4").await;
+        let next = evaluate(&db, "acct-a", "dev-1", "r4").await;
+        assert_eq!(next["decision"], "show", "{next}");
     }
 }
