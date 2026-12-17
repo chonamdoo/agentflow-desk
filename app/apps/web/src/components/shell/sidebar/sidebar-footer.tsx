@@ -1,26 +1,118 @@
 import type { UiLanguage } from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
-import { Keyboard, Languages, Moon, Settings, Sun } from "lucide-react";
+import {
+  ChartPie,
+  Ellipsis,
+  History,
+  Keyboard,
+  Languages,
+  Moon,
+  Search,
+  Settings,
+  Sun,
+} from "lucide-react";
+import { useRef, useState } from "react";
 import { StatusDot } from "@/components/common/status-dot";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isMockMode } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useSnapshot } from "@/lib/queries";
 import { runnerStatusText } from "@/lib/runner-status";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useResolvedTheme, useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
 
+const actionClass =
+  "h-auto min-h-[var(--sz-control-md)] justify-start rounded-[var(--r-md)] py-[var(--s1u)] text-left whitespace-normal pointer-coarse:min-h-[var(--sz-control-lg)]";
+const triggerClass =
+  "relative size-[calc(var(--sz-control-md)-var(--s1u))] text-fg2 pointer-coarse:size-[var(--sz-control-lg)]";
+const panelClass =
+  "max-h-[var(--radix-popover-content-available-height)] max-w-[var(--radix-popover-content-available-width)] gap-[var(--s0_5u)] overflow-y-auto p-[var(--s1_5u)]";
+
+function RecentSessions({ close }: { close: () => void }) {
+  const { data } = useSnapshot();
+  const { t } = useI18n();
+  const recent = data?.sessions
+    .filter((session) => session.role === "agent" && !session.archivedAt)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 10);
+  return (
+    <>
+      <strong className="px-[var(--s3u)] py-[var(--s2u)]">{t("footer.recent")}</strong>
+      {recent?.length ? (
+        recent.map((session) => (
+          <Button key={session.id} variant="ghost" className={actionClass} asChild>
+            <Link to="/sessions/$sessionId" params={{ sessionId: session.id }} onClick={close}>
+              <StatusDot status={session.status} />
+              <span className="truncate">{session.title ?? session.purpose}</span>
+            </Link>
+          </Button>
+        ))
+      ) : (
+        <span className="px-[var(--s3u)] py-[var(--s2u)] text-fg3">{t("footer.emptyRecent")}</span>
+      )}
+    </>
+  );
+}
+
+export function SidebarHistory() {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const openPalette = useUiStore((s) => s.setPaletteOpen);
+  const trigger = useRef<HTMLButtonElement>(null);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          ref={trigger}
+          variant="ghost"
+          size="icon-sm"
+          className={triggerClass}
+          aria-label={t("footer.recent")}
+          title={t("footer.recent")}
+        >
+          <History className="size-[calc(var(--sz-icon-md)+var(--shell-stroke))]" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label={t("footer.recent")}
+        side="top"
+        align="end"
+        className={panelClass}
+        collisionPadding={shellMetrics.subscriptions.viewportInset}
+      >
+        <RecentSessions close={() => setOpen(false)} />
+        <Button
+          variant="ghost"
+          className={actionClass}
+          onClick={() => {
+            setOpen(false);
+            openPalette(true, trigger.current);
+          }}
+        >
+          <Search />
+          {t("footer.search")}
+        </Button>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function IconButton({
   label,
   testId,
+  expanded,
   children,
   onClick,
 }: {
   label: string;
   testId?: string;
+  expanded?: boolean;
   children: React.ReactNode;
   onClick?: () => void;
 }) {
@@ -29,13 +121,18 @@ function IconButton({
       <TooltipTrigger asChild>
         <Button
           variant="ghost"
-          size="icon-sm"
-          className="size-8 pointer-coarse:size-[var(--sz-control-lg)] shrink-0 rounded-[var(--r-md)] text-[var(--fg3)] hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+          size={expanded ? "default" : "icon-sm"}
+          className={
+            expanded
+              ? actionClass
+              : "size-8 pointer-coarse:size-[var(--sz-control-lg)] rounded-[var(--r-md)]"
+          }
           onClick={onClick}
           aria-label={label}
           data-testid={testId}
         >
           {children}
+          {expanded && label}
         </Button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
@@ -44,7 +141,16 @@ function IconButton({
 }
 
 /** Runner status line plus quick actions. `compact` renders a vertical stack for the rail. */
-export function SidebarFooter({ compact = false }: { compact?: boolean }) {
+export function SidebarFooter({
+  compact = false,
+  desktop = false,
+}: {
+  compact?: boolean;
+  desktop?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const openPalette = useUiStore((s) => s.setPaletteOpen);
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
   const setThemePreference = useThemeStore((s) => s.setPreference);
@@ -56,14 +162,109 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
   const { tone, label, detail } = runnerStatusText(socket, runner);
   const handleToggleLanguage = () => {
     const next: UiLanguage = lang === "en" ? "ko" : "en";
+    setOpen(false);
     setLanguage(next);
     update({ appearance: { language: next } });
   };
   const handleToggleTheme = () => {
     const next = dark ? "light" : "dark";
+    setOpen(false);
     setThemePreference(next);
     update({ appearance: { theme: next } });
   };
+
+  const actions = (
+    <>
+      <IconButton
+        expanded={desktop}
+        label={t("footer.shortcuts")}
+        onClick={() => {
+          setOpen(false);
+          openShortcuts(true);
+        }}
+      >
+        <Keyboard />
+      </IconButton>
+      <IconButton
+        expanded={desktop}
+        label={t("footer.language")}
+        testId="sidebar-language-toggle"
+        onClick={handleToggleLanguage}
+      >
+        <Languages />
+      </IconButton>
+      <IconButton
+        expanded={desktop}
+        label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
+        onClick={handleToggleTheme}
+      >
+        {dark ? <Sun /> : <Moon />}
+      </IconButton>
+    </>
+  );
+
+  if (desktop) {
+    return (
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <Button
+            ref={trigger}
+            variant="ghost"
+            size="icon-sm"
+            className={triggerClass}
+            aria-label={t("footer.more")}
+            title={t("footer.more")}
+            aria-description={tone !== "done" ? label : undefined}
+          >
+            <Ellipsis className="size-[calc(var(--sz-icon-md)+var(--shell-stroke))]" />
+            {tone !== "done" && (
+              <span role="status" className="absolute top-0 right-0 inline-flex" title={detail}>
+                <StatusDot tone={tone} />
+                <span className="sr-only">{label}</span>
+              </span>
+            )}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          aria-label={t("footer.more")}
+          side="top"
+          align="end"
+          className={panelClass}
+          collisionPadding={shellMetrics.subscriptions.viewportInset}
+          style={{
+            width: shellMetrics.sidebar.minWidth - 2 * shellMetrics.subscriptions.viewportInset,
+          }}
+        >
+          <Button
+            variant="ghost"
+            className={actionClass}
+            onClick={() => {
+              setOpen(false);
+              openPalette(true, trigger.current);
+            }}
+          >
+            <Search />
+            {t("footer.search")}
+          </Button>
+          <Button variant="ghost" className={actionClass} asChild>
+            <Link to="/reports" onClick={() => setOpen(false)}>
+              <ChartPie />
+              {t("footer.usage")}
+            </Link>
+          </Button>
+          {actions}
+          <div
+            className="border-t border-line px-[var(--s3u)] py-[var(--s2u)] text-xs whitespace-pre-wrap text-fg3 [overflow-wrap:anywhere]"
+            role="status"
+          >
+            <StatusDot tone={tone} /> {label}
+            {isMockMode && " · mock"}
+            {detail !== label && <div>{detail}</div>}
+          </div>
+        </PopoverContent>
+      </Popover>
+    );
+  }
 
   return (
     <div
@@ -93,22 +294,7 @@ export function SidebarFooter({ compact = false }: { compact?: boolean }) {
           <span className="sr-only">{label}</span>
         </div>
       )}
-      <IconButton label={t("footer.shortcuts")} onClick={() => openShortcuts(true)}>
-        <Keyboard />
-      </IconButton>
-      <IconButton
-        label={t("footer.language")}
-        testId="sidebar-language-toggle"
-        onClick={handleToggleLanguage}
-      >
-        <Languages />
-      </IconButton>
-      <IconButton
-        label={dark ? t("footer.lightTheme") : t("footer.darkTheme")}
-        onClick={handleToggleTheme}
-      >
-        {dark ? <Sun /> : <Moon />}
-      </IconButton>
+      {actions}
       {compact && (
         <Tooltip>
           <TooltipTrigger asChild>

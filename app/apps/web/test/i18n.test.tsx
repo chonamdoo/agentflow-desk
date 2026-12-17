@@ -133,7 +133,7 @@ describe("Settings language selector and persistence", () => {
     expect(await screen.findByRole("heading", { name: "설정" })).toBeTruthy();
     const rail = screen.getByTestId("settings-rail");
     expect(within(rail).getByText("일반")).toBeTruthy();
-    expect(within(rail).getByText("알림")).toBeTruthy();
+    expect(within(rail).getByText("알림 · 음성")).toBeTruthy();
     expect(within(rail).getByText("기기 · 업데이트")).toBeTruthy();
   });
 });
@@ -151,7 +151,9 @@ describe("Shell and page controls", () => {
     expect(screen.getByText("Projects")).toBeTruthy();
     expect(screen.getByTestId("sidebar-bots-section")).toBeTruthy();
 
-    fireEvent.click(screen.getByTestId("sidebar-language-toggle"));
+    expect(screen.getByRole("button", { name: "Recent conversations" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("sidebar-language-toggle"));
 
     await waitFor(() => {
       expect(screen.getByText("홈")).toBeTruthy();

@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 type Box = { x: number; y: number; width: number; height: number };
 
@@ -651,7 +652,7 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
         .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
         .toBe(false);
 
-      await page.getByRole("button", { name: "다크 테마" }).click();
+      await (await openSidebarActions(page)).getByRole("button", { name: "다크 테마" }).click();
       await expect
         .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
         .toBe(true);
