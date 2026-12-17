@@ -1,0 +1,7 @@
+test bots_pane::tests::bot_composer_stop_switches_to_send_when_draft_or_attachment_present ... ok
+test thread_pane::tests::thread_composer_stop_switches_to_send_when_draft_or_attachment_present ... ok
+test bots_pane::tests::room_composer_stop_renders_only_when_running_connected_and_draft_empty ... ok
+test composer::tests::composer_layout_reserves_actions_at_compact_widths ... ok
+test composer::tests::composer_cards_and_attachment_badges_share_control_colors ... ok
+test bots_pane::tests::room_send_mode_is_scoped_per_room_auto_resets_on_submit_and_prunes_removed_rooms ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 925 filtered out; finished in 0.01s
