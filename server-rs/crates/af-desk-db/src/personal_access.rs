@@ -16,19 +16,23 @@ impl DeskDb {
                 )
                 .optional()
             };
-            if let Some((id,binding)) = read()? {
-                return crate::personal_assist::validate_opaque_id(&id, "invalid_account_id")
-                    .map(|id|Some((id,binding)));
-            }
-            if !provision {
-                return Ok(None);
-            }
-            conn.execute(
-                "INSERT INTO personal_assist_install_owner(singleton, account_id)
-                 VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING",
-                [format!("owner-{}", uuid::Uuid::new_v4())],
-            )?;
-            Ok(read()?)
+            let owner = match read()? {
+                None if provision => {
+                    conn.execute(
+                        "INSERT INTO personal_assist_install_owner(singleton, account_id)
+                         VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING",
+                        [format!("owner-{}", uuid::Uuid::new_v4())],
+                    )?;
+                    read()?
+                }
+                current => current,
+            };
+            owner
+                .map(|(id, binding)| {
+                    crate::personal_assist::validate_opaque_id(&id, "invalid_account_id")
+                        .map(|id| (id, binding))
+                })
+                .transpose()
         })
     }
 }

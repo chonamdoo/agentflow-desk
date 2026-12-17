@@ -179,11 +179,8 @@ impl PersonalAssistGrant {
         self.confirm(|| Ok(())).is_ok()
     }
 
-    pub fn style_changed(&self) {
-        let _ = self.confirm(|| {
-            self.b2.personal.notify(&self.b2, &self.binding, None);
-            Ok(())
-        });
+    pub(crate) fn style_changed_locked(&self) {
+        self.b2.personal.notify(&self.b2, &self.binding, None);
     }
 
     fn decision(&self, id: &str, decision: Option<bool>) -> Result<bool, DbError> {

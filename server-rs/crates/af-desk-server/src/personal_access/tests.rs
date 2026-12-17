@@ -251,12 +251,12 @@ async fn personal_access_style_changes_are_private_and_recheck_the_socket_genera
         StatusCode::CREATED
     );
     assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 1);
+    assert!(unapproved.rx.try_recv().is_err());
+    assert!(!owner.decision(id, Some(false)).unwrap());
     assert_eq!(
         delivered(&mut local, &db).as_deref(),
         Some("personal_assist.style_changed")
     );
-    assert!(unapproved.rx.try_recv().is_err());
-    assert!(!owner.decision(id, Some(false)).unwrap());
     assert!(owner.decision(id, Some(true)).unwrap());
     assert_eq!(delivered(&mut socket, &db), None);
     assert_eq!(
@@ -295,7 +295,7 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
     let mut socket = PersonalSocket::listen(&state, Principal::Mobile(id.clone())).unwrap();
     let mut unapproved =
         PersonalSocket::listen(&state, Principal::Mobile(other.session_id)).unwrap();
-    owner.style_changed();
+    owner.confirm(|| Ok(owner.style_changed_locked())).unwrap();
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE personal_assist_install_owner SET account_id=?1 WHERE singleton=1",
@@ -332,7 +332,7 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
         );
         assert!(peer.rx.try_recv().is_err());
     }
-    next.style_changed();
+    next.confirm(|| Ok(next.style_changed_locked())).unwrap();
     assert_eq!(
         delivered(&mut local, &db).as_deref(),
         Some("personal_assist.style_changed")

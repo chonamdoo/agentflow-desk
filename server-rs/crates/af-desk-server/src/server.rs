@@ -3111,25 +3111,49 @@ async fn handle_http_request(
         && let Some(db) = state.db.as_ref()
         && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")
         && crate::routes_personal_assist::is_personal_assist_path(relative)
-        && relative.trim_end_matches('/') != "/personal-assist/signals"
-        && crate::routes_personal_assist::reply_style_state() == crate::capability::State::Available
     {
-        let grant = crate::personal_access::capture(
-            db,
-            &state.batch2_state,
-            &ingress_mode,
-            &auth_parts.actor,
-            bearer_token(&parts),
-        );
-        let response = crate::personal_access::admit(
-            grant,
-            &mut parts,
-            relative,
-            !body.is_end_stream(),
-            csp_host,
-            skip_csp,
-        );
-        if let Some(response) = response {
+        let response = match crate::routes_personal_assist::reply_style_state() {
+            crate::capability::State::Unavailable(reason) => {
+                Some(crate::capability::unavailable_response(
+                    crate::capability::Capability::PersonalAssistReplyStyle,
+                    reason,
+                    csp_host,
+                    skip_csp,
+                ))
+            }
+            crate::capability::State::Available
+                if parts.method == Method::POST
+                    && relative.trim_end_matches('/') == "/personal-assist/signals" =>
+            {
+                Some(crate::routes_personal_assist::retired_signal(
+                    &auth_parts.actor,
+                    csp_host,
+                    skip_csp,
+                ))
+            }
+            crate::capability::State::Available => {
+                let grant = crate::personal_access::capture(
+                    db,
+                    &state.batch2_state,
+                    &ingress_mode,
+                    &auth_parts.actor,
+                    bearer_token(&parts),
+                );
+                crate::personal_access::admit(
+                    grant,
+                    &mut parts,
+                    relative,
+                    !body.is_end_stream(),
+                    csp_host,
+                    skip_csp,
+                )
+            }
+        };
+        if let Some(mut response) = response {
+            response.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
             ctx.chunk_watch.prune_before(req_id + 1);
             return Ok(with_close_header(finalize_local_response(
                 attach_cookie(response, auth_parts.set_cookie),

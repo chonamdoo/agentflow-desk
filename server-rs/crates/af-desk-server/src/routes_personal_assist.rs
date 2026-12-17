@@ -112,15 +112,6 @@ fn respond<T: serde::Serialize>(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SignalBody {
-    account_id: String,
-    request_id: String,
-    task_kind: String,
-    outcome: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EvaluateBody {
     account_id: String,
     device_id: String,
@@ -212,7 +203,7 @@ macro_rules! try_resp {
 pub(crate) trait Access: Clone + Send + 'static {
     fn context(&self) -> &PersonalAssistContext;
     fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError>;
-    fn changed(&self);
+    fn changed_locked(&self);
 }
 
 impl Access for PersonalAssistGrant {
@@ -224,8 +215,8 @@ impl Access for PersonalAssistGrant {
         self.confirm(f)
     }
 
-    fn changed(&self) {
-        self.style_changed()
+    fn changed_locked(&self) {
+        self.style_changed_locked()
     }
 }
 
@@ -267,6 +258,30 @@ async fn guarded<T: Send + 'static>(
     .await
 }
 
+async fn change_style<T: Send + 'static>(
+    db: &Arc<DeskDb>,
+    access: &impl Access,
+    account: String,
+    action: impl FnOnce(&DeskDb, &PersonalAssistContext) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError> {
+    let writer = access.clone();
+    guarded(db, access, Some(account), None, move |db, identity| {
+        let value = action(db, identity)?;
+        writer.changed_locked();
+        Ok(value)
+    })
+    .await
+}
+
+pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Response<Full<Bytes>> {
+    let (status, code) = if crate::oncall_repro::is_owner_approval_actor(actor) {
+        (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+    } else {
+        (StatusCode::FORBIDDEN, "owner_required")
+    };
+    json_error_opts(status, code, code, host, skip)
+}
+
 pub(crate) async fn handle_with_state<A: Access>(
     method: &Method,
     trimmed_path: &str,
@@ -294,29 +309,7 @@ pub(crate) async fn handle_with_state<A: Access>(
     let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let db = Arc::clone(req.db);
     let resp = match (method, segments.as_slice()) {
-        (&Method::POST, ["signals"]) => {
-            if !crate::oncall_repro::is_owner_approval_actor(req.actor) {
-                return Some(db_error_response(req, refused("owner_required")));
-            }
-            let SignalBody {
-                account_id,
-                request_id,
-                task_kind,
-                outcome,
-            } = try_resp!(parse_body(req));
-            let now = now_ms();
-            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
-                db.record_personal_assist_signal(
-                    &identity.account_id,
-                    &request_id,
-                    &task_kind,
-                    &outcome,
-                    now,
-                )
-            })
-            .await;
-            respond(req, StatusCode::OK, res)
-        }
+        (&Method::POST, ["signals"]) => retired_signal(req.actor, req.csp_host, req.skip_csp),
         (&Method::POST, ["suggestions", "evaluate"]) => {
             let EvaluateBody {
                 account_id,
@@ -422,7 +415,7 @@ pub(crate) async fn handle_with_state<A: Access>(
         (&Method::POST, ["style", "examples"]) => {
             let StyleExampleBody { account_id, text } = try_resp!(parse_body(req));
             let now = now_ms();
-            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+            let res = change_style(&db, &access, account_id, move |db, identity| {
                 db.add_personal_style_example(&identity.account_id, &text, now)
                     .map(|example| json!({ "example": example }))
             })
@@ -432,7 +425,7 @@ pub(crate) async fn handle_with_state<A: Access>(
         (&Method::DELETE, ["style", "examples", example_id]) => {
             let account_id = try_resp!(required_query(req, "accountId"));
             let example_id = (*example_id).to_string();
-            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+            let res = change_style(&db, &access, account_id, move |db, identity| {
                 db.delete_personal_style_example(&identity.account_id, &example_id)
                     .map(|()| json!({ "deleted": true }))
             })
@@ -442,7 +435,7 @@ pub(crate) async fn handle_with_state<A: Access>(
         (&Method::POST, ["style", "revoke"]) => {
             let AccountBody { account_id } = try_resp!(parse_body(req));
             let now = now_ms();
-            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+            let res = change_style(&db, &access, account_id, move |db, identity| {
                 db.revoke_personal_style(&identity.account_id, now)
                     .map(|removed| json!({ "revoked": true, "deletedCount": removed }))
             })
@@ -456,15 +449,6 @@ pub(crate) async fn handle_with_state<A: Access>(
             "Unsupported personal assist route.",
         ),
     };
-    if resp.status().is_success()
-        && matches!(
-            (method, segments.as_slice()),
-            (&Method::POST, ["style", "examples"] | ["style", "revoke"])
-                | (&Method::DELETE, ["style", "examples", _])
-        )
-    {
-        access.changed();
-    }
     Some(
         access
             .checked(|| Ok(resp))
@@ -498,7 +482,7 @@ mod tests {
         fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
             f()
         }
-        fn changed(&self) {}
+        fn changed_locked(&self) {}
     }
 
     async fn call_as(
@@ -575,22 +559,8 @@ mod tests {
     }
 
     async fn record_success(db: &Arc<DeskDb>, account: &str, request: &str) {
-        let (status, body) = call_for(
-            db,
-            (OWNER, account, "dev-1"),
-            State::Available,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": account,
-                "requestId": request,
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        db.record_personal_assist_signal(account, request, "personal_reply", "succeeded", now_ms())
+            .expect("server completion");
     }
 
     async fn evaluate(db: &Arc<DeskDb>, account: &str, device: &str, request: &str) -> Value {
@@ -1324,20 +1294,6 @@ mod tests {
         let db = test_db();
         let cases = [
             (
-                "/personal-assist/signals",
-                json!({
-                    "accountId": "acct-a",
-                    "requestId": "r1",
-                    "taskKind": "personal_reply",
-                    "outcome": "succeeded",
-                    "extra": true,
-                }),
-            ),
-            (
-                "/personal-assist/signals",
-                json!(["acct-a", "r1", "personal_reply", "succeeded"]),
-            ),
-            (
                 "/personal-assist/suggestions/evaluate",
                 json!({ "accountId": "acct-a", "deviceId": 7, "requestId": "r1" }),
             ),
@@ -1356,51 +1312,27 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
             assert_eq!(resp["error"]["code"], "invalid_request", "{path} {body}");
         }
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "  ",
-                "requestId": "r1",
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "invalid_account_id");
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "acct-a",
-                "requestId": "r".repeat(129),
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "invalid_request_id");
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "acct-a",
-                "requestId": "r1",
-                "taskKind": "email",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "unsupported_task_kind");
+        assert_eq!(total_rows(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn retired_signals_never_accept_client_completion_or_parse_the_body() {
+        let db = test_db();
+        for body in [
+            json!({"accountId":"acct-a","requestId":"r1","taskKind":"personal_reply","outcome":"succeeded"}),
+            json!({"accountId":" ","requestId":"r1","taskKind":"email","outcome":"succeeded","extra":true}),
+            json!(["acct-a", "r1", "personal_reply", "succeeded"]),
+            Value::Null,
+        ] {
+            let (status, resp) =
+                call(&db, Method::POST, "/personal-assist/signals", None, body).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(resp["error"]["code"], "method_not_allowed");
+        }
+        assert_eq!(
+            retired_signal("mobile:standard", None, true).status(),
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(total_rows(&db), 0);
     }
 
