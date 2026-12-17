@@ -15,7 +15,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-pub(super) fn prepare(root: &Path, url: &str, token: &str) -> (String, String) {
+fn prepare(root: &Path, url: &str, token: &str) -> (String, String) {
     let other = root.join("other");
     let a = root.join("gpui-owner-workspace");
     let b = other.join("gpui-owner-workspace");
@@ -53,7 +53,7 @@ pub(super) fn prepare(root: &Path, url: &str, token: &str) -> (String, String) {
     )
 }
 
-pub(super) async fn check(
+async fn check(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
     win: AnyWindowHandle,
@@ -78,6 +78,7 @@ pub(super) async fn check(
             .unwrap();
         if sid == second {
             release_terminal(cx, app, &a).await;
+            settle_and_draw(cx, win).await;
             wb.read_with(cx, |wb, _| wb.assert_terminal_reset())
                 .unwrap();
         }
@@ -114,7 +115,7 @@ pub(super) async fn check(
         assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
         eprintln!("C35 terminal action {marker}: {bounds:?}");
         wb.update(cx, |wb, cx| {
-            wb.send_test_command("printf x >> same.txt; i=0; while [ ! -e release ] && [ $i -lt 80 ]; do i=$((i+1)); sleep .1; done; printf late; touch done; exit", cx)
+            wb.send_test_command("printf x >> same.txt; i=0; while [ ! -e release ] && [ $i -lt 600 ]; do i=$((i+1)); sleep .1; done; printf late; touch done; exit", cx)
         })
         .unwrap();
         wait_for_ui(cx, app, "C35 terminal write", |_| {
@@ -143,6 +144,7 @@ pub(super) async fn check(
     wb.read_with(cx, |wb, _| wb.assert_terminal_reset())
         .unwrap();
     release_terminal(cx, app, &b).await;
+    settle_and_draw(cx, win).await;
     wb.read_with(cx, |wb, _| wb.assert_terminal_reset())
         .unwrap();
     assert_eq!(std::fs::read_to_string(a.join("same.txt")).unwrap(), "ax");
@@ -159,7 +161,7 @@ async fn release_terminal(cx: &mut gpui::AsyncApp, app: &Entity<DeskApp>, dir: &
     std::fs::write(dir.join("release"), "").unwrap();
     wait_for_ui(cx, app, "C35 late output", |_| dir.join("done").exists()).await;
 }
-pub(super) async fn check_new_window(
+async fn check_new_window(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
     win: AnyWindowHandle,
@@ -190,4 +192,109 @@ pub(super) async fn check_new_window(
     })
     .await;
     eprintln!("C35 restored file in second GPUI window verified");
+}
+
+fn open_window(
+    cx: &mut App,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    client: DeskClient,
+) -> (Entity<DeskApp>, AnyWindowHandle, Arc<BackendController>) {
+    let (tx, rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(runtime.clone(), tx));
+    let window_backend = backend.clone();
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+    let window = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1280.), px(800.)),
+                ))),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    DeskApp::new(
+                        window,
+                        cx,
+                        &args,
+                        window_backend,
+                        Arc::new(Mutex::new(BenchTracker::start_from(
+                            Instant::now(),
+                            None,
+                            None,
+                        ))),
+                        rx,
+                        None,
+                        ConnectionMode::Local {
+                            is_standalone: true,
+                            identity: None,
+                        },
+                        Some(HostMode::Normal),
+                        None,
+                    )
+                })
+            },
+        )
+        .expect("C35 GPUI window");
+    let entity = window.entity(cx).expect("C35 app");
+    connect_like_production(&backend, client);
+    (entity, window.into(), backend)
+}
+
+pub(super) fn run(
+    root: &Path,
+    url: &str,
+    token: &str,
+    server: Arc<Mutex<Option<ChildGuard>>>,
+    tmp: Arc<Mutex<Option<TempDirGuard>>>,
+) -> ! {
+    let panic_server = server.clone();
+    let panic_tmp = tmp.clone();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        drop(panic_server.lock().unwrap().take());
+        drop(panic_tmp.lock().unwrap().take());
+        hook(info);
+        std::process::exit(1);
+    }));
+    let root = root.to_owned();
+    let (first, second) = prepare(&root, url, token);
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let config = DeskConfig::new(url, token).unwrap();
+    Application::new().with_assets(DeskAssets).run(move |cx| {
+        cx.bind_keys(build_app_keybindings());
+        let (app, win, backend) =
+            open_window(cx, &runtime, DeskClient::new(config.clone()).unwrap());
+        cx.spawn(async move |cx| {
+            wait_for_ui(cx, &app, "C35 two worktrees", |cx| {
+                app.read_with(cx, |app, _| {
+                    app.sessions_meta.contains_key(&first)
+                        && app.sessions_meta.contains_key(&second)
+                })
+                .unwrap()
+            })
+            .await;
+            check(cx, &app, win, &root, &first, &second).await;
+            let (next, next_win, next_backend) = cx
+                .update(|cx| open_window(cx, &runtime, DeskClient::new(config).unwrap()))
+                .unwrap();
+            wait_for_ui(cx, &next, "C35 new window", |cx| {
+                next.read_with(cx, |app, _| app.sessions_meta.contains_key(&second))
+                    .unwrap()
+            })
+            .await;
+            check_new_window(cx, &next, next_win, &second).await;
+            next_backend.shutdown();
+            backend.shutdown();
+            drop(server.lock().unwrap().take());
+            drop(tmp.lock().unwrap().take());
+            println!("C35 GPUI real server journey PASSED");
+            std::process::exit(0);
+        })
+        .detach();
+    });
+    panic!("C35 exited before verification");
 }
