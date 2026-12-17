@@ -126,7 +126,10 @@ internal fun WorkspaceScreen(
             }
         }
     }
-    BackHandler(selected != null) { open(null) }
+    fun back() {
+        if (selected == null) onBack() else open(null)
+    }
+    BackHandler(selected != null, onBack = ::back)
     val projects = remember(snapshot.projects, query, filter, pins) {
         val term = query.trim()
         val matched = snapshot.projects.filter { p ->
@@ -147,7 +150,7 @@ internal fun WorkspaceScreen(
                         if (start == ProjectStart.LIST) {
                             AgentFlowTopBar(title = start.title, subtitle = count, leading = { OpenBotsButton() })
                         } else {
-                            BackHeader(onBack = onBack, title = start.title, subtitle = count)
+                            BackHeader(onBack = ::back, title = start.title, subtitle = count)
                         }
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
@@ -189,7 +192,7 @@ internal fun WorkspaceScreen(
                         }
                     }
                     ScreenList(Modifier.weight(1f)) {
-                        item { BackHeader(onBack = { open(null) }, label = "프로젝트 목록") }
+                        item { BackHeader(onBack = ::back, label = "프로젝트 목록") }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
                             return@ScreenList

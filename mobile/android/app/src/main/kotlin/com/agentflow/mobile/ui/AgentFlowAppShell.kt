@@ -450,11 +450,12 @@ fun AgentFlowAppShell(
             )
         }
 
-    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull()) {
+    val workspaceSnapshot = snapshot?.takeIf { realtimeConnected }
+    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
         rememberSaveable { mutableStateOf<String?>(null) }
     }
     ShellScreen(
-        state = shellUiState(currentKey, pendingConfirmCount, projectDetail = projectTabSelection.value != null),
+        state = shellUiState(currentKey, pendingConfirmCount, projectDetail = workspaceSnapshot != null && projectTabSelection.value != null),
         onAction = dispatch,
         snackbarHostState = snackbarHostState,
     ) { splitProjects ->
@@ -660,7 +661,7 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                     }
-                    if (route.start == ProjectStart.CHANGES || activeHost == null || snapshot == null || !realtimeConnected) {
+                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceSnapshot == null) {
                         if (route.start == ProjectStart.LIST) evidence()
                         else Column(Modifier.fillMaxSize()) {
                             BackHeader(onBack = ::pop)
@@ -675,7 +676,7 @@ fun AgentFlowAppShell(
                             selected = selection.value,
                             onSelectProject = { selection.value = it },
                             host = activeHost,
-                            snapshot = snapshot,
+                            snapshot = workspaceSnapshot,
                             online = homeState.errorMessage == null,
                             scope = actionScope,
                             workspace = workspace,

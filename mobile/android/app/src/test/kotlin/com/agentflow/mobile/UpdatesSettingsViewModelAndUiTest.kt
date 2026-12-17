@@ -71,6 +71,7 @@ import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.ShellScreen
@@ -233,6 +234,16 @@ class UpdatesSettingsViewModelAndUiTest {
 
     @Test
     fun projectDetailCoversTabsAndBackRestoresFilterAndQuery() {
+        checkProjectBack(ProjectStart.LIST)
+    }
+
+    @Test
+    @Config(qualifiers = "sw720dp-w900dp-h800dp-xhdpi")
+    fun manageProjectsSplitHeaderClearsSelectionBeforeLeavingSettings() {
+        checkProjectBack(ProjectStart.MANAGE)
+    }
+
+    private fun checkProjectBack(start: ProjectStart) {
         val host = hostProfile()
         val snapshot = DeskSnapshot(
             serverVersion = "1", generatedAt = "", estop = EstopState(false),
@@ -251,11 +262,12 @@ class UpdatesSettingsViewModelAndUiTest {
             val selection = remember { mutableStateOf<String?>(null) }
             AgentFlowTheme(darkTheme = false) {
                 ShellScreen(
-                    state = shellUiState(AppDestination.Projects(), 0, projectDetail = selection.value != null),
+                    state = shellUiState(AppDestination.Projects(start), 0, projectDetail = selection.value != null),
                     onAction = { error("탭 이동 없이 목록을 유지해야 합니다") },
                     snackbarHostState = remember { SnackbarHostState() },
                 ) { split ->
                     WorkspaceScreen(
+                        start = start,
                         host = host, snapshot = snapshot, online = true, scope = host.scope,
                         selected = selection.value, onSelectProject = { selection.value = it },
                         splitProjects = split, workspace = workspace,
@@ -269,14 +281,16 @@ class UpdatesSettingsViewModelAndUiTest {
         val tab = composeRule.onNode(isSelectable() and hasText("프로젝트"))
         composeRule.onNode(hasSetTextAction()).performTextInput("책방")
         composeRule.onNodeWithText("고정").performClick()
-        tab.assertIsDisplayed()
+        if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
         for (systemBack in listOf(true, false)) {
             composeRule.onNodeWithTag("project-one").performClick()
             tab.assertDoesNotExist()
             composeRule.onNodeWithText("프로젝트 목록").assertIsDisplayed()
             if (systemBack) composeRule.runOnIdle { back.onBackPressed() }
-            else composeRule.onNodeWithText("프로젝트 목록").performClick()
-            tab.assertIsDisplayed()
+            else if (start == ProjectStart.LIST) composeRule.onNodeWithText("프로젝트 목록").performClick()
+            else composeRule.onNodeWithContentDescription("뒤로").performClick()
+            composeRule.onNodeWithText("프로젝트 목록").assertDoesNotExist()
+            if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
             composeRule.onNodeWithTag("project-one").assertIsDisplayed()
             composeRule.onNodeWithTag("project-two").assertDoesNotExist()
             composeRule.onNodeWithTag("project-three").assertDoesNotExist()
