@@ -95,6 +95,22 @@ impl Sample {
     }
 }
 
+fn confirmed_events<'a>(task: &Task<'a>) -> Option<std::collections::BTreeMap<&'a str, Reason>> {
+    if !task.exact {
+        return None;
+    }
+    let mut events = std::collections::BTreeMap::new();
+    for &(id, reason) in task.events {
+        if id.is_empty()
+            || reason == Reason::Unknown
+            || events.insert(id, reason).is_some_and(|old| old != reason)
+        {
+            return None;
+        }
+    }
+    Some(events)
+}
+
 fn measure(tasks: &[Task<'_>]) -> Sample {
     let mut sample = Sample::default();
     let mut grouped = std::collections::BTreeMap::new();
@@ -123,24 +139,19 @@ fn measure(tasks: &[Task<'_>]) -> Sample {
         }
         sample.terminal += 1;
         sample.aborted += usize::from(task.status == "aborted");
-        let mut events = std::collections::BTreeMap::new();
-        let mut unknown = !task.exact || rows.iter().any(|row| *row != task);
-        for &(id, reason) in task.events {
-            if id.is_empty()
-                || reason == Reason::Unknown
-                || events.insert(id, reason).is_some_and(|old| old != reason)
-            {
-                unknown = true;
-            }
+        let Some(events) = confirmed_events(task) else {
+            sample.unknown += 1;
+            continue;
+        };
+        if rows[1..].iter().any(|row| {
+            row.approval_required != task.approval_required
+                || confirmed_events(row).as_ref() != Some(&events)
+        }) {
+            sample.unknown += 1;
+            continue;
         }
-        if !unknown
-            && task.approval_required
-            && !events.values().any(|v| *v == Reason::RequiredApproval)
-        {
+        if task.approval_required && !events.values().any(|v| *v == Reason::RequiredApproval) {
             sample.missing_approval += 1;
-            unknown = true;
-        }
-        if unknown {
             sample.unknown += 1;
             continue;
         }
@@ -220,6 +231,24 @@ fn redirections_count_exact_terminal_tasks_and_preserve_unknowns() {
     let mut duplicate = tasks.to_vec();
     duplicate.push(tasks[0]);
     assert_eq!(measure(&duplicate), sample);
+    duplicate.push(Task {
+        events: &[("b", MissingContext), ("a", MissingContext)],
+        ..base
+    });
+    assert_eq!(measure(&duplicate), sample);
+    for conflicting in [
+        Task {
+            status: "aborted",
+            ..approval
+        },
+        Task {
+            comparable: false,
+            ..approval
+        },
+    ] {
+        let excluded = measure(&[approval, conflicting]);
+        assert_eq!((excluded.excluded, excluded.terminal), (1, 0));
+    }
     let clean = measure(&[Task {
         events: &[],
         ..base
