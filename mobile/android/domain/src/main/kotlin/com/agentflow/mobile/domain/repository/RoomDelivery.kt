@@ -7,6 +7,14 @@ import com.agentflow.mobile.core.model.RoomSummary
 
 data class RoomDeliveryContext(val roomId: String, val scope: String, val slot: String)
 
+sealed interface HeldExecutionState {
+    class Checking : HeldExecutionState
+    class Resumable(val token: String) : HeldExecutionState
+    data object Waiting : HeldExecutionState
+    data object Unknown : HeldExecutionState
+    data object Accepted : HeldExecutionState
+}
+
 data class PendingRoomDelivery(val id: String, val refusal: String? = null) {
     val canRetry: Boolean get() = refusal == null
     val notice: String get() = refusal ?: "전송 결과를 확인하지 못했습니다"

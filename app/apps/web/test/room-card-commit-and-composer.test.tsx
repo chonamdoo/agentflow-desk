@@ -1,4 +1,13 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,13 +25,17 @@ import {
   checkRoomDelivery,
   commitRoomCard,
   fetchBotRoomDetail,
+  normalizeRoomMessageRow,
   postBotRoomMessage,
   postStopBotRoom,
 } from "@/components/bots/bots-api";
+import { RoomExecutionHoldNotice } from "@/components/bots/room-execution-hold";
 import * as roomOutboxModule from "@/components/bots/room-outbox";
+import { useRoomOutbox } from "@/components/bots/use-room-outbox";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { useLocaleStore } from "@/stores/locale";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 const SAMPLE_BOTS: BotRosterItem[] = [
@@ -76,12 +89,14 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 beforeEach(() => {
+  useLocaleStore.setState({ language: "en" });
   useComposerStore.setState({ drafts: {}, options: {}, focusToken: 0 });
   useNewSessionStore.setState({ drafts: {}, firstMessages: {} });
 });
 
 afterEach(() => {
   cleanup();
+  useLocaleStore.setState(useLocaleStore.getInitialState());
   vi.restoreAllMocks();
 });
 
@@ -960,7 +975,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       .mockResolvedValueOnce({ ok: false, error: "lost" })
       .mockResolvedValueOnce({ ok: false, statusCode: 403, error: "revoked" });
     const client = createMockClient();
-    const view = (scope: string, state = "IDLE") => (
+    const view = (scope: string, state = "IDLE", foreignId?: string) => (
       <ClientProvider client={client}>
         <BotWorkspace
           bots={SAMPLE_BOTS}
@@ -973,6 +988,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
               roomSendScope: scope,
               state,
               turnSeq: 4,
+              messages: foreignId
+                ? [
+                    normalizeRoomMessageRow({
+                      roomId: "other-room",
+                      messageId: "foreign",
+                      senderRole: "user",
+                      content: "외부 대화",
+                      executionHold: { reason: "sender_corrected", clientMessageId: foreignId },
+                    }),
+                  ]
+                : [],
             },
           ]}
           needsYouCards={[]}
@@ -998,7 +1024,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await waitFor(() => expect(input.disabled).toBe(false));
     expect(input.value).toBe("");
     expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
-    rerender(view(scopeA, "HALTED_LOOP"));
+    rerender(view(scopeA, "HALTED_LOOP", send.mock.calls[0]?.[1].clientMessageId));
     fireEvent.click(screen.getByText("같은 요청 다시 보내기"));
     await screen.findByText("conflict");
     expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
@@ -1164,6 +1190,171 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await expect(
       checkRoomDelivery("room", "1".repeat(64), "2".repeat(32), new AbortController().signal),
     ).rejects.toThrow();
+  });
+
+  it.each(["roomId", "scope", "clientMessageId"] as const)(
+    "isolates held execution checks on a %s change without remounting",
+    async (field) => {
+      useLocaleStore.setState({ language: "en" });
+      const scope = "a".repeat(64);
+      const { result } = renderHook(() =>
+        useRoomOutbox({
+          activeRoomScope: scope,
+          hasCustomSend: true,
+          hasRefreshRoom: true,
+          onRestored: vi.fn(),
+          onClearError: vi.fn(),
+        }),
+      );
+      const accepted = vi.fn();
+      const view = (next: boolean, busy = false, locked = false) => (
+        <RoomExecutionHoldNotice
+          roomId={next && field === "roomId" ? "next" : "original"}
+          scope={next && field === "scope" ? "b".repeat(64) : scope}
+          hold={{
+            reason: "sender_corrected",
+            clientMessageId: next && field === "clientMessageId" ? "c".repeat(32) : "a".repeat(32),
+          }}
+          outbox={result.current}
+          onAccepted={accepted}
+          promptRevision={{ current: 0 }}
+          busy={busy}
+          locked={locked}
+        />
+      );
+      const late = Promise.withResolvers<Response>();
+      const active = Promise.withResolvers<Response>();
+      const api = vi
+        .spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: "old" }))
+        .mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: "locked" }))
+        .mockReturnValueOnce(active.promise);
+      const { rerender } = render(view(false));
+      const check = () => screen.getByRole("button", { name: "Check status" });
+      fireEvent.click(check());
+      rerender(view(true));
+      expect(api.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+      fireEvent.click(check());
+      await screen.findByText("Run again");
+      await act(async () => late.resolve(jsonResponse({ status: "accepted" })));
+      expect(accepted).not.toHaveBeenCalled();
+      rerender(view(false));
+      fireEvent.click(check());
+      await screen.findByText("Run again");
+      rerender(view(false, false, true));
+      expect(check()).toHaveProperty("disabled", true);
+      rerender(view(false));
+      fireEvent.click(check());
+      rerender(view(false, true));
+      expect(api.mock.calls[3]?.[1]?.signal?.aborted).toBe(false);
+      await act(async () => active.resolve(jsonResponse({ status: "accepted" })));
+      expect(accepted).toHaveBeenCalledTimes(1);
+      rerender(view(false, false, true));
+      rerender(view(false));
+      expect(screen.getByText("Run request accepted.")).toBeTruthy();
+      rerender(view(true));
+      expect(check()).toHaveProperty("disabled", false);
+      expect(api.mock.calls.every(([url]) => String(url).endsWith("/delivery-status"))).toBe(true);
+    },
+  );
+
+  it("checks sender corrections without replaying the message and resumes only with the confirmed token", async () => {
+    const send = vi.fn();
+    const refresh = vi.fn();
+    const client = createMockClient();
+    const clientMessageId = "a".repeat(32);
+    const roomSendScope = "b".repeat(64);
+    const hold = { reason: "sender_corrected", clientMessageId };
+    for (const invalid of [
+      { ...hold, reason: "unknown" },
+      { ...hold, clientMessageId: "" },
+      { ...hold, resumeToken: "untrusted" },
+    ]) {
+      expect(normalizeRoomMessageRow({ executionHold: invalid }).executionHold).toBeUndefined();
+    }
+    const message = normalizeRoomMessageRow({
+      roomId: "hold-room",
+      messageId: "held",
+      senderRole: "user",
+      content: "보류한 메시지",
+      executionHold: hold,
+    });
+    const view = (scope?: string, state = "IDLE") => (
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "hold-room",
+              state,
+              roomSendScope: scope,
+              name: "모임",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              messages: [message],
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="hold-room"
+          onSendRoomMessage={send}
+          onRefreshRoom={refresh}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>
+    );
+    useLocaleStore.setState({ language: "ko" });
+    const { rerender } = render(view());
+    expect(screen.queryByText("상태 확인")).toBeNull();
+    rerender(view(roomSendScope));
+    await screen.findByText("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.");
+    const check = () => screen.findByText("상태 확인");
+    const late = Promise.withResolvers<Response>();
+    const api = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(jsonResponse({ status: "unknown" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "reserved" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: "confirmed" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
+    fireEvent.click(await check());
+    rerender(view("c".repeat(64)));
+    await act(async () =>
+      late.resolve(jsonResponse({ status: "resumable", resumeToken: "stale" })),
+    );
+    expect(screen.queryByText("다시 실행")).toBeNull();
+    rerender(view(roomSendScope));
+    for (const reason of [/아직 실행 여부/, /실행을 준비/]) {
+      fireEvent.click(await check());
+      await screen.findByText(reason);
+      expect(screen.queryByText("다시 실행")).toBeNull();
+    }
+    fireEvent.click(await check());
+    const resume = await screen.findByText("다시 실행");
+    expect(api).toHaveBeenCalledTimes(4);
+    for (const [url, options] of api.mock.calls) {
+      expect(String(url)).toMatch(/hold-room\/delivery-status$/);
+      expect(JSON.parse(String(options?.body))).toEqual({ roomSendScope, clientMessageId });
+    }
+    fireEvent.click(resume);
+    fireEvent.click(resume);
+    await screen.findByText("실행 요청을 접수했어요.");
+    expect(api).toHaveBeenCalledTimes(5);
+    const [url, options] = api.mock.calls[4] ?? [];
+    expect(String(url)).toMatch(/hold-room\/resume-delivery$/);
+    expect(JSON.parse(String(options?.body))).toEqual({
+      roomSendScope,
+      clientMessageId,
+      resumeToken: "confirmed",
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledWith("hold-room");
+    rerender(view(roomSendScope, "HALTED_LOOP"));
+    rerender(view(roomSendScope));
+    act(() => useLocaleStore.setState({ language: "en" }));
+    await screen.findByText("Run request accepted.");
   });
 
   it("resumes only after confirmation, rechecks after failure, and ignores late scope responses", async () => {
@@ -1344,9 +1535,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     },
   );
 
-  it.each(["new text with attachment", "same text without attachment"])(
+  it.each([
+    "new text with attachment",
+    "same text without attachment",
+    "same text after a sender correction",
+  ])(
     "preserves the next draft when clearing the accepted receipt is slow (%s)",
     async (variant) => {
+      const held = variant === "same text after a sender correction";
       const clearing = Promise.withResolvers<void>();
       const clear = vi.fn().mockReturnValue(clearing.promise);
       const scope = "6".repeat(64);
@@ -1376,6 +1572,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
             rooms={[
               {
                 roomId: "slow",
+                messages: held
+                  ? [
+                      normalizeRoomMessageRow({
+                        roomId: "slow",
+                        messageId: "held",
+                        senderRole: "user",
+                        content: "첫 번째 글",
+                        executionHold: { reason: "sender_corrected", clientMessageId: id },
+                      }),
+                    ]
+                  : [],
                 name: "검토",
                 memberCount: 1,
                 activeChainStatus: "idle",
@@ -1393,7 +1600,15 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         </ClientProvider>,
       );
       const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-      fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
+      if (held) {
+        act(() => useLocaleStore.setState({ language: "en" }));
+        await waitFor(() => expect(input.value).toBe("첫 번째 글"));
+        vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
+        expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull();
+        fireEvent.click(await screen.findByText("Check status"));
+      } else {
+        fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
+      }
       await waitFor(() => expect(clear).toHaveBeenCalledWith(id));
       await waitFor(() => expect(input.disabled).toBe(false));
       const calls = refresh.mock.calls.length;

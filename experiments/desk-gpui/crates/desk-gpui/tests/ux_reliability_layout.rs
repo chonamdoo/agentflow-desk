@@ -954,6 +954,33 @@ fn measure_fixed_height_scroll_containers(
     );
 }
 
+fn check_accounts_card(
+    label: &str,
+    cards: &[Bounds<Pixels>],
+    map: &BTreeMap<&'static str, Bounds<Pixels>>,
+    failures: &mut Vec<String>,
+) {
+    let (Some(card), Some(first), Some(last)) = (
+        cards.first(),
+        map.get("accounts-card-first"),
+        map.get("accounts-card-last"),
+    ) else {
+        failures.push(format!("{label}: missing accounts card or its content"));
+        return;
+    };
+    let (top, bottom, delta) = check_symmetric_padding(
+        &format!("{label}:accounts_card"),
+        *card,
+        &[*first, *last],
+        failures,
+    );
+    println!(
+        "MEASURED|accounts_card_inner|{label}|{:.1}x{:.1}|{top:.2}|{bottom:.2}|{delta:.2}",
+        px_f(card.size.width),
+        px_f(card.size.height)
+    );
+}
+
 fn measure_manual_refresh_account_card(
     window: &mut Window,
     cx: &mut App,
@@ -1038,12 +1065,7 @@ fn measure_manual_refresh_account_card(
             let probe = Arc::new(Mutex::new(BTreeMap::new()));
             let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
             let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
-            let card_bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-            let card_kids_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
-                Rc::new(RefCell::new(Vec::new()));
             let children_cap = Rc::clone(&children_slot);
-            let card_cap = Rc::clone(&card_bounds_slot);
-            let card_kids_cap = Rc::clone(&card_kids_slot);
             let el = render_provider_accounts_settings_observed(
                 &state,
                 palette,
@@ -1051,9 +1073,6 @@ fn measure_manual_refresh_account_card(
                 Some(Arc::clone(&probe)),
             )
             .on_children_prepainted(move |kids, _, _| {
-                if let Some(accounts_card) = kids.get(1).copied() {
-                    *card_cap.borrow_mut() = Some(accounts_card);
-                }
                 *children_cap.borrow_mut() = kids;
             })
             .into_any_element();
@@ -1063,29 +1082,7 @@ fn measure_manual_refresh_account_card(
             let map = probe.lock().expect("probe").clone();
             let info = map.get("acct-row-0-info").copied().unwrap_or_default();
             let acts = map.get("acct-row-0-actions").copied().unwrap_or_default();
-            if let Some(card_b) = *card_bounds_slot.borrow() {
-                let kids_for_card: Vec<Bounds<Pixels>> = [
-                    map.get("accounts-card-first").copied(),
-                    map.get("accounts-card-last").copied(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if !kids_for_card.is_empty() {
-                    let (card_top, card_bot, card_delta) = check_symmetric_padding(
-                        &format!("{tag}:accounts_card"),
-                        card_b,
-                        &kids_for_card,
-                        failures,
-                    );
-                    println!(
-                        "MEASURED|accounts_card_inner|agy_card|{mode:?}|{width:.0}|{:.1}x{:.1}|{card_top:.2}|{card_bot:.2}|{card_delta:.2}",
-                        px_f(card_b.size.width),
-                        px_f(card_b.size.height)
-                    );
-                }
-                let _ = card_kids_cap;
-            }
+            check_accounts_card(&tag, &children, &map, failures);
             let agy_label_w =
                 coretext_single_line_width("Antigravity (기본) 수동 새로고침 테스트", 12.5, window);
             if width >= 760.0 && px_f(info.size.width) + 1.0 < agy_label_w {
@@ -1190,7 +1187,12 @@ fn measure_provider_accounts_registry_variants(
             error_message: None,
         },
     };
-    for (reg_tag, count) in [("0p", 0usize), ("3p", 3), ("4p", 4)] {
+    for (reg_tag, count, collapsed) in [
+        ("0p", 0usize, false),
+        ("3p", 3, false),
+        ("4p", 4, false),
+        ("3p-closed", 3, true),
+    ] {
         let registry = audit_provider_accounts_registry(count);
         let accounts = if count == 0 {
             Vec::new()
@@ -1212,6 +1214,7 @@ fn measure_provider_accounts_registry_variants(
         let state = ProviderAccountsViewState {
             registry,
             accounts,
+            accounts_collapsed: collapsed,
             host_kind: HostDeploymentKind::LocalMac,
             ..Default::default()
         };
@@ -1222,10 +1225,7 @@ fn measure_provider_accounts_registry_variants(
                 let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
                 let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
                     Rc::new(RefCell::new(Vec::new()));
-                let card_bounds_slot: Rc<RefCell<Option<Bounds<Pixels>>>> =
-                    Rc::new(RefCell::new(None));
                 let children_cap = Rc::clone(&children_slot);
-                let card_cap = Rc::clone(&card_bounds_slot);
                 let el = render_provider_accounts_settings_observed(
                     &state,
                     palette,
@@ -1233,9 +1233,6 @@ fn measure_provider_accounts_registry_variants(
                     Some(Arc::clone(&probe)),
                 )
                 .on_children_prepainted(move |kids, _, _| {
-                    if let Some(accounts_card) = kids.get(1).copied() {
-                        *card_cap.borrow_mut() = Some(accounts_card);
-                    }
                     *children_cap.borrow_mut() = kids;
                 })
                 .into_any_element();
@@ -1245,7 +1242,21 @@ fn measure_provider_accounts_registry_variants(
                 let (top_p, bot_p, delta) =
                     check_symmetric_padding(&tag, outer, &children, failures);
                 let map = probe.lock().expect("probe").clone();
-                if count > 0 {
+                let expected_cards = if collapsed { 1 } else { 3 };
+                if children.len() != expected_cards {
+                    failures.push(format!(
+                        "{tag}: expected {expected_cards} cards, measured {}",
+                        children.len()
+                    ));
+                }
+                if collapsed {
+                    if map.contains_key("accounts-card-first") {
+                        failures.push(format!("{tag}: collapsed account details are visible"));
+                    }
+                } else {
+                    check_accounts_card(&tag, &children, &map, failures);
+                }
+                if count > 0 && !collapsed {
                     let info = map.get("acct-row-0-info").copied().unwrap_or_default();
                     let acts = map.get("acct-row-0-actions").copied().unwrap_or_default();
                     check_vertical_crush(&format!("{tag}:info"), info, failures);
@@ -1256,23 +1267,6 @@ fn measure_provider_accounts_registry_variants(
                             px_f(acts.right()),
                             px_f(outer.right())
                         ));
-                    }
-                }
-                if let Some(card_b) = *card_bounds_slot.borrow() {
-                    let kids_for_card: Vec<Bounds<Pixels>> = [
-                        map.get("accounts-card-first").copied(),
-                        map.get("accounts-card-last").copied(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                    if !kids_for_card.is_empty() {
-                        let _ = check_symmetric_padding(
-                            &format!("{tag}:accounts_card"),
-                            card_b,
-                            &kids_for_card,
-                            failures,
-                        );
                     }
                 }
                 println!(

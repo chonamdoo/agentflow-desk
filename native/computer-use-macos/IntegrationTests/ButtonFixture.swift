@@ -17,6 +17,7 @@ app.setActivationPolicy(.accessory)
 let probe = Probe()
 let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 340, height: 182),
                       styleMask: [.titled], backing: .buffered, defer: false)
+window.animationBehavior = .none
 window.ignoresMouseEvents = true
 window.title = "AgentFlow Button Test"
 for (index, title) in ["새로고침","중복","중복","비활성","유지"].enumerated() {

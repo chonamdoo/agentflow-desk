@@ -8,6 +8,7 @@ import {
   RoomDeliveryQuery,
   RoomDeliveryResult,
   RoomDeliveryResume,
+  RoomExecutionHold,
   type StopReason,
   type VerifiedScopeReceipt,
 } from "@codeden/contracts";
@@ -41,6 +42,7 @@ import { type PagePreview, readPagePreview } from "./p45-pages/page-preview";
 export type { RoomActionKind, RoomReplyTarget };
 
 export interface BotRoomMessageRow {
+  readonly executionHold?: RoomExecutionHold;
   readonly messageId: string;
   readonly roomId: string;
   readonly senderRole: "user" | "owner" | "assistant" | "system" | string;
@@ -1801,7 +1803,9 @@ export function normalizeRoomMessageRow(raw: unknown, fallbackRoomId = ""): BotR
         : "";
   const durationMs =
     readOptionalFiniteNumber(obj.durationMs) ?? readOptionalFiniteNumber(obj.elapsedMs);
+  const hold = RoomExecutionHold.safeParse(obj.executionHold);
   return {
+    ...(hold.success ? { executionHold: hold.data } : {}),
     messageId,
     roomId,
     senderRole,

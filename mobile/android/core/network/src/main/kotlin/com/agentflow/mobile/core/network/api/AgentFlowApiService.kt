@@ -246,6 +246,20 @@ interface AgentFlowApiService {
         @Body request: PatchRoomRequestDto,
     ): Response<JsonObject>
 
+    @POST("/api/bots/rooms/{roomId}/delivery-status")
+    suspend fun roomDeliveryStatus(
+        @Path("roomId") roomId: String,
+        @Body request: Map<String, String>,
+        @Tag binding: HostBinding,
+    ): Response<JsonObject>
+
+    @POST("/api/bots/rooms/{roomId}/resume-delivery")
+    suspend fun resumeRoomDelivery(
+        @Path("roomId") roomId: String,
+        @Body request: Map<String, String>,
+        @Tag binding: HostBinding,
+    ): Response<JsonObject>
+
     @POST("/api/bots/rooms/{roomId}/messages")
     suspend fun sendRoomMessage(
         @Path("roomId") roomId: String,

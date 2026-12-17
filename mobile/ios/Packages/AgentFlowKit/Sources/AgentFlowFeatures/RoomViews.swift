@@ -636,6 +636,17 @@ public struct RoomDetailView: View {
                             }
                             ForEach(room.messages) { message in
                                 messageCard(message, room: room, palette: palette)
+                                if let id = message.heldClientMessageId, let context = state.delivery,
+                                   context.roomId == message.roomId, context.roomId == room.id,
+                                   state.heldExecutions[id] != .accepted {
+                                    HeldExecutionCard(
+                                        status: state.heldExecutions[id],
+                                        enabled: canMutate && state.canStartDelivery && !state.isLoading &&
+                                            !Self.isOfflineConnectionError(state.errorMessage)
+                                    ) { resume in
+                                        store.send(.checkExecution(context, id, resume: resume))
+                                    }
+                                }
                             }
                         }
                     }
@@ -1788,5 +1799,29 @@ struct RoomOfflineReconnectButton: View {
         .accessibilityLabel(accessibilityText)
         .accessibilityIdentifier("room-offline-reconnect")
         .padding(.horizontal, AgentFlowSpace.u3_5)
+    }
+}
+
+private struct HeldExecutionCard: View {
+    let status: HeldExecutionState?
+    let enabled: Bool
+    let request: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.")
+                .font(AgentFlowFont.body)
+            if status == .unknown { Text("상태를 확인할 수 없어요. 다시 확인해 주세요.") }
+            if status == .waiting { Text("접수 대기 중이에요.") }
+            if case .checking = status {
+                ProgressView("상태 확인 중")
+            } else {
+                let resume = status?.canResume == true
+                Button(resume ? "다시 실행" : "상태 확인") { request(resume) }
+                    .buttonStyle(.bordered)
+                    .disabled(!enabled)
+            }
+        }
+        .padding(AgentFlowSpace.u3)
     }
 }

@@ -1,6 +1,30 @@
 import ApplicationServices
 import Foundation
 
+struct BackgroundInputGuard {
+    private let foreground: pid_t
+    private let pointer: CGPoint
+    private let motion: [UInt32]
+
+    static func counters() -> [UInt32] {
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        return types.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+    }
+
+    init(target: pid_t, active: Bool, foreground: pid_t?, pointer: CGPoint?, motion: [UInt32] = counters()) throws {
+        self.foreground = try BackgroundButton.requireBackground(target: target, active: active, foreground: foreground)
+        guard let pointer, pointer.x.isFinite, pointer.y.isFinite else {
+            throw HelperError(code: .outOfScope, message: "Cannot confirm pointer position")
+        }
+        self.pointer = pointer
+        self.motion = motion
+    }
+
+    func unchanged(active: Bool, foreground: pid_t?, pointer: CGPoint?, motion: [UInt32] = counters()) -> Bool {
+        !active && self.foreground == foreground && self.pointer == pointer && self.motion == motion
+    }
+}
+
 struct BackgroundButton {
     let title: String
     let windowId: CGWindowID

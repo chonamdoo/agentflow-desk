@@ -198,6 +198,10 @@ impl PersonalAssistGrant {
                     message: "Device not found".into(),
                 })?;
             if revoked {
+                let _ = self.db.purge_personal_draft_session(
+                    &self.context.account_id,
+                    &format!("mobile:{id}"),
+                );
                 self.b2.personal.notify(&self.b2, account, Some(&id));
             }
             Ok(generation.is_some())
@@ -487,6 +491,78 @@ impl PersonalSocket {
                 }
             };
             Some(send(event))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DraftGrant {
+    grant: PersonalAssistGrant,
+    capability: fn() -> State,
+}
+
+impl PersonalAssistGrant {
+    pub(crate) fn for_draft(self) -> DraftGrant {
+        DraftGrant {
+            grant: self,
+            capability: crate::routes_personal_assist::reply_style_state,
+        }
+    }
+}
+
+fn session_lost() -> DbError {
+    DbError::Forbidden {
+        code: "session_expired",
+        message: "Session ended".into(),
+    }
+}
+
+impl crate::personal_drafts::DraftAccess for DraftGrant {
+    fn scope(&self) -> Result<af_desk_db::personal_drafts::DraftScope, DbError> {
+        let issued = &self.grant;
+        let generation = issued.principal.generation(&issued.b2, &issued.binding);
+        let missing = match &issued.principal {
+            Principal::Mobile(id) => {
+                generation.is_none() && !issued.b2.live_mobile_device_ids().contains(id)
+            }
+            Principal::Attach(_) => generation.is_none(),
+            Principal::Local => false,
+        };
+        if missing {
+            return Err(session_lost());
+        }
+        if (self.capability)() != State::Available {
+            return Err(DbError::Conflict {
+                code: "capability_unavailable",
+                message: "Personal assist unavailable".into(),
+            });
+        }
+        if generation != Some(issued.generation) {
+            return Err(denied());
+        }
+        let (session_id, grant_generation, account_generation, feature_generation) =
+            issued.draft_identity()?;
+        Ok(af_desk_db::personal_drafts::DraftScope {
+            account_id: issued.context.account_id.clone(),
+            session_id,
+            grant_generation,
+            account_generation,
+            feature_generation,
+        })
+    }
+
+    fn confirm<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+        let issued = &self.grant;
+        issued.b2.with_remote_access_lock(|| {
+            let (owner, binding) = issued
+                .db
+                .personal_install_owner(false)?
+                .ok_or_else(session_lost)?;
+            self.scope()?;
+            if owner != issued.context.account_id || binding != issued.binding {
+                return Err(denied());
+            }
+            f()
         })
     }
 }
