@@ -469,11 +469,19 @@ async fn handle_room_queue(
                 ));
             }
             let rid = room_id.to_string();
+            let Some(sender) = super::bots_platform::room_sender(ctx, &rid) else {
+                return Some(ctx.err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Room sender session expired",
+                ));
+            };
             let queue_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                db.enqueue_p4_room_queue_recording(
+                sender.enqueue(
+                    db,
                     &rid,
-                    &body,
+                    body,
                     &crate::policy_shadow::room_turn_grant_flags(&rid, queue_grant),
                 )
             })

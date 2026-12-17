@@ -13,7 +13,7 @@ use crate::write::{new_uuid, now_millis, set_policy_flag_on_tx, with_write_tx};
 const ROOM_QUEUE_META_KEY: &str = "queued_messages";
 const ACTIVE_QUEUE_LAUNCH_KEY: &str = "active_queue_launch";
 const QUEUE_RETRY_SCOPE_KEY: &str = "queue_retry_scope";
-const MAX_ROOM_QUEUE_LEN: usize = 50;
+pub(crate) const MAX_ROOM_QUEUE_LEN: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -496,6 +496,11 @@ fn delivery_on_conn(
         Some(None) => return Ok(RoomDelivery::Accepted),
         Some(Some(q)) => q,
     };
+    if !crate::rooms::sender::sender_for(conn, room_id, &queue_id)?
+        .is_some_and(|s| s.may_start() && s.principal == actor)
+    {
+        return Ok(RoomDelivery::Unknown);
+    }
     let items = load_room_queue_on_conn(conn, room_id)?;
     let Some(record) = load_queue_launch_record(conn, room_id, &queue_id)? else {
         return Ok(if items.iter().any(|v| v["queueId"] == queue_id) {
@@ -810,6 +815,17 @@ impl DeskDb {
         bot_id: &str,
         permits: impl FnOnce(&Value) -> bool,
     ) -> Result<RoomBotLaunchAdmission, DbError> {
+        self.begin_verified_room_bot_launch(room_id, chain_id, bot_id, permits, |_| true)
+    }
+
+    pub fn begin_verified_room_bot_launch(
+        &self,
+        room_id: &str,
+        chain_id: Option<&str>,
+        bot_id: &str,
+        permits: impl FnOnce(&Value) -> bool,
+        current: impl Fn(&str) -> bool,
+    ) -> Result<RoomBotLaunchAdmission, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -829,6 +845,12 @@ impl DeskDb {
                     return Ok(RoomBotLaunchAdmission::Denied);
                 }
                 let Some(active) = load_active_queue_launch(tx, room_id)? else {
+                    if let Some(chain) = chain_id
+                        && let Some(source) = crate::rooms::sender::sender_for(tx, room_id, chain)?
+                        && (!source.may_start() || !current(&source.principal))
+                    {
+                        return Ok(RoomBotLaunchAdmission::Denied);
+                    }
                     if let Some(raw) = load_room_meta(tx, room_id, QUEUE_RETRY_SCOPE_KEY)? {
                         let retry_scope: QueueAuthorityScope = serde_json::from_str(&raw)?;
                         if retry_scope.bot_id == bot_id
@@ -839,6 +861,13 @@ impl DeskDb {
                     }
                     return Ok(RoomBotLaunchAdmission::Direct);
                 };
+                let source = crate::rooms::sender::sender_for(tx, room_id, &active.queue_id)?;
+                if !source.as_ref().map_or_else(
+                    || current(""),
+                    |source| source.may_start() && current(&source.principal),
+                ) {
+                    return Ok(RoomBotLaunchAdmission::Denied);
+                }
                 if let Some(cid) = chain_id
                     && active.chain_id != cid
                 {
@@ -1166,7 +1195,15 @@ impl DeskDb {
         &self,
         room_id: &str,
     ) -> Result<Option<(Value, Value)>, DbError> {
-        self.claim_queue_turn(room_id, None, |conn, item, record| {
+        self.pop_verified_room_queue(room_id, |_| true)
+    }
+
+    pub fn pop_verified_room_queue(
+        &self,
+        room_id: &str,
+        current: impl Fn(&str) -> bool,
+    ) -> Result<Option<(Value, Value)>, DbError> {
+        self.claim_queue_turn(room_id, None, current, |conn, item, record| {
             let row = load_room_row(conn, room_id)?;
             let room = serialize_room_summary(conn, &row, true)?;
             let msg = json!({
@@ -1194,9 +1231,12 @@ impl DeskDb {
         id: &str,
         expected: &RoomResume,
     ) -> Result<QueueLaunchRecord, DbError> {
-        self.claim_queue_turn(room_id, Some((actor, id, expected)), |_, _, record| {
-            Ok(record)
-        })?
+        self.claim_queue_turn(
+            room_id,
+            Some((actor, id, expected)),
+            |principal| principal == actor,
+            |_, _, record| Ok(record),
+        )?
         .ok_or_else(stale_delivery)
     }
 
@@ -1204,6 +1244,7 @@ impl DeskDb {
         &self,
         room_id: &str,
         expected: Option<(&str, &str, &RoomResume)>,
+        current: impl Fn(&str) -> bool,
         project: impl FnOnce(&rusqlite::Connection, Value, QueueLaunchRecord) -> Result<T, DbError>,
     ) -> Result<Option<T>, DbError> {
         let now = now_millis();
@@ -1229,7 +1270,21 @@ impl DeskDb {
                     return Ok(None);
                 }
                 let mut next_item = items.remove(0);
+                let id = next_item["queueId"].as_str().ok_or_else(stale_delivery)?;
+                let sender = crate::rooms::sender::sender_for(tx, room_id, id)?;
+                if !sender.as_ref().map_or_else(
+                    || current(""),
+                    |source| source.may_start() && current(&source.principal),
+                ) {
+                    if expected.is_some() {
+                        return Err(stale_delivery());
+                    }
+                    return Ok(None);
+                }
                 let chain_id = open_fresh_chain_tx(tx, &mut room, now)?;
+                if let Some(source) = sender {
+                    source.bind(tx, room_id, &chain_id)?;
+                }
                 let queue_id = next_item["queueId"]
                     .as_str()
                     .ok_or_else(|| std::io::Error::other("missing room queue id"))?

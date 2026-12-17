@@ -828,6 +828,14 @@ impl Batch2State {
         Ok(())
     }
 
+    pub(crate) fn has_mobile_sender(&self, valid: impl Fn(&str) -> bool) -> bool {
+        self.mobile_sessions.lock().is_ok_and(|sessions| {
+            sessions.iter().any(|(id, record)| {
+                record.scope == "mobile:standard" && record.expires_at > Instant::now() && valid(id)
+            })
+        })
+    }
+
     pub fn mobile_session_count(&self) -> u32 {
         let now = Instant::now();
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
