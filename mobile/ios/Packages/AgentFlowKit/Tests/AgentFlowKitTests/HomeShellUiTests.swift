@@ -361,6 +361,65 @@ final class HomeShellUiTests: XCTestCase {
     }
 
     @MainActor
+    func testSingleProjectHidesTabsOnPhoneAndTabletAndSurvivesNestedBack() {
+        let router = AppRouter()
+        router.selectedTab = .projects
+        let tablet = AgentFlowTabLayout(isTablet: true, width: 1024)
+        for layout in [AgentFlowTabLayout.phone, AgentFlowTabLayout(isTablet: false, width: 844), tablet] {
+            XCTAssertEqual(router.shellDepth, .root)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
+            router.projectDetailId = "one"
+            XCTAssertEqual(router.shellDepth, .projectDetail)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .hidden)
+            router.push(.newProjectSession(projectId: "one", projectName: "프로젝트"))
+            XCTAssertEqual(router.shellDepth, .task)
+            router.pop()
+            XCTAssertEqual(router.projectDetailId, "one")
+            XCTAssertEqual(router.shellDepth, .projectDetail)
+            router.projectDetailId = "two"
+            XCTAssertTrue(router.projectsPath.isEmpty)
+            router.projectDetailId = nil
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .hidden)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
+        }
+    }
+
+    @MainActor
+    func testHomeWorkSwitchReplacesSelectionAndBackReturnsToHomeInOneStep() {
+        let router = AppRouter()
+        router.push(.projectWork(projectId: "one"))
+        router.changeWorkProject(from: "one", to: "two")
+        XCTAssertEqual(router.homePath, [.projectWork(projectId: "two")])
+        XCTAssertEqual(router.shellDepth, .task)
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+        router.push(.runEvidence(cardId: "entry"))
+        router.changeWorkProject(from: "two", to: nil)
+        XCTAssertEqual(router.homePath.last, .runEvidence(cardId: "entry"))
+        router.pop()
+        router.changeWorkProject(from: "one", to: nil)
+        XCTAssertEqual(router.homePath, [.projectWork(projectId: "two")])
+        router.changeWorkProject(from: "two", to: nil)
+        XCTAssertEqual(router.selectedTab, .home)
+        XCTAssertTrue(router.homePath.isEmpty)
+        XCTAssertTrue(router.projectsPath.isEmpty)
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .tabs)
+    }
+
+    @MainActor
+    func testProjectRemovalAndConnectionChangeClearObsoleteSelections() {
+        let router = AppRouter()
+        router.projectDetailId = "first"
+        router.homePath = [.projectWork(projectId: "second"), .runEvidence(cardId: "child")]
+        router.confirmationsPath = [.settings]
+        router.reconcileProjects(["second"])
+        XCTAssertNil(router.projectDetailId)
+        XCTAssertEqual(router.homePath.count, 2)
+        router.reconcileProjects([])
+        XCTAssertTrue(router.homePath.isEmpty)
+        XCTAssertEqual(router.confirmationsPath, [.settings])
+    }
+
+    @MainActor
     func testHomeShellViewsConstructCleanly() {
         let boardStore = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { _, _ in }
         let orchestratorStore = OrchestratorStore(

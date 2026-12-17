@@ -19,7 +19,8 @@ public struct EvidenceListView: View {
     private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
-    @State private var selectedProjectId: String?
+    @Binding private var selectedProjectId: String?
+    private let work: Bool
     @State private var page = ProjectPage.overview
     @State private var choosing = false
     @State private var searching = false
@@ -28,7 +29,8 @@ public struct EvidenceListView: View {
 
     public init(
         board: BoardStore,
-        workProjectId: String? = nil,
+        selectedProjectId: Binding<String?>,
+        work: Bool = false,
         projects: ProjectsStore? = nil,
         connection: ConnectionStore,
         qaPendingCount: Int = 0,
@@ -40,8 +42,9 @@ public struct EvidenceListView: View {
         onPair: @escaping () -> Void
     ) {
         self.board = board
-        _selectedProjectId = State(initialValue: workProjectId)
-        _page = State(initialValue: workProjectId == nil ? .overview : .tasks)
+        _selectedProjectId = selectedProjectId
+        self.work = work
+        _page = State(initialValue: work ? .tasks : .overview)
         self.projects = projects
         self.connection = connection
         self.qaPendingCount = qaPendingCount
@@ -88,8 +91,12 @@ public struct EvidenceListView: View {
             AgentFlowMobileHeader(
                 title: selectedProject?.name ?? "프로젝트 목록",
                 leading: {
-                    if activeSelection != nil {
-                        AgentFlowCircleIconButton(systemName: "arrow.left", accessibilityLabel: "전체 목록") {
+                    if selectedProjectId != nil {
+                        AgentFlowCircleIconButton(
+                            systemName: "arrow.left",
+                            accessibilityLabel: work ? "뒤로" : "전체 목록",
+                            accessibilityIdentifier: "project-detail-back"
+                        ) {
                             select(nil)
                         }
                     } else if projects != nil {
@@ -238,6 +245,7 @@ public struct EvidenceListView: View {
                                         onNewSession: onNewSession,
                                         page: $page
                                     )
+                                    .id(project.id)
                                 }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
@@ -349,7 +357,7 @@ public struct EvidenceListView: View {
         #endif
         .sheet(isPresented: $choosing) {
             if let projects {
-                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false) { project in
+                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false, allowsAll: !work) { project in
                     select(project)
                 }
             }
@@ -362,15 +370,17 @@ public struct EvidenceListView: View {
                 }
             }
         }
-        .onChange(of: connection.state.activeProfile?.id) { _, _ in select(nil) }
-        .onChange(of: projectItems) { _, items in
-            if let selectedProjectId, !items.contains(where: { $0.id == selectedProjectId }) { select(nil) }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            choosing = false
+            searching = false
+            searchQuery = ""
         }
     }
 
     private func select(_ project: ProjectSummary?) {
+        searchFocused = false
         selectedProjectId = project?.id
-        page = .overview
+        page = work ? .tasks : .overview
         if let project { projects?.send(.selectProject(project.id)) }
     }
 

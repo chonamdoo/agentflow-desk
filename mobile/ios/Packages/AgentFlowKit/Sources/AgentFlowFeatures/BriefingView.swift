@@ -25,7 +25,14 @@ public struct BriefingView: View {
     private let onOpenConnections: () -> Void
     private let onOpenDiagnostics: () -> Void
     @State private var showingRecent = false
-    @State private var choosingWork = false
+    private enum ProjectAction: Identifiable {
+        case work
+        case newSession
+
+        var id: Self { self }
+    }
+
+    @State private var choosingFor: ProjectAction?
     private let onOpenProjectSession: (String, String, String) -> Void
     private let onOpenQa: () -> Void
     private let onOpenNotifications: () -> Void
@@ -246,9 +253,9 @@ public struct BriefingView: View {
                             focusComposerAfterTargetDismiss = project == nil
                         }
                     }
-                    .sheet(isPresented: $choosingWork) {
-                        ProjectChooser(store: projects, connection: connection, selected: nil, home: false) { project in
-                            if let project { onOpenWork(project.id) }
+                    .sheet(item: $choosingFor) { action in
+                        ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
+                            if let project { open(action, for: project) }
                         }
                     }
                     .sheet(isPresented: $showingRecent) {
@@ -410,7 +417,8 @@ public struct BriefingView: View {
                 projects.send(.load)
             }
         }
-        .onChange(of: connection.state.activeProfile?.id) { _, _ in
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            choosingFor = nil
             pendingQuickAccessAction = nil
             quickAccessPresented = false
             deviceUpdateMenuPresented = false
@@ -820,6 +828,13 @@ public struct BriefingView: View {
         }
     }
 
+    private func open(_ action: ProjectAction, for project: ProjectSummary) {
+        switch action {
+        case .work: onOpenWork(project.id)
+        case .newSession: onNewSession(project)
+        }
+    }
+
     private func executePendingQuickAccess() {
         if pendingOpenUpdatesAfterQuickAccess {
             pendingOpenUpdatesAfterQuickAccess = false
@@ -839,17 +854,14 @@ public struct BriefingView: View {
             onOpenConnections()
         case .diagnostics:
             onOpenDiagnostics()
-        case .changes:
-            if connection.state.activeProfile == nil { onPair() }
-            else if let project = projects?.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
-                onOpenWork(project.id)
-            } else if projects != nil { choosingWork = true }
-            else { onOpenProjects() }
-        case .compose, .newTask:
-            if let project = projects?.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
-                onNewSession(project)
+        case .changes, .compose, .newTask:
+            guard connection.state.activeProfile != nil else { onPair(); return }
+            guard let projects else { onOpenProjects(); return }
+            let intent: ProjectAction = action == .changes ? .work : .newSession
+            if let project = projects.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
+                open(intent, for: project)
             } else {
-                onOpenProjects()
+                choosingFor = intent
             }
         case .search:
             searching = true

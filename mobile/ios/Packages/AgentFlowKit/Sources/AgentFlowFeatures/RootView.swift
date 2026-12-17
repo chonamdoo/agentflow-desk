@@ -12,7 +12,6 @@ public struct RootView: View {
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
     @State private var keyboardVisible = false
-    @State private var workProjectId: String?
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -26,7 +25,8 @@ public struct RootView: View {
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
         }
         .environment(projectNotes)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { _, scope in
+        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
         }
     }
@@ -64,6 +64,44 @@ public struct RootView: View {
         }
     }
 
+    private func projectsView(selection: Binding<String?>, work: Bool) -> some View {
+        EvidenceListView(
+            board: stores.board,
+            selectedProjectId: selection,
+            work: work,
+            projects: stores.projects,
+            connection: stores.connection,
+            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+            onOpen: open,
+            onOpenSession: { session, project in
+                router.push(
+                    .projectSession(
+                        sessionId: session.id,
+                        projectName: project.name,
+                        initialTitle: session.title
+                    )
+                )
+            },
+            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
+                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
+                stores.orchestrator.send(.attachMaterial(draft))
+                selection.wrappedValue = nil
+                router.selectedTab = .home
+            },
+            onNewSession: { project in
+                router.push(
+                    .newProjectSession(
+                        projectId: project.id,
+                        projectName: project.name
+                    )
+                )
+            },
+            onOpenQa: { router.push(.qaList) },
+            onPair: { router.isPairingPresented = true }
+        )
+    }
+
     private func shell(layout: AgentFlowTabLayout) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
@@ -88,14 +126,12 @@ public struct RootView: View {
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
                             onOpenProjects: {
-                                workProjectId = nil
+                                router.projectDetailId = nil
                                 router.projectsPath = []
                                 router.selectedTab = .projects
                             },
                             onOpenWork: { projectId in
-                                workProjectId = projectId
-                                router.projectsPath = []
-                                router.selectedTab = .projects
+                                router.push(.projectWork(projectId: projectId))
                             },
                             onOpenWorkflow: { router.push(.workflowSettings) },
                             onOpenConnections: { router.push(.connectionSettings) },
@@ -146,40 +182,7 @@ public struct RootView: View {
                     }
                 case .projects:
                     NavigationStack(path: $router.projectsPath) {
-                        EvidenceListView(
-                            board: stores.board,
-                            workProjectId: workProjectId,
-                            projects: stores.projects,
-                            connection: stores.connection,
-                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                            onOpen: open,
-                            onOpenSession: { session, project in
-                                router.push(
-                                    .projectSession(
-                                        sessionId: session.id,
-                                        projectName: project.name,
-                                        initialTitle: session.title
-                                    )
-                                )
-                            },
-                            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
-                                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
-                                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
-                                stores.orchestrator.send(.attachMaterial(draft))
-                                router.selectedTab = .home
-                            },
-                            onNewSession: { project in
-                                router.push(
-                                    .newProjectSession(
-                                        projectId: project.id,
-                                        projectName: project.name
-                                    )
-                                )
-                            },
-                            onOpenQa: { router.push(.qaList) },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .id(workProjectId)
+                        projectsView(selection: $router.projectDetailId, work: false)
                         .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
@@ -197,11 +200,8 @@ public struct RootView: View {
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: router.selectedTab) { _, tab in
-            if tab != .projects { workProjectId = nil }
-        }
-        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
-            workProjectId = nil
+        .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
+            router.reconcileProjects(Set(ids))
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -401,6 +401,14 @@ public struct RootView: View {
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
+        case .projectWork(let projectId):
+            projectsView(
+                selection: Binding(
+                    get: { projectId },
+                    set: { router.changeWorkProject(from: projectId, to: $0) }
+                ),
+                work: true
+            )
         case .projectSession(let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
                 .flatMap(\.sessions)

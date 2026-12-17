@@ -252,6 +252,10 @@ final class WorkspaceRealServerUITests: XCTestCase {
         project.tap()
         let note = app.buttons["project-local-note"].firstMatch
         XCTAssertTrue(note.waitForExistence(timeout: 5))
+        let back = app.buttons["project-detail-back"]
+        XCTAssertTrue(back.isHittable)
+        XCTAssertFalse(projects.exists)
+        XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists)
         note.tap()
         let text = app.textViews["다음에 살펴볼 내용"]
         XCTAssertTrue(text.waitForExistence(timeout: 5))
@@ -260,6 +264,16 @@ final class WorkspaceRealServerUITests: XCTestCase {
         app.buttons["저장"].tap()
         app.buttons["작업과 PR"].firstMatch.tap()
         XCTAssertFalse(note.exists)
+        XCTAssertFalse(projects.exists)
+        back.tap()
+        XCTAssertTrue(projects.waitForExistence(timeout: 5))
+        XCTAssertTrue(projects.isHittable)
+        XCTAssertFalse(back.exists)
+        chooser.tap()
+        XCTAssertTrue(project.waitForExistence(timeout: 5))
+        project.tap()
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        app.buttons["작업과 PR"].firstMatch.tap()
         app.buttons["개요"].firstMatch.tap()
         XCTAssertTrue(note.waitForExistence(timeout: 5))
         note.tap()

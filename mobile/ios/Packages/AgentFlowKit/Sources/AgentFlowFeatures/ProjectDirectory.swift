@@ -134,6 +134,7 @@ struct ProjectChooser: View {
     let connection: ConnectionStore
     let selected: String?
     let home: Bool
+    var allowsAll = true
     let choose: (ProjectSummary?) -> Void
     @State private var query = ""
     @State private var adding = false
@@ -162,7 +163,7 @@ struct ProjectChooser: View {
                                 }
                             }
                             if !searching {
-                                row(nil, palette: palette)
+                                if allowsAll { row(nil, palette: palette) }
                                 let directory = ProjectDirectory(matches)
                                 section("고정", directory.pinned, palette)
                                 section("최근 대화", directory.recent, palette)
@@ -254,7 +255,7 @@ struct ProjectChooser: View {
     }
 
     private func select(_ project: ProjectSummary?) {
-        guard connection.state.activeProfile != nil, registeredId == nil else { return }
+        guard connection.state.activeProfile != nil, registeredId == nil, allowsAll || project != nil else { return }
         if let project, !store.state.projects.contains(where: { $0.id == project.id }) { return }
         choose(project)
         dismiss()

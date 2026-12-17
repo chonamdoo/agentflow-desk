@@ -9,6 +9,7 @@ import Observation
 public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
+    case projectWork(projectId: String)
     case projectSession(sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
@@ -51,6 +52,7 @@ public final class AppRouter {
     }
     public var homePath: [AppRoute] = []
     public var confirmationsPath: [AppRoute] = []
+    var projectDetailId: String?
     public var projectsPath: [AppRoute] = []
     public var botsPath: [AppRoute] = []
     public var isPairingPresented: Bool = false
@@ -78,10 +80,39 @@ public final class AppRouter {
         self[keyPath: selectedPath] = path
     }
 
+    var shellDepth: AgentFlowMobileDepth {
+        if !self[keyPath: selectedPath].isEmpty { return .task }
+        if selectedTab == .bots { return .botDirectory }
+        if selectedTab == .projects, projectDetailId != nil { return .projectDetail }
+        return .root
+    }
+
     func shellVisibility(layout: AgentFlowTabLayout, keyboardVisible: Bool) -> RootShellVisibility {
-        guard self[keyPath: selectedPath].isEmpty else { return .hidden }
-        guard layout.destinations.contains(selectedTab) else { return .botsBack }
+        let depth = shellDepth
+        let wide = depth == .botDirectory && layout.destinations.contains(.bots)
+        if !depth.showsTabs(wide: wide) { return depth == .botDirectory ? .botsBack : .hidden }
         return keyboardVisible ? .hidden : .tabs
+    }
+
+    func changeWorkProject(from id: String, to next: String?) {
+        guard homePath.last == .projectWork(projectId: id) else { return }
+        if let next {
+            homePath[homePath.count - 1] = .projectWork(projectId: next)
+        } else {
+            homePath.removeLast()
+        }
+    }
+
+    func reconcileProjects(_ ids: Set<String>) {
+        if let projectDetailId, !ids.contains(projectDetailId) {
+            self.projectDetailId = nil
+        }
+        if let index = homePath.firstIndex(where: { route in
+            guard case .projectWork(let id) = route else { return false }
+            return !ids.contains(id)
+        }) {
+            homePath.removeSubrange(index...)
+        }
     }
 
     public func push(_ route: AppRoute) {
