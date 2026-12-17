@@ -1,6 +1,7 @@
 use super::*;
 use crate::routes_batch2::{PairExchangeInput, PairExchangeOutput};
 use crate::routes_personal_assist::{PersonalAssistRequest, handle_with_state};
+use std::collections::VecDeque;
 
 fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let db = Arc::new(
@@ -439,6 +440,7 @@ async fn personal_assist_http(
     mut grant: PersonalAssistGrant,
     capability: State,
     actor: &'static str,
+    style_outputs: Arc<Mutex<VecDeque<&'static str>>>,
 ) {
     use http_body_util::BodyExt;
     use hyper_util::rt::TokioIo;
@@ -447,6 +449,7 @@ async fn personal_assist_http(
     let service = hyper::service::service_fn(move |wire: hyper::Request<hyper::body::Incoming>| {
         let db = Arc::clone(&db);
         let grant = grant.clone();
+        let style_outputs = Arc::clone(&style_outputs);
         async move {
             let (parts, body) = wire.into_parts();
             let path = parts.uri.path().strip_prefix("/api").unwrap();
@@ -474,12 +477,8 @@ async fn personal_assist_http(
                     capability: || State::Available,
                 };
                 crate::personal_drafts::submit(&req, access, |_, _, input, _| {
-                    let output = if input == "약속 안내" {
-                        "목요일 오후 2시에 뵙겠습니다"
-                    } else {
-                        "답장"
-                    };
-                    af_desk_db::personal_drafts::DraftCompletion::Success(output.into())
+                    let draft = input.strip_prefix("초안 요청 ").unwrap_or("답장");
+                    af_desk_db::personal_drafts::DraftCompletion::Success(draft.into())
                 })
                 .await
             } else if let Some(id) = crate::personal_drafts::style::id(path) {
@@ -487,10 +486,13 @@ async fn personal_assist_http(
                     grant,
                     capability: || State::Available,
                 };
-                crate::personal_drafts::style::submit(&req, access, id, |_, _, _, _| {
-                    af_desk_db::personal_drafts::DraftCompletion::Success(
-                        "좋아요, 목요일 오후 2시에 뵐게요!".into(),
-                    )
+                crate::personal_drafts::style::submit(&req, access, id, move |_, _, _, _| {
+                    let output = style_outputs
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("unexpected style execution");
+                    af_desk_db::personal_drafts::DraftCompletion::Success(output.into())
                 })
                 .await
             } else {
@@ -542,6 +544,7 @@ async fn personal_access_http_signal_rejected_before_body_without_writes() {
             grant,
             state,
             actor,
+            Default::default(),
         ));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let request = format!(
@@ -608,6 +611,7 @@ async fn personal_access_http_drafts_only_new_successes_advance_the_suggestion()
         owner,
         State::Available,
         LOCAL,
+        Default::default(),
     ));
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -673,20 +677,37 @@ async fn personal_access_http_apply_style_requires_saved_examples_and_honors_rev
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let account = owner.context.account_id.clone();
+    let changed = [
+        ("목요일 오후 2시에 뵙겠습니다", "금요일 오후 2시에 뵐게요!"),
+        ("목요일 오후 2시에 뵙겠습니다", "목요일 오후 3시에 뵐게요!"),
+        ("김진님 감사합니다", "홍진님 고맙습니다"),
+        ("100원 감사합니다", "200원 고맙습니다"),
+    ];
+    let styled = "좋아요, 목요일 오후 2시에 뵐게요!";
+    let outputs = Arc::new(Mutex::new(
+        std::iter::once(styled)
+            .chain(changed.iter().map(|(_, candidate)| *candidate))
+            .collect::<VecDeque<_>>(),
+    ));
     let service = tokio::spawn(personal_assist_http(
         listener,
         db.clone(),
         owner,
         State::Available,
         LOCAL,
+        outputs.clone(),
     ));
     let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
     let connection = tokio::spawn(conn);
-    let request = json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"약속 안내"});
+    let request = json!({
+        "clientRequestId": Uuid::new_v4().to_string(),
+        "input": "초안 요청 목요일 오후 2시에 뵙겠습니다"
+    });
     let draft = post(&mut sender, "drafts", request.clone(), 200).await;
+    assert_eq!(draft["draft"], "목요일 오후 2시에 뵙겠습니다");
     let id = draft["requestId"].as_str().unwrap();
     let path = format!("drafts/{id}/apply-style");
     assert_eq!(
@@ -704,10 +725,52 @@ async fn personal_access_http_apply_style_requires_saved_examples_and_honors_rev
         post(&mut sender, &path, json!({"accountId":account}), 400).await["error"]["code"],
         "invalid_request"
     );
-    let expected = json!({"requestId":id,"styledDraft":"좋아요, 목요일 오후 2시에 뵐게요!"});
+    assert_eq!(outputs.lock().unwrap().len(), changed.len() + 1);
+    let expected = json!({"requestId":id,"styledDraft":styled});
     for _ in 0..2 {
         assert_eq!(post(&mut sender, &path, json!({}), 200).await, expected);
     }
+    assert_eq!(outputs.lock().unwrap().len(), changed.len());
+    assert_eq!(
+        post(&mut sender, "drafts", request.clone(), 200).await,
+        draft
+    );
+    for (original, candidate) in changed {
+        let source = json!({
+            "clientRequestId": Uuid::new_v4().to_string(),
+            "input": format!("초안 요청 {original}")
+        });
+        let saved = post(&mut sender, "drafts", source.clone(), 200).await;
+        assert_eq!(saved["draft"], original);
+        let draft_id = saved["requestId"].as_str().unwrap();
+        let apply = format!("drafts/{draft_id}/apply-style");
+        for _ in 0..2 {
+            let rejected = post(&mut sender, &apply, json!({}), 422).await;
+            assert_eq!(rejected["error"]["code"], "style_facts_unverified");
+            assert!(!rejected.to_string().contains(candidate));
+        }
+        let restored = post(&mut sender, "drafts", source, 200).await;
+        assert_eq!(restored["requestId"], draft_id);
+        assert_eq!(
+            restored["draft"].as_str().unwrap().as_bytes(),
+            original.as_bytes()
+        );
+    }
+    assert!(outputs.lock().unwrap().is_empty());
+    let counts: (i64, i64, i64, i64) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*), count(styled),
+                 (SELECT count(*) FROM personal_assist_signals),
+                 (SELECT count(*) FROM personal_assist_server_receipts)
+                 FROM personal_styled_drafts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    let requested = i64::try_from(changed.len() + 1).unwrap();
+    assert_eq!(counts, (requested, 1, requested, requested));
     post(
         &mut sender,
         "style/revoke",

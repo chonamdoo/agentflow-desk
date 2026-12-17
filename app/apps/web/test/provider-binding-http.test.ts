@@ -64,9 +64,29 @@ describe("provider binding save over HTTP", () => {
       endpoint: "http://127.0.0.1:11434",
     });
     const body = calls[0]?.body ?? {};
+    expect(body).not.toHaveProperty("accountId");
     expect(body.vaultRef).toBeNull();
     expect(body.endpoint).toBe("http://127.0.0.1:11434");
     expect(ProviderBindingRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it("preserves an explicit null when clearing an existing account link", async () => {
+    const update = {
+      harness: "codex",
+      model: "gpt-6.3",
+      authMode: "host_cli_login",
+      accountId: null,
+    } as const;
+    const calls = stubPut({
+      ...update,
+      bindingId: "linked-codex",
+      vaultRef: null,
+      endpoint: null,
+      adapter: null,
+      affectedBots: [],
+    });
+    await createHttpClient("http://desk").upsertProviderBinding("linked-codex", update);
+    expect(calls[0]?.body).toHaveProperty("accountId", null);
   });
 
   it("omits vaultRef, endpoint and adapter for direct API harness requests", async () => {

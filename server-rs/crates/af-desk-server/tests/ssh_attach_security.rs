@@ -419,6 +419,21 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
         ("cookie", cookie_pair.as_str()),
     ];
 
+    let disable = json!({"personalAssist":{"replyStyleEnabled":false}});
+    let disabled = send_req(
+        attach_port,
+        "PATCH",
+        "/api/settings",
+        &auth_headers,
+        Some(&disable),
+    )
+    .await;
+    assert_eq!(disabled.status, StatusCode::OK);
+    assert_eq!(disabled.json["personalAssist"]["replyStyleEnabled"], false);
+    let current = send_req(attach_port, "GET", "/api/settings", &auth_headers, None).await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert_eq!(current.json["personalAssist"]["replyStyleEnabled"], false);
+
     let ui = send_req(attach_port, "GET", "/", &auth_headers, None).await;
     assert_eq!(ui.status, StatusCode::OK);
     assert!(ui.text.contains("AgentFlow"));
@@ -572,6 +587,15 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
 
     let after_sign_out = send_req(attach_port, "GET", "/api/snapshot", &auth_headers, None).await;
     assert_eq!(after_sign_out.status, StatusCode::UNAUTHORIZED);
+    let denied = send_req(
+        attach_port,
+        "PATCH",
+        "/api/settings",
+        &auth_headers,
+        Some(&disable),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
