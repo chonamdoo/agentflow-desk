@@ -102,10 +102,16 @@ data class ParallelReviewProgress(
         get() = independence.equals("single", ignoreCase = true)
 
     val isQuorumSatisfied: Boolean
-        get() = requiredQuorum >= 1 &&
-            !hasChangesRequested &&
-            !hasBlockedOrPendingSlots &&
-            distinctApprovedProviders >= requiredQuorum
+        get() {
+            if (requiredQuorum < 1 || hasBlockedOrPendingSlots) return false
+            val approved = distinctApprovedProviders
+            if (approved < requiredQuorum) return false
+            return when (independence) {
+                "single" -> floor == "single" && approved == 1
+                "cross_provider" -> approved >= 2
+                else -> false
+            }
+        }
 
     fun quorumSummaryLabel(): String = when {
         isQuorumSatisfied -> "정족수 충족 ($distinctApprovedProviders/$requiredQuorum)"
@@ -113,6 +119,7 @@ data class ParallelReviewProgress(
         hasStaleShaInvalidation -> "커밋 변경 무효 · 재검토 필요 ($distinctApprovedProviders/$requiredQuorum)"
         hasAuthRevocation -> "권한 철회 무효 · 재검토 필요 ($distinctApprovedProviders/$requiredQuorum)"
         hasQuotaExhaustion -> "사용량 소진 보류 · 자동 승인 차단 ($distinctApprovedProviders/$requiredQuorum)"
+        distinctApprovedProviders >= requiredQuorum -> "승인 미확정 ($distinctApprovedProviders/$requiredQuorum) · 자동 승인 차단"
         else -> "정족수 미달 ($distinctApprovedProviders/$requiredQuorum) · 자동 승인 차단"
     }
 
