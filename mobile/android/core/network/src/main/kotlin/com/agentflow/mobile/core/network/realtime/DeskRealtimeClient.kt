@@ -237,7 +237,7 @@ object DeskRealtimeEventParser {
                 )
             }
 
-            "room.completed" -> {
+            "room.completed", "room.chain_completed" -> {
                 val roomId = payload.optionalString("roomId") ?: return null
                 DeskRealtimeEvent.RoomCompleted(
                     roomId = roomId,

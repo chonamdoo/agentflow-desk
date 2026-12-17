@@ -80,7 +80,7 @@ object RoomThreadReducer {
     fun opening(roomId: String, cached: RoomSummary? = null): RoomThreadUiState =
         RoomThreadUiState(
             roomId = roomId,
-            room = cached?.takeIf { it.roomId == roomId },
+            room = cached?.takeIf { it.roomId == roomId }?.copy(replyProgress = null),
             isLoading = true,
         )
 
@@ -100,7 +100,7 @@ object RoomThreadReducer {
         val activeCommitting = state.committingCardIdsByRoom[roomId] ?: persistentSetOf()
         return RoomThreadUiState(
             roomId = roomId,
-            room = cached?.takeIf { it.roomId == roomId },
+            room = cached?.takeIf { it.roomId == roomId }?.copy(replyProgress = null),
             isLoading = true,
             isSending = roomId in state.sendingRoomIds,
             sendingAttachmentCount = state.sendingAttachmentCountByRoom[roomId] ?: 0,
@@ -271,7 +271,7 @@ object RoomThreadReducer {
         roomId: String? = state.roomId,
     ): RoomThreadUiState {
         if (roomId != null && state.roomId != roomId) return state
-        return state.copy(isLoading = false, errorMessage = message)
+        return state.copy(isLoading = false, errorMessage = message, room = state.room?.copy(replyProgress = null))
     }
 
     fun editInput(state: RoomThreadUiState, input: String): RoomThreadUiState =
@@ -747,6 +747,7 @@ object RoomThreadReducer {
         val targetRoomId = state.roomId ?: currentRoom?.roomId ?: return state
 
         return when (event) {
+            is DeskRealtimeEvent.Reconnected -> state.copy(room = currentRoom?.copy(replyProgress = null))
             is DeskRealtimeEvent.RoomMessageReceived -> {
                 if (event.roomId != targetRoomId) return state
                 val base = currentRoom ?: return state
@@ -755,6 +756,7 @@ object RoomThreadReducer {
                 val nextChainId = event.chainId?.takeIf { it.isNotBlank() } ?: base.activeChainId
                 val nextMessages = mergeMessages(base.messages, event.message)
                 val updated = base.copy(
+                    replyProgress = null,
                     state = nextState,
                     chainStatus = deriveChainStatus(nextState, base.chainStatus),
                     turnSeq = nextTurnSeq,
@@ -785,6 +787,7 @@ object RoomThreadReducer {
                 val nextMembers = event.members ?: base.members
                 val nextChainStatus = deriveChainStatus(nextState, base.chainStatus)
                 val updated = base.copy(
+                    replyProgress = null,
                     name = event.name?.takeIf { it.isNotBlank() } ?: base.name,
                     mode = event.mode?.takeIf { it.isNotBlank() } ?: base.mode,
                     state = nextState,
@@ -833,9 +836,14 @@ object RoomThreadReducer {
             is DeskRealtimeEvent.RoomCompleted -> {
                 if (event.roomId != targetRoomId) return state
                 val base = currentRoom ?: return state
+                val sequence = event.turnSeq ?: base.turnSeq
+                if (sequence < base.turnSeq || (event.chainId != null && base.activeChainId != null &&
+                        event.chainId != base.activeChainId && sequence == base.turnSeq)
+                ) return state
                 val nextState = event.state.ifBlank { "COMPLETED" }
                 val terminalChain = event.chainId ?: base.activeChainId
                 val updated = base.copy(
+                    replyProgress = null,
                     state = nextState,
                     chainStatus = "completed",
                     turnSeq = event.turnSeq ?: base.turnSeq,
@@ -857,6 +865,7 @@ object RoomThreadReducer {
                 val nextState = event.state?.takeIf { it.isNotBlank() } ?: "HALTED"
                 val terminalChain = event.chainId ?: base.activeChainId
                 val updated = base.copy(
+                    replyProgress = null,
                     state = nextState,
                     chainStatus = "halted",
                     haltReason = event.reason?.takeIf { it.isNotBlank() } ?: base.haltReason,

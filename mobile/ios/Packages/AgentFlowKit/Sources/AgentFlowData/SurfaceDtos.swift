@@ -524,6 +524,7 @@ public struct RoomOwnerCardDTO: Decodable, Sendable {
 
 public struct RoomsResponseDTO: Decodable, Sendable {
     public struct Room: Decodable, Sendable {
+        public let replyProgress: RoomReplyProgress?
         public let roomId: String
         public let roomSendScope: String?
         public let name: String
@@ -561,6 +562,7 @@ public struct RoomsResponseDTO: Decodable, Sendable {
         private enum CodingKeys: String, CodingKey {
             case roomId
             case roomSendScope
+            case replyProgress
             case name
             case title
             case mode
@@ -599,6 +601,7 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.roomId = try container.decode(String.self, forKey: .roomId)
             self.roomSendScope = try container.decodeIfPresent(String.self, forKey: .roomSendScope)
+            self.replyProgress = try? container.decode(RoomReplyProgress.self, forKey: .replyProgress)
             self.name = try container.decodeIfPresent(String.self, forKey: .name)
                 ?? container.decodeIfPresent(String.self, forKey: .title)
                 ?? self.roomId

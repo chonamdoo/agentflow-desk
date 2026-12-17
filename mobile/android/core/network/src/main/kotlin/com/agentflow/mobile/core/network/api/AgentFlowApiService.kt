@@ -233,6 +233,13 @@ interface AgentFlowApiService {
         @Tag binding: HostBinding,
     ): Response<JsonObject>
 
+    @GET("/api/bots/rooms/{roomId}/chains/{chainId}/reply-progress")
+    suspend fun getRoomReplyProgress(
+        @Path("roomId") roomId: String,
+        @Path("chainId") chainId: String,
+        @Tag binding: HostBinding,
+    ): Response<JsonObject>
+
     @GET("/api/bots/rooms/{roomId}/messages")
     suspend fun getRoomMessagesPage(
         @Path("roomId") roomId: String,

@@ -145,6 +145,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
     override suspend fun createRoom(request: CreateRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> = unused()
+    override suspend fun getRoomReplyProgress(roomId: String, chainId: String, binding: HostBinding): Response<JsonObject> = unused()
     override suspend fun getRoomMessagesPage(
         roomId: String,
         limit: Int,

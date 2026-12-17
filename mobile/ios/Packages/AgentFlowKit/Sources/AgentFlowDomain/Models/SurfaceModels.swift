@@ -798,6 +798,7 @@ public enum DeskRoomEvent: Sendable, Equatable {
     case roomCompleted(roomId: String, chainId: String?, state: String, turnSeq: Int?, hopCount: Int?)
     case roomHalted(roomId: String, state: String?, chainId: String?, reason: String?)
     case roomProgress(RoomProgressEvent)
+    case resync(roomId: String)
 
     public var roomId: String {
         switch self {
@@ -806,6 +807,7 @@ public enum DeskRoomEvent: Sendable, Equatable {
         case .roomCompleted(let roomId, _, _, _, _): return roomId
         case .roomHalted(let roomId, _, _, _): return roomId
         case .roomProgress(let progress): return progress.roomId
+        case .resync(let roomId): return roomId
         }
     }
 }
@@ -1238,6 +1240,7 @@ public struct RoomBotHandoff: Sendable, Equatable, Hashable {
 }
 
 public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
+    public var replyProgress: RoomReplyProgress?
     public let id: String
     public let name: String
     public let mode: String
@@ -1252,7 +1255,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let taint: Int
     public let starterPrompt: String?
     public let haltReason: String?
-    public let activeChainId: String?
+    public private(set) var activeChainId: String?
     public let interruptRequested: Bool
     public let inRoomHandoff: Bool
     public let memberCount: Int
@@ -1374,6 +1377,28 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
 
     public var isArchived: Bool {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
+    }
+
+    var replyChainId: String? { activeChainId ?? replyProgress?.chainId }
+
+    public func preservingCompletion(from newer: RoomSummary, usageReceived: Bool) -> RoomSummary? {
+        guard id == newer.id, newer.isCompleted else { return nil }
+        guard turnSeq <= newer.turnSeq else { return self }
+        if let incoming = replyChainId, let completed = newer.replyChainId, incoming != completed {
+            return nil
+        }
+        var merged = applying(RoomSummaryPatch(
+            roomId: id, state: newer.state, turnSeq: newer.turnSeq,
+            hopCount: newer.hopCount, activeChainId: newer.activeChainId
+        ))
+        merged.activeChainId = newer.activeChainId
+        merged.replyProgress = newer.replyProgress
+        if !usageReceived, merged.replyProgress == nil, isCompleted, turnSeq == newer.turnSeq,
+           let chain = newer.replyChainId, let evidence = replyProgress, evidence.matches(chain) {
+            merged.replyProgress = evidence
+        }
+        merged.refreshCompletedUsage(from: newer)
+        return merged
     }
 
     mutating func refreshCompletedUsage(from snapshot: RoomSummary) {
@@ -1522,7 +1547,7 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     }
 
     public func withMessages(_ nextMessages: [RoomMessage]) -> RoomSummary {
-        RoomSummary(
+        var updated = RoomSummary(
             id: id,
             name: name,
             mode: mode,
@@ -1550,6 +1575,8 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             workspacePath: workspacePath,
             workspaceLabel: workspaceLabel
         )
+        updated.replyProgress = replyProgress
+        return updated
     }
 
     public func prependingOlderMessages(_ older: [RoomMessage]) -> RoomSummary {

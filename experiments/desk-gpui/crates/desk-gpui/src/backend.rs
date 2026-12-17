@@ -463,6 +463,11 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomRead {
+        room_id: String,
+        revision: u64,
+        result: Result<(RoomDetail, Option<desk_protocol::rooms::RoomReplyProgress>), String>,
+    },
     RoomHoldResult(
         crate::bots_pane::room_execution_hold::Request,
         Option<desk_protocol::rooms::RoomExecutionStatus>,
@@ -942,6 +947,7 @@ impl BackendMsg {
                 | Self::BotMessagesPageLoaded { .. }
                 | Self::RoomsLoaded(_)
                 | Self::RoomDetailLoaded(_)
+                | Self::RoomRead { .. }
                 | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
                 | Self::RoomMessagesPageLoaded { .. }
@@ -8536,6 +8542,10 @@ impl BackendController {
     }
 
     pub fn load_room(&self, room_id: String) {
+        self.read_room(room_id, None);
+    }
+
+    pub fn read_room(&self, room_id: String, revision: Option<u64>) {
         let generation = self.connection_generation();
         let Some(client) = self.client_for_view(generation) else {
             return;
@@ -8543,10 +8553,16 @@ impl BackendController {
         let tx = self.scoped_tx(generation);
         self.runtime.spawn(async move {
             let (res, page_res) = tokio::join!(
-                client.get_room(&room_id),
+                async {
+                    if revision.is_some() {
+                        client.get_room_with_progress(&room_id).await
+                    } else {
+                        client.get_room(&room_id).await.map(|detail| (detail, None))
+                    }
+                },
                 client.list_room_messages_page(&room_id, None, 40),
             );
-            if let Ok(detail) = &res {
+            if let Ok((detail, _)) = &res {
                 let scope = detail.room.room_send_scope.clone().unwrap_or_default();
                 let scope = crate::room_outbox::Session::new(&client, scope, generation);
                 let pending = crate::room_outbox::preview(scope.clone())
@@ -8562,10 +8578,23 @@ impl BackendController {
                     })
                     .await;
             }
-            let _ = tx
-                .send(BackendMsg::RoomDetailLoaded(res.map_err(|e| e.to_string())))
-                .await;
-            if let Ok(page) = page_res {
+            let result = res.map_err(|e| match e {
+                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+                    "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+                }
+                error => error.to_string(),
+            });
+            let can_read_page = result.is_ok();
+            let message = match revision {
+                Some(revision) => BackendMsg::RoomRead {
+                    room_id: room_id.clone(),
+                    revision,
+                    result,
+                },
+                None => BackendMsg::RoomDetailLoaded(result.map(|(detail, _)| detail)),
+            };
+            let _ = tx.send(message).await;
+            if can_read_page && let Ok(page) = page_res {
                 let _ = tx
                     .send(BackendMsg::RoomMessagesPageLoaded {
                         room_id,
