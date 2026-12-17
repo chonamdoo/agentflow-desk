@@ -96,9 +96,7 @@ export function AppShell() {
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
-    isSettingsRoute && shellChrome.bottomChrome === "desktop-footer"
-      ? "route-footer"
-      : shellChrome.bottomChrome;
+    isSettingsRoute && !shellChrome.isPhone ? "route-footer" : shellChrome.bottomChrome;
 
   return (
     <div
@@ -160,11 +158,12 @@ export function AppShell() {
             <Outlet />
           </div>
           {effectiveBottomChrome === "desktop-footer" ? (
-            <AmbientStatusFooter key="shell-desktop-footer" />
-          ) : effectiveBottomChrome === "phone-tabs" ? (
+            <AmbientStatusFooter key="shell-desktop-footer" sessionActive={Boolean(sessionId)} />
+          ) : effectiveBottomChrome === "mobile-tabs" ? (
             <MobileBottomNav
               key="shell-mobile-bottom-nav"
               activeTab={shellChrome.route.mobileTab}
+              showBots={!shellChrome.isPhone}
             />
           ) : null}
         </div>
@@ -203,12 +202,22 @@ export function AppShell() {
             value={rightPanelLayout.width}
             direction={-1}
             onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
-            onReset={() => layout.setRightWidth(Math.min(RIGHT.default, rightPanelLayout.maxWidth))}
+            onReset={() => layout.setRightWidth(null)}
+            className="-mr-[var(--shell-stroke)]"
           />
           <div
             inert={isDisconnected || undefined}
             aria-disabled={isDisconnected || undefined}
             className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
+            style={
+              layout.rightWidth === null
+                ? {
+                    flex: `${RIGHT.workspaceShare / (1 - RIGHT.workspaceShare)} 0 0%`,
+                    minWidth: RIGHT.min,
+                    maxWidth: rightPanelLayout.maxWidth,
+                  }
+                : { width: rightPanelLayout.width }
+            }
           >
             <RightPanel sessionId={panel} width={rightPanelLayout.width} />
           </div>

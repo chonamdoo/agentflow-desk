@@ -7,9 +7,13 @@ import {
   BookmarkCheck,
   Bot,
   ChartColumnBig,
+  ChevronRight,
   Cpu,
+  Ellipsis,
   GitBranch,
   GitPullRequest,
+  History,
+  Home,
   ImageIcon,
   Info,
   Keyboard,
@@ -18,6 +22,7 @@ import {
   Mic,
   RefreshCw,
   Search,
+  Settings,
   Settings2,
   ShieldAlert,
   ShieldCheck,
@@ -25,7 +30,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { type ReactNode, useCallback, useState } from "react";
+import { type CSSProperties, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -47,13 +52,24 @@ import { UpdateCheck } from "@/components/settings/update-check";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
+import {
+  SidebarBrand,
+  SidebarFilter,
+  WorkspaceLinks,
+} from "@/components/shell/sidebar/workspace-links";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
+import { sidebarPalette } from "@/lib/shell-metrics";
+import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
+import { useWindowWidth } from "@/lib/viewport";
+import { resolveSidebarWidth } from "@/stores/layout";
+import { useUiStore } from "@/stores/ui";
 
 function CodingWorkflowSettingsCard() {
   const projects = useSnapshotData((s) => s.projects, []);
@@ -211,6 +227,15 @@ const SECTIONS: SettingsSectionDef[] = [
     render: () => <NotificationSettings />,
   },
   {
+    id: "shortcuts",
+    group: "personal",
+    labelKey: "settings.nav.shortcuts",
+    descKey: "settings.desc.shortcuts",
+    keywords: "단축키 키보드 핫키 shortcuts keyboard hotkeys",
+    icon: Keyboard,
+    render: () => <SettingsShortcuts />,
+  },
+  {
     id: "voice",
     group: "personal",
     labelKey: "settings.nav.voice",
@@ -227,15 +252,6 @@ const SECTIONS: SettingsSectionDef[] = [
     keywords: "기억 회상 인용 이전 지시 철회 memory recall quote revoke instructions",
     icon: BookmarkCheck,
     render: () => <RecallMemorySettings />,
-  },
-  {
-    id: "shortcuts",
-    group: "personal",
-    labelKey: "settings.nav.shortcuts",
-    descKey: "settings.desc.shortcuts",
-    keywords: "단축키 키보드 핫키 shortcuts keyboard hotkeys",
-    icon: Keyboard,
-    render: () => <SettingsShortcuts />,
   },
   {
     id: "providers",
@@ -412,6 +428,67 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
   }
 }
 
+function SettingsWorkspaceNav() {
+  const [filter, setFilter] = useState("");
+  const { t } = useI18n();
+  return (
+    <>
+      <SidebarBrand />
+      <SidebarFilter filter={filter} setFilter={setFilter} label={t("nav.filterLinks")} />
+      <nav className="set-links" aria-label={t("nav.navigation")}>
+        <WorkspaceLinks filter={filter} settings />
+      </nav>
+    </>
+  );
+}
+
+function SettingsFooter() {
+  const { t } = useI18n();
+  const openPalette = useUiStore((s) => s.setPaletteOpen);
+  return (
+    <div className="set-footer">
+      <div className="flex items-center gap-[var(--s1u)] px-[var(--s3u)] py-[var(--s1u)]">
+        <Link
+          to="/settings/$section"
+          params={{ section: "general" }}
+          replace
+          aria-current="location"
+          className="set-row min-w-0 flex-1 bg-[var(--tile-bg)]! text-[var(--tile-fg)]!"
+        >
+          <Settings className="size-[var(--sz-icon-md)] shrink-0" />
+          <span className="min-w-0 truncate">{t("settings.title")}</span>
+        </Link>
+        <Button
+          asChild
+          variant="ghost"
+          size="icon"
+          className="pointer-coarse:size-[var(--sz-control-lg)]"
+        >
+          <Link
+            to="/reports"
+            title={t("subscriptions.reports")}
+            aria-label={t("subscriptions.reports")}
+          >
+            <History />
+          </Link>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="pointer-coarse:size-[var(--sz-control-lg)]"
+          aria-label={t("nav.searchOrRun")}
+          title={t("nav.searchOrRun")}
+          onClick={(event) => openPalette(true, event.currentTarget)}
+        >
+          <Ellipsis />
+        </Button>
+      </div>
+      <SubscriptionStrip />
+    </div>
+  );
+}
+
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
@@ -427,11 +504,23 @@ export function SettingsPage({ section }: { section: string }) {
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
-  const scrollActiveNavIntoView = useCallback((node: HTMLElement | null) => {
-    if (node && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ block: "nearest" });
+  const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
+  const [indexFor, setIndexFor] = useState<string | null>(null);
+  const indexOpen = indexFor === section;
+  const backRef = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (indexOpen) {
+      const index = innerRef.current;
+      const target =
+        index?.querySelector<HTMLElement>('[aria-current="page"]') ?? index?.querySelector("input");
+      target?.focus();
+    } else if (returnFocus.current) {
+      backRef.current?.focus({ preventScroll: true });
+      returnFocus.current = false;
     }
-  }, []);
+  }, [indexOpen, innerRef]);
+  const width = resolveSidebarWidth(null, useWindowWidth());
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -457,127 +546,144 @@ export function SettingsPage({ section }: { section: string }) {
   })).filter((g) => g.sections.length > 0 || g.links.length > 0);
 
   return (
-    <div className="set min-h-0 flex-1" data-testid="settings-shell">
+    <div
+      className="set min-h-0 flex-1"
+      data-testid="settings-shell"
+      data-index-open={indexOpen || undefined}
+    >
       <aside
         aria-label={t("settings.sectionNav")}
-        className="set-rail hidden md:flex"
+        style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
+        className="set-rail"
         data-testid="settings-rail"
       >
-        <Button
-          type="button"
-          variant="unstyled"
-          size="unstyled"
-          onClick={handleBack}
-          title={t("settings.exitToWork")}
-          data-testid="settings-exit-btn"
-          className="set-exit ds-press"
-        >
-          <ArrowLeft className="size-[var(--sz-icon-md)] shrink-0" />
-          <span>{t("settings.exitToWork")}</span>
-        </Button>
-        <div className="set-index scroll-thin">
-          <h2 className="set-index-title">{t("settings.title")}</h2>
-          <label className="set-search">
-            <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              aria-label={t("settings.searchPlaceholder")}
-              placeholder={t("settings.searchPlaceholder")}
-              data-testid="settings-search-input"
-            />
-          </label>
-          {filteredGroups.length > 0 ? (
-            filteredGroups.map((group) => (
-              <section
-                key={group.id}
-                className="set-group"
-                data-settings-group={group.id}
-                aria-labelledby={`settings-group-${group.id}`}
-              >
-                <div id={`settings-group-${group.id}`} className="set-group-title">
-                  {t(group.labelKey)}
-                </div>
-                {group.sections.map((s) => {
-                  const current = s.id === active?.id;
-                  return (
-                    <Link
-                      key={s.id}
-                      ref={current ? scrollActiveNavIntoView : undefined}
-                      to="/settings/$section"
-                      params={{ section: s.id }}
-                      replace
-                      aria-current={current ? "page" : undefined}
-                      data-section={s.id}
-                      className={cn(
-                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
-                        current &&
-                          "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] font-semibold text-[var(--ember)]",
-                      )}
-                    >
-                      <s.icon
+        <div ref={viewportRef} className="set-rail-content scroll-thin">
+          <div className="contents compact-navigation:hidden">
+            <SettingsWorkspaceNav />
+          </div>
+          <Button
+            type="button"
+            variant="unstyled"
+            size="unstyled"
+            onClick={handleBack}
+            title={t("settings.exitToWork")}
+            data-testid="settings-exit-btn"
+            className="set-exit ds-press"
+          >
+            <Home className="size-[var(--sz-icon-md)] shrink-0 compact-navigation:hidden" />
+            <ArrowLeft className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+            <span>{t("settings.exitToWork")}</span>
+          </Button>
+          <div
+            ref={innerRef}
+            className="set-index scroll-thin"
+            data-testid="settings-section-picker"
+          >
+            <div className="set-index-head">
+              <h2 className="set-index-title">{t("settings.title")}</h2>
+              <MobileNavButton className="hidden compact-navigation:inline-flex" />
+            </div>
+            <label className="set-search">
+              <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label={t("settings.searchPlaceholder")}
+                placeholder={t("settings.searchPlaceholder")}
+                data-testid="settings-search-input"
+              />
+            </label>
+            {filteredGroups.length > 0 ? (
+              filteredGroups.map((group) => (
+                <section
+                  key={group.id}
+                  className="set-group"
+                  data-settings-group={group.id}
+                  aria-labelledby={`settings-group-${group.id}`}
+                >
+                  <div id={`settings-group-${group.id}`} className="set-group-title">
+                    {t(group.labelKey)}
+                  </div>
+                  {group.sections.map((s) => {
+                    const current = s.id === active?.id;
+                    return (
+                      <Link
+                        key={s.id}
+                        ref={current ? selectedRef : undefined}
+                        to="/settings/$section"
+                        params={{ section: s.id }}
+                        replace
+                        aria-current={current ? "page" : undefined}
+                        onClick={(event) => {
+                          if (
+                            !indexOpen ||
+                            event.button !== 0 ||
+                            event.ctrlKey ||
+                            event.altKey ||
+                            event.shiftKey ||
+                            event.metaKey
+                          )
+                            return;
+                          returnFocus.current = true;
+                          setIndexFor(null);
+                        }}
+                        data-section={s.id}
                         className={cn(
-                          "size-[var(--sz-icon-md)] shrink-0",
-                          current ? "text-[var(--ember)]" : "text-[var(--fg3)]",
+                          "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
+                          current &&
+                            "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] font-semibold text-[var(--ember)]",
                         )}
-                      />
-                      <span>{t(s.labelKey)}</span>
-                    </Link>
-                  );
-                })}
-                {group.links.map((link) => (
-                  <SettingsCrossNavLink key={link.to} link={link} label={t(link.labelKey)} />
-                ))}
-              </section>
-            ))
-          ) : (
-            <p
-              className="mt-[var(--s6u)] px-[var(--s2_5u)] text-[length:var(--t-body)] text-[var(--fg3)]"
-              data-testid="settings-search-empty"
-            >
-              {t("settings.searchEmpty")}
-            </p>
-          )}
+                      >
+                        <s.icon
+                          className={cn(
+                            "size-[var(--sz-icon-md)] shrink-0",
+                            current ? "text-[var(--ember)]" : "text-[var(--fg3)]",
+                          )}
+                        />
+                        <span className="min-w-0 flex-1">
+                          {t(s.labelKey)}
+                          <small className="hidden text-[length:var(--t-ui)] font-normal text-[var(--fg3)] compact-navigation:block">
+                            {t(s.descKey)}
+                          </small>
+                        </span>
+                        <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+                      </Link>
+                    );
+                  })}
+                  {group.links.map((link) => (
+                    <SettingsCrossNavLink key={link.to} link={link} label={t(link.labelKey)} />
+                  ))}
+                </section>
+              ))
+            ) : (
+              <p
+                className="mt-[var(--s6u)] px-[var(--s2_5u)] text-[length:var(--t-body)] text-[var(--fg3)]"
+                data-testid="settings-search-empty"
+              >
+                {t("settings.searchEmpty")}
+              </p>
+            )}
+          </div>
         </div>
+        <SettingsFooter />
       </aside>
 
       <div className="set-workspace">
         <header className="set-head" data-testid="settings-head">
-          <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] md:hidden">
-            <MobileNavButton />
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="ghost"
-              aria-label={t("settings.exitToWork")}
-              onClick={handleBack}
-              data-testid="settings-mobile-back-btn"
-              className="pointer-coarse:size-[var(--sz-control-lg)]"
-            >
-              <ArrowLeft className="size-[var(--sz-icon-md)]" />
-            </Button>
-            <select
-              aria-label={t("settings.sectionPicker")}
-              className="in h-[var(--sz-control-md)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)] pointer-coarse:h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
-              value={active?.id}
-              onChange={(e) =>
-                void navigate({
-                  to: "/settings/$section",
-                  params: { section: e.target.value },
-                  replace: true,
-                })
-              }
-              data-testid="settings-section-picker"
-            >
-              {visibleSections.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {t(s.labelKey)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <span className="hidden md:inline" data-testid="settings-breadcrumb">
+          <Button
+            ref={backRef}
+            type="button"
+            size="default"
+            variant="ghost"
+            onClick={() => setIndexFor(section)}
+            data-testid="settings-mobile-back-btn"
+            className="hidden min-h-[var(--sz-control-lg)] gap-[var(--s1_5u)] px-[var(--s3u)] compact-navigation:inline-flex"
+          >
+            <ArrowLeft className="size-[var(--set-navigation-icon)]" />
+            {t("settings.title")}
+          </Button>
+          <span className="compact-navigation:hidden" data-testid="settings-breadcrumb">
             {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
           </span>
           <Button
@@ -588,12 +694,12 @@ export function SettingsPage({ section }: { section: string }) {
             title={t("settings.close")}
             onClick={handleBack}
             data-testid="settings-close-btn"
-            className="hidden shrink-0 md:inline-flex"
+            className="shrink-0 compact-navigation:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
           >
             <X className="size-[var(--sz-icon-md)]" />
           </Button>
         </header>
-        <div className="set-body scroll-thin">
+        <div className="set-body scroll-thin" key={active?.id}>
           <div className="set-detail">
             {active ? (
               <>

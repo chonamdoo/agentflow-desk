@@ -4,7 +4,7 @@ import { useViewport } from "@/lib/viewport";
 
 export type MobileTabId = "home" | "inbox" | "projects" | "bots";
 
-export type ShellBottomChrome = "desktop-footer" | "phone-tabs" | "route-footer";
+export type ShellBottomChrome = "desktop-footer" | "mobile-tabs" | "route-footer";
 
 export interface ShellRouteSession {
   readonly title?: string | null;
@@ -210,11 +210,11 @@ export function resolveShellRouteTitle(
 }
 
 export function resolveShellBottomChrome(
-  isPhone: boolean,
+  mobileNavigation: boolean,
   route: Pick<ShellRouteInfo, "showMobileBottomNav">,
 ): ShellBottomChrome {
-  if (!isPhone) return "desktop-footer";
-  return route.showMobileBottomNav ? "phone-tabs" : "route-footer";
+  if (!mobileNavigation) return "desktop-footer";
+  return route.showMobileBottomNav ? "mobile-tabs" : "route-footer";
 }
 
 export function useShellRoute(session?: ShellRouteSession | null): ShellRouteInfo {
@@ -227,7 +227,7 @@ export function useShellRoute(session?: ShellRouteSession | null): ShellRouteInf
 export function useShellChromeMode(session?: ShellRouteSession | null): ShellChromeState {
   const viewport = useViewport();
   const route = useShellRoute(session);
-  const bottomChrome = resolveShellBottomChrome(viewport.phone, route);
+  const bottomChrome = resolveShellBottomChrome(viewport.drawerNav || viewport.railNav, route);
   return {
     isPhone: viewport.phone,
     route,

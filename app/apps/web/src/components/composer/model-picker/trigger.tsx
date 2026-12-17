@@ -22,8 +22,10 @@ export function PickerTrigger({
   placeholder,
   ready,
   className,
+  triggerVariant = "ghost",
   ...props
 }: ComponentProps<"button"> & {
+  triggerVariant?: "ghost" | "field";
   providerId: string | null;
   accountLabel?: string | null;
   provider: ProviderInfo | undefined;
@@ -34,6 +36,7 @@ export function PickerTrigger({
   placeholder: string;
   ready: boolean;
 }) {
+  const field = triggerVariant === "field";
   const { lang, t } = useI18n();
   const localizeModelLabel = (raw: string): string => {
     if (lang !== "ko") return raw;
@@ -74,14 +77,14 @@ export function PickerTrigger({
   return (
     <Button
       data-composer-picker="model"
-      variant="ghost"
-      size="sm"
+      variant={triggerVariant}
+      size={field ? "default" : "sm"}
       aria-label={t("composer.modelLabel", { name: title })}
       title={title}
-      className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
+      className={cn(field ? "model-field" : TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
     >
-      <SlidersHorizontal className="model-compact-icon" aria-hidden />
+      {!field && <SlidersHorizontal className="model-compact-icon" aria-hidden />}
       {providerId ? (
         <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0 grayscale">
           <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />
@@ -93,7 +96,7 @@ export function PickerTrigger({
           )}
         </span>
       ) : (
-        <Sparkles data-model-meta="" className="size-3.5 shrink-0" aria-hidden />
+        !field && <Sparkles data-model-meta="" className="size-3.5 shrink-0" aria-hidden />
       )}
       <span className="min-w-0 max-w-44 truncate text-foreground/85">
         {showProvider && <span data-model-meta="">{provider.displayName} · </span>}
@@ -113,7 +116,10 @@ export function PickerTrigger({
           {effortName}
         </span>
       )}
-      <ChevronDown className="size-3 shrink-0 opacity-50" aria-hidden />
+      <ChevronDown
+        className={field ? "size-[var(--sz-icon-md)] shrink-0" : "size-3 shrink-0 opacity-50"}
+        aria-hidden
+      />
     </Button>
   );
 }

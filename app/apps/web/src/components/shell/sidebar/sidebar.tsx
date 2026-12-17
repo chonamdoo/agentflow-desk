@@ -2,23 +2,16 @@ import { isBotEnvelope } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
-  Activity,
-  Calendar,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   FolderPlus,
-  GitBranch,
-  Home,
-  Link2,
   MessageSquare,
   PanelLeftClose,
   Pause,
   Pin,
   Play,
   Plus,
-  Search,
   Settings,
   Users,
   X,
@@ -26,7 +19,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
-import { Hotkey, SectionLabel } from "@/components/common/bits";
+import { SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { DsContextMenu, type DsContextMenuEntry } from "@/components/ui/context-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -36,17 +29,17 @@ import { useI18n } from "@/lib/i18n";
 import { splitPinned } from "@/lib/project-order";
 import { useSnapshot } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
-import { shellMetrics, sidebarPalette } from "@/lib/shell-metrics";
+import { sidebarPalette } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
-import { Logo } from "../logo";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
 import { SidebarUpdateNotice } from "./sidebar-update-notice";
 import { SubscriptionStrip } from "./subscription-strip";
+import { SidebarBrand, SidebarFilter, WorkspaceLinks } from "./workspace-links";
 
 const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
@@ -220,7 +213,6 @@ export function Sidebar({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const toggleSidebar = useLayoutStore((s) => s.toggleSidebar);
-  const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
   const { projectId, sessionId } = useParams({ strict: false });
@@ -320,17 +312,7 @@ export function Sidebar({
       data-testid="app-sidebar"
       className="flex h-full shrink-0 flex-col overflow-hidden border-r border-line bg-[var(--shell-sidebar-light)] text-sidebar-foreground dark:bg-[var(--shell-sidebar-dark)]"
     >
-      <div
-        style={{
-          height: shellMetrics.headerHeight,
-          paddingInline: shellMetrics.sidebar.brandInset,
-        }}
-        className="flex shrink-0 items-center gap-[var(--s2_5u)] border-b border-line"
-      >
-        <Logo tile size={shellMetrics.sidebar.logo} />
-        <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
-          AgentFlow
-        </span>
+      <SidebarBrand>
         {onClose ? (
           <Button
             variant="ghost"
@@ -359,81 +341,14 @@ export function Sidebar({
             </TooltipContent>
           </Tooltip>
         )}
-      </div>
+      </SidebarBrand>
 
-      <div className="mx-[var(--s3u)] mt-[var(--s3u)] flex shrink-0 items-center rounded-xl border border-line bg-[var(--s2)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
-        <button
-          type="button"
-          data-testid="sidebar-search-btn"
-          onClick={(event) => openPalette(true, event.currentTarget)}
-          className="grid size-9 shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s2)] max-md:size-11 pointer-coarse:size-11"
-          aria-label={t("nav.search")}
-          title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
-        >
-          <Search className="size-4" />
-        </button>
-        <input
-          type="search"
-          data-testid="sidebar-filter-input"
-          className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
-          aria-label={t("nav.filterProjects")}
-          placeholder={t("nav.filterProjects")}
-          value={filter}
-          onChange={(event) => setFilter(event.target.value)}
-        />
-        <Hotkey
-          keys={formatCombo(shortcut("filterSidebar").combo)}
-          className="mr-[var(--s2_5u)] shrink-0"
-        />
-      </div>
+      <SidebarFilter filter={filter} setFilter={setFilter} />
       <nav
         className="flex flex-col px-[var(--s3u)] pt-[var(--s2_5u)] [--wash:var(--tile-bg)] [--on-wash:var(--tile-fg)]"
         data-testid="sidebar-tree-root"
       >
-        <NavRow href="/" link={{ to: "/" }}>
-          <Home className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-home" />
-          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.home")}</span>
-        </NavRow>
-        <NavRow href="/inbox" link={{ to: "/inbox" }}>
-          <CheckCircle2
-            className="size-4 shrink-0 text-muted-foreground"
-            data-testid="sidebar-inbox"
-          />
-          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.inbox")}</span>
-          {totalConfirmCount > 0 && (
-            <span
-              data-testid="sidebar-inbox-total-badge"
-              className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--needs,var(--status-waiting))] px-1.5 font-mono text-3xs font-semibold text-[var(--ember-ink,#181410)] tabular-nums"
-            >
-              {totalConfirmCount}
-            </span>
-          )}
-        </NavRow>
-        <NavRow href="/channels" link={{ to: "/channels" }}>
-          <Link2 className="size-4 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{t("nav.channels")}</span>
-        </NavRow>
-        <NavRow href="/settings#af-workflow" link={{ to: "/settings", hash: "af-workflow" }}>
-          <GitBranch
-            className="size-4 shrink-0 text-muted-foreground"
-            data-testid="sidebar-workflows"
-          />
-          <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
-        </NavRow>
-        <NavRow href="/schedules" link={{ to: "/schedules" }}>
-          <Calendar
-            className="size-4 shrink-0 text-muted-foreground"
-            data-testid="sidebar-schedules"
-          />
-          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.schedules")}</span>
-        </NavRow>
-        <NavRow href="/health-studio" link={{ to: "/health-studio" }}>
-          <Activity
-            className="size-4 shrink-0 text-muted-foreground"
-            data-testid="sidebar-health-studio"
-          />
-          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.healthStudio")}</span>
-        </NavRow>
+        <WorkspaceLinks totalConfirmCount={totalConfirmCount} />
         <NavRow href="/bots" link={{ to: "/bots" }}>
           <Users className="size-4 shrink-0" />
           <span className="min-w-0 flex-1 truncate">{t("nav.botsAndRooms")}</span>

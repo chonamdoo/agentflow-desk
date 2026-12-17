@@ -118,6 +118,25 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     .locator(".message-box")
     .first()
     .evaluate((box) => box.getBoundingClientRect().width);
+  expect(panelWidth).toBeCloseTo(594.83, 1);
+  await expect(frame).toHaveCSS("height", "146px");
+  expect((await requireBox(frame, "session composer")).y).toBeCloseTo(568, 1);
+  const sessionInput = frame.locator(".message-body");
+  await sessionInput.fill("초안");
+  await frame.getByRole("button", { name: /^@ / }).click();
+  await expect(sessionInput).toHaveValue("초안 @");
+  await expect(sessionInput).toHaveAttribute("aria-expanded", "true");
+  await sessionInput.press("Escape");
+  await frame.getByRole("button", { name: /^\/ / }).click();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
+  await expect(sessionInput).toHaveAttribute("aria-expanded", "true");
+  await sessionInput.press("Escape");
+  const panelGrip = page.getByRole("separator", { name: "Resize panel" });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "444");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   expect(Math.round(sessionTextareaBox.height)).toBe(
     panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
   );
@@ -149,7 +168,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(mobileComposerStyle.dockPaddingLeft).toBe("14px");
   expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
   expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
-  expect(mobileComposerStyle.boxRowGap).toBe("6px");
+  expect(mobileComposerStyle.boxRowGap).toBe("8px");
   expect(mobileComposerStyle.boxBorderRadius).toBe("16px");
   expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
   expect(mobileComposerStyle.bodyPaddingTop).toBe("0px");

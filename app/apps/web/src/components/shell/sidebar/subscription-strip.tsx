@@ -73,12 +73,84 @@ function groupSubscriptions(
   return [...services.values()];
 }
 
+function summary(current: Account, warnPercent: number) {
+  const known = current.windows.filter((w) => remainingLimit(w) !== null);
+  const primary = known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0];
+  const left = remainingLimit(primary);
+  const warn =
+    left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
+  return { primary, left, warn };
+}
+
+function QuotaRing({ left, warn }: { left: number | null; warn: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 42 42"
+      className="absolute size-full -rotate-90"
+      fill="none"
+      strokeWidth={warn ? 4 : 3}
+      aria-hidden="true"
+    >
+      <circle
+        cx="21"
+        cy="21"
+        r="19"
+        stroke={left === 0 ? "var(--needs)" : "var(--line)"}
+        strokeDasharray={left === null || left === 0 ? "4 3" : undefined}
+      />
+      {left !== null && left > 0 && (
+        <circle
+          cx="21"
+          cy="21"
+          r="19"
+          stroke={warn ? "var(--needs)" : "var(--action)"}
+          pathLength="100"
+          strokeDasharray={`${left} 100`}
+        />
+      )}
+    </svg>
+  );
+}
+
+function SubscriptionBundle({
+  services,
+  warnPercent,
+}: {
+  services: Service[];
+  warnPercent: number;
+}) {
+  return (
+    <>
+      {services.slice(0, 3).map(({ provider, accounts }) => {
+        const current = accounts[0];
+        if (!current) return null;
+        const { left, warn } = summary(current, warnPercent);
+        return (
+          <span key={provider} className="inline-flex items-center gap-[var(--s1_5u)]">
+            <ProviderMark
+              provider={provider}
+              className="size-[calc(var(--sz-icon-md)+var(--s1u)/2)]"
+            />
+            <span className="relative grid size-[var(--sz-avatar-md)] place-items-center text-[length:var(--t-3xs)] font-semibold tabular-nums">
+              <QuotaRing left={left} warn={warn} />
+              {current.signedOut ? "!" : left === null ? "–" : `${left}%`}
+            </span>
+          </span>
+        );
+      })}
+      {services.length > 3 && <span>+{services.length - 3}</span>}
+    </>
+  );
+}
+
 function ServiceButton({
+  bundle = false,
   services,
   overflow,
   warnPercent,
 }: {
   services: Service[];
+  bundle?: boolean;
   overflow: boolean;
   warnPercent: number;
 }) {
@@ -88,65 +160,62 @@ function ServiceButton({
   const current = first?.accounts[0];
   if (!first || !current) return null;
   const count = services.reduce((sum, g) => sum + g.accounts.length, 0);
-  const title = overflow
-    ? t("subscriptions.more")
-    : (PROVIDER_NAMES[first.provider] ?? first.provider);
-  const known = current.windows.filter((w) => remainingLimit(w) !== null);
-  const primary = known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0];
-  const left = remainingLimit(primary);
-  const warn =
-    left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
+  const title = bundle
+    ? t("subscriptions.strip")
+    : overflow
+      ? t("subscriptions.more")
+      : (PROVIDER_NAMES[first.provider] ?? first.provider);
+  const { primary, left, warn } = summary(current, warnPercent);
   const detail = current.signedOut
     ? t("subscriptions.login")
     : left === null || !primary
       ? t("subscriptions.unknown")
       : `${quotaPeriod(primary, lang)} ${t("subscriptions.remaining", { pct: left })}`;
-  const label = overflow
-    ? `${title} +${services.length}`
-    : [title, current.label, detail, t("subscriptions.accounts", { count })].join(" · ");
+  const label = bundle
+    ? [
+        title,
+        ...services.map((s) => {
+          const a = s.accounts[0];
+          const pct = a ? summary(a, warnPercent).left : null;
+          return (
+            (PROVIDER_NAMES[s.provider] ?? s.provider) +
+            " " +
+            (a?.signedOut
+              ? t("subscriptions.login")
+              : pct === null
+                ? t("subscriptions.unknown")
+                : t("subscriptions.remaining", { pct }))
+          );
+        }),
+      ].join(" · ")
+    : overflow
+      ? `${title} +${services.length}`
+      : [title, current.label, detail, t("subscriptions.accounts", { count })].join(" · ");
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
           type="button"
           variant="ghost"
-          size="icon-lg"
-          className="rounded-full pointer-coarse:size-[var(--sz-control-lg)]"
+          size={bundle ? "default" : "icon-lg"}
+          className={
+            bundle
+              ? "my-[var(--s1u)] h-auto min-h-[var(--sz-composer-compact-button)] max-w-full flex-wrap gap-[var(--s3u)] rounded-[var(--r-md)] border-0 px-[var(--s2u)] py-[var(--s1u)] hover:bg-[var(--s2)]"
+              : "rounded-full pointer-coarse:size-[var(--sz-control-lg)]"
+          }
           title={label}
           aria-label={label}
         >
-          {overflow ? (
+          {bundle ? (
+            <SubscriptionBundle services={services} warnPercent={warnPercent} />
+          ) : overflow ? (
             `+${services.length}`
           ) : (
             <span
               className="relative grid size-[var(--sz-control-sm)] place-items-center"
               aria-hidden
             >
-              <svg
-                viewBox="0 0 42 42"
-                className="absolute size-full -rotate-90"
-                fill="none"
-                strokeWidth={warn ? 4 : 3}
-                aria-hidden="true"
-              >
-                <circle
-                  cx="21"
-                  cy="21"
-                  r="19"
-                  stroke={left === 0 ? "var(--needs)" : "var(--line)"}
-                  strokeDasharray={left === null || left === 0 ? "4 3" : undefined}
-                />
-                {left !== null && left > 0 && (
-                  <circle
-                    cx="21"
-                    cy="21"
-                    r="19"
-                    stroke={warn ? "var(--needs)" : "var(--action)"}
-                    pathLength="100"
-                    strokeDasharray={`${left} 100`}
-                  />
-                )}
-              </svg>
+              <QuotaRing left={left} warn={warn} />
               <ProviderMark provider={first.provider} />
             </span>
           )}
@@ -281,9 +350,11 @@ function ServiceButton({
 }
 
 function SubscriptionRow({
+  bundle,
   items,
   activeId,
 }: {
+  bundle: boolean;
   items: ProviderAccountWithStatus[];
   activeId?: string | null;
 }) {
@@ -295,7 +366,7 @@ function SubscriptionRow({
   const ref = useRef<HTMLFieldSetElement>(null);
   useLayoutEffect(() => {
     const bar = ref.current;
-    if (!bar || typeof ResizeObserver === "undefined") return;
+    if (bundle || !bar || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => {
       const width = bar.querySelector("button")?.offsetWidth;
       const gap = parseFloat(getComputedStyle(bar).columnGap);
@@ -304,7 +375,7 @@ function SubscriptionRow({
     });
     observer.observe(bar);
     return () => observer.disconnect();
-  }, []);
+  }, [bundle]);
   if (services.length > capacity) {
     services.sort(
       (a, b) => Number(Boolean(b.accounts[0]?.active)) - Number(Boolean(a.accounts[0]?.active)),
@@ -312,6 +383,8 @@ function SubscriptionRow({
   }
   const visible = services.length > capacity ? capacity - 1 : services.length;
   const warnPercent = data?.warnPercent ?? 100;
+  if (bundle)
+    return <ServiceButton bundle services={services} overflow warnPercent={warnPercent} />;
   return (
     <fieldset
       ref={ref}
@@ -333,7 +406,13 @@ function SubscriptionRow({
   );
 }
 
-export function SubscriptionStrip({ activeId }: { activeId?: string | null }) {
+export function SubscriptionStrip({
+  activeId,
+  bundle = false,
+}: {
+  activeId?: string | null;
+  bundle?: boolean;
+}) {
   const { data, isError } = useProviderAccountsList();
   if (isError || !data || data.isBOff) return null;
   const items = data.accounts.filter(
@@ -344,5 +423,7 @@ export function SubscriptionStrip({ activeId }: { activeId?: string | null }) {
       account.id === status.accountId,
   );
   items.sort((a, b) => a.account.priority - b.account.priority);
-  return items.length ? <SubscriptionRow items={items} activeId={activeId} /> : null;
+  return items.length ? (
+    <SubscriptionRow bundle={bundle} items={items} activeId={activeId} />
+  ) : null;
 }
