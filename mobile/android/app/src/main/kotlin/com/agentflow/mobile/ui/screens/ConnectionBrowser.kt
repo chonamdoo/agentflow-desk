@@ -33,7 +33,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ChoiceStrip
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
@@ -51,7 +50,6 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.CatalogTool
 import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.InstalledTool
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.launch
 
@@ -187,6 +185,7 @@ internal fun ConnectionBrowser(
     devices: () -> Unit,
     close: () -> Unit,
     modifier: Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     var tab by rememberSaveable { mutableStateOf("목록") }
     var filter by rememberSaveable(stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
@@ -213,13 +212,12 @@ internal fun ConnectionBrowser(
         if (detail == null && tools != null && accounts != null && installs != null) selected = null
     }
     if (detail != null) {
-        ConnectionDetail(detail, projects, bots, { selected = null }, modifier)
+        ConnectionDetail(detail, projects, bots, { selected = null }, modifier, onCloseSettings)
         return
     }
     if (manual) {
         BackHandler { manual = false }
-        ScreenList(modifier) {
-            item { BackHeader({ manual = false }, label = "연결 탐색") }
+        SettingsLayerList(onCloseSettings, modifier, { manual = false }, backLabel = if (tab == "목록") "연결 · 채널" else "연결 탐색") {
             item { ScreenTitle("MCP 직접 추가") }
             item { NoticeBox("데스크톱에서 추가하세요", "연결 · 채널에서 MCP 추가를 선택하세요. 이름, 실행 명령 또는 서버 주소를 입력한 뒤 권한과 사용할 봇을 확인하세요.") }
             item { SecondaryActionButton("설치 목록 새로 고침", { manual = false; tab = "탐색"; filter = DirectoryFilter(group = ServiceGroup.MCP); refresh++ }) }
@@ -231,8 +229,7 @@ internal fun ConnectionBrowser(
             filter = newFilter
             tab = "탐색"
         }
-        ScreenList(modifier) {
-            item { BackHeader(close, label = "설정") }
+        SettingsLayerList(onCloseSettings, modifier, close) {
             item { ScreenTitle("MCP · 소셜 연결", subtitle = "설치한 도구, 채널과 연결 권한") }
             item {
                 DsCard {
@@ -252,8 +249,14 @@ internal fun ConnectionBrowser(
     key(host, tab) {
         var example by remember { mutableStateOf(false) }
         var draft by remember { mutableStateOf(InboundDraft()) }
-        ScreenList(modifier, spacing = AgentFlowSpacing.s2u) {
-            item { BackHeader({ tab = "목록" }, label = "연결 · 채널", trailing = { TextButton({ refresh++ }) { ConnectionLabel("새로 고침") } }) }
+        SettingsLayerList(
+            onCloseSettings,
+            modifier,
+            onBack = { tab = "목록" },
+            backLabel = "연결 · 채널",
+            action = { TextButton({ refresh++ }) { ConnectionLabel("새로 고침") } },
+            spacing = AgentFlowSpacing.s2u,
+        ) {
             item {
                 ChoiceStrip(listOf("탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"), tab, { it }, {
                     when (it) {
@@ -330,7 +333,7 @@ internal fun ConnectionBrowser(
 }
 
 @Composable
-private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProject>, bots: List<BotSummary>, close: () -> Unit, modifier: Modifier) {
+private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProject>, bots: List<BotSummary>, close: () -> Unit, modifier: Modifier, onCloseSettings: (() -> Unit)?) {
     var project by remember { mutableStateOf<String?>(null) }
     var bot by remember { mutableStateOf<String?>(null) }
     var step by remember { mutableStateOf<String?>(null) }
@@ -339,8 +342,7 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
     fun back() { if (step != null) step = null else close() }
     BackHandler { back() }
     key(step) {
-        ScreenList(modifier) {
-            item { BackHeader(::back, label = if (step == null) "연결 탐색" else entry.title) }
+        SettingsLayerList(onCloseSettings, modifier, ::back, backLabel = if (step == null) "연결 탐색" else entry.title) {
             item { ScreenTitle(step ?: entry.title, subtitle = entry.group.title + " · " + entry.status) }
             entry.account?.let { account -> item { ConnectorHealthCard(account) } }
             entry.tool?.let { tool -> item {

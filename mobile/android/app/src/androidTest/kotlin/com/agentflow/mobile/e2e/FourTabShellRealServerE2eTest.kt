@@ -5,8 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -17,6 +22,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
@@ -98,6 +104,7 @@ class FourTabShellRealServerE2eTest {
             Log.i("FourTabShellE2E", "CONFIRM_TOPBAR h=${(confirmTopBar.bottom - confirmTopBar.top).value}")
             assertTrue("Confirm top bar height >= 62dp", (confirmTopBar.bottom - confirmTopBar.top).value >= 61.5f)
 
+            verifySettingsLayer()
             composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
             composeRule.waitForIdle()
             val projectsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -111,7 +118,25 @@ class FourTabShellRealServerE2eTest {
             waitForText("agentflow-desk", 15_000L)
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
+            val tabs = composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
+            fun openProjectTab(label: String) {
+                tabs.performScrollToNode(hasText(label))
+                composeRule.onNode(hasAnyAncestor(hasTestTag("project-detail-chip-row")) and hasText(label)).performClick()
+                composeRule.waitForIdle()
+            }
+            openProjectTab("생각 정리")
+            waitForText("프로젝트 메모", 10_000L)
+            composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
+            openProjectTab("Git · 터미널")
+            composeRule.onNodeWithText("터미널 기록").performScrollTo().performClick()
+            composeRule.waitUntil(10_000L) {
+                hasAnyText("활성 대화가 없습니다") || hasAnyText("명령 원문과 출력은 표시하지 않습니다.")
+            }
+            composeRule.onNodeWithText("Git 상태").performClick()
+            composeRule.waitUntil(10_000L) {
+                hasAnyText("활성 대화가 없습니다") || composeRule.onAllNodesWithText("앞섬 ", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onAllNodesWithText("조회 실패").assertCountEquals(0)
 
             composeRule.onNodeWithText("프로젝트 목록").performClick()
             composeRule.openBotsFromHeader()
@@ -125,6 +150,43 @@ class FourTabShellRealServerE2eTest {
             composeRule.closeBotList()
             composeRule.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
         }
+    }
+
+    private fun verifySettingsLayer() {
+        fun assertLayer() {
+            composeRule.onNodeWithContentDescription("설정 닫기").assertIsDisplayed().assertHasClickAction()
+            composeRule.onAllNodesWithText("프로젝트").assertCountEquals(0)
+        }
+        fun verifyIndex() {
+            assertLayer()
+            composeRule.onNodeWithText("설정").assertIsDisplayed().assertHasNoClickAction()
+            composeRule.onAllNodesWithText("작업으로 돌아가기").assertCountEquals(0)
+        }
+        fun openDetails() {
+            composeRule.onNodeWithText("모델 · 계정").performScrollTo().performClick()
+            assertLayer()
+            composeRule.onNodeWithText("설정").assertIsDisplayed().assertHasClickAction()
+        }
+        fun close() {
+            composeRule.onNodeWithContentDescription("설정 닫기").performClick()
+            composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("설정 닫기").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("설정").assertIsDisplayed()
+        }
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        verifyIndex()
+        openDetails()
+        composeRule.onNodeWithText("설정").performClick()
+        verifyIndex()
+        close()
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        openDetails()
+        close()
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        composeRule.onNodeWithText("권한 · 프로젝트").performScrollTo().performClick()
+        composeRule.onNodeWithText("권한 범위").performScrollTo().performClick()
+        assertLayer()
+        close()
     }
 
     private fun hasAnyText(text: String): Boolean =

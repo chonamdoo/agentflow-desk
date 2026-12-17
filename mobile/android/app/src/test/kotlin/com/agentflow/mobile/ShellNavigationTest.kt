@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -38,8 +40,11 @@ import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.shellShortcut
+import com.agentflow.mobile.navigation.rememberSettingsCloseFor
+import com.agentflow.mobile.navigation.settingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.ShellScreen
+import com.agentflow.mobile.ui.screens.ScopeScreen
 import com.agentflow.mobile.ui.screens.recentDrawerSessions
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
@@ -56,6 +61,61 @@ import org.robolectric.annotation.Config
 class ShellNavigationTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test
+    fun coveredSettingsEntryKeepsItsHeaderWithoutClosingAnUnrelatedRoute() {
+        val child = AppDestination.Scope
+        val stack = mutableStateListOf<NavKey>(AppDestination.Approvals, AppDestination.Settings(), child)
+        compose.setContent {
+            AgentFlowTheme {
+                ScopeScreen(null, {}, onCloseSettings = stack.rememberSettingsCloseFor(child))
+            }
+        }
+        val close = compose.onNodeWithContentDescription("설정 닫기")
+        close.assertIsDisplayed()
+        compose.runOnIdle { stack.dispatchShell(ShellAction.Open(AppDestination.Pairing)) }
+        close.assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(AppDestination.Pairing, stack.last())
+            stack.dispatchShell(ShellAction.Back)
+        }
+        close.performClick()
+        compose.runOnIdle { assertEquals(AppDestination.Approvals, stack.single()) }
+        close.assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(AppDestination.Approvals, stack.single()) }
+    }
+
+    @Test
+    fun settingsCloseOnlyUnwindsDirectChildrenAndLeavesThePreviousTabIntact() {
+        val children = listOf(
+            AppDestination.BotCatalog,
+            AppDestination.HealthStudio,
+            AppDestination.Reference("tabs"),
+            AppDestination.Scope,
+            AppDestination.Usage,
+            AppDestination.Incidents,
+        )
+        for (tab in TopLevelTab.entries) for (child in children) {
+            val stack = mutableListOf<NavKey>(tab.destination)
+            stack.dispatchShell(ShellAction.Open(child))
+            assertNull(stack.settingsCloseFor(child))
+            stack.dispatchShell(ShellAction.Back)
+            stack.dispatchShell(ShellAction.Open(AppDestination.Settings()))
+            stack.dispatchShell(ShellAction.Open(child))
+            val close = checkNotNull(stack.settingsCloseFor(child))
+            stack.dispatchShell(ShellAction.Open(AppDestination.Pairing))
+            checkNotNull(stack.settingsCloseFor(child)).invoke()
+            close()
+            assertEquals(AppDestination.Pairing, stack.last())
+            stack.dispatchShell(ShellAction.Back)
+            stack.dispatchShell(ShellAction.Back)
+            assertEquals(AppDestination.Settings(), stack.last())
+            stack.dispatchShell(ShellAction.Open(child))
+            val current = checkNotNull(stack.settingsCloseFor(child))
+            repeat(2) { current() }
+            assertEquals(listOf(tab.destination), stack)
+        }
+    }
 
     @Test
     fun drawerKeepsOnlyCurrentProjectSessionsInRecencyOrder() {

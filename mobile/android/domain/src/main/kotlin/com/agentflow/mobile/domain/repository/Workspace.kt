@@ -31,7 +31,21 @@ data class ChannelTicket(val provider: String, val expiresAt: String, val used: 
 
 data class BotFlow(val name: String, val description: String, val enabled: Boolean)
 
+sealed interface ProjectRecord {
+    data class Note(val text: String) : ProjectRecord
+    data class Git(val branch: String?, val ahead: Int, val behind: Int, val files: List<String>, val truncated: Boolean) : ProjectRecord
+    data class Commands(val events: List<CommandEvent>) : ProjectRecord
+}
+
+data class CommandEvent(val time: String?, val exitCode: Int?)
+
+sealed interface ProjectQuery {
+    data class Note(val text: String? = null, val expected: String? = null) : ProjectQuery
+    data class Session(val id: String, val git: Boolean) : ProjectQuery
+}
+
 interface Workspace {
+    suspend fun record(host: HostProfile, project: String, query: ProjectQuery): Result<ProjectRecord>
     suspend fun catalog(host: HostProfile): Result<List<CatalogTool>>
     suspend fun installs(host: HostProfile): Result<List<InstalledTool>>
     suspend fun connectors(host: HostProfile): Result<List<com.agentflow.mobile.core.model.ConnectorHealthSummary>>

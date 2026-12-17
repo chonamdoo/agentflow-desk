@@ -1,19 +1,13 @@
 package com.agentflow.mobile.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -28,10 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -42,7 +33,6 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -61,7 +51,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class ProjectList(val label: String) { ALL("전체"), RECENT("최근"), PINNED("고정") }
-private enum class ProjectTab(val label: String) { OVERVIEW("개요"), TASKS("작업 · PR"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"), PM("담당 PM") }
+private enum class ProjectTab(val label: String) {
+    OVERVIEW("개요"), TASKS("작업 · PR"), NOTE("생각 정리"), RECORDS("Git · 터미널"),
+    ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"), PM("담당 PM"),
+}
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
     ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
@@ -184,7 +177,7 @@ internal fun WorkspaceScreen(
                 }
             }
             if (selected != null) {
-                key(selected) {
+                key(host, scope, selected, online) {
                     ScreenList(Modifier.weight(1f)) {
                         item { BackHeader(onBack = { open(null) }, label = "프로젝트 목록") }
                         if (project == null) {
@@ -199,36 +192,15 @@ internal fun WorkspaceScreen(
                                 TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
                                 TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
                             }
-                            val chipScroll = rememberScrollState()
-                            val tokens = AgentFlowTokens.colors
-                            Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(chipScroll)
-                                        .padding(end = AgentFlowSpacing.s6u)
-                                        .testTag("project-detail-chip-row"),
-                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                                ) {
-                                    ProjectTab.entries.forEach { page -> FilterPill(page.label, tab == page, { tab = page }) }
-                                }
-                                if (chipScroll.canScrollForward) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.CenterEnd)
-                                            .width(AgentFlowSpacing.s6u)
-                                            .fillMaxHeight()
-                                            .background(Brush.horizontalGradient(listOf(Color.Transparent, tokens.bg)))
-                                            .testTag("project-detail-chip-fade"),
-                                    )
-                                }
-                            }
+                            WorkspaceChoices(ProjectTab.entries, tab, { it.label }, { tab = it }, Modifier.testTag("project-detail-chip-row"))
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
                         }
                         when (tab) {
                             ProjectTab.OVERVIEW -> {
                                 item {
                                     SettingsRow("활성 대화 ${project.sessions.size}개", onClick = { tab = ProjectTab.TASKS })
+                                    SettingsRow("생각 정리", subtitle = "이 기기의 프로젝트 메모", onClick = { tab = ProjectTab.NOTE })
+                                    SettingsRow("Git · 터미널", subtitle = "Git 상태와 명령 기록", onClick = { tab = ProjectTab.RECORDS })
                                     SettingsRow("보관함", onClick = { tab = ProjectTab.ARCHIVE })
                                     SettingsRow("프로젝트 비전", onClick = { show(ProjectForm.VISION) })
                                     if (writable) {
@@ -261,6 +233,14 @@ internal fun WorkspaceScreen(
                                     val evidence = snapshot.evidence.filter { it.projectId == project.projectId }
                                     if (evidence.isEmpty()) item { Text("등록된 변경 증거가 없습니다") }
                                     items(evidence, key = { "run:${it.runId}" }) { run -> SettingsRow(run.title, onClick = { onEvidence(run.runId) }) }
+                                }
+                            }
+                            ProjectTab.NOTE, ProjectTab.RECORDS -> item {
+                                when {
+                                    !online -> Text("연결한 뒤 다시 확인하세요.")
+                                    MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
+                                    tab == ProjectTab.NOTE -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
+                                    else -> SessionRecords(host, project, workspace)
                                 }
                             }
                             ProjectTab.ARCHIVE -> item {

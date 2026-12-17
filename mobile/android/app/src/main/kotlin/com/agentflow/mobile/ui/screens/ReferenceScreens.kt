@@ -30,7 +30,6 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.ButtonPhase
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -58,7 +57,6 @@ import com.agentflow.mobile.navigation.ShellUiState
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.ShellNavigation
 import com.agentflow.mobile.ui.components.BotAvatar
-import com.agentflow.mobile.ui.components.ScreenList
 
 /** The design-system reference pages: the mobile vocabulary rendered with the real components. */
 @Composable
@@ -67,9 +65,9 @@ fun ReferenceScreen(
     ongoingText: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         when (page) {
             "capabilities" -> capabilities()
             "tabs" -> tabs(ongoingText)

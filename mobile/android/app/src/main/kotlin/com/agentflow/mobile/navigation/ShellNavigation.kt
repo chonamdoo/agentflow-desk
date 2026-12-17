@@ -1,6 +1,8 @@
 package com.agentflow.mobile.navigation
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.Key
 import androidx.navigation3.runtime.NavKey
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
@@ -39,6 +41,22 @@ internal fun shellShortcut(key: Key): ShellAction? = when (key) {
 
 internal fun MutableList<NavKey>.ensureShellRoot() {
     if (isEmpty() || first() == AppDestination.Bots) add(0, AppDestination.Home)
+}
+
+@Composable
+internal fun MutableList<NavKey>.rememberSettingsCloseFor(child: AppDestination): (() -> Unit)? =
+    remember(this, child) { settingsCloseFor(child) }
+
+internal fun MutableList<NavKey>.settingsCloseFor(child: AppDestination): (() -> Unit)? {
+    val index = indexOfLast { it == child }
+    if (index < 2) return null
+    val parent = this[index - 1] as? AppDestination.Settings ?: return null
+    return {
+        if (lastIndex == index && last() == child && this[index - 1] == parent) {
+            dispatchShell(ShellAction.Back)
+            dispatchShell(ShellAction.Back)
+        }
+    }
 }
 
 internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
