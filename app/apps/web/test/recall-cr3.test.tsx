@@ -5,12 +5,19 @@ import type {
   RecallMemory,
   StartSessionResponse,
 } from "@codeden/contracts";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CodeDenClient } from "@/lib/api/client";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { isRecallSendError, recallErrorReason, recallGate, sendableExcludes } from "@/lib/recall";
+import {
+  isRecallSendError,
+  recallErrorReason,
+  recallGate,
+  sendableExcludes,
+  verifyRecallForSend,
+} from "@/lib/recall";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
 import { SettingsPage } from "@/routes/settings";
@@ -655,3 +662,75 @@ const conflictResult: StartSessionResponse = {
     },
   ],
 };
+
+describe("send-time recall checks", () => {
+  const check = {
+    refs: [ref, { ...ref, itemId: "second" }],
+    excludes: [],
+    quoteGate: { ok: true, capability: "sessions.conversation_quote" },
+    memoryGate: { ok: true, capability: "sessions.approved_recall" },
+    memoryState: "ready",
+  } as const;
+  it("returns offline before starting any network lookup when the connection drops", async () => {
+    const recall = recallFake();
+    const previous = onlineManager.isOnline();
+    try {
+      onlineManager.setOnline(false);
+      const denied = await verifyRecallForSend(clientWith(null, recall), new QueryClient(), check);
+      expect(denied).toBe("offline");
+      expect(recall.source).not.toHaveBeenCalled();
+    } finally {
+      onlineManager.setOnline(previous);
+    }
+  });
+
+  it("checks all quotes together and reports the first failure in draft order", async () => {
+    const first = Promise.withResolvers<OwnerItemSource>();
+    const lookup = vi
+      .fn<Recall["source"]>()
+      .mockReturnValueOnce(first.promise)
+      .mockRejectedValueOnce(new ApiRequestError(500, "database_error", "server"));
+    const result = verifyRecallForSend(
+      clientWith(null, recallFake({ source: lookup })),
+      new QueryClient(),
+      check,
+    );
+    expect(lookup).toHaveBeenCalledTimes(2);
+    first.resolve({ ...source, contentRevision: 99 });
+    expect(await result).toBe("revision_changed");
+  });
+
+  it("does not apply an old refusal after removing the quote", async () => {
+    const response = Promise.withResolvers<StartSessionResponse>();
+    const start = vi.fn<Start>().mockReturnValueOnce(response.promise);
+    useNewSessionStore.getState().addQuoteRef(PROJECT, ref);
+    const box = await openDraft(
+      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
+    );
+    await screen.findByTestId("recall-quote-text");
+    await sendText(box, "보내기");
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
+    await act(async () =>
+      response.reject(new ApiRequestError(409, "cross_scope_recall_forbidden", "no")),
+    );
+    expect(screen.queryByTestId("recall-send-blocked")).toBeNull();
+  });
+  it("does not label a memory refusal as a quote error", async () => {
+    const start = vi.fn<Start>(async () => {
+      throw new ApiRequestError(503, "capability_unavailable", "disabled", {
+        capability: "sessions.approved_recall",
+        capabilityReason: "disabled",
+      });
+    });
+    useNewSessionStore.getState().setExcludedMemoryIds(PROJECT, ["mem-2"]);
+    const box = await openDraft(
+      clientWith({ quote: ON, memory: ON }, recallFake(), { startSession: start }),
+    );
+    await screen.findByTestId("recall-memory-mem-2");
+    await sendText(box, "보내기");
+    const blocked = await screen.findByTestId("recall-send-blocked");
+    expect(blocked.textContent).toContain("This chat can't start yet");
+    expect(blocked.textContent).toContain("Turned off on the server");
+  });
+});

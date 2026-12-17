@@ -119,20 +119,25 @@ export async function verifyRecallForSend(
   if (!check.quoteGate.ok) return check.quoteGate.reason;
   const recall = client.recall;
   if (!recall) return "old_server";
-  for (const ref of check.refs) {
-    try {
-      const source = await queryClient.fetchQuery({
-        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
-        queryFn: () => recall.source(ref.sessionId, ref.itemId),
-        staleTime: 0,
-        retry: false,
-      });
-      if (!sameRevision(ref, source)) return "revision_changed";
-    } catch (error) {
-      return recallErrorReason(error);
-    }
-  }
-  return null;
+  if (!onlineManager.isOnline() || useConnectionStore.getState().disconnected) return "offline";
+  const results = await Promise.all(
+    check.refs.map(async (ref): Promise<RecallBlockReason | null> => {
+      try {
+        const source = await queryClient.fetchQuery({
+          queryKey: ["recall", "source", ref.sessionId, ref.itemId],
+          queryFn: () => recall.source(ref.sessionId, ref.itemId),
+          staleTime: 0,
+          gcTime: 0,
+          retry: false,
+          networkMode: "always",
+        });
+        return sameRevision(ref, source) ? null : "revision_changed";
+      } catch (error) {
+        return recallErrorReason(error);
+      }
+    }),
+  );
+  return results.find((reason) => reason !== null) ?? null;
 }
 
 export function invalidateRecallQueries(queryClient: QueryClient): void {
@@ -314,7 +319,7 @@ export interface RecallCopy {
   quoteBannerTitle: string;
   quoteBannerNote: string;
   removeQuote: string;
-  quoteBlocked: string;
+  sendBlocked: string;
   memoriesTitle: string;
   memoriesHint: string;
   memoriesEmpty: string;
@@ -357,7 +362,7 @@ const KO: RecallCopy = {
   quoteBannerTitle: "이번만 인용",
   quoteBannerNote: "이 요청에만 참고 자료로 들어가고 기억으로 저장되지 않습니다.",
   removeQuote: "인용 빼기",
-  quoteBlocked: "인용을 보낼 수 없습니다",
+  sendBlocked: "새 대화를 시작할 수 없습니다",
   memoriesTitle: "이번 새 대화에 들어갈 기억",
   memoriesHint: "승인한 기억이 첫 요청에 한 번 참고 자료로 들어갑니다.",
   memoriesEmpty: "들어갈 기억이 없습니다",
@@ -426,7 +431,7 @@ const EN: RecallCopy = {
   quoteBannerTitle: "Quoted this time only",
   quoteBannerNote: "Reference for this request only; not saved as memory.",
   removeQuote: "Remove quote",
-  quoteBlocked: "The quote can't be sent",
+  sendBlocked: "This chat can't start yet",
   memoriesTitle: "Memory for this new chat",
   memoriesHint: "Approved memory goes once into the first request as reference.",
   memoriesEmpty: "No memory will be added",
