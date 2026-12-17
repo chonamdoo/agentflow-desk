@@ -633,7 +633,7 @@ fun HeaderActionButton(
 }
 
 @Immutable
-data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0)
+data class TabSpec(val label: String, val icon: ImageVector, val badgeCount: Int = 0, val badgeDescription: String? = null)
 
 @Composable
 fun AgentFlowTabBar(
@@ -722,7 +722,7 @@ private fun FloatingDockTabItem(
             .border(AgentFlowBorder.hairline, if (selected) tokens.accent else Color.Transparent, itemShape)
             .semantics {
                 this.selected = selected
-                if (tab.badgeCount > 0) stateDescription = "대기 중 ${tab.badgeCount}건"
+                if (tab.badgeCount > 0) tab.badgeDescription?.let { stateDescription = it }
             }
             .clickable(
                 interactionSource = interactionSource,

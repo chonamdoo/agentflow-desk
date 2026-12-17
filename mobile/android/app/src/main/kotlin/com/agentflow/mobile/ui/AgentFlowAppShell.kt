@@ -2,20 +2,17 @@ package com.agentflow.mobile.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.key
-import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
-import com.agentflow.mobile.ui.screens.WorkspaceScreen
-import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -45,32 +42,30 @@ import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
-import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.ShellAction
+import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
-import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
-import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
-import com.agentflow.mobile.ui.screens.visibleApprovals
-import com.agentflow.mobile.ui.screens.visibleBoardCards
-import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
-import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.FailoverToastBanner
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
-import com.agentflow.mobile.ui.screens.SchedulesScreen
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
+import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
@@ -79,13 +74,19 @@ import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
-import com.agentflow.mobile.ui.screens.FailoverToastBanner
-import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
+import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
+import com.agentflow.mobile.ui.screens.visibleApprovals
+import com.agentflow.mobile.ui.screens.visibleBoardCards
+import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -96,17 +97,18 @@ import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
-import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
-import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
+import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
@@ -461,6 +463,8 @@ fun AgentFlowAppShell(
                     onBots = { push(AppDestination.Bots) },
                     onSchedule = { push(AppDestination.Schedules) },
                     onOperations = { push(AppDestination.HealthStudio) },
+                    onProjectTool = { push(AppDestination.Projects(it)) },
+                    onSettingsTool = { push(AppDestination.Settings(it)) },
                     readLimits = usageViewModel::subscriptionWindows,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
@@ -528,7 +532,7 @@ fun AgentFlowAppShell(
                                 homeViewModel.refresh()
                                 briefingViewModel.refresh()
                             },
-                            onOpenSettings = { push(AppDestination.Settings) },
+                            onOpenSettings = { push(AppDestination.Settings()) },
                             onOpenNotifications = { push(AppDestination.Notifications) },
                             onOpenHalt = { push(AppDestination.GlobalHalt) },
                             onOpenPairing = { push(AppDestination.Pairing) },
@@ -586,7 +590,7 @@ fun AgentFlowAppShell(
                         estopActive = snapshot?.estop?.active == true,
                         nowMs = nowMs,
                         onSelectFilter = homeViewModel::selectFilter,
-                        onOpenSettings = { push(AppDestination.Settings) },
+                        onOpenSettings = { push(AppDestination.Settings()) },
                         onOpenNotifications = { push(AppDestination.Notifications) },
                         onOpenHalt = { push(AppDestination.GlobalHalt) },
                         onOpenCard = { card ->
@@ -623,7 +627,7 @@ fun AgentFlowAppShell(
                         }
                     }
                 }
-                entry<AppDestination.Projects> {
+                entry<AppDestination.Projects> { route ->
                     LaunchedEffect(activeHost, realtimeConnected) {
                         if (realtimeConnected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
                     }
@@ -654,6 +658,7 @@ fun AgentFlowAppShell(
                     if (activeHost == null || snapshot == null || !realtimeConnected) evidence()
                     else key(activeHost.id) {
                         WorkspaceScreen(
+                            start = route.start,
                             host = activeHost,
                             snapshot = snapshot,
                             online = homeState.errorMessage == null,
@@ -1141,7 +1146,7 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
-                entry<AppDestination.Settings> {
+                entry<AppDestination.Settings> { route ->
                     val activeHostUrl = homeState.activeHost?.baseUrl
                     LaunchedEffect(activeHostUrl) {
                         if (activeHostUrl != null) {
@@ -1155,6 +1160,7 @@ fun AgentFlowAppShell(
                     val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
                         ?: connectionState.probedServerVersion(activeHostUrl)
                     SettingsScreen(
+                        start = route.start,
                         host = homeState.activeHost,
                         serverVersion = resolvedServerVersion,
                         reachable = reachable,
@@ -1165,7 +1171,7 @@ fun AgentFlowAppShell(
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,
                         onFollowUps = settingsViewModel::setFollowUps,
-                        onProjects = { push(AppDestination.Projects) },
+                        onProjects = { push(AppDestination.Projects()) },
                         onSchedules = { push(AppDestination.Schedules) },
                         onBots = { push(AppDestination.BotCatalog) },
                         writable = allowEdit,
@@ -1340,7 +1346,7 @@ fun AgentFlowAppShell(
                     event = toastEvent,
                     onOpenSettings = {
                         settingsViewModel.dismissFailoverToast()
-                        push(AppDestination.Settings)
+                        push(AppDestination.Settings())
                     },
                     onDismiss = settingsViewModel::dismissFailoverToast,
                     modifier = Modifier
@@ -1357,7 +1363,7 @@ fun AgentFlowAppShell(
             onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice) },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
-                push(AppDestination.Settings)
+                push(AppDestination.Settings())
             },
             onDismiss = settingsViewModel::dismissLimitNotice,
         )

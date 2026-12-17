@@ -85,6 +85,17 @@ object DsIcons {
         line("M8.9 14.6l2.4 2.4 4.1-4.6"),
     )
     val Back = build("back", line("M20 12H4.6"), line("M10.8 5.2 4 12l6.8 6.8"))
+    val Compose = build("drawer-compose", line("M12 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M10 14l1-4 8-8 3 3-8 8-4 1Z", stroke = 1.8f))
+    val Search = build("drawer-search", line("M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5", stroke = 1.8f))
+    val Recent = build("drawer-recent", line("M3 4v5h5M3 9a9 9 0 1 1 .7 8M12 7v5l3 2", stroke = 1.8f))
+    val Inbox = build("drawer-review", line("M5 4h14l3 11v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4L5 4ZM2 14h6l2 3h4l2-3h6M9 9l2 2 4-4", stroke = 1.8f))
+    val Flow = build("drawer-flow", line("M5 2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2ZM16 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-3a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM6.5 9v6a3 3 0 0 0 3 3H14M14 6h6m-3-3v6", stroke = 1.8f))
+    val Schedule = build("drawer-schedule", line("M6 5h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3ZM8 3v4m8-4v4M3 11h18M8 15h3", stroke = 1.8f))
+    val Channels = build("drawer-channels", line("M9 15l6-6M7 11l-2 2a4.24 4.24 0 0 0 6 6l3-3a4 4 0 0 0 .5-5M17 13l2-2a4.24 4.24 0 1 0-6-6l-3 3a4 4 0 0 0-.5 5", stroke = 1.8f))
+    val Changes = build("drawer-diff", line("M7 7a2.5 2.5 0 1 1 0-.1M4.5 9v6M7 17a2.5 2.5 0 1 1 0-.1M12 6h4a3 3 0 0 1 3 3v6M15 3l-3 3 3 3M21.5 17a2.5 2.5 0 1 1 0-.1", stroke = 1.8f))
+    val Operations = build("drawer-operations", line("M2 12h5l3-8 4 16 3-8h5", stroke = 1.8f))
+    val Task = build("drawer-task", line("M5 4h14v16H5zM9 12h6m-3-3v6", stroke = 1.8f))
+    val Settings = build("drawer-settings", line("M10 2h4l.7 2.5 2 .9 2.4-1.1L22 9l-2 1.6v2.8l2 1.6-2.9 4.7-2.4-1.1-2 .9L14 22h-4l-.7-2.5-2-.9-2.4 1.1L2 15l2-1.6v-2.8L2 9l2.9-4.7 2.4 1.1 2-.9L10 2ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0", stroke = 1.8f))
     val StartMenu = build("start-menu", line("M4 6h16M4 12h16M4 18h16"))
     val BotFace = build(
         "bot-face",
@@ -110,17 +121,12 @@ object DsIcons {
     )
     val Checklist = build(
         "checklist",
-        line("M10 6h11"),
-        line("M10 12h11"),
-        line("M10 18h11"),
-        line("M3 5l1 1 2-2"),
-        line("M3 11l1 1 2-2"),
-        line("M3 17l1 1 2-2"),
+        line("M13 5h8M13 12h8M13 19h8M3 17l2 2 4-4M4 4h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Z", stroke = 1.8f),
     )
     val EditNote = build(
         "edit-note",
-        line("M4.2 19.8h4.2l10.6-10.6a2.1 2.1 0 0 0-3-3L5.4 16.8v3z"),
-        line("M13.6 8.2l3 3"),
+        line("M14.364 13.634a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506l4.013-4.009a1 1 0 0 0-3.004-3.004z", stroke = 1.8f),
+        line("M14.487 7.858A1 1 0 0 1 14 7V2M20 19.645V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l2.516 2.516M8 18h1", stroke = 1.8f),
     )
     val Device = build(
         "device",

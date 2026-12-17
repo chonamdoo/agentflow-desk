@@ -28,6 +28,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -38,11 +39,11 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextRange
-import androidx.test.core.app.ApplicationProvider
-import androidx.test.platform.app.InstrumentationRegistry
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
@@ -143,7 +144,10 @@ class ProjectHome1193RealServerE2eTest {
         assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
         drawer.performTouchInput { click() }
         waitForTag("home-drawer-heading", timeoutMs = 10_000L)
-        composeRule.onNodeWithText("전체 대화 검색").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("전체 검색").assertIsDisplayed()
+        composeRule.onNodeWithText("새 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("최근 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("연결 · 채널").assertExists()
     }
 
     @Test

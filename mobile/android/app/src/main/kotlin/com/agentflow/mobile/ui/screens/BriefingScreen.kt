@@ -33,19 +33,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +55,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -77,9 +76,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
-import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -117,15 +116,18 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
-import com.agentflow.mobile.ui.components.tabTopBarMinHeight
-import com.agentflow.mobile.ui.components.ChatScreenList
-import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
+import com.agentflow.mobile.ui.components.MobileDrawerActions
 import com.agentflow.mobile.ui.components.MobileMenuDrawer
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
+import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -592,6 +594,10 @@ fun BriefingScreen(
             statusPill = topStatusPill,
             projects = projects,
             onSearch = { showQuickMenu = false; onOpenSearch() },
+            onSession = { project, session ->
+                showQuickMenu = false
+                onOpenProjectSession(project.projectId, project.name, session.sessionId)
+            },
             onOpenApprovals = { showQuickMenu = false; onOpenApprovals() },
             onOpenBots = { showQuickMenu = false; onOpenBots() },
             onSelect = { id -> showQuickMenu = false; onSelectProjectTarget(id) },
@@ -1689,6 +1695,11 @@ private fun CompactSectionLink(
     }
 }
 
+internal fun recentDrawerSessions(projects: List<RegisteredProject>) =
+    projects.flatMap { project ->
+        project.sessions.filter { !it.isArchived && it.projectId == project.projectId }.map { project to it }
+    }.sortedByDescending { it.second.updatedAtEpochMs }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeQuickMenuSheet(
@@ -1696,6 +1707,7 @@ private fun HomeQuickMenuSheet(
     projects: List<RegisteredProject>,
     onOpenApprovals: () -> Unit,
     onSearch: () -> Unit,
+    onSession: (RegisteredProject, ProjectSessionSummary) -> Unit,
     onOpenBots: () -> Unit,
     onSelect: (String) -> Unit,
     disabled: Boolean,
@@ -1736,15 +1748,43 @@ private fun HomeQuickMenuSheet(
             }
         },
     ) {
-        MobileActionRow("전체 대화 검색", Icons.Rounded.Search, onClick = onSearch)
+        var recent by rememberSaveable { mutableStateOf(false) }
+        if (actions != null) {
+            MobileDrawerActions(
+                onNew = { onDismiss(); actions.onProjectTool(ProjectStart.NEW_CHAT) },
+                onSearch = onSearch,
+            )
+        } else {
+            MobileActionRow("전체 대화 검색", DsIcons.Search, onClick = onSearch)
+        }
+        MobileActionRow("최근 대화", DsIcons.Recent, onClick = { recent = !recent })
+        if (recent) {
+            val sessions = remember(projects) { recentDrawerSessions(projects) }
+            if (sessions.isEmpty()) SectionLabel("최근 대화 없음")
+            sessions.forEach { (project, session) ->
+                MobileActionRow(session.title, DsIcons.TabThreads, hint = project.name) {
+                    onSession(project, session)
+                }
+            }
+        }
         MobileActionRow("프로젝트", DsIcons.Folder, onClick = onOpenProjects)
         MobileActionRow("내 봇과 그룹", DsIcons.BotFace, onClick = onOpenBots)
-        MobileActionRow("확인함", DsIcons.TabApprovals, onClick = onOpenApprovals)
-        SectionLabel("작업 도구")
-        if (actions != null) {
-            MobileActionRow("일정", DsIcons.Gauge) { onDismiss(); actions.onSchedule() }
-            MobileActionRow("운영 점검", DsIcons.Shield) { onDismiss(); actions.onOperations() }
+        MobileActionRow("확인함", DsIcons.Inbox, onClick = onOpenApprovals)
+        HorizontalDivider(Modifier.padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s3u), color = tokens.line)
+        Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
+            SectionLabel("작업 도구")
         }
+        if (actions != null) {
+            MobileActionRow("작업 흐름", DsIcons.Flow) { onDismiss(); actions.onSettingsTool(SettingsStart.FLOW) }
+            MobileActionRow("일정", DsIcons.Schedule) { onDismiss(); actions.onSchedule() }
+            MobileActionRow("연결 · 채널", DsIcons.Channels) { onDismiss(); actions.onSettingsTool(SettingsStart.CHANNELS) }
+            MobileActionRow("Diff · PR", DsIcons.Changes) { onDismiss(); actions.onProjectTool(ProjectStart.CHANGES) }
+            MobileActionRow("운영 점검", DsIcons.Operations) { onDismiss(); actions.onOperations() }
+            MobileActionRow("새 작업", DsIcons.Task) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
+        }
+        var more by rememberSaveable { mutableStateOf(false) }
+        MobileActionRow("추가 작업", DsIcons.Dots, hint = if (estopActive) "정지 중" else null) { more = !more }
+        if (!more) return@MobileMenuDrawer
         MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
         MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)

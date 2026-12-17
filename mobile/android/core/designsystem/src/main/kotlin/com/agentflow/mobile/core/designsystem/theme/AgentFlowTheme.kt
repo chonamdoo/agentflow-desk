@@ -155,12 +155,13 @@ object AgentFlowDrawerMetrics {
     fun widthFor(viewport: Dp): Dp =
         (viewport - BuildConfig.DRAWER_BACKDROP_WIDTH.dp).coerceIn(0.dp, BuildConfig.DRAWER_MAX_WIDTH.dp)
 
-    val contentInset = AgentFlowSpacing.s2_5u
+    val contentInset = AgentFlowSpacing.s3u
     val headerInset = AgentFlowSpacing.s5u
     val footerInset = AgentFlowSpacing.s3u
 }
 
 object AgentFlowDockMetrics {
+    val tabletMinWidth = BuildConfig.MOBILE_TABLET_MIN_WIDTH.dp
     val horizontalInset = BuildConfig.MOBILE_TAB_HORIZONTAL_INSET.dp
     val bottomGap = BuildConfig.MOBILE_TAB_BOTTOM_GAP.dp
     val capsulePadding = BuildConfig.MOBILE_TAB_PADDING.dp

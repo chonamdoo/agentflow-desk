@@ -9,10 +9,15 @@ import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 internal data class ShellUiState(
     val tab: TopLevelTab?,
     val pendingConfirmCount: Int,
+    val showingBots: Boolean = false,
 )
 
 internal fun shellUiState(current: NavKey, pendingConfirmCount: Int) =
-    ShellUiState(TopLevelTab.entries.firstOrNull { it.destination == current }, pendingConfirmCount)
+    ShellUiState(
+        tab = if (current is AppDestination.Projects) TopLevelTab.PROJECTS else TopLevelTab.entries.firstOrNull { it.destination == current },
+        pendingConfirmCount = pendingConfirmCount,
+        showingBots = current == AppDestination.Bots,
+    )
 
 @Immutable
 internal sealed interface ShellAction {
@@ -24,7 +29,7 @@ internal sealed interface ShellAction {
 
 internal fun shellShortcut(key: Key): ShellAction? = when (key) {
     Key.K -> ShellAction.Open(AppDestination.Search)
-    Key.Comma -> ShellAction.Open(AppDestination.Settings)
+    Key.Comma -> ShellAction.Open(AppDestination.Settings())
     Key.Two -> ShellAction.SelectTab(TopLevelTab.PROJECTS)
     Key.Three -> ShellAction.SelectTab(TopLevelTab.HOME)
     Key.Five -> ShellAction.SelectTab(TopLevelTab.APPROVALS)

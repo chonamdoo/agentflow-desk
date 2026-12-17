@@ -52,6 +52,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.ScreenList
@@ -80,10 +81,16 @@ internal fun WorkspaceScreen(
     onEvidence: (String) -> Unit,
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
+    start: ProjectStart = ProjectStart.LIST,
     allWork: @Composable () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
-    var all by rememberSaveable { mutableStateOf(false) }
+    var all by rememberSaveable(start) { mutableStateOf(start == ProjectStart.CHANGES) }
+    val createLabel = when (start) {
+        ProjectStart.NEW_CHAT -> "새 대화"
+        ProjectStart.TASK -> "새 작업"
+        else -> null
+    }
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
@@ -152,7 +159,7 @@ internal fun WorkspaceScreen(
             if (wide || selected == null) {
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
-                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개", leading = { OpenBotsButton() })
+                        AgentFlowTopBar(title = createLabel ?: "프로젝트", subtitle = "${snapshot.projects.size}개", leading = { OpenBotsButton() })
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
@@ -166,7 +173,10 @@ internal fun WorkspaceScreen(
                     if (!online) item { TextButton(onRefresh) { Text("연결 오류 · 다시 시도") } }
                     if (projects.isEmpty()) item { Text(if (snapshot.projects.isEmpty()) "등록된 프로젝트가 없습니다" else "검색 결과가 없습니다") }
                     items(projects, key = { it.projectId }) { p ->
-                        DsCard(onClick = { open(p.projectId) }, modifier = Modifier.testTag("project-${p.projectId}")) {
+                        DsCard(onClick = {
+                            open(p.projectId)
+                            if (createLabel != null && writable && !busy) show(ProjectForm.START)
+                        }, modifier = Modifier.testTag("project-${p.projectId}")) {
                             Text(p.name)
                             Text("${if (p.pinned) "고정 · " else ""}대화 ${p.sessions.size}개 · ${p.defaultModel ?: "기본 모델"}")
                         }

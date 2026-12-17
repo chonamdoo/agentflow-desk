@@ -18,6 +18,8 @@ import com.agentflow.mobile.core.model.ReproSurface
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.SettingsStart
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.viewmodel.BotHealthFilter
 import com.agentflow.mobile.viewmodel.HealthStudioTab
@@ -58,7 +60,12 @@ class AppNavigationContractTest {
             AppDestination.Home,
             AppDestination.Search,
             AppDestination.Approvals,
-            AppDestination.Projects,
+            AppDestination.Projects(),
+            AppDestination.Projects(ProjectStart.CHANGES),
+            AppDestination.Projects(ProjectStart.TASK),
+            AppDestination.Projects(ProjectStart.NEW_CHAT),
+            AppDestination.Settings(SettingsStart.FLOW),
+            AppDestination.Settings(SettingsStart.CHANNELS),
             AppDestination.Bots,
             AppDestination.BotThread(botId = "bot-research"),
             AppDestination.EvidenceDetail(runId = "run_40a1"),
@@ -86,7 +93,7 @@ class AppNavigationContractTest {
             listOf(
                 AppDestination.Home,
                 AppDestination.Approvals,
-                AppDestination.Projects,
+                AppDestination.Projects(),
             ),
             TopLevelTab.entries.map { it.destination },
         )

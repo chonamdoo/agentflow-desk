@@ -20,9 +20,9 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -30,6 +30,8 @@ import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -38,6 +40,8 @@ import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.shellShortcut
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.ShellScreen
+import com.agentflow.mobile.ui.screens.recentDrawerSessions
+import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -52,6 +56,18 @@ import org.robolectric.annotation.Config
 class ShellNavigationTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test
+    fun drawerKeepsOnlyCurrentProjectSessionsInRecencyOrder() {
+        val first = ProjectSessionSummary("a", "one", "첫 번째", "idle", updatedAtEpochMs = 2)
+        val latest = first.copy(sessionId = "b", updatedAtEpochMs = 3)
+        val project = RegisteredProject(
+            "one",
+            "프로젝트",
+            sessions = persistentListOf(first, first.copy(projectId = "two"), first.copy(status = "archived"), latest),
+        )
+        assertEquals(listOf(latest, first), recentDrawerSessions(listOf(project)).map { it.second })
+    }
 
     @Test
     fun botShortcutAndNotificationRestoreThePreviousRoute() {
@@ -124,19 +140,23 @@ class ShellNavigationTest {
     fun dockKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
 
     @Test
-    @Config(qualifiers = "w760dp-h740dp-xhdpi")
-    fun wideScreenKeepsThreeBottomTabsAndPendingCountAfterRecreation() {
-        navigationRoundTrip()
+    @Config(qualifiers = "sw720dp-w760dp-h740dp-xhdpi")
+    fun tabletKeepsFourBottomTabsAndPendingCountAfterRecreation() {
+        navigationRoundTrip(tablet = true)
         val screen = compose.onRoot().fetchSemanticsNode().boundsInRoot
         val tabs = compose.onAllNodes(isSelectable()).fetchSemanticsNodes().map { it.boundsInRoot }
-        assertEquals(3, tabs.size)
+        assertEquals(4, tabs.size)
         assertTrue(tabs.all { it.top > screen.center.y && it.top == tabs.first().top })
         assertTrue(tabs.sumOf { it.width.toDouble() } > screen.width * 0.8)
         compose.onNode(hasStateDescription("대기 중 2건") and hasText("확인")).assertIsDisplayed()
         compose.onAllNodesWithText("2").assertCountEquals(0)
     }
 
-    private fun navigationRoundTrip() {
+    @Test
+    @Config(qualifiers = "sw360dp-w760dp-h360dp-land-xhdpi")
+    fun landscapePhoneKeepsThreeTabs() = navigationRoundTrip()
+
+    private fun navigationRoundTrip(tablet: Boolean = false) {
         val restore = StateRestorationTester(compose)
         lateinit var stack: MutableList<NavKey>
         restore.setContent {
@@ -150,17 +170,22 @@ class ShellNavigationTest {
                 ) {}
             }
         }
-        compose.onAllNodes(isSelectable()).assertCountEquals(3)
-        compose.onAllNodesWithText("봇").assertCountEquals(0)
+        compose.onAllNodes(isSelectable()).assertCountEquals(if (tablet) 4 else 3)
+        compose.onAllNodesWithText("봇").assertCountEquals(if (tablet) 1 else 0)
         compose.onNodeWithText("2", useUnmergedTree = true).assertIsDisplayed()
         val target = compose.onNode(isSelectable() and hasText("프로젝트"))
         target.assertIsDisplayed().performClick()
         target.assertIsSelected()
-        compose.runOnIdle { stack.dispatchShell(ShellAction.Open(AppDestination.Bots)) }
-        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        if (tablet) {
+            compose.onNodeWithText("봇").performClick().assertIsSelected().performClick()
+        } else {
+            compose.runOnIdle { stack.dispatchShell(ShellAction.Open(AppDestination.Bots)) }
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(if (tablet) 4 else 0)
         restore.emulateSavedInstanceStateRestore()
+        if (tablet) compose.onNodeWithText("봇").assertIsSelected()
         compose.runOnIdle {
-            assertEquals(listOf(AppDestination.Projects, AppDestination.Bots), stack)
+            assertEquals(listOf(AppDestination.Projects(), AppDestination.Bots), stack)
             stack.dispatchShell(ShellAction.Back)
         }
         target.assertIsDisplayed().assertIsSelected()

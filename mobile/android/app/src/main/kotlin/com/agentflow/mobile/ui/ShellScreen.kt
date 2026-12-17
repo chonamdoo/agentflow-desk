@@ -21,12 +21,16 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.LocalAgentFlowColors
+import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.ShellUiState
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -42,6 +46,7 @@ internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
                 TopLevelTab.PROJECTS -> DsIcons.TabProjects
             },
             badgeCount = if (tab == TopLevelTab.APPROVALS) pendingConfirmCount else 0,
+            badgeDescription = if (tab == TopLevelTab.APPROVALS && pendingConfirmCount > 0) "대기 중 ${pendingConfirmCount}건" else null,
         )
     }
 
@@ -95,11 +100,18 @@ internal fun ShellNavigation(
     onAction: (ShellAction) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val current = state.tab ?: return
+    val configuration = LocalConfiguration.current
+    val tablet = minOf(configuration.smallestScreenWidthDp, configuration.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
+    val base = buildTopLevelTabSpecs(state.pendingConfirmCount)
+    val current = state.tab?.ordinal ?: if (tablet && state.showingBots) base.size else return
     AgentFlowTabBar(
-        tabs = buildTopLevelTabSpecs(state.pendingConfirmCount),
-        selectedIndex = current.ordinal,
-        onSelect = { onAction(ShellAction.SelectTab(TopLevelTab.entries[it])) },
+        tabs = if (tablet) base + TabSpec("봇", DsIcons.TabBots) else base,
+        selectedIndex = current,
+        onSelect = { index ->
+            val tab = TopLevelTab.entries.getOrNull(index)
+            if (tab != null) onAction(ShellAction.SelectTab(tab))
+            else if (tablet && index == base.size) onAction(ShellAction.Open(AppDestination.Bots))
+        },
         modifier = modifier,
     )
 }

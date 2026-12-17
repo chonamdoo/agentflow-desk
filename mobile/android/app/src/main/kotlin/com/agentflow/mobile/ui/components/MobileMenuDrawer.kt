@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -98,13 +96,18 @@ internal fun MobileMenuDrawer(
                         val footer: @Composable () -> Unit = {
                             HorizontalDivider(color = colors.line)
                             Column(Modifier.padding(horizontal = footerInset)) {
-                                MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)
+                                MobileActionRow("설정", DsIcons.Settings, forward = true, onClick = onSettings)
                                 if (actions != null) SubscriptionLinks(actions, onDismiss)
                             }
                         }
                         Column {
                             Row(
-                                Modifier.fillMaxWidth().padding(horizontal = metrics.headerInset),
+                                Modifier.fillMaxWidth().padding(
+                                    start = metrics.headerInset,
+                                    end = metrics.contentInset,
+                                    top = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s2_5u,
+                                    bottom = if (compact) AgentFlowSpacing.s0_5u else AgentFlowSpacing.s3u,
+                                ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Box(Modifier.weight(1f)) { title() }
@@ -163,7 +166,10 @@ private fun SubscriptionLinks(actions: MobileMenuActions, dismiss: () -> Unit) {
                 }
             }
         }
-        TextButton(onClick = report) { Text("내 사용량", color = colors.fg2) }
+        TextButton(onClick = report) {
+            Text("내 사용량", color = colors.fg2)
+            Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg3)
+        }
     }
     val provider = selected ?: return
     AgentFlowModalBottomSheet(onDismissRequest = { selected = null }) {
