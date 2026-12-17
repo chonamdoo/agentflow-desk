@@ -49,6 +49,7 @@ import {
 } from "@/lib/project-materials";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import {
+  getRecallCopy,
   invalidateRecallQueries,
   isRecallSendError,
   type RecallBlockReason,
@@ -76,7 +77,7 @@ import {
   type StarterIssueDraftRef,
   useNewSessionStore,
 } from "@/stores/new-session";
-import type { ConflictOutcome } from "./conflict-card";
+import { type ConflictOutcome, StaleConflictAttemptError } from "./conflict-card";
 
 export interface BlockedStarterIssueSend {
   readonly projectId: string;
@@ -328,22 +329,28 @@ export function useStartDraft(
     reason: RecallBlockReason;
     options: NewSessionDraft;
   } | null>(null);
-  const optionsRef = useRef(options);
-  optionsRef.current = options;
   const recallBlocked =
     rawRecallBlocked && rawRecallBlocked.options === options ? rawRecallBlocked.reason : null;
-  const sentRecall = useRef<SentRecall>({ quotes: false, excludes: false });
-  const recallSent = (request: { quoteRefs?: unknown[]; excludeMemoryIds?: unknown[] }) => {
-    sentRecall.current = {
+  const [sentRecall] = useState(() => new WeakMap<NewSessionSubmission, SentRecall>());
+  const recallSent = (
+    submitted: NewSessionSubmission,
+    request: { quoteRefs?: unknown[]; excludeMemoryIds?: unknown[] },
+  ) => {
+    sentRecall.set(submitted, {
       quotes: Boolean(request.quoteRefs?.length),
       excludes: Boolean(request.excludeMemoryIds?.length),
-    };
+    });
   };
-  const recallRefused = (error: unknown): boolean => {
-    if (!isRecallSendError(error, sentRecall.current)) return false;
-    setRecallBlocked({ reason: recallErrorReason(error), options: optionsRef.current });
+  const isCurrentDraft = (attempt: Attempt) =>
+    stillAllowed(attempt) &&
+    getDraft(useComposerStore.getState(), draftKey) === attempt.submitted.draft;
+  const recallRefused = (error: unknown, attempt: Attempt) => {
+    const sent = sentRecall.get(attempt.submitted);
+    if (!sent || !isRecallSendError(error, sent)) return false;
     invalidateRecallQueries(queryClient);
-    return true;
+    if (!isCurrentDraft(attempt)) return "stale";
+    setRecallBlocked({ reason: recallErrorReason(error), options: attempt.submitted.options });
+    return "shown";
   };
   const [decisions] = useState(
     () => new WeakMap<ConflictOutcome, Attempt & { input: UserInputInit | undefined }>(),
@@ -452,7 +459,7 @@ export function useStartDraft(
         linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
         recall,
       );
-      recallSent(request);
+      recallSent(submitted, request);
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
       );
@@ -512,7 +519,7 @@ export function useStartDraft(
     },
     onError: (error, { submitted, origin }) => {
       if (lockIfUnauthorized(error, submitted.epoch) || !isCurrent(origin)) return;
-      if (recallRefused(error)) return;
+      if (recallRefused(error, { submitted, origin })) return;
       const linkedMaterial = submitted.options.materialRef ?? null;
       const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
       if (linkedMaterial && materialReason) {
@@ -550,18 +557,13 @@ export function useStartDraft(
       if (policy.message) throw new Error(policy.message);
       if (!canSendDraft(submitted.draft)) throw new Error("Write the task in the composer first");
       if (!stillAllowed(attempt) || submitted.options !== options) {
-        throw new Error("stale_request_aborted");
+        throw new StaleConflictAttemptError();
       }
       let verifiedIssue: GitHubIssueRef | null = null;
       const linkedIssue = submitted.options.starterIssue;
       if (linkedIssue) {
         const checked = await revalidateStarterIssueForSend(linkedIssue);
-        if (
-          !stillAllowed(attempt) ||
-          getDraft(useComposerStore.getState(), draftKey) !== submitted.draft
-        ) {
-          throw new Error("stale_request_aborted");
-        }
+        if (!isCurrentDraft(attempt)) throw new StaleConflictAttemptError();
         if (!checked.ok) {
           showIssueBlocked(linkedIssue, checked.reason);
           throw new Error(checked.reason);
@@ -570,10 +572,10 @@ export function useStartDraft(
         verifiedIssue = checked.issue;
       }
       const recallBlock = recall.verify ? await recall.verify() : null;
-      if (!stillAllowed(attempt)) throw new Error("stale_request_aborted");
+      if (!isCurrentDraft(attempt)) throw new StaleConflictAttemptError();
       if (recallBlock) {
         setRecallBlocked({ reason: recallBlock, options: submitted.options });
-        throw new Error(recallBlock);
+        throw new Error(getRecallCopy(language).reasons[recallBlock]);
       }
       request = buildStartRequest(
         projectId,
@@ -586,7 +588,7 @@ export function useStartDraft(
       );
     }
     if (isClientDisconnected()) throw createOfflineApiError();
-    if (!skip) recallSent(request);
+    if (!skip) recallSent(submitted, request);
     try {
       const result = isPersisted(record)
         ? (
@@ -599,11 +601,17 @@ export function useStartDraft(
       decisions.set(result, { ...attempt, input: request.input });
       return result;
     } catch (error) {
-      if (!skip && isCurrent(visit) && recallRefused(error)) throw error;
+      const unauthorized = lockIfUnauthorized(error, submitted.epoch);
+      if (!isCurrent(visit) || !isCurrentDraft(attempt)) throw new StaleConflictAttemptError();
+      if (!skip) {
+        const refusal = recallRefused(error, attempt);
+        if (refusal === "stale") throw new StaleConflictAttemptError();
+        if (refusal === "shown")
+          throw new Error(getRecallCopy(language).reasons[recallErrorReason(error)]);
+      }
       if (
-        !lockIfUnauthorized(error, submitted.epoch) &&
+        !unauthorized &&
         !skip &&
-        isCurrent(visit) &&
         !isClientDisconnected() &&
         !(error instanceof ApiRequestError && error.status === 0)
       ) {
