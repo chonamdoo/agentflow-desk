@@ -98,6 +98,17 @@ struct ProjectInspectionState {
     }
 }
 
+extension WorkspaceClient.ProjectInspection.Changes {
+    var label: String {
+        switch self {
+        case .clean: "없음"
+        case .modified: "있음"
+        case .partial: "일부만 확인"
+        case .partialWithChanges: "있음 (일부만 확인)"
+        }
+    }
+}
+
 private struct ProjectSessionInspector: View {
     let project: ProjectSummary
     let connection: ConnectionStore
@@ -133,7 +144,7 @@ private struct ProjectSessionInspector: View {
                                     ("브랜치", snapshot.branch ?? "정보 없음"),
                                     ("앞섬", String(snapshot.ahead)),
                                     ("뒤처짐", String(snapshot.behind)),
-                                    ("변경", snapshot.truncated ? "일부만 확인" : (snapshot.clean ? "없음" : "있음")),
+                                    ("변경", snapshot.changes.label),
                                     ("기록된 명령", "\(snapshot.commandCount)개")
                                 ])
                             case .failed:

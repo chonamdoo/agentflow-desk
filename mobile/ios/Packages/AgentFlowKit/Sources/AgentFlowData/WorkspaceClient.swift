@@ -444,8 +444,19 @@ extension WorkspaceClient {
         package let branch: String?
         package let ahead: UInt64
         package let behind: UInt64
-        package let clean: Bool
-        package let truncated: Bool
+        package enum Changes: Sendable, Equatable {
+            case clean, modified, partial, partialWithChanges
+
+            package init(clean: Bool, truncated: Bool, hasFiles: Bool) {
+                if truncated {
+                    self = hasFiles ? .partialWithChanges : .partial
+                } else {
+                    self = clean && !hasFiles ? .clean : .modified
+                }
+            }
+        }
+
+        package let changes: Changes
         package let commandCount: Int
     }
 
@@ -455,6 +466,7 @@ extension WorkspaceClient {
         let behind: UInt64
         let clean: Bool
         let truncated: Bool
+        let files: [JsonValue]?
     }
 
     package func projectInspection(projectID: String, session: ProjectSessionSummary) async throws -> ProjectInspection {
@@ -480,8 +492,9 @@ extension WorkspaceClient {
                 return type == "command_execution" || type == "commandExecution"
             }
             return ProjectInspection(
-                branch: git.branch, ahead: git.ahead, behind: git.behind, clean: git.clean,
-                truncated: git.truncated, commandCount: commands.count
+                branch: git.branch, ahead: git.ahead, behind: git.behind,
+                changes: .init(clean: git.clean, truncated: git.truncated, hasFiles: git.files?.isEmpty == false),
+                commandCount: commands.count
             )
         }
     }

@@ -89,7 +89,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             XCTAssertEqual(request.httpMethod, "GET")
             let body = url.path.hasSuffix("/git/status")
-                ? #"{"branch":"main","ahead":1,"behind":2,"clean":false,"truncated":true}"#
+                ? #"{"branch":"main","ahead":1,"behind":2,"clean":false,"truncated":true,"files":[{"path":"draft.txt"}]}"#
                 : #"{"session":{"id":"s1","projectId":"p1"},"items":[{"sessionId":"s1","item":{"type":"command_execution"}},{"item":{"type":"message"}},{"item":{"type":"commandExecution"}}]}"#
             return (try self.response(url, 200), Data(body.utf8))
         }
@@ -97,8 +97,7 @@ final class LiveRepositoryContractTests: XCTestCase {
         XCTAssertEqual(snapshot.branch, "main")
         XCTAssertEqual(snapshot.ahead, 1)
         XCTAssertEqual(snapshot.behind, 2)
-        XCTAssertFalse(snapshot.clean)
-        XCTAssertTrue(snapshot.truncated)
+        XCTAssertEqual(snapshot.changes.label, "있음 (일부만 확인)")
         XCTAssertEqual(snapshot.commandCount, 2)
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, ["/api/sessions/s1", "/api/sessions/s1/git/status"])
         do {
@@ -106,6 +105,14 @@ final class LiveRepositoryContractTests: XCTestCase {
             XCTFail("다른 프로젝트의 대화를 요청했습니다.")
         } catch DomainError.invalidInput {}
         XCTAssertEqual(MockDeskURLProtocol.recordedRequests().count, 2)
+    }
+
+    func testProjectInspectionDistinguishesTruncationWithoutConfirmedFiles() {
+        typealias Changes = WorkspaceClient.ProjectInspection.Changes
+        XCTAssertEqual(Changes(clean: false, truncated: true, hasFiles: false).label, "일부만 확인")
+        XCTAssertEqual(Changes(clean: false, truncated: true, hasFiles: true).label, "있음 (일부만 확인)")
+        XCTAssertEqual(Changes(clean: false, truncated: false, hasFiles: true).label, "있음")
+        XCTAssertEqual(Changes(clean: true, truncated: false, hasFiles: false).label, "없음")
     }
 
     func testProjectInspectionRejectsMismatchedResponsesBeforeGitRead() async throws {
