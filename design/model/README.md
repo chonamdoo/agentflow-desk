@@ -25,7 +25,8 @@
 - `policy_output.txt`: `policy_model`의 출력이다.
 - `src/bin/project_materials_model.rs`: 비-GitHub 최근 자료 권한·비밀 보호(19a, B1: `M1`–`M6`), 전송 전 서버 권위 `materialRef` 재검증(19b, B3: `S1`–`S5`), 비승인 결과 카드 체크리스트 영속·승인/`run.done` 분리(19c, B2: `C1`–`C4`) 모델이다(`SPEC/CONTRACTS.md` §46, `#1194` 대안 A, `#1193`).
 - `project_materials_output.txt`: `project_materials_model`의 출력이다.
-- `coverage.tsv`: 전체 14개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- [방 발신자 모델](room_sender.md)은 #1743의 발신자 표시, 소유자 자동 실행 분기, 승인 권한을 분리한다.
+- `coverage.tsv`: 전체 15개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -47,6 +48,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
 diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model | diff -u - design/model/project_materials_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin room_sender_model | diff -u - design/model/room_sender_output.txt
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -406,7 +408,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 14개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 저장소의 모든 15개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -432,6 +434,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `swarm_board_model` | `9241c59e9` | #1702 `routes_batch3`에 `/personal-assist` 경로 분기만 추가했다. 슬롯과 임대 상태는 유지한다. |
 | `policy_model` | `31888d57d` | #1685 사용률 입력 형식 추가. 정책 판정 절차는 유지한다. |
 | `project_materials_model` | `4abb62ac1` | #1687 백업 메모리 복원 요청 추가. 프로젝트 자료 경로는 유지한다. |
+| `room_sender_model` | `460a2fa5f` | #1743 [방 발신자](room_sender.md). 현행 본문 판정은 변이로 보존한다. 두 대안은 계약 개정 전이다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
