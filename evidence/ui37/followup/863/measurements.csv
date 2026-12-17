@@ -1,0 +1,21 @@
+viewport_dp,theme,action_to_enter_scene,scene,app_tabs,selected_tab,status_bottom_px,navigation_top_px,navigation_height_px,file
+360x740,light,확인,before,3,확인,48,1384,96,phone-light-before.png
+360x740,light,설정,index,0,,48,1384,96,phone-light-index.png
+360x740,light,모델 · 계정,detail,0,,48,1384,96,phone-light-detail.png
+360x740,light,system back,back,0,,48,1384,96,phone-light-back.png
+360x740,light,작업으로 돌아가기,exit,3,확인,48,1384,96,phone-light-exit.png
+360x740,dark,확인,before,3,확인,48,1384,96,phone-dark-before.png
+360x740,dark,설정,index,0,,48,1384,96,phone-dark-index.png
+360x740,dark,모델 · 계정,detail,0,,48,1384,96,phone-dark-detail.png
+360x740,dark,설정,back,0,,48,1384,96,phone-dark-back.png
+360x740,dark,system back,exit,3,확인,48,1384,96,phone-dark-exit.png
+720x960,light,확인,before,4,확인,48,1800,120,tablet-light-before.png
+720x960,light,설정,index,0,,48,1800,120,tablet-light-index.png
+720x960,light,모델 · 계정,detail,0,,48,1800,120,tablet-light-detail.png
+720x960,light,system back,back,0,,48,1800,120,tablet-light-back.png
+720x960,light,작업으로 돌아가기,exit,4,확인,48,1800,120,tablet-light-exit.png
+720x960,dark,확인,before,4,확인,48,1800,120,tablet-dark-before.png
+720x960,dark,설정,index,0,,48,1800,120,tablet-dark-index.png
+720x960,dark,모델 · 계정,detail,0,,48,1800,120,tablet-dark-detail.png
+720x960,dark,설정,back,0,,48,1800,120,tablet-dark-back.png
+720x960,dark,system back,exit,4,확인,48,1800,120,tablet-dark-exit.png
