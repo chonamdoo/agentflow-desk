@@ -16,6 +16,8 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isAltPressed
@@ -34,6 +36,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowTabIcon
 import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.LocalAgentFlowColors
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.ShellUiState
 import com.agentflow.mobile.navigation.TopLevelTab
@@ -61,31 +64,34 @@ internal fun ShellScreen(
     content: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val rail = maxWidth >= 600.dp
-        Scaffold(
-            modifier = Modifier.fillMaxSize().background(tokens.bg).onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
-                if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
-                val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
-                onAction(action)
-                true
-            },
-            containerColor = tokens.bg,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
-            bottomBar = {
-                if (!rail) ShellNavigation(state, onAction)
-            },
-        ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .consumeWindowInsets(innerPadding)
-                    .imePadding(),
-            ) {
-                if (rail) ShellNavigation(state, onAction, rail = true)
-                Box(Modifier.weight(1f)) { content() }
+    val shellColors = remember(tokens) { tokens.mobileShell() }
+    CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
+        BoxWithConstraints(modifier.fillMaxSize()) {
+            val rail = maxWidth >= 600.dp
+            Scaffold(
+                modifier = Modifier.fillMaxSize().background(shellColors.bg).onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
+                    if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
+                    val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
+                    onAction(action)
+                    true
+                },
+                containerColor = shellColors.bg,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
+                bottomBar = {
+                    if (!rail) ShellNavigation(state, onAction)
+                },
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
+                        .imePadding(),
+                ) {
+                    if (rail) ShellNavigation(state, onAction, rail = true)
+                    Box(Modifier.weight(1f)) { content() }
+                }
             }
         }
     }

@@ -151,7 +151,18 @@ object AgentFlowDockMetrics {
     val horizontalInset = 14.dp
     val bottomGap = AgentFlowSpacing.s3u
     val capsulePadding = 6.dp
-    val tabMinHeight = 54.dp
+    val tabMinHeight = 49.dp
+    val tabGap = AgentFlowSpacing.s0_5u
+    val labelSize = GeneratedAgentFlowTypeScale.xs3Size
+    val labelHeight = GeneratedAgentFlowTypeScale.xs3LineHeight
+}
+
+object AgentFlowStartMetrics {
+    val logo = 46.dp
+    val heading = 20.sp
+    val cardMinHeight = 58.dp
+    val statusDot = 11.dp
+    val statusBorder = AgentFlowSpacing.s0_5u
 }
 
 object AgentFlowWorkingCardMetrics {
@@ -230,6 +241,21 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    fun mobileShell(): AgentFlowColors = copy(
+        s2 = Color(if (isDark) BuildConfig.SHELL_S2_DARK else BuildConfig.SHELL_S2_LIGHT),
+        fg = Color(if (isDark) BuildConfig.SHELL_FG_DARK else BuildConfig.SHELL_FG_LIGHT),
+        fg2 = Color(if (isDark) BuildConfig.SHELL_FG2_DARK else BuildConfig.SHELL_FG2_LIGHT),
+        fg3 = Color(if (isDark) BuildConfig.SHELL_FG3_DARK else BuildConfig.SHELL_FG3_LIGHT),
+        fg4 = Color(if (isDark) BuildConfig.SHELL_FG4_DARK else BuildConfig.SHELL_FG4_LIGHT),
+        line = Color(if (isDark) BuildConfig.SHELL_LINE_DARK else BuildConfig.SHELL_LINE_LIGHT),
+        line2 = Color(if (isDark) BuildConfig.SHELL_LINE2_DARK else BuildConfig.SHELL_LINE2_LIGHT),
+        accent = Color(if (isDark) BuildConfig.SHELL_ACTION_DARK else BuildConfig.SHELL_ACTION_LIGHT),
+        accentTint = Color(if (isDark) BuildConfig.SHELL_TILE_BG_DARK else BuildConfig.SHELL_TILE_BG_LIGHT),
+        accentTintInk = Color(if (isDark) BuildConfig.SHELL_TILE_FG_DARK else BuildConfig.SHELL_TILE_FG_LIGHT),
+        done = Color(if (isDark) BuildConfig.SHELL_DONE_DARK else BuildConfig.SHELL_DONE_LIGHT),
+        bg = Color(if (isDark) BuildConfig.SHELL_CANVAS_DARK else BuildConfig.SHELL_CANVAS_LIGHT),
+    )
+
     val menuBackground: Color
         get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)
 

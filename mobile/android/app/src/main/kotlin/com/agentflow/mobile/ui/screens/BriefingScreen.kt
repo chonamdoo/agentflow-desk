@@ -58,12 +58,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -91,6 +89,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -644,13 +643,10 @@ private fun HomeTopChrome(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val config = LocalConfiguration.current
-    val minHeight = com.agentflow.mobile.ui.components.tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = minHeight)
-            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -689,8 +685,6 @@ private fun FloatingDrawerButton(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "drawer-btn-scale",
     )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.5f) else tokens.fg.copy(alpha = 0.14f)
-
     Box(
         modifier = modifier
             .size(AgentFlowSpacing.s8u)
@@ -708,22 +702,12 @@ private fun FloatingDrawerButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, ambientColor = shadowColor, spotColor = shadowColor)
-                .clip(CircleShape)
-                .background(tokens.s2, CircleShape)
-                .innerTopHighlight(highlightColor = tokens.hl, shape = CircleShape, borderColor = tokens.line2),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = DsIcons.DrawerMenu,
-                contentDescription = null,
-                tint = tokens.fg,
-                modifier = Modifier.size(18.dp),
-            )
-        }
+        Icon(
+            imageVector = DsIcons.StartMenu,
+            contentDescription = null,
+            tint = tokens.fg,
+            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
+        )
     }
 }
 
@@ -744,8 +728,6 @@ private fun FloatingConnectionStatusPill(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "status-pill-scale",
     )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.12f)
-
     Box(
         modifier = modifier
             .heightIn(min = AgentFlowSpacing.s8u)
@@ -754,6 +736,7 @@ private fun FloatingConnectionStatusPill(
                 scaleY = scale
             }
             .testTag("home-status-pill")
+            .semantics { contentDescription = pill.label }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -763,29 +746,45 @@ private fun FloatingConnectionStatusPill(
             ),
         contentAlignment = Alignment.CenterEnd,
     ) {
-        Row(
-            modifier = Modifier
-                .heightIn(min = 36.dp)
-                .shadow(elevation = AgentFlowSpacing.s1u, shape = pillShape, ambientColor = shadowColor, spotColor = shadowColor)
-                .clip(pillShape)
-                .background(tokens.s2, pillShape)
-                .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = tokens.line2)
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (pill.tone == StatusTone.DONE) {
-                Icon(DsIcons.Device, null, Modifier.size(18.dp), tint = textColor)
-            } else {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+        if (pill.tone == StatusTone.DONE) {
+            Box(
+                modifier = Modifier
+                    .size(AgentFlowComponentSize.controlMd)
+                    .clip(CircleShape)
+                    .background(tokens.s2)
+                    .border(AgentFlowBorder.hairline, tokens.line, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(AgentFlowSpacing.s6u), contentAlignment = Alignment.Center) {
+                    Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = tokens.fg)
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(AgentFlowStartMetrics.statusDot)
+                            .background(toneColor, CircleShape)
+                            .border(AgentFlowStartMetrics.statusBorder, tokens.s2, CircleShape),
+                    )
+                }
             }
-            Text(
-                text = pill.label,
-                style = MaterialTheme.typography.labelLarge,
-                color = textColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        } else {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = AgentFlowComponentSize.controlMd)
+                    .background(tokens.s2, pillShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, pillShape)
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+                Text(
+                    text = pill.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
@@ -898,10 +897,10 @@ private fun HomeIdleCanvas(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                BrandLogo(size = AgentFlowComponentSize.controlMd)
+                BrandLogo(size = AgentFlowStartMetrics.logo)
                 Text(
                     text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    style = MaterialTheme.typography.titleLarge.copy(fontSize = AgentFlowStartMetrics.heading, fontWeight = FontWeight.Bold),
                     color = tokens.fg,
                     textAlign = TextAlign.Center,
                 )
@@ -909,8 +908,8 @@ private fun HomeIdleCanvas(
                     Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 } else {
                     TextButton(onClick = onOpenBots) {
-                        Icon(DsIcons.TabBots, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
-                        Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accent)
+                        Icon(DsIcons.BotFace, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accentTintInk)
+                        Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accentTintInk)
                         Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
                     }
                 }
@@ -1043,7 +1042,7 @@ private fun HomeStarterList(
             items.forEachIndexed { index, item ->
                 if (index == 0 && loadingFirst) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowLegacySpacing.dp56).padding(horizontal = AgentFlowSpacing.s4u),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight).padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
@@ -1069,7 +1068,7 @@ private fun HomeStarterList(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = AgentFlowLegacySpacing.dp56)
+                        .heightIn(min = AgentFlowStartMetrics.cardMinHeight)
                         .clip(groupShape)
                         .background(tokens.s1, groupShape)
                         .border(AgentFlowBorder.hairline, tokens.line, groupShape)
@@ -1106,7 +1105,7 @@ private fun HomeStarterList(
                     }
                     Text(
                         text = item.label,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = tokens.fg,
                         modifier = Modifier.weight(1f),
                     )
@@ -1804,7 +1803,7 @@ private fun HomeComposerContextRow(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = if (selectedProjectId == null) Arrangement.Center else Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -1832,7 +1831,7 @@ private fun HomeComposerContextRow(
                     Text(
                         text = "프로젝트 선택",
                         modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 선택" },
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                         color = tokens.fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1850,7 +1849,7 @@ private fun HomeComposerContextRow(
                 Icon(
                     imageVector = DsIcons.ChevronDown,
                     contentDescription = null,
-                    tint = if (disabled) tokens.fg3 else tokens.accent,
+                    tint = if (disabled) tokens.fg3 else tokens.fg,
                     modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                 )
             }

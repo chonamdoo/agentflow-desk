@@ -654,9 +654,6 @@ fun AgentFlowTabBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
-        val containerColor = tokens.s1
-        val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
-
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -673,12 +670,11 @@ fun AgentFlowTabBar(
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .shadow(elevation = AgentFlowSpacing.s1u, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
                     .clip(capsuleShape)
-                    .background(containerColor, capsuleShape)
+                    .background(tokens.s2, capsuleShape)
                     .border(AgentFlowBorder.hairline, tokens.line, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
-                horizontalArrangement = Arrangement.spacedBy(0.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 tabs.forEachIndexed { index, tab ->
@@ -722,6 +718,7 @@ private fun FloatingDockTabItem(
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
+            .border(AgentFlowBorder.hairline, if (selected) tokens.accent else Color.Transparent, itemShape)
             .semantics { this.selected = selected }
             .clickable(
                 interactionSource = interactionSource,
@@ -731,13 +728,15 @@ private fun FloatingDockTabItem(
             )
             .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowDockMetrics.tabGap, Alignment.CenterVertically),
     ) {
         AgentFlowTabIcon(tab, contentColor = contentColor)
         Text(
             text = tab.label,
             style = MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontSize = AgentFlowDockMetrics.labelSize,
+                lineHeight = AgentFlowDockMetrics.labelHeight,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             ),
             color = contentColor,
             maxLines = 1,

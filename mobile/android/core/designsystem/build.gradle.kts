@@ -13,6 +13,7 @@ fun shellTokens(name: String): Map<*, *> {
 
 val drawer = shellTokens("web-shell")["mobileDrawer"] as Map<*, *>
 val palette = shellTokens("preview")
+val shellColors = (shellTokens("colors")["tokens"] as List<*>).filterIsInstance<Map<*, *>>().associateBy { it["id"] }
 val drawerWidth = drawer["maxWidth"] as Int
 val drawerShare = (drawer["viewportShare"] as Number).toFloat()
 require(drawerWidth > 0 && drawerShare > 0f && drawerShare < 1f)
@@ -26,6 +27,14 @@ android {
         buildConfigField("int", "DRAWER_MAX_WIDTH", drawerWidth.toString())
         buildConfigField("float", "DRAWER_VIEWPORT_SHARE", "${drawerShare}f")
         for (theme in listOf("light", "dark")) {
+            for (name in listOf("s2", "fg", "fg2", "fg3", "fg4", "line", "line2", "action", "tile_bg", "tile_fg", "done")) {
+                val color = (shellColors.getValue(name)[theme] as Map<*, *>)["web"] as String
+                require(color.matches(Regex("#[0-9a-fA-F]{6}")))
+                buildConfigField("int", "SHELL_${name.uppercase()}_${theme.uppercase()}", "0xff${color.drop(1)}")
+            }
+            val canvas = (palette[theme] as Map<*, *>)["canvas"] as String
+            require(canvas.matches(Regex("#[0-9a-fA-F]{6}")))
+            buildConfigField("int", "SHELL_CANVAS_${theme.uppercase()}", "0xff${canvas.drop(1)}")
             val sidebar = (palette[theme] as Map<*, *>)["sidebar"] as String
             require(sidebar.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "DRAWER_${theme.uppercase()}", "0xff${sidebar.drop(1)}")
