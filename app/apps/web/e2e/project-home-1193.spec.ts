@@ -130,8 +130,12 @@ async function expectStartComposer(page: Page, project?: string) {
   const frame = await readableBox(composer);
   await expect(composer.getByTestId("execution-location-bar")).toHaveCount(0);
   await expect(composer.getByText(/읽기 전용/)).toHaveCount(0);
-  await expect(composer.getByRole("button", { name: "@ 멘션" })).toBeVisible();
-  await expect(composer.getByRole("button", { name: "/ 스킬" })).toBeVisible();
+  const more = composer.locator(".message-more");
+  for (const name of ["@ 멘션", "/ 스킬"]) {
+    await expect(composer.getByRole("button", { name })).toBeVisible({
+      visible: !(await more.isVisible()),
+    });
+  }
   await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
   const hint = start.getByTestId("role-first-message-hint");
   await expect(hint).toHaveText(
@@ -213,13 +217,18 @@ async function expectToolbarRow(tools: Locator) {
   expect(buttonRow.length).toBeGreaterThanOrEqual(2);
   const shortcuts = tools.locator(".message-shortcuts button");
   await expect(shortcuts).toHaveCount(2);
-  const mention = await touchBox(shortcuts.first());
-  const slash = await touchBox(shortcuts.last());
-  expect(mention.right).toBeLessThanOrEqual(slash.left);
-  expect(mention.top).toBeCloseTo(slash.top);
-  const first = buttonRow[0];
-  if (!first) throw new Error("Missing composer controls");
-  expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
+  if (await tools.locator(".message-more").isVisible()) {
+    await expect(shortcuts.first()).toBeHidden();
+    await expect(shortcuts.last()).toBeHidden();
+  } else {
+    const mention = await touchBox(shortcuts.first());
+    const slash = await touchBox(shortcuts.last());
+    expect(mention.right).toBeLessThanOrEqual(slash.left);
+    expect(mention.top).toBeCloseTo(slash.top);
+    const first = buttonRow[0];
+    if (!first) throw new Error("Missing composer controls");
+    expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
+  }
   for (const [index, control] of buttonRow.entries()) {
     expect(Math.abs(control.center - (buttonRow[0]?.center ?? Number.NaN))).toBeLessThanOrEqual(1);
     expect(control.left).toBeGreaterThanOrEqual(buttonRow[index - 1]?.right ?? frame.left);
@@ -900,6 +909,8 @@ for (const theme of ["dark", "light"] as const) {
         await page.goto(`${server.url}/projects/${project.id}/new`);
         const name = page.getByTestId("new-session-project-name");
         await expect(name).toContainText(project.name);
+        const more = page.locator(".message-more");
+
         const permissions = page.getByRole("button", { name: "권한", exact: true });
         const draft = page.locator("textarea").first();
         await draft.fill("보내기 전 권한 확인");
@@ -907,6 +918,8 @@ for (const theme of ["dark", "light"] as const) {
         await expect(submit).toBeEnabled();
         await captureOtherSizes("new-session", async () => {
           await readableBox(name);
+          if ((await more.isVisible()) && (await more.getAttribute("aria-expanded")) === "false")
+            await more.tap();
           await touchBox(permissions);
           await touchBox(submit);
         });
