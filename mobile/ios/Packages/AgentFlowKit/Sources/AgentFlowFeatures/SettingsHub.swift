@@ -118,67 +118,63 @@ struct SettingsHub: View {
             parallelReviewAvailable: images.parallelReviewAvailable
         )
         let palette = AgentFlowPalette.resolved(for: scheme)
-        Group {
-            if let page {
-                settings.focused(
-                    on: page,
-                    router: router,
-                    images: images,
-                    onSelectPage: { self.page = $0 }
-                )
-                    .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
-                        Button { self.page = nil } label: {
-                            Label("설정 목록", systemImage: "chevron.left").frame(minHeight: 44)
-                        }
-                        .padding(.horizontal)
-                        .keyboardShortcut(.cancelAction)
-                    }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
-                            if matches.count == 1, let first = matches.first { select(first) }
-                        }
-                        if matches.isEmpty {
-                            EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
-                        }
-                        ForEach(DeskPreference.Group.allCases, id: \.self) { group in
-                            let rows = matches.filter { $0.group == group }
-                            if !rows.isEmpty {
-                                SectionHeading(text: group.rawValue)
-                                VStack(spacing: 0) {
-                                    ForEach(rows) { item in
-                                        Button { select(item) } label: {
-                                            NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
-                                        }
-                                        .buttonStyle(TactileCardButtonStyle())
-                                        if item != rows.last { Divider() }
-                                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
+                    if matches.count == 1, let first = matches.first { select(first) }
+                }
+                if matches.isEmpty {
+                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
+                }
+                ForEach(DeskPreference.Group.allCases, id: \.self) { group in
+                    let rows = matches.filter { $0.group == group }
+                    if !rows.isEmpty {
+                        SectionHeading(text: group.rawValue)
+                        VStack(spacing: 0) {
+                            ForEach(rows) { item in
+                                Button { select(item) } label: {
+                                    NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
                                 }
-                                .agentFlowCard()
+                                .buttonStyle(TactileCardButtonStyle())
+                                if item != rows.last { Divider() }
                             }
                         }
-                    }.padding(AgentFlowSpace.u4).padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+                        .agentFlowCard()
+                    }
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .navigationTitle("설정")
-                .screenBackground(palette)
-            }
+            }.padding(AgentFlowSpace.u4).padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
-        .task(id: request) {
-            models = nil
-            failure = nil
-            loadedRequest = request
-            do {
-                guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
-                let result = try await client.modelSettings()
-                guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
-                models = result
-            } catch {
-                guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
-                failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
-            }
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("설정")
+        .screenBackground(palette)
+        .navigationDestination(item: $page) { detail in
+            settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
+                .task(id: request) { await loadModels(for: request) }
+                .onKeyPress(.escape) {
+                    page = nil
+                    return .handled
+                }
         }
+        .task(id: request) { await loadModels(for: request) }
+    }
+
+    private func loadModels(for request: ModelRequest) async {
+        let connection = settings.connection
+        let state = connection.state
+        guard loadedRequest != request, request.scope == DirectoryScope(state), request.session.accepts(connection) else { return }
+        models = nil
+        failure = nil
+        loadedRequest = nil
+        do {
+            guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
+            let result = try await client.modelSettings()
+            guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
+            models = result
+        } catch {
+            guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
+            failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+        }
+        loadedRequest = request
     }
 
     private func select(_ item: DeskPreference) {
