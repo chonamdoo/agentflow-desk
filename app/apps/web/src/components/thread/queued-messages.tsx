@@ -18,6 +18,7 @@ import {
 } from "@/lib/offline-guard";
 import { useSnapshotData } from "@/lib/queries";
 import { queueKey, queuePosition, senderLabel, useQueuedMessages } from "@/lib/queue";
+import { matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 
 const LONG_WAIT_MS = 10 * 60_000;
@@ -193,7 +194,7 @@ function QueuedRow({
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setDraft(null);
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) save();
+                if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter")) save();
               }}
               className="min-h-16 text-xs"
             />

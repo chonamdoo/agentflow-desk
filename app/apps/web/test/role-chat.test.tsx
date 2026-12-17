@@ -96,7 +96,6 @@ describe("RoleChat before the role session exists", () => {
       key: "M",
       code: "KeyM",
       ctrlKey: true,
-      metaKey: true,
       shiftKey: true,
     });
     expect(mic.getAttribute("aria-pressed")).toBe("true");

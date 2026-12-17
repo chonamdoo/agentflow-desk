@@ -12,7 +12,7 @@ import {
   rangeLabel,
 } from "@/lib/diff-review";
 import { sendToSession } from "@/lib/send-to-session";
-import { formatCombo } from "@/lib/shortcuts";
+import { formatCombo, matchesCombo } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import {
   currentRange,
@@ -214,7 +214,7 @@ function CommentCard({
                 e.stopPropagation();
                 cancel(sessionId, comment.id);
               }
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
                 save(sessionId, comment.id);
               }

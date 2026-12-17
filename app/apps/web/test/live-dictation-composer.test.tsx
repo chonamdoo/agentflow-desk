@@ -186,10 +186,8 @@ describe("live dictation in the composer", () => {
 });
 
 describe("push-to-talk", () => {
-  // Ctrl+Shift+Space as the shortcut recorder in Settings > Voice saves it. Both modifier
-  // flags are set so the combo's `mod` matches on any platform.
   const COMBO = "mod+shift+space";
-  const held = { key: " ", code: "Space", ctrlKey: true, metaKey: true, shiftKey: true };
+  const held = { key: " ", code: "Space", ctrlKey: true, shiftKey: true };
 
   it("starts on keydown and stops when the main key is released", async () => {
     let handlers: Parameters<SpeechToText["start"]>[0] | undefined;
@@ -215,10 +213,10 @@ describe("push-to-talk", () => {
 
     act(() => handlers?.onText({ final: "the flaky test", draft: "" }));
     // Letting go of a modifier first keeps listening; only the main key ends it.
-    fireEvent.keyUp(window, { key: "Shift", code: "ShiftLeft", ctrlKey: true, metaKey: true });
+    fireEvent.keyUp(window, { key: "Shift", code: "ShiftLeft", ctrlKey: true });
     expect(engine.stop).not.toHaveBeenCalled();
     expect(mic().getAttribute("aria-pressed")).toBe("true");
-    fireEvent.keyUp(window, { key: " ", code: "Space", ctrlKey: true, metaKey: true });
+    fireEvent.keyUp(window, { key: " ", code: "Space", ctrlKey: true });
     expect(engine.stop).toHaveBeenCalledTimes(1);
     expect(mic().getAttribute("aria-pressed")).toBe("false");
     expect(textbox().value).toBe("Fix the flaky test");

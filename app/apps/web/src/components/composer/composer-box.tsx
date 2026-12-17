@@ -13,6 +13,7 @@ import {
 import { toast } from "sonner";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
+import { matchesCombo } from "@/lib/shortcuts";
 import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
@@ -58,8 +59,8 @@ export const draftInput = (draft: Draft): UserInputInit => ({
 
 /** Enter sends; Shift+Enter and IME composition keep typing. */
 export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
-  e.key === "Enter" &&
-  !e.shiftKey &&
+  !e.repeat &&
+  (matchesCombo(e.nativeEvent, "enter") || matchesCombo(e.nativeEvent, "mod+enter")) &&
   !e.nativeEvent.isComposing &&
   e.keyCode !== 229 &&
   e.nativeEvent.keyCode !== 229;

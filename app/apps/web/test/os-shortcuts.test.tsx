@@ -88,6 +88,54 @@ describe("OS-aware keyboard shortcuts", () => {
     expect(matchesCombo(key({ key: "/" }), "/", { mac: false })).toBe(true);
   });
 
+  it.each([true, false])("rejects mixed and composing key events on mac=%s", (mac) => {
+    const event = {
+      key: "ㅏ",
+      code: "KeyK",
+      metaKey: mac,
+      ctrlKey: !mac,
+      altKey: false,
+      shiftKey: false,
+    };
+    expect(matchesCombo(event, "mod+k", { mac })).toBe(true);
+    expect(matchesCombo({ ...event, metaKey: true, ctrlKey: true }, "mod+k", { mac })).toBe(false);
+    expect(matchesCombo({ ...event, isComposing: true }, "mod+k", { mac })).toBe(false);
+    expect(matchesCombo({ ...event, keyCode: 229 }, "mod+k", { mac })).toBe(false);
+    expect(
+      matchesCombo({ ...event, key: ".", code: "Period", shiftKey: true }, "mod+.", { mac }),
+    ).toBe(false);
+    expect(matchesCombo({ ...event, key: "Enter", code: "Enter" }, "mod+enter", { mac })).toBe(
+      true,
+    );
+    expect(
+      matchesCombo(
+        { ...event, key: "Enter", code: "Enter", metaKey: !mac, ctrlKey: mac },
+        "mod+enter",
+        { mac },
+      ),
+    ).toBe(false);
+  });
+  it("recognizes Option characters and skips AltGraph", () => {
+    const event = {
+      key: "µ",
+      code: "KeyM",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: true,
+      shiftKey: false,
+    };
+    expect(matchesCombo(event, "alt+m", { mac: true })).toBe(true);
+    expect(matchesCombo({ ...event, key: "Dead", code: "KeyI" }, "alt+i", { mac: true })).toBe(
+      true,
+    );
+    expect(
+      matchesCombo(
+        { ...event, key: ".", code: "Period", ctrlKey: true, getModifierState: () => true },
+        GLOBAL_HALT_COMBO,
+        { mac: false },
+      ),
+    ).toBe(false);
+  });
   it("renders SettingsShortcuts with active OS indicator and macOS/Windows toggle", () => {
     renderWithClient(<SettingsShortcuts />);
 
