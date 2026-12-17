@@ -75,7 +75,7 @@ data class HomeStarterItem(
 fun resolveHomeComposerPermissionMode(
     writable: Boolean,
     selectedProject: RegisteredProject?,
-): HomeComposerPermissionMode {
+): HomeComposerPermissionMode? {
     if (!writable) {
         return HomeComposerPermissionMode(
             label = "읽기 전용",
@@ -85,7 +85,7 @@ fun resolveHomeComposerPermissionMode(
         )
     }
     val projectName = selectedProject?.name ?: "선택한 프로젝트"
-    return when (val rawAutonomy = selectedProject?.autonomy?.trim()?.lowercase()) {
+    return when (selectedProject?.autonomy?.trim()?.lowercase()) {
         "readonly", "read_only", "read-only" -> HomeComposerPermissionMode(
             label = "읽기 전용",
             detail = "${projectName}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
@@ -110,12 +110,7 @@ fun resolveHomeComposerPermissionMode(
             isReadOnly = false,
             policyLabel = "전체 허용 (full)",
         )
-        else -> HomeComposerPermissionMode(
-            label = "서버 정책",
-            detail = "선택된 프로젝트와 서버 기본 자율 정책에 따라 자동 수정 또는 승인 후 수정이 적용됩니다.",
-            isReadOnly = false,
-            policyLabel = rawAutonomy?.takeIf { it.isNotBlank() } ?: "서버 기본 정책",
-        )
+        else -> null
     }
 }
 
