@@ -9984,8 +9984,12 @@ impl DeskApp {
                 }
             }
             BackendMsg::RoomHoldResult(req, result) => {
-                self.bots_pane
-                    .update(cx, |pane, cx| pane.finish_hold(req, result, cx));
+                if let Some(room_id) = self
+                    .bots_pane
+                    .update(cx, |pane, cx| pane.finish_hold(req, result, cx))
+                {
+                    self.backend.load_room(room_id);
+                }
             }
             BackendMsg::RoomDelivery {
                 generation: issued,

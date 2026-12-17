@@ -679,7 +679,8 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.heldExecutions[id] = result
-            return ReduceResult(state: next)
+            let effects: [RoomDetailEffect] = result == .accepted ? [.fetchRoom(roomId: context.roomId)] : []
+            return ReduceResult(state: next, effects: effects)
         case .retryDelivery(let record), .discardDelivery(let record):
             guard let context = next.delivery, context.roomId == next.roomId,
                   next.pending == record, !next.isSending else { return ReduceResult(state: next) }

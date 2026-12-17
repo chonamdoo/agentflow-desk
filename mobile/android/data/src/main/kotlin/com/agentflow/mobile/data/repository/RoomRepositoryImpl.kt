@@ -151,7 +151,7 @@ class RoomRepositoryImpl @Inject constructor(
         context: RoomDeliveryContext,
         id: String,
         resumeToken: String?,
-    ): Result<HeldExecutionState> = runCatching {
+    ): Result<HeldExecutionState> = runSuspendCatching {
         val (host, endpoint) = endpoint()
         if (!MobileScope.isMobileOwner(host.scope) ||
             RoomDeliveryKey(host, endpoint, context.roomId, context.scope).context != context
@@ -168,7 +168,7 @@ class RoomRepositoryImpl @Inject constructor(
             throw UnauthorizedSessionException()
         }
         if (!response.isSuccessful || registry.snapshot() !== endpoint || !isCurrentDelivery(context)) {
-            return@runCatching HeldExecutionState.Unknown
+            return@runSuspendCatching HeldExecutionState.Unknown
         }
         val reply = response.body()
         fun field(name: String) = (reply?.get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content

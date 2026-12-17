@@ -99,13 +99,17 @@ class RoomOwnerCardsViewModelAndReducerTest {
     @Test
     fun heldExecutionRequiresAnExplicitResumeAndIgnoresDuplicateTaps() = runTest(mainDispatcher) {
         val calls = mutableListOf<String?>()
+        var roomReads = 0
         val room = RoomSummary(
             roomId = "r", name = "방", mode = "coordinator", memberCount = 2, turnSeq = 1, maxHops = 6,
             chainStatus = "idle", state = "IDLE",
             messages = listOf(RoomMessage("m", "r", senderRole = "user", heldClientMessageId = "c")),
         )
         val repo = object : TestRoomRepository {
-            override suspend fun getRoom(roomId: String) = Result.success(room)
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> {
+                roomReads++
+                return Result.success(room)
+            }
             override suspend fun checkHeldExecution(
                 context: RoomDeliveryContext,
                 id: String,
@@ -133,12 +137,14 @@ class RoomOwnerCardsViewModelAndReducerTest {
         repeat(2) { vm.checkExecution(context, "c", false) }
         runCurrent()
         assertEquals(listOf<String?>(null), calls)
+        val readsBeforeResume = roomReads
         repeat(2) { vm.checkExecution(context, "c", true) }
         runCurrent()
         vm.checkExecution(context, "c", true)
         vm.checkExecution(context, "c", false)
         runCurrent()
         assertEquals(listOf(null, "ticket"), calls)
+        assertEquals(readsBeforeResume + 1, roomReads)
         assertEquals(HeldExecutionState.Accepted, vm.state.value.heldExecutions["c"])
         vm.resetConnection()
         assertTrue(vm.state.value.heldExecutions.isEmpty())

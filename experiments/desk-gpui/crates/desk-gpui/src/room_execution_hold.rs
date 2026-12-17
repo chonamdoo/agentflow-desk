@@ -19,7 +19,11 @@ pub struct Request {
 pub(super) enum Hold {
     #[default]
     Check,
-    Waiting(Arc<()>),
+    Waiting {
+        operation: Arc<()>,
+        resume: bool,
+    },
+    Reserved,
     Ready(String),
     Accepted,
     Retry,
@@ -29,22 +33,35 @@ impl Hold {
     fn begin(&mut self, resume: bool) -> Option<(Arc<()>, Option<String>)> {
         let token = match (&*self, resume) {
             (Self::Ready(token), true) => Some(token.clone()),
-            (Self::Check | Self::Retry, false) => None,
+            (Self::Check | Self::Reserved | Self::Retry, false) => None,
             _ => return None,
         };
         let operation = Arc::new(());
-        *self = Self::Waiting(operation.clone());
+        *self = Self::Waiting {
+            operation: operation.clone(),
+            resume,
+        };
         Some((operation, token))
     }
 
-    fn finish(&mut self, operation: &Arc<()>, result: Option<RoomExecutionStatus>) {
-        if matches!(self, Self::Waiting(current) if Arc::ptr_eq(operation, current)) {
-            *self = match result {
-                Some(RoomExecutionStatus::Accepted) => Self::Accepted,
-                Some(RoomExecutionStatus::Resumable(token)) => Self::Ready(token),
-                _ => Self::Retry,
-            };
+    fn finish(&mut self, operation: &Arc<()>, result: Option<RoomExecutionStatus>) -> bool {
+        let Self::Waiting {
+            operation: current,
+            resume,
+        } = self
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(operation, current) {
+            return false;
         }
+        *self = match result {
+            Some(RoomExecutionStatus::Accepted) => Self::Accepted,
+            Some(RoomExecutionStatus::Resumable(token)) if !*resume => Self::Ready(token),
+            Some(RoomExecutionStatus::Reserved) if !*resume => Self::Reserved,
+            _ => Self::Retry,
+        };
+        matches!(self, Self::Accepted)
     }
 }
 
@@ -79,7 +96,7 @@ impl BotsPane {
         req: Request,
         result: Option<RoomExecutionStatus>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         if let Some(delivery) = self.room_deliveries.get_mut(&req.room_id)
             && delivery
                 .session
@@ -87,9 +104,16 @@ impl BotsPane {
                 .is_some_and(|s| s.generation == req.session.generation && s.matches(&req.session))
             && let Some(state) = delivery.holds.get_mut(&req.client_id)
         {
-            state.finish(&req.operation, result);
+            let accepted = state.finish(&req.operation, result);
             cx.notify();
+            if accepted
+                && self.connected
+                && self.selection.active_room_id() == Some(req.room_id.as_str())
+            {
+                return Some(req.room_id);
+            }
         }
+        None
     }
 
     pub(super) fn render_execution_hold(
@@ -115,7 +139,7 @@ impl BotsPane {
                 .min_w_0()
                 .child("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요."),
         );
-        if matches!(state, Some(Hold::Waiting(_))) {
+        if matches!(state, Some(Hold::Waiting { .. })) {
             row = row.child("처리 중…");
         } else if let Some(session) = self.hold_session(&id, &client_id).cloned()
             && let Some(send) = self.on_hold.clone()
@@ -160,7 +184,9 @@ impl BotsPane {
             );
         }
         let mut panel = render_muted_note_panel(palette).child(row);
-        if matches!(state, Some(Hold::Retry)) {
+        if matches!(state, Some(Hold::Reserved)) {
+            panel = panel.child("실행을 준비하고 있어요.");
+        } else if matches!(state, Some(Hold::Retry)) {
             panel = panel.child("실행 여부를 확인할 수 없어요. 상태를 다시 확인해 주세요.");
         }
         Some(panel)
@@ -170,6 +196,27 @@ impl BotsPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_and_failed_resume_require_a_fresh_check() {
+        let mut hold = Hold::default();
+        let (check, _) = hold.begin(false).unwrap();
+        assert!(!hold.finish(&check, Some(RoomExecutionStatus::Reserved)));
+        assert!(matches!(hold, Hold::Reserved));
+        assert!(hold.begin(true).is_none());
+        let (check, _) = hold.begin(false).unwrap();
+        hold.finish(&check, Some(RoomExecutionStatus::Resumable("once".into())));
+        let (resume, _) = hold.begin(true).unwrap();
+        assert!(!hold.finish(
+            &resume,
+            Some(RoomExecutionStatus::Resumable("stale".into()))
+        ));
+        assert!(matches!(hold, Hold::Retry));
+        assert!(hold.begin(true).is_none());
+        let (check, _) = hold.begin(false).unwrap();
+        assert!(hold.finish(&check, Some(RoomExecutionStatus::Accepted)));
+        assert!(!hold.finish(&check, Some(RoomExecutionStatus::Accepted)));
+    }
 
     #[test]
     fn double_click_and_late_status_never_trigger_resume() {

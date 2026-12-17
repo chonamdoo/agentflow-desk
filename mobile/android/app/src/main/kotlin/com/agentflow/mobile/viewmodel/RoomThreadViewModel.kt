@@ -325,6 +325,10 @@ class RoomThreadViewModel @Inject constructor(
             if (latest.delivery != context || latest.heldExecutions[id] !== checking) return@launch
             val status = if (roomRepository.isCurrentDelivery(context)) result else HeldExecutionState.Unknown
             mutableState.value = latest.copy(heldExecutions = latest.heldExecutions.toPersistentMap().putting(id, status))
+            if (status is HeldExecutionState.Accepted) {
+                deliveryRevision++
+                refresh()
+            }
         }
     }
 

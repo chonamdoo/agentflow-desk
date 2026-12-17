@@ -24,6 +24,7 @@ import * as roomOutboxModule from "@/components/bots/room-outbox";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { useLocaleStore } from "@/stores/locale";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
 const SAMPLE_BOTS: BotRosterItem[] = [
@@ -961,7 +962,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       .mockResolvedValueOnce({ ok: false, error: "lost" })
       .mockResolvedValueOnce({ ok: false, statusCode: 403, error: "revoked" });
     const client = createMockClient();
-    const view = (scope: string, state = "IDLE") => (
+    const view = (scope: string, state = "IDLE", foreignId?: string) => (
       <ClientProvider client={client}>
         <BotWorkspace
           bots={SAMPLE_BOTS}
@@ -974,6 +975,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
               roomSendScope: scope,
               state,
               turnSeq: 4,
+              messages: foreignId
+                ? [
+                    normalizeRoomMessageRow({
+                      roomId: "other-room",
+                      messageId: "foreign",
+                      senderRole: "user",
+                      content: "외부 대화",
+                      executionHold: { reason: "sender_corrected", clientMessageId: foreignId },
+                    }),
+                  ]
+                : [],
             },
           ]}
           needsYouCards={[]}
@@ -999,7 +1011,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await waitFor(() => expect(input.disabled).toBe(false));
     expect(input.value).toBe("");
     expect(screen.queryByText("같은 요청 다시 보내기")).toBeNull();
-    rerender(view(scopeA, "HALTED_LOOP"));
+    rerender(view(scopeA, "HALTED_LOOP", send.mock.calls[0]?.[1].clientMessageId));
     fireEvent.click(screen.getByText("같은 요청 다시 보내기"));
     await screen.findByText("conflict");
     expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
@@ -1188,13 +1200,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       content: "보류한 메시지",
       executionHold: hold,
     });
-    const view = (scope?: string) => (
+    const view = (scope?: string, state = "IDLE") => (
       <ClientProvider client={client}>
         <BotWorkspace
           bots={SAMPLE_BOTS}
           rooms={[
             {
               roomId: "hold-room",
+              state,
               roomSendScope: scope,
               name: "모임",
               memberCount: 1,
@@ -1212,6 +1225,7 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         />
       </ClientProvider>
     );
+    useLocaleStore.setState({ language: "ko" });
     const { rerender } = render(view());
     expect(screen.queryByText("상태 확인")).toBeNull();
     rerender(view(roomSendScope));
@@ -1257,6 +1271,10 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     });
     expect(send).not.toHaveBeenCalled();
     expect(refresh).toHaveBeenCalledWith("hold-room");
+    rerender(view(roomSendScope, "HALTED_LOOP"));
+    rerender(view(roomSendScope));
+    act(() => useLocaleStore.setState({ language: "en" }));
+    await screen.findByText("Run request accepted.");
   });
 
   it("resumes only after confirmation, rechecks after failure, and ignores late scope responses", async () => {
@@ -1437,9 +1455,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     },
   );
 
-  it.each(["new text with attachment", "same text without attachment"])(
+  it.each([
+    "new text with attachment",
+    "same text without attachment",
+    "same text after a sender correction",
+  ])(
     "preserves the next draft when clearing the accepted receipt is slow (%s)",
     async (variant) => {
+      const held = variant === "same text after a sender correction";
       const clearing = Promise.withResolvers<void>();
       const clear = vi.fn().mockReturnValue(clearing.promise);
       const scope = "6".repeat(64);
@@ -1469,6 +1492,17 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
             rooms={[
               {
                 roomId: "slow",
+                messages: held
+                  ? [
+                      normalizeRoomMessageRow({
+                        roomId: "slow",
+                        messageId: "held",
+                        senderRole: "user",
+                        content: "첫 번째 글",
+                        executionHold: { reason: "sender_corrected", clientMessageId: id },
+                      }),
+                    ]
+                  : [],
                 name: "검토",
                 memberCount: 1,
                 activeChainStatus: "idle",
@@ -1486,7 +1520,14 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
         </ClientProvider>,
       );
       const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
-      fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
+      if (held) {
+        await waitFor(() => expect(input.value).toBe("첫 번째 글"));
+        vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
+        expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull();
+        fireEvent.click(await screen.findByText("Check status"));
+      } else {
+        fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
+      }
       await waitFor(() => expect(clear).toHaveBeenCalledWith(id));
       await waitFor(() => expect(input.disabled).toBe(false));
       const calls = refresh.mock.calls.length;

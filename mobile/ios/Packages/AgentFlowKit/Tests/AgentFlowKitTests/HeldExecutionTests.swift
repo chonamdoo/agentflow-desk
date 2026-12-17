@@ -25,6 +25,9 @@ final class HeldExecutionTests: XCTestCase {
             return XCTFail("상태 확인 이외의 호출")
         }
         XCTAssertTrue(reducer.reduce(state: first.state, intent: lookup).effects.isEmpty)
+        let interrupted = reducer.reduce(state: first.state, intent: .executionChecked(context, "c", firstId, .unknown))
+        XCTAssertTrue(interrupted.effects.isEmpty)
+        XCTAssertEqual(reducer.reduce(state: interrupted.state, intent: lookup).effects.count, 1)
         let answer = RoomDetailIntent.executionChecked(context, "c", firstId, .resumable("ticket"))
         let switched = reducer.reduce(state: first.state, intent: .open(roomId: "other")).state
         XCTAssertTrue(reducer.reduce(state: switched, intent: answer).state.heldExecutions.isEmpty)
@@ -35,7 +38,9 @@ final class HeldExecutionTests: XCTestCase {
             return XCTFail("재개 요청이 일치하지 않음")
         }
         XCTAssertTrue(reducer.reduce(state: second.state, intent: resume).effects.isEmpty)
-        state = reducer.reduce(state: second.state, intent: .executionChecked(context, "c", secondId, .accepted)).state
+        let accepted = reducer.reduce(state: second.state, intent: .executionChecked(context, "c", secondId, .accepted))
+        XCTAssertEqual(accepted.effects, [.fetchRoom(roomId: "r")])
+        state = accepted.state
         XCTAssertEqual(state.heldExecutions["c"], .accepted)
         XCTAssertTrue(reducer.reduce(state: state, intent: resume).effects.isEmpty)
         XCTAssertTrue(reducer.reduce(state: state, intent: lookup).effects.isEmpty)

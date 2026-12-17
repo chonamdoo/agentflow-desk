@@ -647,7 +647,12 @@ public final class AppStores {
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
             let connection = selfRoomConnection.current
             Task {
-                guard connection == selfRoomConnection.current else { return }
+                guard connection == selfRoomConnection.current else {
+                    if case let .requestExecution(context, id, request, _) = effect {
+                        dispatch(.executionChecked(context, id, request, .unknown))
+                    }
+                    return
+                }
                 @MainActor func current(_ context: RoomDeliveryContext) async -> Bool {
                     let matches = await roomRepo.isCurrentDelivery(context)
                     guard connection == selfRoomConnection.current else { return false }
@@ -781,14 +786,22 @@ public final class AppStores {
                     )
                     await finish(delivery, request: request)
                 case .requestExecution(let context, let id, let request, let token):
-                    guard await current(context) else { return }
+                    let unavailable = RoomDetailIntent.executionChecked(context, id, request, .unknown)
+                    guard await current(context) else {
+                        dispatch(unavailable)
+                        return
+                    }
                     let result: HeldExecutionState
                     do {
                         result = try await roomRepo.checkHeldExecution(context, id: id, resumeToken: token)
                     } catch {
                         result = .unknown
                     }
-                    guard await current(context) else { return }
+                    guard await current(context) else {
+                        dispatch(unavailable)
+                        return
+                    }
+                    if result == .accepted { deliveryChanges[context.roomId, default: 0] += 1 }
                     dispatch(.executionChecked(context, id, request, result))
                 case .retryDelivery(let context, let record):
                     await finish(context, retry: record)

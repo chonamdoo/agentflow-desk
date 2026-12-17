@@ -604,7 +604,6 @@ data class ExecutionHoldDto(val reason: String? = null, val clientMessageId: Str
 
 @Serializable
 data class RoomMessageDto(
-    val executionHold: ExecutionHoldDto? = null,
     val messageId: String = "",
     val msgId: String = "",
     val roomId: String = "",
@@ -632,6 +631,7 @@ data class RoomMessageDto(
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)
     val toolCalls: List<BotToolEventDto> = emptyList(),
+    val executionHold: ExecutionHoldDto? = null,
 )
 
 @Serializable

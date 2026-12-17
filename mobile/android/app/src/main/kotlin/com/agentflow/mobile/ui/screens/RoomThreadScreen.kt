@@ -1892,15 +1892,25 @@ private fun RoomEditorSheetBody(
 @Composable
 private fun HeldExecutionCard(status: HeldExecutionState?, enabled: Boolean, request: (Boolean) -> Unit) {
     if (status is HeldExecutionState.Accepted) return
+    val tokens = AgentFlowTokens.colors
     DsCard(modifier = Modifier.fillMaxWidth()) {
-        Text("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.")
-        if (status is HeldExecutionState.Unknown) Text("상태를 확인할 수 없어요. 다시 확인해 주세요.")
-        if (status is HeldExecutionState.Waiting) Text("접수 대기 중이에요.")
-        if (status is HeldExecutionState.Checking) {
-            Text("상태 확인 중")
-        } else {
-            val resume = status is HeldExecutionState.Resumable
-            SecondaryActionButton(if (resume) "다시 실행" else "상태 확인", { request(resume) }, enabled = enabled)
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Text(
+                "보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg,
+            )
+            val detail = when (status) {
+                is HeldExecutionState.Unknown -> "상태를 확인할 수 없어요. 다시 확인해 주세요."
+                is HeldExecutionState.Waiting -> "접수 대기 중이에요."
+                is HeldExecutionState.Checking -> "상태 확인 중"
+                else -> null
+            }
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+            if (status !is HeldExecutionState.Checking) {
+                val resume = status is HeldExecutionState.Resumable
+                SecondaryActionButton(if (resume) "다시 실행" else "상태 확인", { request(resume) }, enabled = enabled)
+            }
         }
     }
 }

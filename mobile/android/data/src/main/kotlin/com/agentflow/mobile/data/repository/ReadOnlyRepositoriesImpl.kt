@@ -517,7 +517,7 @@ class ProjectSessionRepositoryImpl @Inject constructor(
     }
 }
 
-private inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
+internal inline fun <T> runSuspendCatching(block: () -> T): Result<T> = try {
     Result.success(block())
 } catch (e: CancellationException) {
     throw e

@@ -1462,19 +1462,22 @@ fn validate_room_id(room_id: &str) -> Result<&str, DeskError> {
 pub enum RoomExecutionStatus {
     Accepted,
     Resumable(String),
-    Pending,
+    Reserved,
+    Unknown,
 }
 
 impl RoomExecutionStatus {
-    fn parse(value: Value) -> Result<Self, DeskError> {
+    fn parse(value: Value, resume: bool) -> Result<Self, DeskError> {
         match value["status"].as_str() {
             Some("accepted") => Ok(Self::Accepted),
+            _ if resume => Ok(Self::Unknown),
+            Some("reserved") => Ok(Self::Reserved),
             Some("resumable") => value["resumeToken"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| Self::Resumable(s.to_owned()))
                 .ok_or_else(|| DeskError::Protocol("실행 정보가 누락됐어요.".into())),
-            _ => Ok(Self::Pending),
+            _ => Ok(Self::Unknown),
         }
     }
 }
@@ -1675,7 +1678,10 @@ impl DeskClient {
             .send()
             .await
             .map_err(|e| DeskError::Transport(e.to_string()))?;
-        RoomExecutionStatus::parse(decode_json_response(response).await?)
+        RoomExecutionStatus::parse(
+            decode_json_response(response).await?,
+            resume_token.is_some(),
+        )
     }
 
     /// Calls `POST /api/rooms/:roomId/advance`.
@@ -2697,21 +2703,34 @@ mod held_message_tests {
 
     #[test]
     fn resume_requires_both_status_and_a_nonempty_token() {
+        for status in ["resumable", "reserved", "unknown"] {
+            assert!(matches!(
+                RoomExecutionStatus::parse(json!({"status":status,"resumeToken":"new"}), true),
+                Ok(RoomExecutionStatus::Unknown)
+            ));
+        }
+        assert!(matches!(
+            RoomExecutionStatus::parse(json!({"status":"unknown"}), false),
+            Ok(RoomExecutionStatus::Unknown)
+        ));
         for token in [json!(null), json!(""), json!(" ")] {
             assert!(
-                RoomExecutionStatus::parse(json!({"status":"resumable","resumeToken":token}))
-                    .is_err()
+                RoomExecutionStatus::parse(
+                    json!({"status":"resumable","resumeToken":token}),
+                    false
+                )
+                .is_err()
             );
         }
         assert!(
-            matches!(RoomExecutionStatus::parse(json!({"status":"resumable","resumeToken":"t"})), Ok(RoomExecutionStatus::Resumable(t)) if t=="t")
+            matches!(RoomExecutionStatus::parse(json!({"status":"resumable","resumeToken":"t"}), false), Ok(RoomExecutionStatus::Resumable(t)) if t=="t")
         );
         assert!(matches!(
-            RoomExecutionStatus::parse(json!({"status":"reserved","resumeToken":"t"})),
-            Ok(RoomExecutionStatus::Pending)
+            RoomExecutionStatus::parse(json!({"status":"reserved","resumeToken":"t"}), false),
+            Ok(RoomExecutionStatus::Reserved)
         ));
         assert!(matches!(
-            RoomExecutionStatus::parse(json!({"status":"accepted"})),
+            RoomExecutionStatus::parse(json!({"status":"accepted"}), false),
             Ok(RoomExecutionStatus::Accepted)
         ));
     }

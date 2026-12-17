@@ -991,6 +991,18 @@ export function resolveRoomWorkspaceLabel(
   return parts[parts.length - 1] ?? null;
 }
 
+function roomHasExecutionHold(room: BotRoomSummary, clientMessageId: string | undefined) {
+  return Boolean(
+    room.roomSendScope &&
+      clientMessageId &&
+      room.messages?.some(
+        (message) =>
+          message.roomId === room.roomId &&
+          message.executionHold?.clientMessageId === clientMessageId,
+      ),
+  );
+}
+
 function isUserRoomMessage(msg: Pick<BotRoomMessageRow, "senderRole">): boolean {
   const normalized = msg.senderRole.trim().toLowerCase();
   return normalized === "user" || normalized === "owner";
@@ -2139,9 +2151,7 @@ export function BotWorkspace({
     if (
       pending &&
       (pending.deliveryState !== "retryable" ||
-        room.messages?.some(
-          (message) => message.executionHold?.clientMessageId === pending.payload.clientMessageId,
-        ))
+        roomHasExecutionHold(room, pending.payload.clientMessageId))
     )
       return;
     const attachedRoomMaterial = roomMaterialRef;
@@ -4780,11 +4790,7 @@ export function BotWorkspace({
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);
               const pendingRetry = promptLocked ? null : roomOutbox.getPending(draftKey);
               const retry = pendingRetry?.payload;
-              const heldRetry =
-                retry &&
-                baseRoomMessages.some(
-                  (message) => message.executionHold?.clientMessageId === retry.clientMessageId,
-                );
+              const heldRetry = roomHasExecutionHold(activeRoom, retry?.clientMessageId);
               const retryBlockedByLaunchState =
                 pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
               const canResumeDelivery =
@@ -5235,19 +5241,18 @@ export function BotWorkspace({
                                 <RoomExecutionHoldNotice
                                   key={JSON.stringify([
                                     draftEpoch,
+                                    activeRoom.roomId,
                                     scope,
                                     msg.executionHold.clientMessageId,
                                   ])}
                                   hold={msg.executionHold}
                                   roomId={activeRoom.roomId}
                                   scope={scope}
-                                  locked={
-                                    deliveryLocked ||
-                                    activeRoomSendBusy ||
-                                    roomOutbox.restoring ||
-                                    composerMode === "blocked" ||
-                                    checkingDelivery
+                                  locked={deliveryLocked || composerMode === "blocked"}
+                                  busy={
+                                    activeRoomSendBusy || roomOutbox.restoring || checkingDelivery
                                   }
+                                  promptRevision={roomPromptRevision}
                                   outbox={roomOutbox}
                                   onAccepted={(payload) => {
                                     if (payload) clearDeliveredDraft(scope, payload);
