@@ -277,10 +277,17 @@ confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("ch
         .max_string_len
         .max(unverified_text.len());
     const FORMAT_AND_DISPLAY_PASSES: usize = 4;
+    const TEXT_COLUMN_CARD_LEAVES: usize = 3;
+    const HEADING_BRANCHES: usize = 2;
+    const SPACING_VARIANTS: usize = 2;
+    const LIST_RECOMMENDATION_CONFIRM_PREFIXES: usize = 3;
+    const UNVERIFIED_TEXT_PASSES: usize = FORMAT_AND_DISPLAY_PASSES
+        + TEXT_COLUMN_CARD_LEAVES
+        + HEADING_BRANCHES * SPACING_VARIANTS * LIST_RECOMMENDATION_CONFIRM_PREFIXES;
     config.work_limits.max_evaluated_bytes = config
         .work_limits
         .max_evaluated_bytes
-        .saturating_add(FORMAT_AND_DISPLAY_PASSES.saturating_mul(unverified_text.len()));
+        .saturating_add(UNVERIFIED_TEXT_PASSES.saturating_mul(unverified_text.len()));
     payload.data_model.as_mut()?["unverifiedText"] = Value::String(unverified_text);
     let checked = validate_wire_messages(
         &compiled.to_wire_json_messages(),
@@ -1017,15 +1024,12 @@ mod tests {
     #[test]
     fn choice_template_rejects_reserved_and_generated_id_collisions() {
         for id in ["root", "confirm", "c_a", "pick_a", "t_a"] {
-            let blocks = build(&choice_fence(
-                "title",
-                "A",
-                json!({
-                    "options": [{"id":"a","title":"A"},{"id":id,"title":"B"}]
-                }),
-            ));
-            assert_eq!(blocks[0]["block"]["content"]["options"][1]["id"], id);
-            assert!(blocks[0].get("a2ui").is_none(), "{id}");
+            for ids in [["a", id], [id, "a"]] {
+                let options = ids.map(|option_id| json!({"id":option_id,"title":option_id}));
+                let blocks = build(&choice_fence("title", "A", json!({"options": options})));
+                assert_eq!(blocks[0]["block"]["content"]["options"], json!(options));
+                assert!(blocks[0].get("a2ui").is_none(), "{ids:?}");
+            }
         }
         let duplicates =
             json!({"kind":"choice_list","options":[{"id":"a","title":"A"},{"id":"a","title":"B"}]});
