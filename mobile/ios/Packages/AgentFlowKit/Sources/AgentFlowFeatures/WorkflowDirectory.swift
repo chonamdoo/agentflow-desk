@@ -139,9 +139,6 @@ private struct AgentSettingsDirectory: View {
                 }
                 SectionHeading(text: tab.rawValue)
                 Text(tab.guidanceText)
-                Text("모바일에서는 에이전트 설정 파일을 열거나 변경할 수 없습니다. 파일은 데스크톱에서 확인하세요.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
                 if tab == .tools {
                     DirectoryLink(title: "도구 찾기", detail: "서버 목록과 직접 추가 안내", action: channels)
                 }
