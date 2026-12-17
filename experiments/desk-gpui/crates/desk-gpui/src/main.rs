@@ -2364,9 +2364,9 @@ pub struct DeskApp {
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
+    usage_window_active: bool,
     subscription_focus: subscription_rail::SubscriptionFocus,
     subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    usage_window_active: bool,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
@@ -5172,9 +5172,9 @@ impl DeskApp {
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
+            usage_window_active: window.is_window_active(),
             subscription_anchor: Default::default(),
             subscription_focus: subscription_rail::SubscriptionFocus::new(cx),
-            usage_window_active: window.is_window_active(),
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -13280,6 +13280,9 @@ impl DeskApp {
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.provider_accounts_state.sync_from_snapshot(snap);
+            let role_providers = self.enabled_picker_providers();
+            self.settings_pane
+                .update(cx, |pane, _| pane.role_providers = role_providers);
             let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let cli_ids = self
                 .provider_accounts_state
@@ -18618,18 +18621,21 @@ impl DeskApp {
                         pane.render_primary_roles(palette, shared_header, cx)
                     }))
                     .child(
-                        ui_components::render_settings_section("계정", palette).pt(px(
-                            if shared_header {
-                                theme::SHELL_METRICS.settings.section_inset()
-                            } else {
-                                space::S3U
-                            },
-                        )),
-                    )
-                    .children(self.settings_subscriptions(palette, cx))
-                    .child(
-                        self.render_account_controls(view_generation, palette, cx)
-                            .when(shared_header, |controls| controls.pt(px(space::S3U))),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .child(
+                                ui_components::render_settings_section("계정", palette).pt(px(
+                                    if shared_header {
+                                        theme::SHELL_METRICS.settings.section_inset()
+                                    } else {
+                                        space::S3U
+                                    },
+                                )),
+                            )
+                            .children(self.settings_subscriptions(palette, cx))
+                            .child(self.render_account_controls(view_generation, palette, cx)),
                     )
                     .when(self.provider_accounts_state.show_accounts(), |d| {
                         d.child(self.provider_account_search_input.clone())

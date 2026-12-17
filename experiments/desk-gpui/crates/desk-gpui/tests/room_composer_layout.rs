@@ -13,8 +13,8 @@ use gpui::{
 
 use crate::bots_pane::{BotListItemView, BotRunItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
 use crate::composer::{
-    ComposerBuffer, ComposerDragState, build_composer_text_runs, compute_wrapped_caret,
-    hit_test_wrapped_lines,
+    ComposerBuffer, ComposerDragState, ComposerToolHost, build_composer_text_runs,
+    compute_wrapped_caret, hit_test_wrapped_lines,
 };
 use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::theme::{ThemeMode, ThemePalette};
@@ -170,8 +170,62 @@ fn check_inside(
     }
 }
 
+fn measure_room_tools(
+    pane: &gpui::Entity<BotsPane>,
+    probe: &LayoutProbe,
+    size: (f32, f32),
+    running: bool,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let (width, height) = size;
+    let paint = |window: &mut Window, cx: &mut App| {
+        probe.lock().expect("probe").clear();
+        prepaint_sized(
+            div()
+                .w(px(width))
+                .h(px(height))
+                .child(pane.clone())
+                .into_any_element(),
+            width,
+            height,
+            window,
+            cx,
+        );
+    };
+    for _ in 0..2 {
+        paint(window, cx);
+    }
+    let map = probe.lock().expect("collapsed").clone();
+    let card = map["bots-room-composer-card"];
+    let layout = crate::composer::ComposerLayout::for_width(px_f(card.size.width));
+    let folded = !layout.inline_tools || running;
+    let tag = format!("room_toolbar@{width}/{running}");
+    let attach = map["bots-room-attach-btn"];
+    let model = map["bots-room-model-picker"];
+    let send = map["bots-room-send-btn"];
+    for (key, bounds) in [("attach", attach), ("model", model), ("submit", send)] {
+        check_inside(&tag, key, bounds, card, failures);
+        if (px_f(bounds.center().y) - px_f(send.center().y)).abs() > EPS {
+            failures.push(format!("{tag}: {key} wrapped"));
+        }
+    }
+    if attach.right() > model.left()
+        || model.right() > send.left()
+        || folded == map.contains_key("bots-room-reply-picker")
+    {
+        failures.push(format!("{tag}: wrong compact actions"));
+    }
+    if folded {
+        pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+        paint(window, cx);
+        pane.update(cx, |pane, cx| pane.activate_composer_tools(true, cx));
+    }
+}
+
 fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) {
-    let widths = [1440.0_f32, 900.0_f32, 480.0_f32, 360.0_f32];
+    let widths = [1440.0_f32, 900.0_f32, 480.0_f32, 400.0_f32, 360.0_f32];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let target_modes: [(&str, Option<RoomReplyTarget>); 3] = [
         (
@@ -282,15 +336,23 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 pane.set_rooms(vec![room], cx);
                 pane.set_room_detail(detail, cx);
                 pane.select_room(Some("room-ux-p2".to_string()), cx);
-                pane.apply_usage_result("room:room-ux-p2", Some(desk_protocol::UsageSessionSummary {
-                    session_id: "room:room-ux-p2".to_string(),
-                    context_usage: Some(Default::default()),
-                    ..Default::default()
-                }), cx);
-                pane.apply_usage_result("bot:bot-long-kr", Some(desk_protocol::UsageSessionSummary {
-                    session_id: "bot:bot-long-kr".to_string(),
-                    ..Default::default()
-                }), cx);
+                pane.apply_usage_result(
+                    "room:room-ux-p2",
+                    Some(desk_protocol::UsageSessionSummary {
+                        session_id: "room:room-ux-p2".to_string(),
+                        context_usage: Some(Default::default()),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                pane.apply_usage_result(
+                    "bot:bot-long-kr",
+                    Some(desk_protocol::UsageSessionSummary {
+                        session_id: "bot:bot-long-kr".to_string(),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
                 pane
             });
 
@@ -299,16 +361,14 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 bots_pane.update(cx, |pane, cx| {
                     pane.set_room_reply_target("room-ux-p2", target.clone(), cx);
                 });
-                prepaint_sized(
-                    div()
-                        .w(px(width))
-                        .h(px(pane_h))
-                        .child(bots_pane.clone())
-                        .into_any_element(),
-                    width,
-                    pane_h,
+                measure_room_tools(
+                    &bots_pane,
+                    &probe,
+                    (width, pane_h),
+                    false,
                     window,
                     cx,
+                    failures,
                 );
                 let map = probe.lock().expect("read probe").clone();
                 let pane_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(pane_h)));
@@ -367,9 +427,18 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 check_inside(&tag, "attach_btn", attach, card, failures);
                 check_inside(&tag, "reply_picker", reply, card, failures);
                 check_inside(&tag, "model_picker", model, card, failures);
-                let usage = bots_pane.read(cx).context_toggle_bounds.lock().expect("context bounds").expect("room usage retained after stale bot response");
+                let usage = bots_pane
+                    .read(cx)
+                    .context_toggle_bounds
+                    .lock()
+                    .expect("context bounds")
+                    .expect("room usage retained after stale bot response");
                 check_inside(&tag, "context", usage, card, failures);
-                if usage.left() < model.right() || usage.right() > send.left() {
+                if px_f(card.size.width) < crate::theme::composer_layout::FULL {
+                    if usage.bottom() > model.top() || rects_overlap(usage, reply) {
+                        failures.push(format!("{tag}: usage overlaps tray controls or toolbar"));
+                    }
+                } else if usage.left() < model.right() || usage.right() > send.left() {
                     failures.push(format!("{tag}: expected model, context and send in order"));
                 }
                 check_inside(&tag, "send_btn", send, card, failures);
@@ -752,7 +821,7 @@ fn measure_running_room_composer_stop_and_send_matrix(
     cx: &mut App,
     failures: &mut Vec<String>,
 ) {
-    let widths = [1440.0_f32, 900.0_f32, 480.0_f32, 360.0_f32];
+    let widths = [1440.0_f32, 900.0_f32, 480.0_f32, 400.0_f32, 360.0_f32];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let pane_h = 820.0_f32;
 
@@ -857,20 +926,15 @@ fn measure_running_room_composer_stop_and_send_matrix(
                     }
                     cx.notify();
                 });
-                for _ in 0..2 {
-                    prepaint_sized(
-                        div()
-                            .w(px(width))
-                            .h(px(pane_h))
-                            .child(bots_pane.clone())
-                            .into_any_element(),
-                        width,
-                        pane_h,
-                        window,
-                        cx,
-                    );
-                }
-
+                measure_room_tools(
+                    &bots_pane,
+                    &probe,
+                    (width, pane_h),
+                    true,
+                    window,
+                    cx,
+                    failures,
+                );
                 let map = probe.lock().expect("read probe").clone();
                 let tag = format!("room_running/{theme:?}/{draft_tag}@{width:.0}");
 
@@ -1216,7 +1280,9 @@ impl Render for RoomComposerAuditRoot {
                     }
                     std::process::exit(1);
                 }
-                println!("room_composer_layout: all 24 CoreText+Taffy cases passed (0 overlap, 0 clipping)");
+                println!(
+                    "room_composer_layout: all CoreText+Taffy cases passed (0 overlap, 0 clipping)"
+                );
                 std::process::exit(0);
             },
             |_, _, _, _| {},

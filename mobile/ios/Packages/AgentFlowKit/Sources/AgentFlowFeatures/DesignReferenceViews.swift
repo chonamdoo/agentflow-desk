@@ -100,14 +100,11 @@ public struct TabNavigationReferenceView: View {
     public init() {}
 
     public var body: some View {
-        GeometryReader { geometry in
-            let layout = AgentFlowTabLayout(windowWidth: geometry.size.width)
-            ReferenceScroll(title: DesignReference.tabNavigation.title) {
-                ForEach(layout.destinations, id: \.self) { tab in
-                    SectionHeading(text: "\(tab.navigationTitle) 선택")
-                    AgentFlowTabBar(selection: tab, layout: layout, confirmationsBadgeCount: tab == .confirmations ? 3 : 0) { _ in }
-                        .allowsHitTesting(false)
-                }
+        ReferenceScroll(title: DesignReference.tabNavigation.title) {
+            ForEach(AppTab.allCases, id: \.self) { tab in
+                SectionHeading(text: "\(tab.title) 선택")
+                AgentFlowTabBar(selection: tab, confirmationsBadgeCount: tab == .confirmations ? 3 : 0) { _ in }
+                    .allowsHitTesting(false)
             }
         }
     }

@@ -476,7 +476,6 @@ public struct ProjectSessionView: View {
                         set: { store.send(.updateComposer($0)) }
                     ),
                     placeholder: "프로젝트 대화에 메시지 보내기",
-                    compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,
                     canSend: canSend && !isVerifyingQuotes,
                     isRunning: isTurnInFlight,

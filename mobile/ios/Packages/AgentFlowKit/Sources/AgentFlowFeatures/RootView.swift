@@ -11,7 +11,6 @@ public struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var keyboardVisible = false
-    @State private var workProjectId: String?
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -21,15 +20,9 @@ public struct RootView: View {
     }
 
     public var body: some View {
-        GeometryReader { geometry in
-            shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
-        }
-    }
-
-    private func shell(layout: AgentFlowTabLayout) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             Group {
                 switch router.selectedTab {
                 case .home:
@@ -48,19 +41,7 @@ public struct RootView: View {
                             estopActive: stores.halt.state.estop.active,
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
-                            onOpenProjects: {
-                                workProjectId = nil
-                                router.projectsPath = []
-                                router.selectedTab = .projects
-                            },
-                            onOpenWork: { projectId in
-                                workProjectId = projectId
-                                router.projectsPath = []
-                                router.selectedTab = .projects
-                            },
-                            onOpenWorkflow: { router.push(.workflowSettings) },
-                            onOpenConnections: { router.push(.connectionSettings) },
-                            onOpenDiagnostics: { router.push(.healthStudio) },
+                            onOpenProjects: { router.selectedTab = .projects },
                             onOpenProjectSession: { projectId, projectName, sessionId in
                                 let project = stores.projects.state.projects.first { $0.id == projectId }
                                 let session = project?.sessions.first { $0.id == sessionId }
@@ -110,7 +91,6 @@ public struct RootView: View {
                     NavigationStack(path: $router.projectsPath) {
                         EvidenceListView(
                             board: stores.board,
-                            workProjectId: workProjectId,
                             projects: stores.projects,
                             connection: stores.connection,
                             qaPendingCount: stores.qa.state.awaitingApprovalCount,
@@ -141,7 +121,6 @@ public struct RootView: View {
                             onOpenQa: { router.push(.qaList) },
                             onPair: { router.isPairingPresented = true }
                         )
-                        .id(workProjectId)
                         .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
@@ -184,17 +163,9 @@ public struct RootView: View {
             ) {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
-                    layout: layout,
                     confirmationsBadgeCount: stores.board.state.titleCount
                 ) { router.selectedTab = $0 }
             }
-        }
-        .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: router.selectedTab) { _, tab in
-            if tab != .projects { workProjectId = nil }
-        }
-        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
-            workProjectId = nil
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -719,7 +690,7 @@ public struct RootView: View {
                 router.confirmationsPath = []
             }
             .onAppear { stores.notifications.send(.load) }
-        case .settings, .workflowSettings, .connectionSettings:
+        case .settings:
             let settings = SettingsView(
                 connection: stores.connection,
                 bots: stores.bots,
@@ -734,11 +705,7 @@ public struct RootView: View {
                 onOpenDesignReference: { router.push(.designReference($0)) },
                 onPair: { router.isPairingPresented = true }
             )
-            SettingsHub(
-                settings: settings,
-                router: router,
-                initialPage: route == .workflowSettings ? .flow : route == .connectionSettings ? .connectors : nil
-            )
+            SettingsHub(settings: settings, router: router)
                 .onAppear { stores.bots.send(.loadConnectors) }
         case .appUpdates:
             AppUpdateView(

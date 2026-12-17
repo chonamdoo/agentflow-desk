@@ -59,6 +59,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -224,14 +225,15 @@ internal fun UnifiedChatComposer(
         onStop?.invoke()
     }
 
+    val horizontalInset = AgentFlowComposerMetrics.horizontalInset(LocalConfiguration.current.screenWidthDp)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(
-                start = AgentFlowComposerMetrics.horizontalInset,
-                end = AgentFlowComposerMetrics.horizontalInset,
-                top = AgentFlowSpacing.s2u,
+                start = horizontalInset,
+                end = horizontalInset,
+                top = AgentFlowComposerMetrics.topGap,
                 bottom = AgentFlowComposerMetrics.bottomGap,
             ),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -254,7 +256,7 @@ internal fun UnifiedChatComposer(
                     stateDescription = if (isInputFocused) "focused" else "unfocused"
                 }
                 .clip(cardShape)
-                .background(tokens.s1, cardShape)
+                .background(tokens.mobileSurface, cardShape)
                 .then(
                     if (isInputFocused) {
                         Modifier.border(
@@ -336,7 +338,7 @@ internal fun UnifiedChatComposer(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(horizontal = AgentFlowSpacing.s1u)
+                                .padding(horizontal = AgentFlowSpacing.s2u)
                                 .heightIn(min = AgentFlowComponentSize.controlMd)
                                 .testTag("composer-input-viewport"),
                             contentAlignment = Alignment.CenterStart,
@@ -351,7 +353,7 @@ internal fun UnifiedChatComposer(
                                             trim = LineHeightStyle.Trim.None,
                                         ),
                                     ),
-                                    color = tokens.fg3,
+                                    color = tokens.fg2,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

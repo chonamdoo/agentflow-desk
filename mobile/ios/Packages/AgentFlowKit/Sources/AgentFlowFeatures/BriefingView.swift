@@ -20,12 +20,6 @@ public struct BriefingView: View {
     private let onOpenCard: (BoardCard) -> Void
     private let onOpenConfirmations: () -> Void
     private let onOpenProjects: () -> Void
-    private let onOpenWork: (String) -> Void
-    private let onOpenWorkflow: () -> Void
-    private let onOpenConnections: () -> Void
-    private let onOpenDiagnostics: () -> Void
-    @State private var showingRecent = false
-    @State private var choosingWork = false
     private let onOpenProjectSession: (String, String, String) -> Void
     private let onOpenQa: () -> Void
     private let onOpenNotifications: () -> Void
@@ -74,10 +68,6 @@ public struct BriefingView: View {
         onOpenCard: @escaping (BoardCard) -> Void = { _ in },
         onOpenConfirmations: @escaping () -> Void = {},
         onOpenProjects: @escaping () -> Void = {},
-        onOpenWork: @escaping (String) -> Void = { _ in },
-        onOpenWorkflow: @escaping () -> Void = {},
-        onOpenConnections: @escaping () -> Void = {},
-        onOpenDiagnostics: @escaping () -> Void = {},
         onOpenProjectSession: @escaping (String, String, String) -> Void = { _, _, _ in },
         onOpenQa: @escaping () -> Void = {},
         onOpenNotifications: @escaping () -> Void = {},
@@ -104,10 +94,6 @@ public struct BriefingView: View {
         self.onOpenCard = onOpenCard
         self.onOpenConfirmations = onOpenConfirmations
         self.onOpenProjects = onOpenProjects
-        self.onOpenWork = onOpenWork
-        self.onOpenWorkflow = onOpenWorkflow
-        self.onOpenConnections = onOpenConnections
-        self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenProjectSession = onOpenProjectSession
         self.onOpenQa = onOpenQa
         self.onOpenNotifications = onOpenNotifications
@@ -138,7 +124,6 @@ public struct BriefingView: View {
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
                 } else if state.messages.isEmpty {
                     idleCanvas(
-                        width: proxy.size.width,
                         minHeight: max(0, proxy.size.height),
                         boardState: boardState,
                         orchestratorState: state,
@@ -164,7 +149,7 @@ public struct BriefingView: View {
                 }
             }
         }
-        .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
+        .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
                 title: isConnected && projects != nil ? state.selectedProjectName ?? "프로젝트 선택" : "AgentFlow",
@@ -184,7 +169,7 @@ public struct BriefingView: View {
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
             )
-            .background(palette.homeCanvas)
+            .background(palette.bg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u0_5) {
@@ -243,31 +228,7 @@ public struct BriefingView: View {
                     }) {
                         ProjectChooser(store: projects, connection: connection, selected: state.selectedProjectId, home: true) { project in
                             target(project)
-                            focusComposerAfterTargetDismiss = project == nil
-                        }
-                    }
-                    .sheet(isPresented: $choosingWork) {
-                        ProjectChooser(store: projects, connection: connection, selected: nil, home: false) { project in
-                            if let project { onOpenWork(project.id) }
-                        }
-                    }
-                    .sheet(isPresented: $showingRecent) {
-                        NavigationStack {
-                            let recent = projects.state.projects.flatMap { project in
-                                project.sessions.filter { !$0.isArchived && $0.projectId == project.id }.map { ($0, project) }
-                            }.sorted { ($0.0.updatedAt ?? .distantPast) > ($1.0.updatedAt ?? .distantPast) }
-                            List {
-                                if recent.isEmpty { Text("최근 대화가 없습니다.") }
-                                ForEach(recent, id: \.0.id) { session, project in
-                                    Button {
-                                        showingRecent = false
-                                        onOpenProjectSession(project.id, project.name, session.id)
-                                    } label: {
-                                        NavRowLabel(title: session.title, subtitle: project.name)
-                                    }
-                                }
-                            }
-                            .navigationTitle("최근 대화")
+                            focusComposerAfterTargetDismiss = true
                         }
                     }
                     .sheet(isPresented: $searching) {
@@ -290,7 +251,6 @@ public struct BriefingView: View {
                         set: { orchestrator.send(.updateComposer($0)) }
                     ),
                     placeholder: HomeComposerStateHelper.placeholder,
-                    compactPlaceholder: "메시지 입력",
                     isSending: state.isSending,
                     canSend: canSubmit && !pickedBotUnavailable && HomeComposerStateHelper.canSend(
                         text: state.composerText,
@@ -302,7 +262,6 @@ public struct BriefingView: View {
                     candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
-                        if $0.destination == .chooseProject { return projects != nil && !state.isSending }
                         if case .fillPrompt = $0.destination { return suggestions }
                         return true
                     } + (isConnected && state.selectedProjectId != nil && !state.isSending
@@ -338,15 +297,8 @@ public struct BriefingView: View {
                     onSubmit: submitPrompt
                 )
             }
-            .background(palette.homeCanvas)
-            .sheet(isPresented: $browsingMaterials, onDismiss: {
-                if let id = orchestrator.state.selectedProjectId,
-                   connection.state.activeProfile != nil,
-                   projects?.state.serverCapabilities.supportsProjectsMaterials == true,
-                   projects?.state.projects.contains(where: { $0.id == id }) == true {
-                    projects?.send(.loadMaterials(projectId: id, query: nil))
-                }
-            }) {
+            .background(palette.bg)
+            .sheet(isPresented: $browsingMaterials) {
                 if let projects,
                    let materialProjectId = state.selectedProjectId ?? state.attachedMaterial?.ref.projectId {
                     let materialProjectName = projects.state.projects.first(where: { $0.id == materialProjectId })?.name
@@ -433,7 +385,6 @@ public struct BriefingView: View {
             guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
             await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
-        .accessibilityHidden(quickAccessPresented)
         .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
             HomeQuickAccessSheet(
                 items: HomeQuickAccessItem.items(
@@ -454,7 +405,7 @@ public struct BriefingView: View {
                 onTarget: state.isSending ? nil : { project in
                     target(project)
                     quickAccessPresented = false
-                    composerFocused = false
+                    composerFocused = true
                 },
                 installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
                 availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
@@ -499,7 +450,6 @@ public struct BriefingView: View {
     }
 
     private func idleCanvas(
-        width: CGFloat,
         minHeight: CGFloat,
         boardState: BoardState,
         orchestratorState: OrchestratorState,
@@ -512,32 +462,16 @@ public struct BriefingView: View {
 
         let compact = minHeight < AgentFlowLayout.homeStarterRegularHeight
         return VStack(spacing: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
-            if isConnected, let projects, let id = orchestratorState.selectedProjectId,
-               let project = projects.state.projects.first(where: { $0.id == id }) {
-                ProjectStartPanel(
-                    projectId: id,
-                    projectName: project.name,
-                    projects: projects,
-                    showSuggestions: suggestions && !orchestratorState.isSending,
-                    onBrowseMaterials: {
-                        composerFocused = false
-                        browsingMaterials = true
-                    },
-                    onSuggest: applyStarterDraft
-                )
-            } else {
-                Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
-                HomeStartSection(
-                    items: HomeStarterItem.defaultItems,
-                    showStarters: suggestions && !orchestratorState.isSending,
-                    idlePill: idlePill,
-                    onTapPill: handlePillAction,
-                    onSelectStarter: handleStarterItem,
-                    width: width,
-                    compactHeight: compact,
-                    onOpenBots: composerFocused ? nil : onOpenBots
-                )
-            }
+            Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
+
+            HomeStartSection(
+                items: HomeStarterItem.defaultItems,
+                showStarters: suggestions && !orchestratorState.isSending,
+                idlePill: idlePill,
+                onTapPill: handlePillAction,
+                onSelectStarter: handleStarterItem,
+                compactHeight: compact
+            )
 
             if let appUpdates,
                appUpdates.state.showsHomeNotice,
@@ -579,7 +513,7 @@ public struct BriefingView: View {
                 )
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u3)
+        .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.bottom, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity, minHeight: minHeight)
     }
@@ -664,10 +598,7 @@ public struct BriefingView: View {
             return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."
         }
         if let name = orchestrator.state.selectedProjectName ?? parseHomeProjectDirective(orchestrator.state.composerText)?.projectName {
-            if let device = connection.state.activeProfile?.label, !device.isEmpty {
-                return "\(device) · \(name)"
-            }
-            return name
+            return "\(name) · 담당 PM에게 요청"
         }
         return nil
     }
@@ -767,14 +698,6 @@ public struct BriefingView: View {
 
     private func handleComposerQuickAction(_ destination: HomeComposerQuickAction.Destination) {
         switch destination {
-        case .openBots:
-            composerFocused = false
-            onOpenBots()
-        case .chooseProject:
-            guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
-            composerFocused = false
-            focusComposerAfterTargetDismiss = false
-            choosingTarget = true
         case .openMaterials:
             guard connection.state.activeProfile != nil, !orchestrator.state.isSending,
                   orchestrator.state.selectedProjectId != nil,
@@ -828,23 +751,7 @@ public struct BriefingView: View {
         guard let action = pendingQuickAccessAction else { return }
         pendingQuickAccessAction = nil
         switch action {
-        case .recent:
-            if connection.state.activeProfile == nil { onPair() }
-            else if projects != nil { showingRecent = true }
-            else { onOpenProjects() }
-        case .workflow:
-            onOpenWorkflow()
-        case .connections:
-            onOpenConnections()
-        case .diagnostics:
-            onOpenDiagnostics()
-        case .changes:
-            if connection.state.activeProfile == nil { onPair() }
-            else if let project = projects?.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
-                onOpenWork(project.id)
-            } else if projects != nil { choosingWork = true }
-            else { onOpenProjects() }
-        case .compose, .newTask:
+        case .compose:
             if let project = projects?.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
                 onNewSession(project)
             } else {

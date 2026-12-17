@@ -239,9 +239,13 @@ function ServiceButton({
           return (
             (s.displayName ?? PROVIDER_NAMES[s.provider] ?? s.provider) +
             " " +
-            (pct === null
-              ? t(a ? statusKey(a) : "subscriptions.unknown")
-              : t("subscriptions.remaining", { pct }))
+            (a?.signedOut
+              ? t("subscriptions.login")
+              : pct === null
+                ? a
+                  ? t(statusKey(a))
+                  : t("subscriptions.unknown")
+                : t("subscriptions.remaining", { pct }))
           );
         }),
       ].join(" · ")
@@ -409,8 +413,8 @@ function ServiceButton({
 }
 
 function SubscriptionRow({
-  bundle,
   data,
+  bundle,
   items,
   activeId,
 }: {
@@ -478,7 +482,7 @@ export function SubscriptionStrip({
   const limits = useRateLimits();
   const fallback = useProviderAccountsList({ enabled: !!limits.data && !limits.data.summary });
   const { t } = useI18n();
-  if (fallback.data?.isBOff) return null;
+  if (!limits.data?.summary && fallback.data?.isBOff) return null;
   if (limits.isError || (!limits.data?.summary && fallback.isError)) {
     return (
       <Link className="text-xs text-fg3" to="/reports">

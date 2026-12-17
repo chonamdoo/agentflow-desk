@@ -66,10 +66,10 @@ enum GeneratedAgentFlowTypeSize {
 }
 
 enum GeneratedAgentFlowDarkColors {
-    static let bg = Color(red: 16.0 / 255.0, green: 20.0 / 255.0, blue: 28.0 / 255.0)
+    static let bg = Color(red: 7.0 / 255.0, green: 9.0 / 255.0, blue: 15.0 / 255.0)
     static let sunk = Color(red: 5.0 / 255.0, green: 6.0 / 255.0, blue: 10.0 / 255.0)
-    static let s1 = Color(red: 25.0 / 255.0, green: 33.0 / 255.0, blue: 45.0 / 255.0)
-    static let s2 = Color(red: 32.0 / 255.0, green: 41.0 / 255.0, blue: 56.0 / 255.0)
+    static let s1 = Color(red: 14.0 / 255.0, green: 17.0 / 255.0, blue: 23.0 / 255.0)
+    static let s2 = Color(red: 23.0 / 255.0, green: 27.0 / 255.0, blue: 34.0 / 255.0)
     static let s3 = Color(red: 35.0 / 255.0, green: 39.0 / 255.0, blue: 46.0 / 255.0)
     static let fg = Color(red: 242.0 / 255.0, green: 244.0 / 255.0, blue: 250.0 / 255.0)
     static let fg2 = Color(red: 214.0 / 255.0, green: 219.0 / 255.0, blue: 228.0 / 255.0)
@@ -77,15 +77,15 @@ enum GeneratedAgentFlowDarkColors {
     static let fg4 = Color(red: 149.0 / 255.0, green: 159.0 / 255.0, blue: 172.0 / 255.0)
     static let hl = Color.white.opacity(0.05)
     static let hl2 = Color.white.opacity(0.09)
-    static let line = Color(red: 57.0 / 255.0, green: 69.0 / 255.0, blue: 87.0 / 255.0)
-    static let line2 = Color(red: 96.0 / 255.0, green: 113.0 / 255.0, blue: 139.0 / 255.0)
+    static let line = Color(red: 43.0 / 255.0, green: 48.0 / 255.0, blue: 58.0 / 255.0)
+    static let line2 = Color(red: 85.0 / 255.0, green: 91.0 / 255.0, blue: 101.0 / 255.0)
     static let ember = Color(red: 226.0 / 255.0, green: 229.0 / 255.0, blue: 234.0 / 255.0)
     static let emberInk = Color(red: 18.0 / 255.0, green: 21.0 / 255.0, blue: 26.0 / 255.0)
     static let action = Color(red: 236.0 / 255.0, green: 238.0 / 255.0, blue: 242.0 / 255.0)
     static let actionInk = Color(red: 18.0 / 255.0, green: 21.0 / 255.0, blue: 26.0 / 255.0)
     static let ring = Color(red: 149.0 / 255.0, green: 188.0 / 255.0, blue: 255.0 / 255.0)
-    static let tileBg = Color(red: 33.0 / 255.0, green: 56.0 / 255.0, blue: 93.0 / 255.0)
-    static let tileFg = Color(red: 190.0 / 255.0, green: 214.0 / 255.0, blue: 255.0 / 255.0)
+    static let tileBg = Color(red: 22.0 / 255.0, green: 27.0 / 255.0, blue: 34.0 / 255.0)
+    static let tileFg = Color(red: 164.0 / 255.0, green: 200.0 / 255.0, blue: 255.0 / 255.0)
     static let running = Color(red: 112.0 / 255.0, green: 207.0 / 255.0, blue: 232.0 / 255.0)
     static let needs = Color(red: 239.0 / 255.0, green: 188.0 / 255.0, blue: 134.0 / 255.0)
     static let done = Color(red: 109.0 / 255.0, green: 212.0 / 255.0, blue: 160.0 / 255.0)
@@ -108,10 +108,10 @@ enum GeneratedAgentFlowDarkColors {
 }
 
 enum GeneratedAgentFlowLightColors {
-    static let bg = Color(red: 246.0 / 255.0, green: 248.0 / 255.0, blue: 251.0 / 255.0)
+    static let bg = Color(red: 246.0 / 255.0, green: 247.0 / 255.0, blue: 250.0 / 255.0)
     static let sunk = Color(red: 237.0 / 255.0, green: 239.0 / 255.0, blue: 243.0 / 255.0)
     static let s1 = Color.white
-    static let s2 = Color(red: 238.0 / 255.0, green: 242.0 / 255.0, blue: 247.0 / 255.0)
+    static let s2 = Color(red: 233.0 / 255.0, green: 235.0 / 255.0, blue: 239.0 / 255.0)
     static let s3 = Color(red: 243.0 / 255.0, green: 244.0 / 255.0, blue: 247.0 / 255.0)
     static let fg = Color(red: 24.0 / 255.0, green: 28.0 / 255.0, blue: 35.0 / 255.0)
     static let fg2 = Color(red: 52.0 / 255.0, green: 58.0 / 255.0, blue: 69.0 / 255.0)
@@ -119,15 +119,15 @@ enum GeneratedAgentFlowLightColors {
     static let fg4 = Color(red: 96.0 / 255.0, green: 104.0 / 255.0, blue: 118.0 / 255.0)
     static let hl = Color.white.opacity(0.90)
     static let hl2 = Color.white
-    static let line = Color(red: 214.0 / 255.0, green: 222.0 / 255.0, blue: 233.0 / 255.0)
-    static let line2 = Color(red: 173.0 / 255.0, green: 186.0 / 255.0, blue: 205.0 / 255.0)
+    static let line = Color(red: 215.0 / 255.0, green: 220.0 / 255.0, blue: 228.0 / 255.0)
+    static let line2 = Color(red: 163.0 / 255.0, green: 168.0 / 255.0, blue: 177.0 / 255.0)
     static let ember = Color(red: 41.0 / 255.0, green: 46.0 / 255.0, blue: 54.0 / 255.0)
     static let emberInk = Color.white
     static let action = Color(red: 33.0 / 255.0, green: 37.0 / 255.0, blue: 43.0 / 255.0)
     static let actionInk = Color.white
     static let ring = Color(red: 42.0 / 255.0, green: 88.0 / 255.0, blue: 174.0 / 255.0)
-    static let tileBg = Color(red: 227.0 / 255.0, green: 236.0 / 255.0, blue: 255.0 / 255.0)
-    static let tileFg = Color(red: 31.0 / 255.0, green: 74.0 / 255.0, blue: 180.0 / 255.0)
+    static let tileBg = Color(red: 237.0 / 255.0, green: 240.0 / 255.0, blue: 245.0 / 255.0)
+    static let tileFg = Color(red: 34.0 / 255.0, green: 75.0 / 255.0, blue: 155.0 / 255.0)
     static let running = Color(red: 0.0 / 255.0, green: 98.0 / 255.0, blue: 168.0 / 255.0)
     static let needs = Color(red: 129.0 / 255.0, green: 71.0 / 255.0, blue: 18.0 / 255.0)
     static let done = Color(red: 13.0 / 255.0, green: 110.0 / 255.0, blue: 59.0 / 255.0)

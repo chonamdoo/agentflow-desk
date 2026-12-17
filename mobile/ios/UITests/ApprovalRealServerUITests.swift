@@ -72,9 +72,8 @@ final class ApprovalRealServerUITests: XCTestCase {
             XCTAssertTrue(field.waitForNonExistence(timeout: 20), "격리 시뮬레이터에서 Touch ID를 승인하세요.")
             app.terminate()
             app.launch()
-            let confirmations = app.buttons["main-tab-confirmations"]
-            XCTAssertTrue(confirmations.waitForExistence(timeout: 10))
-            confirmations.tap()
+            XCTAssertTrue(app.buttons["봇"].firstMatch.waitForExistence(timeout: 10))
+            app.buttons["확인"].firstMatch.tap()
             XCTAssertFalse(row.waitForExistence(timeout: 4))
         }
     }

@@ -575,8 +575,6 @@ public struct NewProjectSessionView: View {
     @State private var viewModel = NewProjectSessionViewModel()
     @State private var recallController = NewSessionRecallController()
     @State private var showRecallSearch = false
-    @State private var browsingMaterials = false
-    @State private var materialBoundary: String?
     @FocusState private var composerFocused: Bool
     @AppStorage("newSession.showStarters") private var showStarters = true
 
@@ -655,21 +653,19 @@ public struct NewProjectSessionView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    if projectsStore == nil || !isConnected {
-                        Text(NewProjectSessionCopy.title)
-                            .font(AgentFlowFont.h2)
-                            .foregroundStyle(palette.fg)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                            .accessibilityIdentifier("new-session-title")
-                        Text(NewProjectSessionCopy.subtitle)
-                            .font(AgentFlowFont.ui)
-                            .foregroundStyle(palette.fg2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier("new-session-subtitle")
-                    }
+                    Text(NewProjectSessionCopy.title)
+                        .font(AgentFlowFont.h2)
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("new-session-title")
+                    Text(NewProjectSessionCopy.subtitle)
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("new-session-subtitle")
                     HStack {
                         StatusPill(text: projectName, tone: .idle)
                         Spacer(minLength: AgentFlowSpace.u2)
@@ -699,27 +695,6 @@ public struct NewProjectSessionView: View {
                         .accessibilityIdentifier("new-session-draft-notice")
                 }
 
-                if let projectsStore, isConnected {
-                    ProjectStartPanel(
-                        projectId: projectId,
-                        projectName: projectName,
-                        projects: projectsStore,
-                        showSuggestions: showStarters && !viewModel.isSending,
-                        onBrowseMaterials: {
-                            composerFocused = false
-                            materialBoundary = connectionBoundaryKey
-                            browsingMaterials = true
-                        },
-                        onSuggest: { prompt in
-                            let preset = StarterUsagePreset(id: "project-start", title: projectName, draftText: prompt)
-                            if viewModel.selectUsagePreset(preset) {
-                                composerFocused = true
-                            }
-                        },
-                        isProjectPM: false
-                    )
-                }
-
                 if activeRecallClient != nil {
                     NewSessionApprovedMemoriesCard(
                         controller: recallController,
@@ -730,9 +705,7 @@ public struct NewProjectSessionView: View {
 
                 if showStarters {
                     issuesSection(palette: palette)
-                    if projectsStore == nil || !isConnected {
-                        usageSection(palette: palette)
-                    }
+                    usageSection(palette: palette)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -786,7 +759,6 @@ public struct NewProjectSessionView: View {
                         set: { viewModel.draftText = $0 }
                     ),
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
-                    compactPlaceholder: "작업 입력",
                     isSending: viewModel.isSending || recallController.isVerifyingQuotes,
                     canSend: canCompose
                         && !viewModel.isSending
@@ -831,28 +803,6 @@ public struct NewProjectSessionView: View {
                     }
                 }
             )
-        }
-        .sheet(isPresented: $browsingMaterials, onDismiss: {
-            defer { materialBoundary = nil }
-            guard isConnected, materialBoundary == connectionBoundaryKey,
-                  let projectsStore, projectsStore.state.serverCapabilities.supportsProjectsMaterials,
-                  projectsStore.state.projects.contains(where: { $0.id == projectId }) else { return }
-            projectsStore.send(.loadMaterials(projectId: projectId, query: nil))
-        }) {
-            if let projectsStore, isConnected, materialBoundary == connectionBoundaryKey,
-               projectsStore.state.serverCapabilities.supportsProjectsMaterials,
-               projectsStore.state.projects.contains(where: { $0.id == projectId }) {
-                ProjectMaterialsBrowserSheet(
-                    projectId: projectId,
-                    projectName: projectName,
-                    projects: projectsStore,
-                    canAttachForSend: false,
-                    onAttachMaterial: nil
-                )
-            }
-        }
-        .onChange(of: connectionBoundaryKey) { _, _ in
-            browsingMaterials = false
         }
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore {

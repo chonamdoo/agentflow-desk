@@ -82,11 +82,11 @@ import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
-import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.viewmodel.ConnectorsUiState
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
+import com.agentflow.mobile.core.model.BotSummary
 
 @Composable
 fun SettingsScreen(

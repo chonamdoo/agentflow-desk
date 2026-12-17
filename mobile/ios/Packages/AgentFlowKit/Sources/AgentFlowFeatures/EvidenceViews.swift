@@ -28,7 +28,6 @@ public struct EvidenceListView: View {
 
     public init(
         board: BoardStore,
-        workProjectId: String? = nil,
         projects: ProjectsStore? = nil,
         connection: ConnectionStore,
         qaPendingCount: Int = 0,
@@ -40,8 +39,6 @@ public struct EvidenceListView: View {
         onPair: @escaping () -> Void
     ) {
         self.board = board
-        _selectedProjectId = State(initialValue: workProjectId)
-        _page = State(initialValue: workProjectId == nil ? .overview : .tasks)
         self.projects = projects
         self.connection = connection
         self.qaPendingCount = qaPendingCount

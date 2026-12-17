@@ -1,5 +1,8 @@
 use super::*;
-use crate::ui_components::render_secondary_button;
+use crate::ui_components::{
+    choice_menu::{ChoiceMenu, Entry},
+    render_secondary_button, render_toolbar_icon_button,
+};
 use desk_protocol::bot_pages::{PageCard, PageView};
 
 pub(super) fn page_button(
@@ -50,6 +53,31 @@ impl SlideSelection {
         let count = card.rows.len();
         let offset = if forward { 1 } else { count - 1 };
         self.0.insert(index, (active + offset) % count);
+    }
+
+    fn actions(&self, cards: &[PageCard]) -> Vec<(usize, bool, String)> {
+        let mut actions = Vec::new();
+        let multiple = cards
+            .iter()
+            .filter(|c| c.kind == "SlideDeck" && c.rows.len() > 1)
+            .nth(1)
+            .is_some();
+        for (index, card) in cards.iter().enumerate() {
+            if card.rows.len() < 2 {
+                continue;
+            }
+            if let Some(position) = self.position_label(index, card) {
+                let target = if multiple {
+                    format!("{}번째 블록 · {position} · {}", index + 1, card.title)
+                } else {
+                    position
+                };
+                for (forward, direction) in [(false, "이전"), (true, "다음")] {
+                    actions.push((index, forward, format!("{direction} 슬라이드 · {target}")));
+                }
+            }
+        }
+        actions
     }
 
     fn visible<'a>(&self, index: usize, card: &'a PageCard) -> &'a [Vec<String>] {
@@ -165,44 +193,67 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn slide_navigation(
-        view: &Viewer,
-        index: usize,
-        card: &PageCard,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    fn slide_navigation(view: &Viewer, index: usize, card: &PageCard) -> Option<gpui::Div> {
         let label = view.slides.position_label(index, card)?;
-        let serial = view.serial;
-        let button = |id: &'static str, label: &'static str, forward, cx: &mut Context<Self>| {
-            page_button((id, index), label, p)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.step_slide(serial, index, forward, cx)),
-                )
-                .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                    if matches!(e.keystroke.key.as_str(), "space" | "enter") {
-                        this.step_slide(serial, index, forward, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-        };
+        let title = view.slides.visible(index, card).first()?.first()?;
         Some(
-            render_wrap_row_tight()
-                .items_center()
-                .when(card.rows.len() > 1, |row| {
-                    row.child(button("slide-prev", "이전", false, cx))
-                })
-                .child(label)
-                .when(card.rows.len() > 1, |row| {
-                    row.child(button("slide-next", "다음", true, cx))
-                }),
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{label} · {title}")),
         )
+    }
+
+    fn page_actions(
+        view: &Viewer,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> ChoiceMenu {
+        let serial = view.serial;
+        let pane = cx.weak_entity();
+        let mut items = vec![Entry {
+            label: "자료 목록".into(),
+            action: std::rc::Rc::new(move |window, cx| {
+                let _ = pane.update(cx, |this, cx| {
+                    if this
+                        .page_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.serial == serial)
+                    {
+                        this.open_pages(None, window, cx);
+                    }
+                });
+            }),
+        }];
+        if let Some(PageView::Preview(preview)) = &view.result {
+            for (index, forward, label) in view.slides.actions(&preview.cards) {
+                let pane = cx.weak_entity();
+                items.push(Entry {
+                    label,
+                    action: std::rc::Rc::new(move |_, cx| {
+                        let _ =
+                            pane.update(cx, |this, cx| this.step_slide(serial, index, forward, cx));
+                    }),
+                });
+            }
+        }
+        ChoiceMenu {
+            id: "pages-more-menu",
+            trigger: render_toolbar_icon_button(
+                "pages-more",
+                crate::icons::IconName::Dots,
+                "자료 더보기",
+                palette,
+            ),
+            items,
+            current: None,
+            palette,
+        }
     }
 
     pub(super) fn render_pages(
         &self,
         view: &Viewer,
-        p: &ThemePalette,
+        p: &'static ThemePalette,
         wide: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -228,10 +279,10 @@ impl BotsPane {
         ));
         let mut actions = render_wrap_row().w_auto().max_w_full();
         if view.page_id.is_some() {
-            actions = actions
-                .child(page_button("pages-back", "자료 목록", p).on_click(
-                    cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
-                ));
+            actions = actions.child(Self::page_actions(view, p, cx));
+        }
+        if matches!(&view.result, Some(PageView::Preview(_))) && view.remaining().is_some() {
+            actions = actions.child(page_badge("로컬 만료 감시".to_owned(), p.done, p));
         }
         actions = actions.child(close);
         match &view.result {
@@ -308,7 +359,6 @@ impl BotsPane {
                 if let Some(remaining) = preview.remaining() {
                     let secs = remaining.as_secs();
                     meta.push_str(&format!(" · 잔여 유효 {}분 {}초", secs / 60, secs % 60));
-                    actions = actions.child(page_badge("로컬 만료 감시".to_owned(), p.done, p));
                 }
                 body = body.child(
                     render_wrap_row_between()
@@ -357,7 +407,7 @@ impl BotsPane {
                                 .children(group.iter().map(|card| {
                                     let card_index = index;
                                     index += 1;
-                                    let nav = Self::slide_navigation(view, card_index, card, p, cx);
+                                    let nav = Self::slide_navigation(view, card_index, card);
                                     render_card(card, view.slides.visible(card_index, card), nav, p)
                                 })),
                         );
@@ -414,6 +464,13 @@ fn render_card(
         .min_w_0()
         .gap(px(space::S1_5U))
         .py(px(space::S2_5U))
+        .when(
+            matches!(card.kind.as_str(), "SvgChart" | "SlideDeck"),
+            |card| {
+                card.pb(px(space::S4U))
+                    .gap(px(space::S2U + crate::theme::border::HAIRLINE))
+            },
+        )
         .px(px(space::S3_5U))
         .rounded(px(radius::LG))
         .bg(rgb(p.bg))
@@ -436,6 +493,7 @@ fn render_card(
             let mut bars = render_wrap_row()
                 .justify_center()
                 .items_end()
+                .min_h(px(stored_page_layout::PREVIEW_FRAME_MIN))
                 .p(px(space::S3U))
                 .border_1()
                 .border_color(rgba(p.line))
@@ -449,11 +507,14 @@ fn render_card(
                     0.0
                 };
                 let color = if value < 0.0 {
-                    p.failed
-                } else if idx + 1 == card.rows.len() {
-                    p.done
+                    rgb(p.failed).into()
                 } else {
-                    p.running
+                    match card.rows.len() - idx {
+                        1 => rgb(p.done).into(),
+                        2 => rgb(p.running).into(),
+                        3 => p.selected_surface(),
+                        _ => rgb(p.s2).into(),
+                    }
                 };
                 bars = bars.child(
                     div()
@@ -465,7 +526,7 @@ fn render_card(
                         .child(
                             div()
                                 .rounded(px(radius::XS))
-                                .bg(rgb(color))
+                                .bg(color)
                                 .w(px(space::S7U + space::S1U))
                                 .h(px(relative * stored_page_layout::CHART_MAX_HEIGHT)),
                         )
@@ -540,7 +601,8 @@ fn render_card(
                         .when(n + 1 < card.rows.len(), |r| {
                             r.border_b_1().border_color(rgba(p.line))
                         })
-                        .p(px(space::S2U))
+                        .px(px(space::S2U))
+                        .py(px(space::S2U - crate::theme::border::HAIRLINE))
                         .text_size(px(type_scale::UI))
                         .bg(rgb(p.s1))
                         .when(n == 0, |d| {
@@ -563,23 +625,30 @@ fn render_card(
             panel.child(table)
         }
         _ => {
-            let paged = nav.is_some();
+            let mut nav = nav;
             for (n, row) in rows.iter().enumerate() {
                 let mut entry = div()
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
-                    .p(px(space::S4U - crate::theme::border::HAIRLINE))
+                    .p(px(space::S3U))
+                    .when(nav.is_some(), |d| {
+                        d.pt(px(space::S1_5U))
+                            .min_h(px(stored_page_layout::PREVIEW_FRAME_MIN))
+                    })
                     .border_1()
                     .border_color(rgba(p.line))
                     .rounded(px(radius::MD))
                     .bg(rgb(p.s1))
                     .text_size(px(type_scale::UI))
                     .line_height(px(type_scale::LH_UI))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if paged {
-                        row[0].clone()
-                    } else {
-                        format!("{} / {} · {}", n + 1, rows.len(), row[0])
+                    .child(nav.take().unwrap_or_else(|| {
+                        div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                            "{} / {} · {}",
+                            n + 1,
+                            rows.len(),
+                            row[0]
+                        ))
                     }))
                     .child(row[1].clone());
                 if let Some(caption) = row.get(2).filter(|s| !s.is_empty()) {
@@ -592,7 +661,7 @@ fn render_card(
                 }
                 panel = panel.child(entry);
             }
-            panel.children(nav)
+            panel
         }
     }
 }
@@ -658,6 +727,36 @@ mod tests {
             slides.position_label(0, &cards[0]).as_deref(),
             Some("1 / 1")
         );
+    }
+
+    #[test]
+    fn slide_selection_menu_separates_equal_titles_and_ignores_static_cards() {
+        let mut deck = PageCard {
+            kind: "SlideDeck".into(),
+            title: "공유".into(),
+            rows: vec![vec!["첫 장".into()], vec!["둘째 장".into()]],
+        };
+        let mut cards = vec![
+            deck.clone(),
+            PageCard {
+                kind: "DataTable".into(),
+                ..deck.clone()
+            },
+            deck.clone(),
+        ];
+        deck.rows.truncate(1);
+        cards.push(deck.clone());
+        deck.rows.clear();
+        cards.push(deck);
+        let mut slides = SlideSelection::default();
+        let entries = slides.actions(&cards);
+        assert_eq!(entries.len(), 4);
+        assert_ne!(entries[0].2, entries[2].2);
+        let (index, forward, _) = entries[3];
+        slides.step(index, &cards, forward);
+        assert_eq!(slides.active(0, &cards[0]), Some(0));
+        assert_eq!(slides.active(2, &cards[2]), Some(1));
+        assert!(slides.actions(&cards)[3].2.contains("2 / 2"));
     }
 
     #[test]

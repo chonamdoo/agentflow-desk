@@ -12,6 +12,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -42,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +66,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -71,6 +76,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +98,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.components.AgentFlowStartArrangement
+import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
@@ -661,7 +669,7 @@ private fun HomeTopChrome(
             .fillMaxWidth()
             .heightIn(min = minHeight)
             .padding(
-                horizontal = if (statusPill.tone == StatusTone.DONE) AgentFlowSpacing.s2u else AgentFlowSpacing.s3u,
+                horizontal = AgentFlowSpacing.s3u,
                 vertical = AgentFlowSpacing.s1u,
             ),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -833,6 +841,8 @@ private fun HomeIdleCanvas(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val config = LocalConfiguration.current
+    val stacked = AgentFlowStartMetrics.stacked(config.screenWidthDp)
     val recentSession = remember(projects, selectedProject?.projectId) {
         val targetId = selectedProject?.projectId
         projects.asSequence()
@@ -844,18 +854,28 @@ private fun HomeIdleCanvas(
             }
             .maxByOrNull { (_, session) -> session.updatedAtEpochMs }
     }
+    val neutralStart = showStarters && selectedProject == null && heroStatusPill == null &&
+        attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
+    val arrangement = if (neutralStart) {
+        val bars = WindowInsets.systemBars
+        val width = config.screenWidthDp
+        val header = tabTopBarMinHeight(width, config.screenHeightDp)
+        remember(width, header, bars) { AgentFlowStartArrangement(width, header, bars) }
+    } else {
+        Arrangement.spacedBy(AgentFlowStartMetrics.groupGap, Alignment.CenterVertically)
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .testTag("home-idle-scroll")
             .padding(
-                start = AgentFlowSpacing.s3u,
-                end = AgentFlowSpacing.s3u,
-                top = AgentFlowSpacing.s2u,
-                bottom = AgentFlowSpacing.s3u,
+                start = AgentFlowStartMetrics.horizontalInset(stacked),
+                end = AgentFlowStartMetrics.horizontalInset(stacked),
+                top = AgentFlowStartMetrics.panelTop,
+                bottom = AgentFlowStartMetrics.panelBottom,
             ),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u, Alignment.CenterVertically),
+        verticalArrangement = arrangement,
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
             HostModeBanner(
@@ -912,27 +932,55 @@ private fun HomeIdleCanvas(
                     .padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u)
                     .testTag("home-welcome-header"),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                val headingSize = AgentFlowStartMetrics.heading(LocalConfiguration.current.screenWidthDp)
+                val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
+                val lineHeight = if (neutralStart) {
+                    AgentFlowStartMetrics.headingLine(config.screenWidthDp, LocalDensity.current)
+                } else {
+                    headingSize * AgentFlowStartMetrics.headingLineRatio
+                }
                 BrandLogo(size = AgentFlowStartMetrics.logo)
-                Text(
-                    text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontSize = headingSize,
-                        lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = tokens.fg,
-                    textAlign = TextAlign.Center,
-                )
+                val titleSlot = if (neutralStart) {
+                    Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
+                } else {
+                    Modifier
+                }
+                Box(titleSlot) {
+                    Text(
+                        text = selectedProject?.name ?: "무엇을 도와드릴까요?",
+                        modifier = if (neutralStart) Modifier.fillMaxWidth() else Modifier,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontSize = headingSize,
+                            lineHeight = lineHeight,
+                            lineHeightStyle = if (neutralStart) {
+                                LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both,
+                                    mode = LineHeightStyle.Mode.Tight,
+                                )
+                            } else {
+                                MaterialTheme.typography.titleLarge.lineHeightStyle
+                            },
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = tokens.fg,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 if (selectedProject != null) {
                     Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 } else {
-                    TextButton(onClick = onOpenBots) {
-                        Icon(DsIcons.BotFace, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accentTintInk)
+                    TextButton(
+                        onClick = onOpenBots,
+                        modifier = if (neutralStart) Modifier.widthIn(min = AgentFlowStartMetrics.directoryMinWidth) else Modifier,
+                        contentPadding = if (neutralStart) PaddingValues(AgentFlowSpacing.s2u) else ButtonDefaults.TextButtonContentPadding,
+                    ) {
+                        val botSize = if (neutralStart) AgentFlowStartMetrics.directoryIcon else AgentFlowComponentSize.iconMd
+                        val arrowSize = if (neutralStart) AgentFlowStartMetrics.directoryArrow else AgentFlowComponentSize.iconMd
+                        Icon(DsIcons.BotFace, null, Modifier.size(botSize), tint = tokens.accentTintInk)
                         Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accentTintInk)
-                        Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
+                        Icon(DsIcons.Chevron, null, Modifier.size(arrowSize), tint = tokens.accent)
                     }
                 }
                 if (heroStatusPill != null) {
@@ -1038,6 +1086,7 @@ private fun HomeIdleCanvas(
                 }
                 val items = itemsState.value
                 HomeStarterList(
+                    stacked = stacked,
                     items = items ?: fallback,
                     loadingFirst = items == null,
                     onSelect = onSelectStarter,
@@ -1049,13 +1098,13 @@ private fun HomeIdleCanvas(
 
 @Composable
 private fun HomeStarterList(
+    stacked: Boolean,
     items: List<HomeStarterItem>,
     loadingFirst: Boolean,
     onSelect: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val groupShape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(modifier.fillMaxWidth().testTag("home-starter-list")) {
         Column(
             modifier = Modifier.fillMaxWidth().testTag("home-starter-group"),
@@ -1064,7 +1113,7 @@ private fun HomeStarterList(
             items.forEachIndexed { index, item ->
                 if (index == 0 && loadingFirst) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight).padding(horizontal = AgentFlowSpacing.s4u),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight(stacked)).padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
@@ -1087,60 +1136,27 @@ private fun HomeStarterList(
                 } else {
                     "입력창에 예시 채우기"
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AgentFlowStartMetrics.cardMinHeight)
-                        .clip(groupShape)
-                        .background(tokens.s1, groupShape)
-                        .border(AgentFlowBorder.hairline, tokens.line, groupShape)
-                        .focusRequester(rowFocus)
-                        .clickable(role = Role.Button, onClickLabel = actionLabel) { onSelect(item, rowFocus) }
-                        .testTag("home-starter-row-${item.id}")
-                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(AgentFlowComponentSize.avatarMd)
-                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(
-                                when (item.icon) {
-                                    HomeStarterIcon.EDIT -> tokens.accentTint
-                                    HomeStarterIcon.CHECKLIST -> tokens.done.copy(alpha = 0.12f)
-                                    HomeStarterIcon.FOLDER -> tokens.s2
-                                },
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = iconVector,
-                            contentDescription = null,
-                            tint = when (item.icon) {
-                                HomeStarterIcon.EDIT -> tokens.accentTintInk
-                                HomeStarterIcon.CHECKLIST -> tokens.done
-                                HomeStarterIcon.FOLDER -> tokens.fg2
-                            },
-                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                        )
-                    }
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                        color = tokens.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = trailingIcon,
-                        contentDescription = null,
-                        tint = tokens.fg3,
-                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                    )
-                }
+                AgentFlowStartCard(
+                    label = item.label,
+                    icon = iconVector,
+                    iconBackground = when (item.icon) {
+                        HomeStarterIcon.EDIT -> tokens.accentTint
+                        HomeStarterIcon.CHECKLIST -> tokens.mintSoft
+                        HomeStarterIcon.FOLDER -> tokens.s2
+                    },
+                    iconTint = when (item.icon) {
+                        HomeStarterIcon.EDIT -> tokens.accentTintInk
+                        HomeStarterIcon.CHECKLIST -> tokens.mintInk
+                        HomeStarterIcon.FOLDER -> tokens.fg2
+                    },
+                    trailingIcon = trailingIcon,
+                    actionLabel = actionLabel,
+                    stacked = stacked,
+                    modifier = Modifier.focusRequester(rowFocus).testTag("home-starter-row-${item.id}"),
+                    onClick = { onSelect(item, rowFocus) },
+                )
             }
         }
-
     }
 }
 

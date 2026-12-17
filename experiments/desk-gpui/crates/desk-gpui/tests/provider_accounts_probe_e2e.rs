@@ -288,6 +288,12 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
         .list_provider_accounts()
         .await
         .expect("list accounts");
+    let usage = client
+        .get_usage_limits()
+        .await
+        .expect("read usage")
+        .summary
+        .expect("subscription summary");
     for (id, provider) in ids {
         let row = snapshot
             .accounts
@@ -300,6 +306,29 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
             ProviderAccountAuthMode::SubscriptionCli
         );
         assert_eq!(row.account.label, format!("Studio {provider}"));
+        let reading = usage
+            .entries
+            .iter()
+            .find(|entry| entry.provider == provider && entry.account_id == id)
+            .expect("account usage visible");
+        assert_eq!(reading.state, "unknown");
+        assert_eq!(reading.remaining_percent, None);
+    }
+    for enabled in [false, true] {
+        client
+            .set_provider_enabled("claude", enabled)
+            .await
+            .expect("switch provider");
+        let state = client
+            .get_snapshot()
+            .await
+            .expect("read saved provider state");
+        let disabled = state.settings["providers"]["disabled"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(disabled.iter().any(|id| id == "claude"), !enabled);
+        assert!(!disabled.iter().any(|id| id == "codex" || id == "agy"));
     }
     server.shutdown();
 }

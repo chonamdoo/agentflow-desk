@@ -25,7 +25,9 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.open(pairURL)
         _ = completePairingFlow(app)
 
-        app.openBotsFromHomeDrawer()
+        let botsTab = app.buttons["봇"].firstMatch
+        XCTAssertTrue(botsTab.waitForExistence(timeout: 15))
+        botsTab.tap()
         let botText = app.staticTexts["EI-895-Sim-Bot"].firstMatch
         XCTAssertTrue(botText.waitForExistence(timeout: 12))
 
@@ -33,10 +35,10 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state != .runningForeground)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
-        XCTAssertTrue(app.buttons["main-tab-home"].waitForExistence(timeout: 10))
+        XCTAssertTrue(botsTab.waitForExistence(timeout: 10))
         XCTAssertTrue(botText.waitForExistence(timeout: 10))
 
-        let homeTab = app.buttons["main-tab-home"].firstMatch
+        let homeTab = app.buttons["홈"].firstMatch
         XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
         homeTab.tap()
         let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
@@ -50,7 +52,8 @@ final class StateJourneyRealServerUITests: XCTestCase {
 
         app.terminate()
         app.launch()
-        app.openBotsFromHomeDrawer()
+        XCTAssertTrue(app.buttons["봇"].firstMatch.waitForExistence(timeout: 15))
+        app.buttons["봇"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
 
         let probeToken = try mintExchangedMobileToken(
@@ -111,7 +114,8 @@ final class StateJourneyRealServerUITests: XCTestCase {
 
         app.terminate()
         app.launch()
-        app.openBotsFromHomeDrawer()
+        XCTAssertTrue(app.buttons["홈"].firstMatch.waitForExistence(timeout: 15))
+        app.buttons["봇"].firstMatch.tap()
 
         let expiredBanner = app.staticTexts["세션 인증이 만료되었습니다"].firstMatch
         let reconnectButton = app.buttons.matching(NSPredicate(format: "label CONTAINS '다시 연결' OR label CONTAINS '연결'")).firstMatch
@@ -169,7 +173,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         let sawSimulatorBiometricFallback = completePairingFlow(app)
         XCTAssertTrue(sawSimulatorBiometricFallback, "Simulator pairing must surface non-Secure-Enclave biometric fallback notice")
 
-        let homeTab = app.buttons["main-tab-home"].firstMatch
+        let homeTab = app.buttons["홈"].firstMatch
         XCTAssertTrue(homeTab.waitForExistence(timeout: 15))
         homeTab.tap()
 
@@ -326,7 +330,9 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.open(qaDeepLink)
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
 
-        app.openBotsFromHomeDrawer()
+        let botsTab = app.buttons["봇"].firstMatch
+        XCTAssertTrue(botsTab.waitForExistence(timeout: 12))
+        botsTab.tap()
         XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
     }
 
@@ -347,7 +353,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         ]
         var sawSimulatorBiometricFallback = false
         for _ in 0..<24 {
-            if !app.navigationBars["기기 연결"].exists && app.buttons["main-tab-home"].exists && app.buttons["main-tab-home"].isHittable {
+            if !app.navigationBars["기기 연결"].exists && app.buttons["봇"].exists && app.buttons["봇"].isHittable {
                 break
             }
             if app.staticTexts["시뮬레이터 · 보안 칩 없음"].firstMatch.exists

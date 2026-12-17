@@ -1,22 +1,9 @@
 import AgentFlowDomain
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#elseif canImport(AppKit)
-import AppKit
-#endif
-
-private extension Color {
-    init(shellRGBA bytes: (UInt8, UInt8, UInt8, UInt8)) {
-        self.init(red: Double(bytes.0) / 255, green: Double(bytes.1) / 255, blue: Double(bytes.2) / 255, opacity: Double(bytes.3) / 255)
-    }
-}
 
 public struct AgentFlowPalette: Sendable {
     public let bg: Color
     public let sunk: Color
-    public let drawerSurface: Color
-    public let homeCanvas: Color
     public let s1: Color
     public let s2: Color
     public let s3: Color
@@ -110,8 +97,6 @@ public struct AgentFlowPalette: Sendable {
     public static let dark = AgentFlowPalette(
         bg: GeneratedAgentFlowDarkColors.bg,
         sunk: GeneratedAgentFlowDarkColors.sunk,
-        drawerSurface: Color(shellRGBA: GeneratedAgentFlowShell.darkDrawer),
-        homeCanvas: Color(shellRGBA: GeneratedAgentFlowShell.darkCanvas),
         s1: GeneratedAgentFlowDarkColors.s1,
         s2: GeneratedAgentFlowDarkColors.s2,
         s3: GeneratedAgentFlowDarkColors.s3,
@@ -163,8 +148,6 @@ public struct AgentFlowPalette: Sendable {
     public static let light = AgentFlowPalette(
         bg: GeneratedAgentFlowLightColors.bg,
         sunk: GeneratedAgentFlowLightColors.sunk,
-        drawerSurface: Color(shellRGBA: GeneratedAgentFlowShell.lightDrawer),
-        homeCanvas: Color(shellRGBA: GeneratedAgentFlowShell.lightCanvas),
         s1: GeneratedAgentFlowLightColors.s1,
         s2: GeneratedAgentFlowLightColors.s2,
         s3: GeneratedAgentFlowLightColors.s3,
@@ -325,21 +308,6 @@ public enum AgentFlowBrandMetrics {
 }
 
 public enum AgentFlowFont {
-    @MainActor
-    public static func startHeading(width: CGFloat, scaledTitle: CGFloat) -> (font: Font, lineHeight: CGFloat, lineSpacing: CGFloat) {
-        let scale = scaledTitle / AgentFlowTypeSize.title
-        let size = AgentFlowLayout.startHeadingSize(width: width) * scale
-        let lineHeight = AgentFlowLayout.startHeadingLineHeight(width: width) * scale
-        #if canImport(UIKit)
-        let nativeHeight = UIFont.systemFont(ofSize: size, weight: .bold).lineHeight
-        #elseif canImport(AppKit)
-        let nativeHeight = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: size, weight: .bold))
-        #else
-        let nativeHeight = size
-        #endif
-        return (.system(size: size, weight: .bold), lineHeight, max(0, lineHeight - nativeHeight))
-    }
-
     public static let hero = Font.system(size: GeneratedAgentFlowTypeSize.hero, weight: .bold)
     public static let display = Font.system(size: GeneratedAgentFlowTypeSize.display, weight: .bold)
     public static let h2 = Font.system(size: GeneratedAgentFlowTypeSize.h2, weight: .bold)
@@ -361,6 +329,8 @@ public enum AgentFlowDuration {
 }
 
 public enum AgentFlowLayout {
+    public static let connectionResultHeadingMinHeight: CGFloat = 21.6875
+    public static let connectionCardInset = AgentFlowSpace.u3_5 + AgentFlowBorder.hairline
     public static let homeStarterRegularHeight: CGFloat = 456
     public static let drawerMaxWidth: CGFloat = 336
     public static let drawerBackdropWidth: CGFloat = 40
@@ -371,33 +341,9 @@ public enum AgentFlowLayout {
     public static let scrollBottomClearance: CGFloat = 44
     /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
     public static let sheetBottomClearance: CGFloat = 36
-    public static let drawerShadow = Color(shellRGBA: GeneratedAgentFlowShell.drawerShadow)
-    public static let drawerShadowRadius = GeneratedAgentFlowShell.drawerShadowBlur / 2
-    public static let drawerShadowOffsetX = GeneratedAgentFlowShell.drawerShadowOffsetX
-    public static let composerBottomInset = AgentFlowSpace.u2
-    public static let tabletMinWidth = GeneratedAgentFlowShell.tabletMinWidth
-    public static let tabBarTopPadding = GeneratedAgentFlowShell.composerTabGap - composerBottomInset
-    public static let tabBarItemGap = GeneratedAgentFlowShell.tabGap
-    public static let tabBarItemHeight = GeneratedAgentFlowShell.tabHeight
-    public static let tabBarInset = GeneratedAgentFlowShell.tabPadding
-    public static let composerHorizontalInset = GeneratedAgentFlowShell.composerHorizontalInset
-    public static let composerHeight = GeneratedAgentFlowShell.composerHeight
-    public static let composerToolsFraction: CGFloat = 0.763
-    public static let starterHeight = GeneratedAgentFlowShell.iosStartCardHeight
-    public static let statusDotBorder = GeneratedAgentFlowShell.statusDotBorder
-    public static let statusDotDiameter = GeneratedAgentFlowShell.statusDotSize + statusDotBorder * 2
-    public static let tabBarBottomPadding = GeneratedAgentFlowShell.tabBottomGap
-    public static let tabBarHorizontalMargin = GeneratedAgentFlowShell.tabHorizontalInset
-
-    public static func startHeadingSize(width: CGFloat) -> CGFloat {
-        let scaled = width * GeneratedAgentFlowShell.startHeadingWidthPermille / 1000
-        return min(GeneratedAgentFlowShell.startHeadingMax, max(GeneratedAgentFlowShell.startHeadingSize, scaled))
-    }
-
-    public static func startHeadingLineHeight(width: CGFloat) -> CGFloat {
-        startHeadingSize(width: width) * GeneratedAgentFlowShell.startHeadingLinePercent / 100
-    }
-
+    public static let tabBarTopPadding: CGFloat = AgentFlowSpace.u2
+    public static let tabBarBottomPadding: CGFloat = 14
+    public static let tabBarHorizontalMargin: CGFloat = 14
     public static let screenHorizontalPadding: CGFloat = AgentFlowSpace.u5
     public static let headerMinHeight: CGFloat = 74
     public static let headerHorizontalPadding: CGFloat = 18

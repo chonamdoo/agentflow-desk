@@ -61,24 +61,6 @@ private struct StubComposerModelRepository: ComposerModelRepository {
 }
 
 final class AppUpdateAndComposerTests: XCTestCase {
-    func testComposerModelChipUsesResolvedLabelOrIDWithoutInventingASelection() {
-        let model = ComposerModel(accountId: "a", provider: "local", model: "m1", label: "  ")
-        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: model, current: "m2"), "m1")
-        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: nil, current: " m2 "), "m2")
-        XCTAssertEqual(ComposerModelFormatters.chipTitle(selection: nil, current: "  "), "기본 모델")
-    }
-
-    func testComposerToolGroupsKeepEveryAvailableActionExactlyOnce() {
-        for connected in [false, true] {
-            let items = HomeComposerStateHelper.quickActions(isConnected: connected)
-            let primary = items.filter(\.isComposerShortcut)
-            let secondary = items.filter { !$0.isComposerShortcut }
-            XCTAssertEqual(primary.map(\.id), connected ? ["home-tool-bots", "home-tool-choose-project"] : ["pair-device"])
-            XCTAssertEqual((primary + secondary).map(\.id).sorted(), items.map(\.id).sorted())
-            XCTAssertTrue(secondary.contains { $0.destination == .openProjects })
-        }
-    }
-
     func testChannelDetectionPrioritizesDebugOverSandboxReceipt() {
         XCTAssertEqual(
             InstalledAppIdentity.detectChannel(
@@ -632,9 +614,9 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let modelChipRect = try XCTUnwrap(composerFrames["composer-model-chip-box"])
         let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
         XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
-        let modelInset = modelChipRect.maxX - modelChevronRect.maxX
-        XCTAssertEqual(modelInset, AgentFlowSpace.u1_5, accuracy: 0.5)
-        XCTAssertEqual(modelChipRect.minX - plusRect.maxX, AgentFlowSpace.u2, accuracy: 0.5)
+        let modelInset = modelChipRect.maxX - modelChevronRect.maxX - AgentFlowBorder.hairline
+        XCTAssertEqual(modelInset, 12, accuracy: 0.5)
+        XCTAssertEqual(modelInset, replyInset, accuracy: 0.5)
         for target in [modelChipRect, replyChipRect] {
             XCTAssertGreaterThanOrEqual(target.height, 44)
             XCTAssertGreaterThanOrEqual(target.width, 44)
@@ -881,106 +863,24 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
-    func testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes() {
-        let maximumSide = AgentFlowComponentSize.composerButton - AgentFlowSpace.u2_5 * 2
-        let symbols = [
-            ("laptopcomputer", AgentFlowComponentSize.iconLg),
-            ("stop.circle", AgentFlowComponentSize.iconLg),
-            ("exclamationmark.circle", AgentFlowComponentSize.iconLg),
-            ("line.3.horizontal", AgentFlowComponentSize.iconMd),
-            ("plus", AgentFlowComponentSize.iconLg),
-            ("arrow.up", AgentFlowComponentSize.iconLg),
-            ("stop.fill", AgentFlowTypeSize.xxxs)
-        ]
-        for (name, baseSize) in symbols {
-            let symbol = ShellActionSymbol(name, size: baseSize)
-            let normal = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .large)).fittingSize
-            let enlarged = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .accessibility5)).fittingSize
-            XCTAssertEqual(normal.width, baseSize, accuracy: 0.5, name)
-            XCTAssertEqual(normal.width, normal.height, accuracy: 0.5, name)
-            XCTAssertGreaterThanOrEqual(enlarged.width, normal.width, name)
-            XCTAssertLessThanOrEqual(enlarged.width, maximumSide, name)
-            XCTAssertEqual(enlarged.width, enlarged.height, accuracy: 0.5, name)
-        }
-    }
-
-    @MainActor
-    func testCompactRoomPromptKeepsRunningModeAndPrioritizesOwnerQuestion() {
-        for (mode, title) in [(RoomSendMode.steer, "방향 추가"), (.stopAndSend, "중단 후 전송"), (.queue, "대기열 추가")] {
-            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: true, sendMode: mode), title)
-            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: true, isRunning: true, sendMode: mode), "답변 입력")
-            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: false, sendMode: mode), "메시지 입력")
-        }
-    }
-
-    func testComposerGrowsCompleteLinesWithinAvailableHeight() {
-        let standard = ComposerTextMetrics()
-        XCTAssertEqual(standard.lineCount, ComposerLayoutMetrics.visibleLines)
-        XCTAssertEqual(standard.lineHeight, ComposerLayoutMetrics.inputMinHeight)
-        for size in [AgentFlowTypeSize.h2, AgentFlowTypeSize.display, AgentFlowComponentSize.controlLg] {
-            let enlarged = ComposerTextMetrics(size: size)
-            XCTAssertGreaterThan(enlarged.lineHeight, standard.lineHeight)
-            XCTAssertGreaterThanOrEqual(enlarged.lineCount, 1)
-            XCTAssertLessThanOrEqual(enlarged.lineHeight * CGFloat(enlarged.lineCount), ComposerLayoutMetrics.inputMaxHeight)
-            XCTAssertGreaterThan(enlarged.lineHeight * CGFloat(enlarged.lineCount + 1), ComposerLayoutMetrics.inputMaxHeight)
-        }
-    }
-
-    @MainActor
-    func testCommonComposerActionRowKeepsSelectionByToolsAcrossWidths() throws {
-        for theme in [ColorScheme.light, .dark] {
-            for width in [CGFloat(240), 320, 390, 768] {
-                for category in [DynamicTypeSize.large, .accessibility5] {
-                    let frames = Self.measureComposerFrames(
-                        text: "초안",
-                        attachments: [],
-                        scheme: theme,
-                        width: width,
-                        category: category
-                    )
-                    let tools = try XCTUnwrap(frames["composer-plus"])
-                    let model = try XCTUnwrap(frames["composer-model-chip-box"])
-                    let send = try XCTUnwrap(frames["composer-send"])
-                    let field = try XCTUnwrap(frames["composer-field"])
-                    for control in [tools, model, send] {
-                        XCTAssertGreaterThanOrEqual(control.width, 44)
-                        XCTAssertGreaterThanOrEqual(control.height, 44)
-                        XCTAssertEqual(control.midY, tools.midY, accuracy: 0.5)
-                    }
-                    XCTAssertEqual(tools.minX, field.minX, accuracy: 0.5)
-                    XCTAssertEqual(send.maxX, field.maxX, accuracy: 0.5)
-                    XCTAssertEqual(model.minX - tools.maxX, AgentFlowSpace.u2, accuracy: 0.5)
-                    XCTAssertGreaterThanOrEqual(send.minX - model.maxX, AgentFlowSpace.u2)
-                    if width == 240 || category.isAccessibilitySize {
-                        XCTAssertEqual(model.width, AgentFlowComponentSize.composerCompactButton, accuracy: 0.5)
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor
     private static func measureComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],
-        scheme: ColorScheme,
-        width: CGFloat = 390,
-        category: DynamicTypeSize = .large
+        scheme: ColorScheme
     ) -> [String: CGRect] {
         final class Box: @unchecked Sendable {
             var frames: [String: CGRect] = [:]
         }
         let box = Box()
         let view = ComposerGeometryHarness(initialText: text, initialAttachments: attachments)
-            .frame(width: width)
-            .environment(\.dynamicTypeSize, category)
+            .frame(width: 390)
             .environment(\.colorScheme, scheme)
             .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
                 box.frames = next
             }
         let host = NSHostingView(rootView: view)
         let fitting = host.fittingSize
-        host.frame = CGRect(x: 0, y: 0, width: width, height: max(260, fitting.height))
+        host.frame = CGRect(x: 0, y: 0, width: 390, height: max(260, fitting.height))
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
         host.layoutSubtreeIfNeeded()

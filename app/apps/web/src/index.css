@@ -1822,7 +1822,8 @@
     outline-offset: calc(-1 * var(--border-thick));
   }
   .set-index {
-    padding: var(--s1_5u) var(--s3u) var(--s8u);
+    padding: var(--s2u) var(--s3u) var(--s8u);
+    padding-inline-end: calc(var(--s3u) + var(--shell-stroke));
     letter-spacing: var(--set-index-tracking);
     scroll-padding-bottom: var(--s8u);
   }
@@ -1830,7 +1831,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin: 0 var(--s2_5u) var(--s5u);
+    margin: 0 var(--s2_5u) var(--s3_5u);
   }
   .set-index-title {
     margin: 0;
@@ -1856,7 +1857,7 @@
   .set-search input {
     flex: 1;
     min-width: 0;
-    min-height: var(--sz-control-lg);
+    min-height: calc(var(--sz-control-lg) - 2 * var(--border-hairline));
     border: 0;
     background: transparent;
     padding: 0;
@@ -1866,7 +1867,10 @@
     outline: none;
   }
   .set-group {
-    margin-top: var(--s5u);
+    margin-top: var(--s6u);
+  }
+  .set-group + .set-group {
+    margin-top: calc(var(--s6u) + var(--s0_5u));
   }
   .set-group-title {
     margin: 0 0 var(--s2u);
@@ -1896,11 +1900,16 @@
   }
   .set-row[aria-current="page"],
   .set-row[aria-current="true"] {
-    background: color-mix(in oklch, var(--ember) 15%, transparent);
-    color: var(--ember);
+    background: var(--tile-bg);
+    color: var(--tile-fg);
   }
   .set-index .set-row {
-    margin-block: calc(var(--s1u) + var(--shell-stroke));
+    margin-block: var(--s1u);
+  }
+  @media (pointer: fine) {
+    .set-index .set-row {
+      min-height: calc(var(--sz-control-lg) - var(--shell-stroke));
+    }
   }
   .set-footer .set-row {
     min-height: var(--shell-nav-height);
@@ -3861,7 +3870,7 @@
     min-width: 0;
   }
 
-  @container role-model (width >= 155px) {
+  @container role-model (width >= 9.6875rem) {
     .message-tools button[data-composer-picker="model"] {
       justify-content: flex-end;
     }
@@ -3917,6 +3926,7 @@
   }
 
   @container writing (width <= 380px) {
+    .message-tools.message-responsive,
     .message-tools,
     .message-role-options,
     .message-send {
@@ -3932,6 +3942,103 @@
     .message-role-options {
       flex-wrap: wrap;
       min-width: calc(2 * var(--composer-control) + var(--border-hairline));
+    }
+  }
+
+  .message-settings,
+  .message-voice,
+  .message-actions {
+    display: contents;
+  }
+
+  .message-tools button.message-more {
+    display: none;
+  }
+
+  @container writing (width <= 556px) {
+    .message-responsive {
+      flex-wrap: nowrap;
+      gap: var(--s1u);
+    }
+
+    .message-responsive .message-options:not(.message-role-options),
+    .message-responsive .message-send {
+      display: contents;
+    }
+
+    .message-responsive button.message-more {
+      display: inline-flex;
+      flex-shrink: 0;
+      padding: 0;
+    }
+
+    .message-responsive .message-attach {
+      flex-shrink: 0;
+    }
+
+    .message-responsive > button[data-composer-picker="model"],
+    .message-responsive
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"] {
+      flex: 1 1 0;
+      justify-content: flex-start;
+      margin-right: auto;
+    }
+
+    .message-responsive [data-model-meta] {
+      display: none;
+    }
+
+    .message-responsive
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="context"],
+    .message-responsive .message-settings,
+    .message-responsive .message-voice[data-active="false"],
+    .message-responsive .message-actions,
+    .message-responsive .message-shortcuts {
+      display: none;
+      order: 1;
+    }
+
+    .message-responsive[data-expanded="true"] {
+      flex-wrap: wrap;
+    }
+
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="context"],
+    .message-responsive[data-expanded="true"] .message-settings:not(:empty),
+    .message-responsive[data-expanded="true"] .message-voice[data-active="false"],
+    .message-responsive[data-expanded="true"] .message-actions,
+    .message-responsive[data-expanded="true"] .message-shortcuts {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--s1u);
+    }
+
+    .message-responsive[data-expanded="true"] .message-shortcuts {
+      flex-basis: 100%;
+    }
+
+    .message-responsive [data-composer-submit],
+    .message-responsive .message-send > button {
+      margin-left: auto;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .message-responsive .message-more svg,
+      .message-responsive[data-expanded="true"] .message-settings,
+      .message-responsive[data-expanded="true"] .message-shortcuts {
+        animation: composer-reveal var(--dur-2) var(--e-out);
+      }
+    }
+  }
+
+  @keyframes composer-reveal {
+    from {
+      opacity: 0;
+      transform: translateY(calc(-1 * var(--s1u)));
     }
   }
 

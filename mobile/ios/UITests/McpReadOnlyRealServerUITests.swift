@@ -29,7 +29,7 @@ final class McpReadOnlyRealServerUITests: XCTestCase {
         ]
 
         for _ in 0..<20 {
-            if !app.navigationBars["기기 연결"].exists && app.buttons["main-tab-home"].exists && app.buttons["main-tab-home"].isHittable {
+            if !app.navigationBars["기기 연결"].exists && app.buttons["봇"].exists && app.buttons["봇"].isHittable {
                 break
             }
             var tapped = false
@@ -48,7 +48,9 @@ final class McpReadOnlyRealServerUITests: XCTestCase {
             }
         }
 
-        app.openBotsFromHomeDrawer()
+        let botsTab = app.buttons["봇"].firstMatch
+        XCTAssertTrue(botsTab.waitForExistence(timeout: 15), "봇 tab must be visible after pairing")
+        botsTab.tap()
 
         let botPredicate = NSPredicate(format: "label CONTAINS 'MCP Verify Bot'")
         let botRow = app.buttons.matching(botPredicate).firstMatch

@@ -7,31 +7,6 @@ import XCTest
 final class MobileDesignTests: XCTestCase {
     // MARK: - SVG glyphs
 
-    @MainActor
-    func testMainTabBarExposesThreeDestinationsAndKeepsBotsAsDrawerRoute() {
-        XCTAssertEqual(AgentFlowTabBar.items, [.home, .confirmations, .projects])
-        XCTAssertTrue(AppTab.allCases.contains(.bots))
-    }
-
-    @MainActor
-    func testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone() {
-        let phone: [AppTab] = [.home, .confirmations, .projects]
-        let tablet = phone + [.bots]
-        let landscape = AgentFlowTabLayout(isTablet: false, width: 844)
-        let compact = AgentFlowTabLayout(isTablet: true, width: 599)
-        let regular = AgentFlowTabLayout(isTablet: true, width: 600)
-        let wide = AgentFlowTabLayout(isTablet: true, width: 1024)
-        XCTAssertEqual(landscape.destinations, phone)
-        XCTAssertEqual(compact.destinations, phone)
-        XCTAssertEqual(regular.destinations, tablet)
-        XCTAssertEqual(wide.destinations, tablet)
-        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["홈", "확인", "프로젝트", "내 봇과 그룹"])
-        let resizing = [regular, compact, wide]
-        XCTAssertEqual(resizing.map { $0.selectedTab(for: .bots) }, [.bots, .home, .bots])
-        XCTAssertEqual(landscape.selectedTab(for: .bots), .home)
-        XCTAssertEqual(wide.selectedTab(for: .projects), .projects)
-    }
-
     func testSvgPathParserHandlesLinesCurvesArcsAndClose() {
         let polygon = SvgPathParser.parse("M0 0L24 0 24 24H0V0Z")
         XCTAssertEqual(polygon.first, .move(.zero))
@@ -536,17 +511,17 @@ final class MobileDesignTests: XCTestCase {
             let c = srgb(color)
             return String(format: "#%02x%02x%02x", Int((c.0 * 255).rounded()), Int((c.1 * 255).rounded()), Int((c.2 * 255).rounded()))
         }
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#07090f")
         XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#05060a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#0e1117")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#171b22")
         XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#23272e")
         XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#95bcff")
         XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#eceef2")
         XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#12151a")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#21385d")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#161b22")
         XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#a4c8ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#202938")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#171b22")
         XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#e2e5ea")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.dark.ember), srgb(AgentFlowPalette.dark.emberInk)),
@@ -570,17 +545,17 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
         XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#73e2c8")
         XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f290a6")
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f8fb")
+        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f7fa")
         XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeff3")
         XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#eef2f7")
+        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#e9ebef")
         XCTAssertEqual(hex(AgentFlowPalette.light.s3), "#f3f4f7")
         XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#2a58ae")
         XCTAssertEqual(hex(AgentFlowPalette.light.action), "#21252b")
         XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e3ecff")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#edf0f5")
         XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
-        XCTAssertEqual(hex(AgentFlowPalette.light.userBubbleBg), "#eef2f7")
+        XCTAssertEqual(hex(AgentFlowPalette.light.userBubbleBg), "#e9ebef")
         XCTAssertEqual(hex(AgentFlowPalette.light.ember), "#292e36")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.light.action), srgb(AgentFlowPalette.light.actionInk)),
