@@ -1,4 +1,5 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
+import { Ellipsis } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -12,6 +13,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { matchesCombo } from "@/lib/shortcuts";
@@ -159,6 +161,7 @@ export function ComposerBox({
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
+  const [more, setMore] = useState(false);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
   useComposerBounds(box);
@@ -312,7 +315,7 @@ export function ComposerBox({
             className="message-body keep"
           />
           <DictationStrip dictation={dictation} />
-          <ComposerToolbar>
+          <ComposerToolbar className="message-responsive" data-expanded={more}>
             {onCaret && onOpenSuggestions && (
               <div className="message-shortcuts">
                 <button type="button" onClick={() => invoke("@")}>
@@ -335,10 +338,26 @@ export function ComposerBox({
               }}
             />
             <ComposerAttachButton onClick={() => fileInput.current?.click()} />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="message-more"
+              aria-label={t("thread.more")}
+              aria-expanded={more}
+              onClick={() => setMore(!more)}
+            >
+              <Ellipsis aria-hidden="true" />
+            </Button>
             {options}
             <div className="message-send">
-              {actions}
-              <VoiceButton dictation={dictation} />
+              {actions && <div className="message-actions">{actions}</div>}
+              <div
+                className="message-voice"
+                data-active={dictation.phase === "listening" || dictation.phase === "finishing"}
+              >
+                <VoiceButton dictation={dictation} />
+              </div>
               {children}
             </div>
           </ComposerToolbar>
