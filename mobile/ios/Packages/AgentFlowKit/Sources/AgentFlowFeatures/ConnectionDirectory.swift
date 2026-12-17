@@ -244,6 +244,23 @@ struct ChannelIndex {
             }
         }
 
+        var caption: String {
+            let state = switch self {
+            case .channel(let item): item.stateLabelKo
+            case .installed: status.rawValue
+            case .tool, .service: source.rawValue
+            }
+            return "\(category.rawValue) · \(state)"
+        }
+
+        var summary: String {
+            switch self {
+            case .channel(let item): "\(item.label) · \(item.transportLabelKo)"
+            case .installed(let item): "\(item.transport) · 연결된 봇 \(item.targetBotIds.count)개"
+            case .tool, .service: detail
+            }
+        }
+
         var detail: String {
             switch self {
             case .tool(let item): item.summaryKo
@@ -288,6 +305,67 @@ struct ChannelIndex {
     }
 }
 
+private struct ConnectionCard: View {
+    let entry: ChannelIndex.Entry
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var symbol: String {
+        switch entry.category {
+        case .mail: "envelope"
+        case .social: "person.2"
+        case .tools: "wrench.and.screwdriver"
+        case .all: "link"
+        }
+    }
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
+            HStack(spacing: AgentFlowSpace.u2_5) {
+                Image(systemName: symbol)
+                    .font(.title3)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                    .agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.sm)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(verbatim: entry.name).font(.headline)
+                    Text(verbatim: entry.caption)
+                        .font(.caption)
+                        .foregroundStyle(palette.fg2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !accessibilitySize {
+                    action(palette)
+                }
+            }
+            Text(verbatim: entry.summary).font(.body)
+            if accessibilitySize { action(palette) }
+        }
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(AgentFlowLayout.connectionCardInset)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(palette.fg)
+        .agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.md)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var accessibilitySize: Bool { typeSize.isAccessibilitySize }
+
+    private func action(_ palette: AgentFlowPalette) -> some View {
+        Text(entry.source == .desk ? "관리" : "상세")
+            .font(.footnote.weight(.semibold))
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: AgentFlowComponentSize.controlSm, minHeight: AgentFlowComponentSize.composerButton)
+            .padding(.horizontal, AgentFlowSpace.u3_5)
+            .foregroundStyle(palette.accentTintInk)
+            .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.lg))
+    }
+}
+
 private struct ChannelBrowser: View {
     let directory: ConnectionDirectory
     let initial: ChannelDestination
@@ -305,7 +383,7 @@ private struct ChannelBrowser: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack {
                         ForEach(["탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"], id: \.self) { title in
@@ -322,12 +400,15 @@ private struct ChannelBrowser: View {
                 case "기기 상태":
                     DirectoryLink(title: "기기와 업데이트", detail: "현재 연결과 등록 기기 확인") { directory.showDevice(pairing: false) }
                 case "승인 티켓":
-                    ChannelGuide.tickets
+                    TicketPreview().id(scope)
                 case "외부 수신":
-                    ChannelGuide.inbound
+                    InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) {
+                        filters = .management
+                        tab = "탐색"
+                    }.id(scope)
                 default: search
                 }
-            }.padding(AgentFlowSpace.u4)
+            }.padding(AgentFlowLayout.connectionCardInset)
         }
         .scrollDismissesKeyboard(.interactively)
         .screenBackground(AgentFlowPalette.resolved(for: scheme))
@@ -376,6 +457,7 @@ private struct ChannelBrowser: View {
         if !loading, let title = filters.resultTitle(count: entries.count, isComplete: errors.isEmpty) {
             Text(title)
                 .font(.body.weight(.semibold))
+                .frame(minHeight: AgentFlowLayout.connectionResultHeadingMinHeight)
                 .accessibilityAddTraits(.isHeader)
             if entries.isEmpty {
                 if filters.filtered {
@@ -387,9 +469,9 @@ private struct ChannelBrowser: View {
         }
         ForEach(entries) { item in
             NavigationLink {
-                ChannelDetails(entry: item, projects: directory.projects, bots: directory.bots)
+                ChannelDetails(scope: scope, entry: item, projects: directory.projects, bots: directory.bots)
             } label: {
-                NavRowLabel(title: item.name, subtitle: "\(item.category.rawValue) · \(item.detail)").agentFlowCard()
+                ConnectionCard(entry: item)
             }.buttonStyle(TactileCardButtonStyle())
         }
     }
@@ -458,12 +540,14 @@ private struct ChannelBrowser: View {
 }
 
 private struct ChannelDetails: View {
+    let scope: DirectoryScope
     let entry: ChannelIndex.Entry
     let projects: [ProjectSummary]
     let bots: [BotSummary]
     @State private var project = ""
     @State private var bot = ""
     @State private var showReview = false
+    @State private var showManagement = false
 
     var body: some View {
         Form {
@@ -502,6 +586,11 @@ private struct ChannelDetails: View {
             case .channel(let item):
                 LabeledContent("연결 방식", value: item.transportLabelKo)
                 LabeledContent("연결된 봇", value: String(item.boundBotCount))
+                Button("연결 관리 미리보기") { showManagement = true }
+                    .mobileDrawer(isPresented: $showManagement, onDismiss: {}) {
+                        ChannelManagementPreview(account: item, projects: projects, bots: bots)
+                            .id(ChannelPreviewScope(directory: scope, channel: entry.id))
+                    }
                 if entry.status == .issue || item.lastError != nil {
                     Section("연결 복구") {
                         Text("데스크톱의 연결 관리에서 인증 만료 여부를 확인하고 다시 연결하세요.")
@@ -541,25 +630,5 @@ private enum ChannelGuide {
             }
         }
         .navigationTitle("MCP 직접 추가")
-    }
-
-    static var tickets: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("승인 티켓").font(.headline)
-            Text("지정한 발신자가 한 번 사용할 수 있습니다.")
-            DisclosureGroup("발급 미리보기 안내") {
-                Text("데스크톱에서 발신자, 대상 채널과 허용할 작업을 확인한 뒤 발급하세요. 이 화면에서는 티켓을 발급하거나 폐기할 수 없습니다.")
-            }
-        }.padding(AgentFlowSpace.u4).agentFlowCard()
-    }
-
-    static var inbound: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("외부 수신").font(.headline)
-            Text("수신할 채널과 허용할 발신자는 데스크톱에서 설정하세요.")
-            DisclosureGroup("웹훅과 수신 확인") {
-                Text("웹훅 주소와 서명은 모바일에 표시하지 않습니다. 데스크톱에서 발신자 ID, 채널 ID와 메시지 미리보기를 확인하고 테스트하세요.")
-            }
-        }.padding(AgentFlowSpace.u4).agentFlowCard()
     }
 }
