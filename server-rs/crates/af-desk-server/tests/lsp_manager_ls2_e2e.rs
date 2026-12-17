@@ -466,6 +466,18 @@ async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     );
     assert_eq!(ts.required_runtime.as_deref(), Some("node"));
     assert!(!ts.runtime_available);
+    let install = &ts.manual_guide.recommended_command;
+    assert!(install.contains("typescript@6.0.3"));
+    assert!(install.contains("typescript-language-server@6.0.2"));
+    assert!(install.contains("--prefix"));
+    assert!(install.contains("--ignore-scripts"));
+    assert!(
+        !install
+            .split_whitespace()
+            .any(|arg| matches!(arg, "-g" | "--global"))
+    );
+    assert!(ts.manual_guide.reason.contains("tsserver.js"));
+    assert!(ts.manual_guide.reason.contains("node_modules/.bin"));
 
     let kt = probe_server_host(&data, LspLanguage::Kotlin, Some(&path_override), None);
     assert_eq!(kt.compatibility, CompatibilityState::Incompatible);
