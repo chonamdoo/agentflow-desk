@@ -2665,11 +2665,18 @@ pub(crate) fn try_read_persisted_settings_json(data_dir: &Path) -> Result<Value,
     Ok(base)
 }
 
+pub(crate) fn normalize_unreleased_reply_style(view: &mut Value) {
+    if let Some(assist) = view.get_mut("personalAssist") {
+        if !assist.is_object() {
+            *assist = json!({});
+        }
+        assist["replyStyleEnabled"] = Value::Bool(false);
+    }
+}
+
 pub fn project_settings_for_read(raw: &Value) -> Value {
     let mut view = raw.clone();
-    if let Some(assist) = view.get_mut("personalAssist") {
-        *assist = json!({"replyStyleEnabled": false});
-    }
+    normalize_unreleased_reply_style(&mut view);
     normalize_response_style_in_place(&mut view);
     normalize_af_attach_in_place(&mut view);
     normalize_account_failover_in_place(&mut view);

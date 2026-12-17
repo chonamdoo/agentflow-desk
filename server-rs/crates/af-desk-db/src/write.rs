@@ -702,9 +702,16 @@ impl DeskDb {
                     message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
                 });
             }
-            let mut view = try_read_settings_json(data_dir)?;
-            view["personalAssist"] = json!({"replyStyleEnabled": false});
-            return Ok(view);
+            return self.with_conn(|conn| {
+                with_write_tx(conn, |tx| {
+                    let mut current = try_read_persisted_settings_json(data_dir)?;
+                    if current["personalAssist"]["replyStyleEnabled"] != false {
+                        merge_settings_value(&mut current, patch);
+                        persist_settings_on_conn(tx, data_dir, &current)?;
+                    }
+                    Ok(project_settings_for_read(&current))
+                })
+            });
         }
         if !is_owner
             && patch
@@ -4843,6 +4850,7 @@ fn apply_settings_patch_on_conn(
         }
     }
     persist_settings_on_conn(tx, data_dir, &base)?;
+    crate::settings::normalize_unreleased_reply_style(&mut base);
     Ok(base)
 }
 

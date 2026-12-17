@@ -1819,14 +1819,16 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
 async fn reply_style_settings_require_an_owner_and_cannot_enable_before_release() {
     let enable = json!({"personalAssist":{"replyStyleEnabled":true}});
     let disable = json!({"personalAssist":{"replyStyleEnabled":false}});
-    let fx = ProviderPolicyFx::start_with_settings(DEFAULT_FAKE_SCRIPT, Some(enable.clone())).await;
+    let legacy = json!({"personalAssist":{"replyStyleEnabled":true,"other":"keep"}});
+    let fx = ProviderPolicyFx::start_with_settings(DEFAULT_FAKE_SCRIPT, Some(legacy)).await;
     let mobile = pair_mobile_token(&fx, "reply-style-device").await;
     let path = "/api/settings";
     let settings_file = fx.root.join("data/settings.json");
     let before = fs::read(&settings_file).expect("settings");
     let (status, initial) = fx.req(Method::GET, path, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_ne!(initial["personalAssist"]["replyStyleEnabled"], true);
+    assert_eq!(initial["personalAssist"]["replyStyleEnabled"], false);
+    assert_eq!(initial["personalAssist"]["other"], "keep");
     for body in [enable.clone(), disable.clone()] {
         for (token, expected) in [
             ("", StatusCode::UNAUTHORIZED),
@@ -1848,14 +1850,33 @@ async fn reply_style_settings_require_an_owner_and_cannot_enable_before_release(
         let (status, _) = fx.req(Method::PATCH, path, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
+    let (status, _) = fx.req(Method::PATCH, path, Some(enable)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(fs::read(&settings_file).unwrap(), before);
+    let db = fx.db();
+    let event_count = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'settings.updated'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let prior_events = event_count();
     for _ in 0..2 {
-        let (status, _) = fx.req(Method::PATCH, path, Some(enable.clone())).await;
-        assert_eq!(status, StatusCode::CONFLICT);
         let (status, off) = fx.req(Method::PATCH, path, Some(disable.clone())).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(off["personalAssist"]["replyStyleEnabled"], false);
+        let persisted: Value = serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
+        assert_eq!(
+            persisted["personalAssist"],
+            json!({"replyStyleEnabled":false,"other":"keep"})
+        );
+        assert_eq!(event_count(), prior_events + 1);
     }
-    assert_eq!(fs::read(&settings_file).unwrap(), before);
+    drop(db);
     let (status, context) = fx
         .req(Method::GET, "/api/personal-assist/context", None)
         .await;

@@ -399,7 +399,13 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        if body.get("personalAssist").is_some() && !crate::personal_access::is_install_owner(ctx) {
+        let changes_reply_style = body.get("personalAssist").is_some();
+        let is_owner = if changes_reply_style {
+            crate::personal_access::is_install_owner(ctx)
+        } else {
+            crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+        };
+        if changes_reply_style && !is_owner {
             return Some(json_error_opts(
                 StatusCode::FORBIDDEN,
                 "owner_required",
@@ -408,9 +414,7 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         }
-        if body.get("personalAssist").is_some()
-            && body.as_object().is_some_and(|fields| fields.len() != 1)
-        {
+        if changes_reply_style && body.as_object().is_some_and(|fields| fields.len() != 1) {
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "invalid_settings_patch",
@@ -457,7 +461,6 @@ pub async fn handle(
             ));
         }
         let data_dir = ctx.data_dir.to_path_buf();
-        let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
             db.patch_settings_json_for_actor(&data_dir, &body, is_owner)
         })
