@@ -44,8 +44,15 @@ impl Round {
             self.steps = 8
         }
     }
-    fn advance(&mut self, client: &Arc<LiveCdpClient>, epoch: u64) -> LiveBrowserResult<()> {
-        let weak = Arc::downgrade(client);
+    fn advance(
+        &mut self,
+        weak: Weak<LiveCdpClient>,
+        epoch: u64,
+        prepare: bool,
+    ) -> LiveBrowserResult<()> {
+        if prepare && self.next_epoch.is_some() {
+            return Err(stale());
+        }
         if self.steps >= 8
             || self
                 .next_epoch
@@ -53,7 +60,7 @@ impl Round {
         {
             return Err(stale());
         }
-        self.steps += 1;
+        self.steps += u8::from(!prepare);
         self.next_epoch = Some(epoch + 1);
         self.client = weak;
         Ok(())
@@ -106,7 +113,11 @@ impl LiveCdpClient {
         let mut observation = {
             let mut state = self.shared.lock().await;
             if mode.is_some() {
-                round.advance(self, state.decision_epoch)?;
+                round.advance(
+                    Arc::downgrade(self),
+                    state.decision_epoch,
+                    mode == Some("prepare"),
+                )?;
             }
             state.decision_epoch += 1;
             let tab = state.tabs.iter().find(|t| t.active).ok_or_else(stale)?;
@@ -119,7 +130,9 @@ impl LiveCdpClient {
                 digest: [0; 32],
                 prediction: None,
                 game: match mode {
-                    Some("local" | "plan") if boxing::enabled(&tab.url) => Some(tab.url.clone()),
+                    Some("local" | "plan" | "prepare") if boxing::enabled(&tab.url) => {
+                        Some(tab.url.clone())
+                    }
                     None => None,
                     _ => {
                         return Err(LiveBrowserError::conflict(
@@ -322,5 +335,31 @@ impl CdpConnection {
         } else {
             json!({"result":{}})
         })
+    }
+}
+
+#[cfg(test)]
+mod boxing_round_tests {
+    use super::*;
+    #[test]
+    fn two_observations_cannot_share_an_epoch() {
+        let mut round = Round::default();
+        round.advance(Weak::new(), 0, true).unwrap();
+        assert!(round.advance(Weak::new(), 1, true).is_err());
+        for i in 0..8 {
+            round.advance(Weak::new(), 1 + 2 * i, false).unwrap();
+            round.confirm(&json!({"sent":true,"choice":"jab"}));
+        }
+        assert!(round.advance(Weak::new(), 17, false).is_err());
+    }
+    #[test]
+    fn foreign_input_and_stop_end_the_sequence() {
+        let mut round = Round::default();
+        round.advance(Weak::new(), 0, false).unwrap();
+        round.confirm(&json!({"sent":false,"choice":"wait"}));
+        assert!(round.advance(Weak::new(), 2, false).is_err());
+        round.advance(Weak::new(), 1, false).unwrap();
+        round.confirm(&json!({"sent":false,"choice":"stop"}));
+        assert!(round.advance(Weak::new(), 2, false).is_err());
     }
 }

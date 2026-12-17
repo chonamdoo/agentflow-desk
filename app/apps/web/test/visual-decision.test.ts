@@ -200,7 +200,26 @@ it("stops before sending any remaining moves", async () => {
   const f = fixture("plan");
   await f.observe();
   await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(2));
-  f.emit({ type: "decision.applied", observationId, choice: "stop", sent: false });
+  expect(f.decision.mock.calls[0]?.[0]).toMatchObject({
+    type: "decision.observe",
+    game: "prepare",
+  });
+  expect(f.decision.mock.calls[1]?.[0]).toMatchObject({ type: "decision.observe", game: "plan" });
+  const fresh = "162c3478-2bfe-4929-a748-5309a5a4d814";
+  f.emit({
+    type: "decision.observed",
+    observationId: fresh,
+    tabId: "t1",
+    mediaType: "image/png",
+    data: "AA==",
+    validForMs: 15000,
+  });
+  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(3));
+  expect(f.decision.mock.calls[2]?.[0]).toMatchObject({
+    type: "decision.apply",
+    observationId: fresh,
+  });
+  f.emit({ type: "decision.applied", observationId: fresh, choice: "stop", sent: false });
   expect(await f.result).toBe(0);
-  expect(f.decision).toHaveBeenCalledTimes(2);
+  expect(f.decision).toHaveBeenCalledTimes(3);
 });

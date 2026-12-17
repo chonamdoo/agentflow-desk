@@ -293,7 +293,9 @@ async fn handle_client_message(
                 cdp.observe_decision(mode, viewer.previous, &mut viewer.round)
                     .await
                     .map(|(ticket, payload)| {
-                        viewer.observation = Some(ticket);
+                        if mode != Some("prepare") {
+                            viewer.observation = Some(ticket);
+                        }
                         payload
                     })
             } else {

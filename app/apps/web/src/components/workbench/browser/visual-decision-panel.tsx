@@ -160,20 +160,28 @@ export function VisualDecisionPanel({
       const reason = error instanceof Error ? error.message : "";
       if (game) {
         const message = controller.signal.aborted
-          ? ko
-            ? "취소"
-            : "Canceled"
-          : reason === "game_unavailable"
+          ? local
             ? ko
-              ? "게임 주소 설정 필요"
-              : "Configure game URL"
-            : reason === "local_model_unavailable"
+              ? "취소"
+              : "Canceled"
+            : ko
+              ? "입력 취소 · 봇 응답은 계속될 수 있습니다"
+              : "Canceled · bot may still respond"
+          : error instanceof DOMException && error.name === "TimeoutError"
+            ? ko
+              ? "시간 초과"
+              : "Timed out"
+            : reason === "game_unavailable"
               ? ko
-                ? "로컬 모델 응답 오류"
-                : "Local model error"
-              : ko
-                ? "중단"
-                : "Interrupted";
+                ? "게임 주소 설정 필요"
+                : "Configure game URL"
+              : reason === "local_model_unavailable"
+                ? ko
+                  ? "로컬 모델 응답 오류"
+                  : "Local model error"
+                : ko
+                  ? "중단"
+                  : "Interrupted";
         setStatus(message + (ko ? ` · 확인된 입력 ${confirmed}회` : ` · ${confirmed} confirmed`));
       } else if (controller.signal.aborted)
         setStatus(

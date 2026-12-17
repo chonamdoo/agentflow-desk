@@ -4240,7 +4240,8 @@ where
         }
     }
     state.readable_dirs = readable_dirs;
-    state.has_attachments = !request.plan.attachments.is_empty();
+    state.has_attachments = !request.plan.attachments.is_empty()
+        && !matches!(request.plan.routing, Some(RoutingToolset::Boxing));
     state.has_web_url = request.plan.web_url;
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
@@ -4615,6 +4616,52 @@ mod tests {
                 { "optionId": "reject-1", "kind": "reject_once" }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn boxing_grants_only_the_session_control_tool() {
+        let server = RoutingMcpServer::start(RoutingToolset::Boxing)
+            .await
+            .unwrap();
+        let mut state = TurnState::new(
+            ToolProfile::NoTools,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("bout".into());
+        state.capture_updates = true;
+        state.routing = Some(RoutingAttachment::new(&server));
+        let decide = |call: Value| {
+            let params = json!({"sessionId":"bout","toolCall":call,"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]});
+            let reply: Value = serde_json::from_str(&state.answer_request(
+                &json!(1),
+                "session/request_permission",
+                &params,
+            ))
+            .unwrap();
+            reply["result"]["outcome"]["optionId"].clone()
+        };
+        for kind in ["read", "edit", "execute", "fetch", "web"] {
+            assert_eq!(
+                decide(
+                    json!({"toolCallId":"1","kind":kind,"title":"Run mcp_afdesk_submit_boxing_moves"})
+                ),
+                "no"
+            );
+        }
+        for (tool, expected) in [
+            ("submit_boxing_moves", "yes"),
+            ("delegate_subagents", "no"),
+            ("room_route", "no"),
+        ] {
+            assert_eq!(
+                decide(
+                    json!({"toolCallId":"2","_meta":{"is_mcp_tool_call":true,"mcp":{"server":"afdesk","tool":tool}}})
+                ),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

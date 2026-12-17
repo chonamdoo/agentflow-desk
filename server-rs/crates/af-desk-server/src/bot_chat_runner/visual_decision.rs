@@ -33,7 +33,7 @@ impl Drop for DecisionFormat {
 
 pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
     if model.provider == crate::providers::SupportedProvider::Agy.id() {
-        return model.subscription_only && model.model.starts_with("gemini-4-neon");
+        return model.subscription_only && model.model == "gemini-4-neon";
     }
     model.subscription_only
         && matches!(
@@ -62,7 +62,17 @@ impl DecisionFormat {
 
     pub(super) fn configure(&self, transport: &mut TurnTransport) -> Result<(), CliTurnError> {
         match (self, transport) {
-            (Self::Boxing, TurnTransport::AcpSession { plan, .. }) if plan.routing.is_none() => {
+            (Self::Boxing, TurnTransport::AcpSession { plan, .. })
+                if plan.routing.is_none()
+                    && plan.tool_profile == ToolProfile::NoTools
+                    && plan.resume_session_id.is_none()
+                    && plan.external_mcp.is_none()
+                    && plan.skill_mcp.is_none()
+                    && plan.readonly_mcp.is_none()
+                    && plan.session_work_items_mcp.is_none()
+                    && plan.lsp_bridge_mcp.is_none() =>
+            {
+                plan.web_url = false;
                 plan.routing = Some(RoutingToolset::Boxing);
             }
             (

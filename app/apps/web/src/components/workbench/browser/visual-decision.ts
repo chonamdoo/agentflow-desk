@@ -49,7 +49,7 @@ export async function decisionModels(origin: string, botId: string, signal: Abor
     (m) =>
       m.provider === "codex" ||
       m.provider === "claude" ||
-      (m.provider === "agy" && m.model.startsWith("gemini-4-neon")),
+      (m.provider === "agy" && m.model === "gemini-4-neon"),
   );
 }
 
@@ -156,6 +156,21 @@ export async function runBoxing(
     const state = await waitFor(channel, "state", signal);
     if (!state.open || state.engine !== "runner") throw new Error("stale_observation");
     let plan: ReturnType<typeof BoxingPlan.parse> | undefined;
+    if (subscription) {
+      if (!channel.decision({ type: "decision.observe", game: "prepare" }))
+        throw new Error("connection_closed");
+      const preview = await waitFor(channel, "decision.observed", signal);
+      if (preview.tabId !== target.tabId) throw new Error("stale_observation");
+      plan = BoxingPlan.parse(
+        JSON.parse(
+          await answerFor(
+            subscription,
+            preview,
+            AbortSignal.any([signal, AbortSignal.timeout(40000)]),
+          ),
+        ),
+      );
+    }
     let sent = 0;
     for (let i = 0; i < (plan?.moves.length ?? 8); i++) {
       if (i) await new Promise((resolve) => setTimeout(resolve, 650));
@@ -165,8 +180,6 @@ export async function runBoxing(
       const frame = await waitFor(channel, "decision.observed", signal);
       if (frame.tabId !== target.tabId) throw new Error("stale_observation");
       const valid = AbortSignal.any([signal, AbortSignal.timeout(frame.validForMs)]);
-      if (subscription && !plan)
-        plan = BoxingPlan.parse(JSON.parse(await answerFor(subscription, frame, valid)));
       const choice = subscription ? plan?.moves[i] : frame.prediction;
       if (!choice) throw new Error("invalid_move");
       valid.throwIfAborted();

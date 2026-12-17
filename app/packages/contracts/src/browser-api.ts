@@ -150,7 +150,10 @@ export type BrowserViewportSize = z.infer<typeof BrowserViewportSize>;
 export const BoxingMove = z.enum(["jab", "cross", "block", "wait", "stop"]);
 export const BoxingPlan = z.object({ moves: z.array(BoxingMove).min(1).max(8) }).strict();
 export const BrowserDecisionCommand = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("decision.observe"), game: z.enum(["plan", "local"]).optional() }),
+  z.object({
+    type: z.literal("decision.observe"),
+    game: z.enum(["plan", "local", "prepare"]).optional(),
+  }),
   z.object({ type: z.literal("decision.apply"), observationId: z.uuid(), answer: z.string() }),
 ]);
 export type BrowserDecisionCommand = z.infer<typeof BrowserDecisionCommand>;

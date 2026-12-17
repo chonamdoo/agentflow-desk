@@ -32,15 +32,15 @@ pub(super) fn enabled(page: &str) -> bool {
 }
 
 fn permitted(page: &str, configured: &str) -> bool {
-    page == configured
-        && url::Url::parse(page).is_ok_and(|u| {
-            u.scheme() == "http"
-                && u.host_str() == Some("127.0.0.1")
-                && u.port().is_some()
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.fragment().is_none()
-        })
+    url::Url::parse(page).is_ok_and(|u| {
+        url::Url::parse(configured).is_ok_and(|c| c == u)
+            && u.scheme() == "http"
+            && u.host_str() == Some("127.0.0.1")
+            && u.port().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
 }
 
 fn unavailable() -> LiveBrowserError {

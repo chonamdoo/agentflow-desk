@@ -34,6 +34,7 @@ use crate::decision_evidence::{
 };
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
+const BOXING_TOOL: &str = "submit_boxing_moves";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
 pub(crate) const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
@@ -190,7 +191,7 @@ impl RoomRoute {
 impl RoutingToolset {
     pub(crate) fn control_tool_names(&self) -> Vec<&'static str> {
         match self {
-            Self::Boxing => vec!["submit_boxing_moves"],
+            Self::Boxing => vec![BOXING_TOOL],
             Self::Subagents { .. } => vec![DELEGATE_SUBAGENTS_TOOL],
             Self::Room(spec) => {
                 let mut names = Vec::with_capacity(2);
@@ -232,7 +233,7 @@ impl RoutingToolset {
     fn tool_definitions(&self) -> Vec<Value> {
         let mut defs = match self {
             Self::Boxing => vec![json!({
-                "name":"submit_boxing_moves",
+                "name":BOXING_TOOL,
                 "description":"Submit one short boxing combination for the currently visible bout. No keyboard access.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["moves"],"properties":{
                     "moves":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","enum":["jab","cross","block","wait","stop"]}}
@@ -1789,7 +1790,10 @@ impl RoutingShared {
         }
         let arguments = params.get("arguments").unwrap_or(&Value::Null);
         match name {
-            DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL | SUBMIT_TRIANGULATION_VOTE_TOOL => {
+            BOXING_TOOL
+            | DELEGATE_SUBAGENTS_TOOL
+            | ROOM_ROUTE_TOOL
+            | SUBMIT_TRIANGULATION_VOTE_TOOL => {
                 let result = |message: &str, error| {
                     if name == ROOM_ROUTE_TOOL {
                         crate::mcp_contract::dual_payload_tool_result(
@@ -2881,6 +2885,37 @@ mod tests {
         assert_eq!(
             tri_def["inputSchema"]["required"],
             json!(["optionId", "reason", "evidenceRefs"])
+        );
+    }
+
+    #[tokio::test]
+    async fn boxing_mcp_validates_and_records_exactly_one_sequence() {
+        let server = RoutingMcpServer::start(RoutingToolset::Boxing)
+            .await
+            .unwrap();
+        let tool = "submit_boxing_moves";
+        server.decision_gate().open();
+        let invalid = json!({"moves":["jab","Tab"]});
+        assert_eq!(
+            call_named(&server, tool, &invalid).await["result"]["isError"],
+            true
+        );
+        let valid = json!({"moves":["jab","cross","block"]});
+        assert_eq!(
+            call_named(&server, tool, &valid).await["result"]["isError"],
+            false
+        );
+        assert_eq!(
+            call_named(&server, tool, &valid).await["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            server.close_and_take(),
+            Some(RoutingCall::Boxing(vec![
+                "jab".into(),
+                "cross".into(),
+                "block".into()
+            ]))
         );
     }
 
