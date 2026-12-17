@@ -387,6 +387,8 @@ public enum AgentFlowLayout {
     public static let drawerShadowOffsetX = GeneratedAgentFlowShell.drawerShadowOffsetX
     public static let composerBottomInset = AgentFlowSpace.u2
     public static let tabletMinWidth = GeneratedAgentFlowShell.tabletMinWidth
+    public static let projectSplitMinWidth = GeneratedAgentFlowShell.projectSplitMinWidth
+    public static let projectListWidth = GeneratedAgentFlowShell.projectListWidth
     public static let tabBarTopPadding = GeneratedAgentFlowShell.composerTabGap - composerBottomInset
     public static let tabBarItemGap = GeneratedAgentFlowShell.tabGap
     public static let tabBarItemHeight = GeneratedAgentFlowShell.tabHeight
@@ -399,6 +401,11 @@ public enum AgentFlowLayout {
     public static let statusDotDiameter = GeneratedAgentFlowShell.statusDotSize + statusDotBorder * 2
     public static let tabBarBottomPadding = GeneratedAgentFlowShell.tabBottomGap
     public static let tabBarHorizontalMargin = GeneratedAgentFlowShell.tabHorizontalInset
+
+    public static func windowControlsInset(window: CGSize, screen: CGSize, top: CGFloat) -> CGFloat {
+        guard window.width < screen.width || window.height < screen.height else { return 0 }
+        return max(0, controlMinHeight - top)
+    }
 
     public static func startHeadingSize(width: CGFloat) -> CGFloat {
         let scaled = width * GeneratedAgentFlowShell.startHeadingWidthPermille / 1000

@@ -5,6 +5,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.input.key.Key
 import androidx.navigation3.runtime.NavKey
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowMobileDepth
 import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 
 @Immutable
@@ -12,13 +13,22 @@ internal data class ShellUiState(
     val tab: TopLevelTab?,
     val pendingConfirmCount: Int,
     val showingBots: Boolean = false,
-)
+    val projectDetail: Boolean = false,
+) {
+    fun showsTabs(tablet: Boolean, splitProjects: Boolean): Boolean = when {
+        showingBots -> AgentFlowMobileDepth.BOT_DIRECTORY.showsTabs(tablet)
+        tab == TopLevelTab.PROJECTS && projectDetail -> AgentFlowMobileDepth.PROJECT_DETAIL.showsTabs(splitProjects)
+        tab != null -> AgentFlowMobileDepth.ROOT.showsTabs(tablet)
+        else -> AgentFlowMobileDepth.TASK.showsTabs(tablet)
+    }
+}
 
-internal fun shellUiState(current: NavKey, pendingConfirmCount: Int) =
+internal fun shellUiState(current: NavKey, pendingConfirmCount: Int, projectDetail: Boolean = false) =
     ShellUiState(
-        tab = if (current is AppDestination.Projects) TopLevelTab.PROJECTS else TopLevelTab.entries.firstOrNull { it.destination == current },
+        tab = TopLevelTab.entries.firstOrNull { it.destination == current },
         pendingConfirmCount = pendingConfirmCount,
         showingBots = current == AppDestination.Bots,
+        projectDetail = projectDetail,
     )
 
 @Immutable

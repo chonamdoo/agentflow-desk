@@ -9,6 +9,7 @@ public struct ThreadsView: View {
     private let bots: BotsStore
     private let connection: ConnectionStore
     private let estopActive: Bool
+    private let onBack: (() -> Void)?
     private let onOpenBot: (BotSummary) -> Void
     private let onOpenRoom: ((RoomSummary) -> Void)?
     private let onOpenSchedules: (() -> Void)?
@@ -54,6 +55,7 @@ public struct ThreadsView: View {
         bots: BotsStore,
         connection: ConnectionStore,
         estopActive: Bool = false,
+        onBack: (() -> Void)? = nil,
         onOpenBot: @escaping (BotSummary) -> Void,
         onOpenRoom: ((RoomSummary) -> Void)? = nil,
         onOpenSchedules: (() -> Void)? = nil,
@@ -65,6 +67,7 @@ public struct ThreadsView: View {
         self.bots = bots
         self.connection = connection
         self.estopActive = estopActive
+        self.onBack = onBack
         self.onOpenBot = onOpenBot
         self.onOpenRoom = onOpenRoom
         self.onOpenSchedules = onOpenSchedules
@@ -88,13 +91,23 @@ public struct ThreadsView: View {
             AgentFlowMobileHeader(
                 title: UserFacingCopy.conversationsTitle,
                 leading: {
-                    if let onOpenHealthStudio {
+                    if let onBack {
+                        AgentFlowCircleIconButton(
+                            systemName: "arrow.left",
+                            accessibilityLabel: "뒤로",
+                            accessibilityIdentifier: "bots-back-button",
+                            action: onBack
+                        )
+                    } else if let onOpenHealthStudio {
                         AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
                     } else {
                         Color.clear.frame(width: 44, height: 44)
                     }
                 },
                 trailing: {
+                    if onBack != nil, let onOpenHealthStudio {
+                        AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
+                    }
                     if canCreateRoom {
                         AgentFlowCircleIconButton(systemName: "plus", accessibilityLabel: UserFacingCopy.createRoomTitle) {
                             bots.send(.clearRoomCreationNotice)

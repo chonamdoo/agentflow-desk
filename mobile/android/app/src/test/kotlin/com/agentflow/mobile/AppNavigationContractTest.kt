@@ -63,6 +63,7 @@ class AppNavigationContractTest {
             AppDestination.Projects(),
             AppDestination.Projects(ProjectStart.CHANGES),
             AppDestination.Projects(ProjectStart.TASK),
+            AppDestination.Projects(ProjectStart.MANAGE),
             AppDestination.Projects(ProjectStart.NEW_CHAT),
             AppDestination.Settings(SettingsStart.FLOW),
             AppDestination.Settings(SettingsStart.CHANNELS),

@@ -2,11 +2,14 @@ package com.agentflow.mobile.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -22,12 +25,14 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.designsystem.theme.LocalAgentFlowColors
 import com.agentflow.mobile.navigation.AppDestination
@@ -56,13 +61,30 @@ internal fun ShellScreen(
     onAction: (ShellAction) -> Unit,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier,
+    content: @Composable (splitProjects: Boolean) -> Unit,
+) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val insets = ScaffoldDefaults.contentWindowInsets.asPaddingValues()
+        val direction = LocalLayoutDirection.current
+        val width = maxWidth - insets.calculateLeftPadding(direction) - insets.calculateRightPadding(direction)
+        val splitProjects = width >= AgentFlowProjectMetrics.splitMinWidth
+        ShellScaffold(state, onAction, snackbarHostState, splitProjects) { content(splitProjects) }
+    }
+}
+
+@Composable
+private fun ShellScaffold(
+    state: ShellUiState,
+    onAction: (ShellAction) -> Unit,
+    snackbarHostState: SnackbarHostState,
+    splitProjects: Boolean,
     content: @Composable () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     val shellColors = remember(tokens) { tokens.mobileShell() }
     val contentColors = if (state.tab == TopLevelTab.HOME) shellColors else tokens
     Scaffold(
-        modifier = modifier.fillMaxSize().background(contentColors.bg).onPreviewKeyEvent { event ->
+        modifier = Modifier.fillMaxSize().background(contentColors.bg).onPreviewKeyEvent { event ->
             if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
             if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
             val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
@@ -78,7 +100,7 @@ internal fun ShellScreen(
         },
         bottomBar = {
             CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
-                ShellNavigation(state, onAction)
+                ShellNavigation(state, onAction, splitProjects = splitProjects)
             }
         },
     ) { innerPadding ->
@@ -99,11 +121,13 @@ internal fun ShellNavigation(
     state: ShellUiState,
     onAction: (ShellAction) -> Unit,
     modifier: Modifier = Modifier,
+    splitProjects: Boolean = false,
 ) {
     val configuration = LocalConfiguration.current
     val tablet = minOf(configuration.smallestScreenWidthDp, configuration.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
+    if (!state.showsTabs(tablet, splitProjects)) return
     val base = buildTopLevelTabSpecs(state.pendingConfirmCount)
-    val current = state.tab?.ordinal ?: if (tablet && state.showingBots) base.size else return
+    val current = state.tab?.ordinal ?: base.size
     AgentFlowTabBar(
         tabs = if (tablet) base + TabSpec("봇", DsIcons.TabBots) else base,
         selectedIndex = current,

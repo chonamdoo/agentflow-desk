@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,7 +25,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -35,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -67,6 +66,9 @@ internal enum class ProjectForm(val label: String) {
 internal fun WorkspaceScreen(
     host: HostProfile,
     snapshot: DeskSnapshot,
+    splitProjects: Boolean,
+    selected: String?,
+    onSelectProject: (String?) -> Unit,
     online: Boolean,
     scope: String,
     workspace: WorkspaceViewModel,
@@ -78,16 +80,10 @@ internal fun WorkspaceScreen(
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
     start: ProjectStart = ProjectStart.LIST,
-    allWork: @Composable () -> Unit,
+    onBack: () -> Unit,
+    onAllWork: () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
-    var all by rememberSaveable(start) { mutableStateOf(start == ProjectStart.CHANGES) }
-    val createLabel = when (start) {
-        ProjectStart.NEW_CHAT -> "새 대화"
-        ProjectStart.TASK -> "새 작업"
-        else -> null
-    }
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -100,7 +96,7 @@ internal fun WorkspaceScreen(
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
-        selected = id
+        onSelectProject(id)
         tab = ProjectTab.OVERVIEW
         error = null
     }
@@ -130,14 +126,10 @@ internal fun WorkspaceScreen(
             }
         }
     }
-    BackHandler(all || selected != null) { if (all) all = false else open(null) }
-    if (all) {
-        Column(modifier.fillMaxSize()) {
-            BackHeader({ all = false }, label = "프로젝트")
-            Box(Modifier.weight(1f)) { allWork() }
-        }
-        return
+    fun back() {
+        if (selected == null) onBack() else open(null)
     }
+    BackHandler(selected != null, onBack = ::back)
     val projects = remember(snapshot.projects, query, filter, pins) {
         val term = query.trim()
         val matched = snapshot.projects.filter { p ->
@@ -149,19 +141,23 @@ internal fun WorkspaceScreen(
             ProjectList.PINNED -> matched.filter { p -> p.pinned || p.sessions.any { it.sessionId in pins } }
         }
     }
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val wide = maxWidth >= 720.dp
+    Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
-            if (wide || selected == null) {
-                ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
+            if (splitProjects || selected == null) {
+                ScreenList(if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f)) {
                     item {
-                        AgentFlowTopBar(title = createLabel ?: "프로젝트", subtitle = "${snapshot.projects.size}개", leading = { OpenBotsButton() })
+                        val count = "${snapshot.projects.size}개"
+                        if (start == ProjectStart.LIST) {
+                            AgentFlowTopBar(title = start.title, subtitle = count, leading = { OpenBotsButton() })
+                        } else {
+                            BackHeader(onBack = ::back, title = start.title, subtitle = count)
+                        }
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
                             TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                         }
-                        SettingsRow("전체 작업 · PR", subtitle = "변경 증거와 세션 복구", onClick = { all = true })
+                        SettingsRow("전체 작업 · PR", subtitle = "변경 증거와 세션 복구", onClick = onAllWork)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                             ProjectList.entries.forEach { mode -> FilterPill(mode.label, filter == mode, { filter = mode }) }
                         }
@@ -171,7 +167,7 @@ internal fun WorkspaceScreen(
                     items(projects, key = { it.projectId }) { p ->
                         DsCard(onClick = {
                             open(p.projectId)
-                            if (createLabel != null && writable && !busy) show(ProjectForm.START)
+                            if ((start == ProjectStart.NEW_CHAT || start == ProjectStart.TASK) && writable && !busy) show(ProjectForm.START)
                         }, modifier = Modifier.testTag("project-${p.projectId}")) {
                             Text(p.name)
                             Text("${if (p.pinned) "고정 · " else ""}대화 ${p.sessions.size}개 · ${p.defaultModel ?: "기본 모델"}")
@@ -196,7 +192,7 @@ internal fun WorkspaceScreen(
                         }
                     }
                     ScreenList(Modifier.weight(1f)) {
-                        item { BackHeader(onBack = { open(null) }, label = "프로젝트 목록") }
+                        item { BackHeader(onBack = ::back, label = "프로젝트 목록") }
                         if (project == null) {
                             item { SettingsRow("프로젝트를 확인할 수 없습니다", subtitle = "목록 새로 고침", onClick = onRefresh) }
                             return@ScreenList

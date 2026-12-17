@@ -1,6 +1,10 @@
 package com.agentflow.mobile
 
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -9,7 +13,9 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -27,7 +33,10 @@ import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.HostUpdatesOverview
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -61,7 +70,12 @@ import com.agentflow.mobile.domain.repository.UpdatesRepository
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
+import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.ShellScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.ui.screens.ConnectionBrowser
 import com.agentflow.mobile.ui.screens.SettingsScreen
@@ -215,6 +229,71 @@ class UpdatesSettingsViewModelAndUiTest {
             providerUpdateCalls += 1
             providerUpdateGate?.await()
             return providerUpdateResult
+        }
+    }
+
+    @Test
+    fun projectDetailCoversTabsAndBackRestoresFilterAndQuery() {
+        checkProjectBack(ProjectStart.LIST)
+    }
+
+    @Test
+    @Config(qualifiers = "sw720dp-w900dp-h800dp-xhdpi")
+    fun manageProjectsSplitHeaderClearsSelectionBeforeLeavingSettings() {
+        checkProjectBack(ProjectStart.MANAGE)
+    }
+
+    private fun checkProjectBack(start: ProjectStart) {
+        val host = hostProfile()
+        val snapshot = DeskSnapshot(
+            serverVersion = "1", generatedAt = "", estop = EstopState(false),
+            bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
+            notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
+            projects = listOf(
+                RegisteredProject("one", "책방", pinned = true),
+                RegisteredProject("two", "책방 소식"),
+                RegisteredProject("three", "여행", pinned = true),
+            ),
+        )
+        val workspace = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        lateinit var back: OnBackPressedDispatcher
+        composeRule.setContent {
+            back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
+            val selection = remember { mutableStateOf<String?>(null) }
+            AgentFlowTheme(darkTheme = false) {
+                ShellScreen(
+                    state = shellUiState(AppDestination.Projects(start), 0, projectDetail = selection.value != null),
+                    onAction = { error("탭 이동 없이 목록을 유지해야 합니다") },
+                    snackbarHostState = remember { SnackbarHostState() },
+                ) { split ->
+                    WorkspaceScreen(
+                        start = start,
+                        host = host, snapshot = snapshot, online = true, scope = host.scope,
+                        selected = selection.value, onSelectProject = { selection.value = it },
+                        splitProjects = split, workspace = workspace,
+                        onRefresh = {}, onSearch = {}, onRequest = {}, onSession = { _, _ -> },
+                        onEvidence = {}, onModels = { Result.success(emptyList()) },
+                        onBack = { error("프로젝트 목록을 벗어났습니다") }, onAllWork = {},
+                    )
+                }
+            }
+        }
+        val tab = composeRule.onNode(isSelectable() and hasText("프로젝트"))
+        composeRule.onNode(hasSetTextAction()).performTextInput("책방")
+        composeRule.onNodeWithText("고정").performClick()
+        if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
+        for (systemBack in listOf(true, false)) {
+            composeRule.onNodeWithTag("project-one").performClick()
+            tab.assertDoesNotExist()
+            composeRule.onNodeWithText("프로젝트 목록").assertIsDisplayed()
+            if (systemBack) composeRule.runOnIdle { back.onBackPressed() }
+            else if (start == ProjectStart.LIST) composeRule.onNodeWithText("프로젝트 목록").performClick()
+            else composeRule.onNodeWithContentDescription("뒤로").performClick()
+            composeRule.onNodeWithText("프로젝트 목록").assertDoesNotExist()
+            if (start == ProjectStart.LIST) tab.assertIsDisplayed() else tab.assertDoesNotExist()
+            composeRule.onNodeWithTag("project-one").assertIsDisplayed()
+            composeRule.onNodeWithTag("project-two").assertDoesNotExist()
+            composeRule.onNodeWithTag("project-three").assertDoesNotExist()
         }
     }
 

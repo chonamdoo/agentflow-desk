@@ -694,8 +694,12 @@ final class MobileParityV024Tests: XCTestCase {
         )
         let catalogView = BotCatalogView(bots: botsStore, onDeleteBot: { _ in })
 
-        XCTAssertTrue(RootShellVisibility.isBotThreadActive(selectedTab: .bots, botsPath: [.roomDetail(roomId: "r1", roomName: "방")]))
-        XCTAssertFalse(RootShellVisibility.shouldShowTabBar(keyboardVisible: false, selectedTab: .bots, botsPath: [.roomDetail(roomId: "r1", roomName: "방")]))
+        let router = AppRouter()
+        router.selectedTab = .bots
+        router.push(.roomDetail(roomId: "r1", roomName: "방"))
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+        router.pop()
+        XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .botsBack)
         _ = createSheet
         _ = roomView
         _ = catalogView

@@ -84,6 +84,7 @@ private const val MAX_RENDERED_LINES = 400
 
 @Composable
 fun EvidenceListScreen(
+    title: String,
     targets: List<EvidenceTarget>,
     connected: Boolean,
     authExpired: Boolean = false,
@@ -119,7 +120,7 @@ fun EvidenceListScreen(
     }
 
     ScreenList(modifier = modifier) {
-        item { ScreenTitle("프로젝트", subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.") }
+        item { ScreenTitle(title, subtitle = "등록된 프로젝트와 대화 · 작업 결과를 봅니다.") }
         if (!connected) {
             item {
                 EmptyStateCard(
