@@ -286,6 +286,7 @@ pub struct ProviderAccountsViewState {
     pub subscription_summary: Option<SubscriptionSummary>,
     pub usage_refresh_at: Option<Instant>,
     pub usage_failed: bool,
+    pub account_list_loaded: Option<bool>,
     pub account_failover: AccountFailoverSettings,
     pub busy: bool,
     pub error_message: Option<String>,
@@ -315,6 +316,7 @@ impl Default for ProviderAccountsViewState {
             subscription_summary: None,
             usage_refresh_at: None,
             usage_failed: false,
+            account_list_loaded: None,
             account_failover: AccountFailoverSettings::default(),
             busy: false,
             error_message: None,
@@ -892,13 +894,19 @@ impl ProviderAccountsViewState {
         self.usage_refresh_at.take_if(|at| *at <= now).is_some()
     }
 
+    fn matches_subscription(&self, entry: &SubscriptionEntry, provider: &str, id: &str) -> bool {
+        entry.account_id == id
+            && self.registry.normalize_or_raw(&entry.provider)
+                == self.registry.normalize_or_raw(provider)
+    }
+
     pub(crate) fn summary_entry(&self, meter: &StatusBarQuotaMeter) -> Option<&SubscriptionEntry> {
         self.subscription_summary
             .as_ref()?
             .entries
             .iter()
             .find(|entry| {
-                entry.provider == meter.provider_kind && entry.account_id == meter.account_key
+                self.matches_subscription(entry, &meter.provider_kind, &meter.account_key)
             })
     }
 
@@ -922,6 +930,47 @@ impl ProviderAccountsViewState {
         }
     }
 
+    pub(crate) fn empty_subscription_label(&self) -> &'static str {
+        if self.usage_failed || self.account_list_loaded == Some(false) {
+            return "조회 실패";
+        }
+        if self.account_list_loaded.is_none()
+            || self.usage_refresh_at.is_none() && self.subscription_summary.is_none()
+        {
+            return "구독 미확인";
+        }
+        let mut accounts = self
+            .accounts
+            .iter()
+            .filter(|item| {
+                let a = &item.account;
+                a.auth_mode == ProviderAccountAuthMode::SubscriptionCli
+                    && a.enabled
+                    && a.archived_at.is_none()
+                    && !self.is_provider_disabled(&a.provider_kind)
+            })
+            .peekable();
+        if accounts.peek().is_none() {
+            return "등록 구독 없음";
+        }
+        if accounts
+            .clone()
+            .any(|item| item.status.auth_state == AccountAuthState::Error)
+        {
+            return "조회 실패";
+        }
+        if accounts.all(|item| {
+            matches!(
+                item.status.auth_state,
+                AccountAuthState::NotConnected | AccountAuthState::NeedsLogin
+            )
+        }) {
+            "구독 미연결"
+        } else {
+            "구독 미확인"
+        }
+    }
+
     pub fn status_bar_meters(&self) -> Vec<StatusBarQuotaMeter> {
         self.status_bar_meters_at(chrono::Utc::now().timestamp(), None)
     }
@@ -935,10 +984,6 @@ impl ProviderAccountsViewState {
         let mut meters = Vec::new();
         for item in &self.accounts {
             let a = &item.account;
-            if self.subscription_summary.is_some() && a.auth_mode != ProviderAccountAuthMode::ApiKey
-            {
-                continue;
-            }
             let raw = by_account
                 .remove(&(a.provider_kind.as_str(), Cow::Borrowed(a.id.as_str())))
                 .unwrap_or_default();
@@ -950,6 +995,26 @@ impl ProviderAccountsViewState {
                 item.status.auth_state,
                 AccountAuthState::Ready | AccountAuthState::Expiring
             );
+            let subscribed = a.auth_mode == ProviderAccountAuthMode::SubscriptionCli;
+            let raw = if let Some(summary) = &self.subscription_summary
+                && a.auth_mode != ProviderAccountAuthMode::ApiKey
+            {
+                if !subscribed
+                    || !connected
+                    || self.account_list_loaded == Some(false)
+                    || a.id.trim().is_empty()
+                    || a.provider_kind.trim().is_empty()
+                    || summary
+                        .entries
+                        .iter()
+                        .any(|entry| self.matches_subscription(entry, &a.provider_kind, &a.id))
+                {
+                    continue;
+                }
+                Vec::new()
+            } else {
+                raw
+            };
             let custom = !a.id.starts_with("default:")
                 && !matches!(
                     item.status.auth_state,
@@ -959,14 +1024,18 @@ impl ProviderAccountsViewState {
                 continue;
             }
             let (status, warning) = status_bar_auth_copy(item.status.auth_state);
-            let fallback =
-                if is_manual_refresh_only_provider(&self.registry, &a.provider_kind) && connected {
-                    "수동 새로고침"
-                } else if connected && a.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
-                    "주간 한도 미확인"
-                } else {
-                    status
-                };
+            let fallback = if self.usage_failed && connected && subscribed {
+                "한도 조회 실패"
+            } else if self.subscription_summary.is_some() && subscribed {
+                "한도 미확인"
+            } else if is_manual_refresh_only_provider(&self.registry, &a.provider_kind) && connected
+            {
+                "수동 새로고침"
+            } else if connected && subscribed {
+                "주간 한도 미확인"
+            } else {
+                status
+            };
             meters.push(build_account_meter(
                 &self.registry,
                 MeterAccount {
@@ -986,15 +1055,45 @@ impl ProviderAccountsViewState {
                 if entry.account_id.trim().is_empty()
                     || entry.provider.trim().is_empty()
                     || self.is_provider_disabled(&entry.provider)
-                    || self.accounts.iter().any(|item| {
-                        item.account.id == entry.account_id
-                            && item.account.provider_kind == entry.provider
-                            && (!item.account.enabled || item.account.archived_at.is_some())
-                    })
                 {
                     continue;
                 }
-                meters.push(subscription_meter(entry, self.usage_failed, now, offset));
+                let account = self.accounts.iter().find(|item| {
+                    self.matches_subscription(entry, &item.account.provider_kind, &item.account.id)
+                });
+                if let Some(item) = account {
+                    let a = &item.account;
+                    if !a.enabled
+                        || a.archived_at.is_some()
+                        || a.auth_mode == ProviderAccountAuthMode::ApiKey
+                        || self.is_provider_disabled(&a.provider_kind)
+                    {
+                        continue;
+                    }
+                }
+                let mut meter = subscription_meter(entry, self.usage_failed, now, offset);
+                if let Some(item) = account
+                    && matches!(
+                        item.status.auth_state,
+                        AccountAuthState::NotConnected
+                            | AccountAuthState::NeedsLogin
+                            | AccountAuthState::Error
+                    )
+                {
+                    meter.primary_window = None;
+                    meter.windows.clear();
+                    meter.remaining_percent = None;
+                    meter.is_limited = false;
+                    meter.status_label_ko = Some(
+                        if item.status.auth_state == AccountAuthState::Error {
+                            "연결 확인 실패"
+                        } else {
+                            "구독 미연결"
+                        }
+                        .into(),
+                    );
+                }
+                meters.push(meter);
             }
             return meters;
         }
@@ -2927,6 +3026,131 @@ mod tests {
             make("agy", "Antigravity", &["antigravity"]),
             make("gemini", "Gemini", &[]),
         ])
+    }
+
+    #[test]
+    fn subscription_rail_retains_connected_accounts_missing_from_summary_without_guessing_usage() {
+        let mut state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![
+                mk_acct("work", "claude", "업무", AccountAuthState::Ready, true),
+                mk_acct(
+                    "other",
+                    "claude",
+                    "다른 계정",
+                    AccountAuthState::Ready,
+                    true,
+                ),
+                mk_acct("default:agy", "agy", "", AccountAuthState::Expiring, true),
+                mk_acct("disabled", "codex", "", AccountAuthState::Ready, false),
+                mk_acct("unverified", "codex", "", AccountAuthState::Unknown, true),
+            ],
+            ..Default::default()
+        };
+        let limits = serde_json::from_value(json!({
+            "windows":[{"provider":"claude","accountId":"work","windowId":"weekly","observedAt":"2026-12-17T00:00:00Z","status":"ok","usedPercent":74}],
+            "summary":{"refreshAfterSeconds":60,"entries":[
+                {"provider":"claude","accountId":"other","displayName":"Claude","source":"account","state":"available","remainingPercent":42,"windowId":"weekly"}
+            ]}
+        })).unwrap();
+        state.apply_limits(Ok(limits), Instant::now());
+        let mut meters = state.status_bar_meters();
+        let groups =
+            crate::subscription_rail::groups(&state, &mut meters, Some(("claude", "work")));
+        assert!(meters.is_empty());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].accounts.len(), 2);
+        let work = &groups[0].accounts[0];
+        assert_eq!(work.account_key, "work");
+        assert_eq!(work.status_label_ko.as_deref(), Some("한도 미확인"));
+        assert!(work.windows.is_empty());
+        assert!(groups[0].display_window(&state).is_none());
+        assert_eq!(groups[0].accounts[1].remaining_percent, Some(42));
+        assert_eq!(groups[1].accounts[0].account_key, "default:agy");
+        state.apply_limits(Err("offline".into()), Instant::now());
+        let failed_meters = state.status_bar_meters();
+        assert_eq!(failed_meters.len(), 3);
+        assert!(
+            failed_meters
+                .iter()
+                .all(|m| m.status_label_ko.as_deref() == Some("한도 조회 실패")
+                    && m.remaining_percent.is_none())
+        );
+        state.accounts.clear();
+        state.apply_limits(
+            Ok(
+                serde_json::from_value(json!({"summary":{"refreshAfterSeconds":60,"entries":[]}}))
+                    .unwrap(),
+            ),
+            Instant::now(),
+        );
+        assert!(state.status_bar_meters().is_empty());
+    }
+
+    #[test]
+    fn subscription_rail_separates_same_id_across_providers() {
+        let mut state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![
+                mk_acct("work", "claude", "업무", AccountAuthState::Ready, true),
+                mk_acct("work", "codex", "개발", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
+        let limits = serde_json::from_value(json!({
+            "summary":{"refreshAfterSeconds":60,"entries":[
+                {"provider":"codex","accountId":"work","displayName":"Codex","source":"account","state":"available","remainingPercent":42,"windowId":"weekly"}
+            ]}
+        })).unwrap();
+        state.apply_limits(Ok(limits), Instant::now());
+        let mut meters = state.status_bar_meters();
+        let groups =
+            crate::subscription_rail::groups(&state, &mut meters, Some(("claude", "work")));
+        assert!(meters.is_empty());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].accounts[0].provider_kind, "claude");
+        assert_eq!(groups[0].accounts[0].remaining_percent, None);
+        assert_eq!(groups[1].accounts[0].provider_kind, "codex");
+        assert_eq!(groups[1].accounts[0].remaining_percent, Some(42));
+    }
+
+    #[test]
+    fn subscription_rail_distinguishes_empty_unverified_disconnected_and_failed() {
+        let mut state = ProviderAccountsViewState::default();
+        assert_eq!(state.empty_subscription_label(), "구독 미확인");
+        let response = |entries: Value| {
+            serde_json::from_value(json!({"summary":{"refreshAfterSeconds":60,"entries":entries}}))
+                .unwrap()
+        };
+        state.apply_limits(Ok(response(json!([]))), Instant::now());
+        assert_eq!(state.empty_subscription_label(), "구독 미확인");
+        state.account_list_loaded = Some(true);
+        assert_eq!(state.empty_subscription_label(), "등록 구독 없음");
+        state.accounts.push(mk_acct(
+            "test",
+            "agy",
+            "업무",
+            AccountAuthState::Unknown,
+            true,
+        ));
+        assert_eq!(state.empty_subscription_label(), "구독 미확인");
+        state.accounts[0].status.auth_state = AccountAuthState::Error;
+        assert_eq!(state.empty_subscription_label(), "조회 실패");
+        state.accounts[0].status.auth_state = AccountAuthState::NotConnected;
+        assert_eq!(state.empty_subscription_label(), "구독 미연결");
+        state.apply_limits(Ok(response(json!([{"provider":"agy","accountId":"test","displayName":"Antigravity","source":"account","state":"available","remainingPercent":52}]))), Instant::now());
+        let meters = state.status_bar_meters();
+        assert_eq!(meters.len(), 1);
+        assert_eq!(meters[0].status_label_ko.as_deref(), Some("구독 미연결"));
+        assert!(meters[0].windows.is_empty());
+        assert_eq!(meters[0].remaining_percent, None);
+        state.accounts[0].account.enabled = false;
+        assert!(state.status_bar_meters().is_empty());
+        state.account_list_loaded = Some(false);
+        assert_eq!(state.empty_subscription_label(), "조회 실패");
+        state.account_list_loaded = Some(true);
+        state.apply_limits(Err("offline".into()), Instant::now());
+        assert_eq!(state.empty_subscription_label(), "조회 실패");
     }
 
     #[test]
