@@ -61,6 +61,7 @@ export * from "./orchestration";
 export * from "./orchestration-api";
 export * from "./p5-board";
 export * from "./p45-templates";
+export * from "./personal-reply-style";
 export * from "./project-config";
 export * from "./project-materials";
 export * from "./project-review-outcomes";

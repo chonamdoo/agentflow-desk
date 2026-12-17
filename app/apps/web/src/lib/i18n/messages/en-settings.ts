@@ -140,6 +140,34 @@ export const enSettings = {
   "settings.responseStyle.preset.none.label": "None",
   "settings.responseStyle.preset.none.desc":
     "Uses the model default tone and common instructions without extra style rules.",
+  "settings.personalStyle.devices": "Reply example access",
+  "settings.personalStyle.devicesHelp":
+    "Only allow your own devices. They can read, save and delete all your reply examples. Removing access keeps the device paired.",
+  "settings.personalStyle.paired": "Paired {time}",
+  "settings.personalStyle.allow": "Allow example access",
+  "settings.personalStyle.block": "Remove example access",
+  "settings.personalStyle.confirmAccess": "Confirm this is my device",
+  "settings.personalStyle.title": "Personal reply examples",
+  "settings.personalStyle.help":
+    "Only examples you save are shared across devices linked to your account. They apply only to personal replies.",
+  "settings.personalStyle.input": "Write a sample reply without private information",
+  "settings.personalStyle.count": "{chars}/{max} characters · {count}/{limit} examples",
+  "settings.personalStyle.save": "Save example",
+  "settings.personalStyle.delete": "Delete example",
+  "settings.personalStyle.revoke": "Stop using examples",
+  "settings.personalStyle.confirm":
+    "Permanently delete all saved reply examples on all linked devices?",
+  "settings.personalStyle.cancel": "Cancel",
+  "settings.personalStyle.erase": "Delete all examples",
+  "settings.personalStyle.revokeFailed":
+    "Could not confirm deletion. Your examples may still be in use.",
+  "settings.personalStyle.unconfirmed": "Could not confirm changes to your examples.",
+  "settings.personalStyle.accessFailed":
+    "Could not confirm the change. The device may still have access.",
+  "settings.personalStyle.retry": "Check examples again",
+  "settings.personalStyle.retryAccess": "Check access again",
+  "settings.personalStyle.rejected":
+    "Could not save the example. Check for sensitive information and the example limit.",
   "settings.responseStyle.customLabel": "Custom style rules",
   "settings.responseStyle.customHelp":
     "These tone rules apply across all providers. Choose None to turn off response style.",

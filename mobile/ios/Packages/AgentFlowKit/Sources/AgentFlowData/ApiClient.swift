@@ -45,7 +45,8 @@ public final class AgentFlowAPIClient: Sendable {
         bearerToken: String? = nil,
         classifyApprovalRead: Bool = false,
         classifyRecall: Bool = false,
-        cachePolicy: URLRequest.CachePolicy? = nil
+        cachePolicy: URLRequest.CachePolicy? = nil,
+        classifyReplyStyle: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -59,7 +60,8 @@ public final class AgentFlowAPIClient: Sendable {
         let result = try await sendRaw(
             request,
             classifyApprovalRead: classifyApprovalRead,
-            classifyRecall: classifyRecall
+            classifyRecall: classifyRecall,
+            classifyReplyStyle: classifyReplyStyle
         )
         return try decode(Response.self, from: result.data)
     }
@@ -92,7 +94,8 @@ public final class AgentFlowAPIClient: Sendable {
         body: Body,
         bearerToken: String? = nil,
         classifyRecall: Bool = false,
-        classifyRecallSend: Bool = false
+        classifyRecallSend: Bool = false,
+        classifyReplyStyle: Bool = false
     ) async throws -> Response {
         try await postEncoded(
             baseURL: baseURL,
@@ -100,7 +103,8 @@ public final class AgentFlowAPIClient: Sendable {
             data: encoder.encode(body),
             bearerToken: bearerToken,
             classifyRecall: classifyRecall,
-            classifyRecallSend: classifyRecallSend
+            classifyRecallSend: classifyRecallSend,
+            classifyReplyStyle: classifyReplyStyle
         )
     }
 
@@ -111,7 +115,8 @@ public final class AgentFlowAPIClient: Sendable {
         bearerToken: String?,
         classifyRoomRefusal: Bool = false,
         classifyRecall: Bool = false,
-        classifyRecallSend: Bool = false
+        classifyRecallSend: Bool = false,
+        classifyReplyStyle: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -125,7 +130,8 @@ public final class AgentFlowAPIClient: Sendable {
             request,
             classifyRoomRefusal: classifyRoomRefusal,
             classifyRecall: classifyRecall,
-            classifyRecallSend: classifyRecallSend
+            classifyRecallSend: classifyRecallSend,
+            classifyReplyStyle: classifyReplyStyle
         )
         return try decode(Response.self, from: result.data)
     }
@@ -260,7 +266,8 @@ public final class AgentFlowAPIClient: Sendable {
         classifyRoomRefusal: Bool = false,
         classifyApprovalRead: Bool = false,
         classifyRecall: Bool = false,
-        classifyRecallSend: Bool = false
+        classifyRecallSend: Bool = false,
+        classifyReplyStyle: Bool = false
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
@@ -276,6 +283,10 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.networkFailure("Invalid HTTP response")
         }
 
+        if classifyReplyStyle, !(200..<300).contains(http.statusCode) {
+            let saving = request.httpMethod == "POST" && request.url?.path.hasSuffix("/personal-assist/style/examples") == true
+            throw ReplyStyleFailure(status: http.statusCode, saving: saving)
+        }
         let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
 
         if classifyRoomRefusal, (400..<500).contains(http.statusCode),

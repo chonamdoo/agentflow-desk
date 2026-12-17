@@ -3,6 +3,7 @@ package com.agentflow.mobile.core.network.di
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
+import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
@@ -97,6 +98,10 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideWorkspaceApi(retrofit: Retrofit): WorkspaceApi = retrofit.create(WorkspaceApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideReplyStyleApi(retrofit: Retrofit): ReplyStyleApi = retrofit.create(ReplyStyleApi::class.java)
 
     @Provides
     @Singleton

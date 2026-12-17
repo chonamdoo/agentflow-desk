@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { RESPONSE_STYLE_MAX_CUSTOM_CHARS, type ResponseStylePreset } from "@/generated/contracts";
 import { type MessageKey, useI18n } from "@/lib/i18n";
+import { PersonalReplyStyleSettings } from "./personal-reply-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 const PRESETS: readonly {
@@ -152,6 +153,7 @@ export function ResponseStyleSettingsSection() {
           </div>
         </SettingRow>
       )}
+      <PersonalReplyStyleSettings />
     </SettingsSection>
   );
 }

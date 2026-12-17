@@ -228,6 +228,9 @@ fun SettingsScreen(
                 SettingsRow("후속 제안 표시", subtitle = "홈에서 답변 아래에 다음 질문을 표시합니다.",
                     trailing = { DsSwitch(prefs.followUps, onFollowUps) })
                 SettingsRow("앱 정보", onClick = { page = SettingsPage.ABOUT })
+                if (host != null && writable && reachable) {
+                    ReplyStyleSettings(host)
+                }
             }
         }
         if (current == SettingsPage.KEYS) {

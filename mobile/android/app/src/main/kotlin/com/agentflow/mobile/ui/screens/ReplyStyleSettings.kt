@@ -1,0 +1,115 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.domain.repository.ReplyStyleResult
+import com.agentflow.mobile.domain.repository.ReplyStyleSession
+import com.agentflow.mobile.viewmodel.ReplyStyleViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+
+@Composable
+internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = hiltViewModel()) {
+    key(host, model) {
+        val scope = rememberCoroutineScope()
+        var session by remember { mutableStateOf<ReplyStyleSession?>(null) }
+        var draft by remember { mutableStateOf("") }
+        var busy by remember { mutableStateOf(false) }
+        var confirming by remember { mutableStateOf(false) }
+        var failure by remember { mutableStateOf<String?>(null) }
+        var pending by remember { mutableStateOf<Job?>(null) }
+        fun reset() {
+            pending?.cancel()
+            pending = null
+            session = null
+            failure = null
+            draft = ""
+            busy = false
+            confirming = false
+        }
+        DisposableEffect(model) {
+            val unsubscribe = model.onInvalidation { scope.launch { reset() } }
+            onDispose { unsubscribe() }
+        }
+        fun perform(message: String, action: suspend () -> ReplyStyleResult) {
+            if (busy) return
+            busy = true
+            pending = scope.launch {
+                val result = action()
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                failure = null
+                if (result == ReplyStyleResult.Rejected && session != null) {
+                    failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
+                } else {
+                    session = (result as? ReplyStyleResult.Ready)?.session
+                    draft = ""
+                    if (result == ReplyStyleResult.Retry) failure = message
+                }
+                busy = false
+            }
+        }
+        fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.") { model.open(host) }
+        LaunchedEffect(model) { refresh() }
+        val settings = session
+        if (settings == null) {
+            failure?.let { message ->
+                Text(message)
+                TextButton({ refresh() }, enabled = !busy) { Text("다시 확인") }
+            }
+            return@key
+        }
+        DsCard {
+            SectionLabel("개인 답장 예문")
+            Text("저장한 예문 ${settings.count}개 · 허용한 내 기기에서 함께 사용해요.")
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it; failure = null },
+                label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            failure?.let { Text(it) }
+            PrimaryActionButton(
+                "예문 저장",
+                { if (session === settings) perform("예문 저장 결과를 확인하지 못했어요.") { settings.save(draft) } },
+                enabled = !busy && settings.canSave(draft),
+            )
+            if (settings.count > 0) {
+                DangerActionButton("모두 삭제하고 철회", { confirming = true }, enabled = !busy)
+            }
+        }
+        if (confirming) {
+            AlertDialog(
+                onDismissRequest = { confirming = false },
+                title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
+                confirmButton = {
+                    TextButton({
+                        confirming = false
+                        if (session === settings) perform("예문 철회 결과를 확인하지 못했어요.") { settings.revoke() }
+                    }) { Text("모두 삭제하고 철회") }
+                },
+                dismissButton = { TextButton({ confirming = false }) { Text("취소") } },
+            )
+        }
+    }
+}

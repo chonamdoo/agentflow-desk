@@ -143,6 +143,33 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.responseStyle.preset.none.label": "사용 안 함",
   "settings.responseStyle.preset.none.desc":
     "별도 말투 지침 없이 모델 기본 말투와 공통 지침만 사용합니다.",
+  "settings.personalStyle.devices": "개인 답장 예문 권한",
+  "settings.personalStyle.devicesHelp":
+    "내 기기만 허용하세요. 허용한 기기에서 모든 예문을 읽고 저장하거나 삭제할 수 있어요. 권한을 취소해도 기기 연결은 유지돼요.",
+  "settings.personalStyle.paired": "연결 시각 {time}",
+  "settings.personalStyle.allow": "예문 권한 허용",
+  "settings.personalStyle.block": "예문 권한 취소",
+  "settings.personalStyle.confirmAccess": "내 기기 확인 후 허용",
+  "settings.personalStyle.title": "개인 답장 예문",
+  "settings.personalStyle.help":
+    "직접 저장한 예문만 내 계정에 연결한 기기에서 함께 사용해요. 개인 답장에만 적용해요.",
+  "settings.personalStyle.input": "민감한 정보를 빼고 답장 예문을 입력하세요",
+  "settings.personalStyle.count": "{chars}/{max}자 · 예문 {count}/{limit}개",
+  "settings.personalStyle.save": "예문 저장",
+  "settings.personalStyle.delete": "예문 삭제",
+  "settings.personalStyle.revoke": "예문 사용 철회",
+  "settings.personalStyle.confirm": "연결된 모든 기기에서 저장한 예문을 전부 삭제할까요?",
+  "settings.personalStyle.cancel": "취소",
+  "settings.personalStyle.erase": "예문 모두 삭제",
+  "settings.personalStyle.revokeFailed":
+    "예문 사용 철회 결과를 확인하지 못했어요. 예문이 계속 사용될 수 있어요.",
+  "settings.personalStyle.unconfirmed": "예문 변경 결과를 확인하지 못했어요.",
+  "settings.personalStyle.accessFailed":
+    "예문 권한 변경 결과를 확인하지 못했어요. 기존 권한이 유지될 수 있어요.",
+  "settings.personalStyle.retry": "예문 다시 확인",
+  "settings.personalStyle.retryAccess": "권한 다시 확인",
+  "settings.personalStyle.rejected":
+    "예문을 저장하지 못했어요. 민감한 내용과 예문 개수 제한을 확인해 주세요.",
   "settings.responseStyle.customLabel": "직접 입력 말투 규칙",
   "settings.responseStyle.customHelp":
     "여기에 적은 말투 규칙을 모든 프로바이더에 공통 적용합니다. 말투를 끄려면 '사용 안 함'을 선택하세요.",
