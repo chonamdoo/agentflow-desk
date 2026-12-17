@@ -1029,6 +1029,20 @@ extension DtoMapper {
                     status: item.status ?? "upcoming",
                     scheduleSummary: item.scheduleSummary ?? ""
                 )
+            },
+            occurrences: (dto.occurrences ?? []).map { item in
+                let scheduledAtMs = item.scheduledAtMs ?? 0
+                return ScheduleCalendarOccurrence(
+                    id: item.id ?? "occ:\(item.routineId):\(scheduledAtMs)",
+                    routineId: item.routineId,
+                    botId: item.botId,
+                    botName: item.botName ?? item.botId,
+                    title: item.title ?? item.routineId,
+                    scheduledAtMs: scheduledAtMs,
+                    status: item.status ?? "upcoming",
+                    runId: item.runId,
+                    scheduleSummary: item.scheduleSummary ?? ""
+                )
             }
         )
     }
@@ -1234,10 +1248,23 @@ public struct ScheduleUpcomingDTO: Decodable, Sendable {
     public let scheduleSummary: String?
 }
 
+public struct ScheduleOccurrenceDTO: Decodable, Sendable {
+    public let id: String?
+    public let routineId: String
+    public let botId: String
+    public let botName: String?
+    public let title: String?
+    public let scheduledAtMs: Int64?
+    public let status: String?
+    public let runId: String?
+    public let scheduleSummary: String?
+}
+
 public struct ScheduleCalendarResponseDTO: Decodable, Sendable {
     public let timezone: String?
     public let routines: [BotDetailResponseDTO.RoutineDTO]?
     public let upcoming: [ScheduleUpcomingDTO]?
+    public let occurrences: [ScheduleOccurrenceDTO]?
 }
 
 public struct ParseScheduleRequestDTO: Encodable, Sendable {

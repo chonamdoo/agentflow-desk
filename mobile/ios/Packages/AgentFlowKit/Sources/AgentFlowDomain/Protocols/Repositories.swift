@@ -132,6 +132,7 @@ public protocol BotRepository: Sendable {
     func toggleBotState(botId: String, active: Bool) async throws -> BotSummary
     func toggleBotRoutine(botId: String, routineId: String, paused: Bool) async throws -> BotRoutineSummary
     func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot
+    func fetchScheduleCalendar(tzOffsetMinutes: Int, startMs: Int64?, endMs: Int64?) async throws -> ScheduleCalendarSnapshot
     func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft
     func createBotRoutine(botId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
     func updateBotRoutine(botId: String, routineId: String, spec: RoutineWriteSpec) async throws -> BotRoutineSummary
@@ -406,6 +407,10 @@ public extension BotRepository {
 
     func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot {
         ScheduleCalendarSnapshot(timezone: "Asia/Seoul", routines: [], upcoming: [])
+    }
+
+    func fetchScheduleCalendar(tzOffsetMinutes: Int, startMs: Int64?, endMs: Int64?) async throws -> ScheduleCalendarSnapshot {
+        try await fetchScheduleCalendar(tzOffsetMinutes: tzOffsetMinutes)
     }
 
     func parseNaturalLanguageSchedule(text: String, tzOffsetMinutes: Int) async throws -> ParsedScheduleDraft {

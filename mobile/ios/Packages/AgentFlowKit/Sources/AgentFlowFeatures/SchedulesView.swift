@@ -37,6 +37,7 @@ public struct SchedulesView: View {
     @State private var editingRoutine: BotRoutineSummary?
     @State private var pendingDeleteRoutine: BotRoutineSummary?
     @State private var pendingRunRoutine: BotRoutineSummary?
+    @State private var calendarWindow = ScheduleCalendarWindow(range: .week, containing: Date(), calendar: .current)
 
     public init(
         botRepo: any BotRepository,
@@ -116,9 +117,26 @@ public struct SchedulesView: View {
                     quickAddCard(palette: palette)
                 }
 
-                if !snapshot.upcoming.isEmpty {
-                    SectionHeading(text: "예정된 실행")
-                    ForEach(snapshot.upcoming.prefix(8)) { item in
+                ScheduleCalendarSection(
+                    window: calendarWindow,
+                    calendar: .current,
+                    timezone: snapshot.timezone,
+                    occurrences: snapshot.occurrences,
+                    isLoading: isLoading,
+                    today: Date(),
+                    onChangeWindow: { calendarWindow = $0 },
+                    onReload: { Task { await reload() } },
+                    onOpenOccurrence: { item in
+                        if let bot = bots.first(where: { $0.id == item.botId }) {
+                            onOpenBot(bot)
+                        }
+                    }
+                )
+
+                let running = snapshot.upcoming.filter { $0.status.lowercased() == "running" }
+                if !running.isEmpty {
+                    SectionHeading(text: "실행 중")
+                    ForEach(running) { item in
                         upcomingRow(item, palette: palette)
                     }
                 }
@@ -152,7 +170,7 @@ public struct SchedulesView: View {
                 Button("새로고침") { Task { await reload() } }
             }
         }
-        .task {
+        .task(id: calendarWindow.loadKey) {
             await reload()
         }
         .sheet(isPresented: $showCreateSheet) {
@@ -409,12 +427,20 @@ public struct SchedulesView: View {
     }
 
     private func reload() async {
+        let requested = calendarWindow
         isLoading = true
         defer { isLoading = false }
         do {
-            snapshot = try await botRepo.fetchScheduleCalendar(tzOffsetMinutes: tzOffsetMinutes)
+            let loaded = try await botRepo.fetchScheduleCalendar(
+                tzOffsetMinutes: tzOffsetMinutes,
+                startMs: requested.startMs,
+                endMs: requested.endMs
+            )
+            guard !Task.isCancelled, requested.loadKey == calendarWindow.loadKey else { return }
+            snapshot = loaded
             errorMessage = nil
         } catch {
+            guard !Task.isCancelled, requested.loadKey == calendarWindow.loadKey else { return }
             errorMessage = error.localizedDescription
         }
     }

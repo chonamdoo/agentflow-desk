@@ -210,6 +210,13 @@ public enum UserFacingCopy {
     public static let globalHaltLabel = "전체 봇 멈춤"
     public static let pauseThisBotLabel = "이 봇 멈추기"
     public static let resumeBotLabel = "다시 켜기"
+    public static let pauseThisBotConfirmAction = "멈추기"
+
+    public static func pauseThisBotScopeNotice(botName: String) -> String {
+        let name = botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = name.isEmpty ? "이 봇" : name
+        return "\(subject)에만 적용합니다. 다른 봇은 그대로 작동합니다."
+    }
     public static let approveLabel = "승인"
     public static let denyLabel = "거절"
     public static let builtInBrowserTitle = "내장 브라우저"
