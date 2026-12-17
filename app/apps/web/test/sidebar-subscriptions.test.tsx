@@ -51,6 +51,18 @@ describe("Sidebar subscription limits", () => {
     vi.unstubAllGlobals();
     useLocaleStore.setState({ language: "en" });
   });
+  it("shows an account bundle with remaining quota and opens the full list", async () => {
+    const { client, account, rows } = await fixture();
+    rows.push(account("editor", [reading("5h", 82)]), account("reader", [reading("5h", 3)]));
+    renderWithClient(<SubscriptionStrip bundle />, client, { withRouter: true });
+    const trigger = await screen.findByRole("button", { name: /Remaining subscription limits/ });
+    expect(trigger.textContent).toContain("18%");
+    expect(trigger.textContent).not.toContain("97%");
+    fireEvent.click(trigger);
+    const popup = await screen.findByRole("dialog");
+    expect(within(popup).getByText("reader")).toBeTruthy();
+    expect(within(popup).getByText("editor")).toBeTruthy();
+  });
   it("bounds unexpected percentages in both the strip and footer and hides non-finite values", async () => {
     const { client, account, rows } = await fixture();
     const windows = [

@@ -157,8 +157,9 @@ test("ADR-0035 PR9: real af-desk-server disables 11 capability flags and web hid
       await expect(rail).not.toContainText("Utility");
       const pickerValues = await page
         .getByTestId("settings-section-picker")
-        .locator("option")
-        .evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+        .locator("[data-section]")
+        .evaluateAll((links) => links.map((link) => link.getAttribute("data-section")));
+      expect(pickerValues).toContain("general");
       expect(pickerValues).not.toContain("utility");
       await expect(page.getByTestId("settings-pr-feedback-row")).toHaveCount(0);
       await expect(page.getByTestId("settings-utility-model-section")).toHaveCount(0);

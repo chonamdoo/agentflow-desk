@@ -153,8 +153,30 @@ fn init_temp_git_repo(root: &Path, name: &str) -> PathBuf {
 #[tokio::test]
 async fn agy_probe_requires_manual_refresh_and_probe_all_excludes_agy_without_spawning_cli() {
     let root = temp_dir("agy-manual-probe");
+    if std::env::var("AFDESK_AGY_PROBE_CHILD").as_deref() != Ok("1") {
+        let test_name = std::thread::current().name().expect("test name").to_owned();
+        let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", &test_name, "--nocapture"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env("AFDESK_TEST", "1")
+            .env("AFDESK_AGY_PROBE_CHILD", "1")
+            .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .output()
+            .expect("isolated quota test");
+        fs::remove_dir_all(&root).expect("cleanup");
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "isolated test: {result:?}"
+        );
+        return;
+    }
     let agy_marker = root.join("agy-was-called.marker");
-    let fake_agy = root.join("bin/agy");
+    let fake_agy =
+        PathBuf::from(std::env::var_os("AFDESK_ISOLATED_BIN_DIR").expect("isolated bin"))
+            .join("agy");
     write_fake_cli(
         &fake_agy,
         &format!("#!/bin/sh\ntouch \"{}\"\nexit 99\n", agy_marker.display()),

@@ -113,7 +113,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
     const search = screen.getByTestId("settings-search-input") as HTMLInputElement;
     fireEvent.change(search, { target: { value: "단축키" } });
-    expect(within(rail).getByText("키보드 단축키")).toBeTruthy();
+    expect(within(rail).getByText("단축키")).toBeTruthy();
     expect(within(rail).queryByText("네트워크 접근")).toBeNull();
 
     fireEvent.change(search, { target: { value: "존재하지않는검색어xyz" } });
@@ -126,13 +126,13 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반"),
     );
-    fireEvent.click(within(rail).getByText("프로바이더"));
+    fireEvent.click(within(rail).getByText("모델 · 계정"));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
-    fireEvent.click(within(rail).getByText("자율 권한"));
+    fireEvent.click(within(rail).getByText("권한 · 프로젝트"));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("자율 권한"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("권한 · 프로젝트"),
     );
 
     fireEvent.click(screen.getByTestId("settings-close-btn"));
@@ -141,29 +141,33 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.getByTestId("ambient-footer")).toBeTruthy();
   });
 
-  it("exits /settings/* directly after multiple mobile section-picker switches", async () => {
+  it("exits /settings/* directly after multiple mobile section switches", async () => {
     mockDesktopViewport(360);
     await renderSettingsInShell(["/inbox", "/settings/general"]);
 
-    const picker = (await screen.findByTestId("settings-section-picker")) as HTMLSelectElement;
-    expect(picker.value).toBe("general");
+    const picker = await screen.findByTestId("settings-section-picker");
+    expect(picker.querySelector('[aria-current="page"]')?.getAttribute("data-section")).toBe(
+      "general",
+    );
     expect(screen.getByTestId("settings-mobile-back-btn")).toBeTruthy();
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반");
 
-    fireEvent.change(picker, { target: { value: "providers" } });
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(within(picker).getByRole("link", { name: /모델 · 계정/ }));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
-    fireEvent.change(picker, { target: { value: "about" } });
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(within(picker).getByRole("link", { name: /기기 · 업데이트/ }));
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트"),
     );
 
-    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(screen.getByTestId("settings-close-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
   });
 
-  it("unifies updates and network under Device & updates while preserving /settings/network deep links and scrolling active rail item into view", async () => {
+  it("unifies updates and network under Device & updates while preserving /settings/network deep links without scrolling outer containers", async () => {
     mockDesktopViewport(1280);
     const scrollIntoViewSpy = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -182,7 +186,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(await screen.findByTestId("network-settings")).toBeTruthy();
     const updatesNav = rail.querySelector('[data-section="updates"]');
     expect(updatesNav?.getAttribute("aria-current")).toBe("page");
-    expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
     first.unmount();
 
     await renderSettingsInShell(["/", "/settings/network"]);

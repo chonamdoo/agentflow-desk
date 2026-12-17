@@ -2,6 +2,7 @@ use crate::completion_report::{
     CommandOutput, CommandRunner, CommandSpec, ProcessCommandRunner, ReportOptions,
     ensure_clean_working_tree, generate_scoped_report, run_git_raw, run_git_trimmed,
 };
+use af_journey_runner::schema::{JourneyTier, StepTier, parse_and_validate_journey};
 use af_review_gate::{
     git_io::{load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha},
     manifest::{DiffIntegrity, ManifestBuildInput, ReviewManifest, build_manifest},
@@ -15,9 +16,9 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
-const USAGE: &str = "verify-change --plan <base-ref> | verify-change <base-ref> <project> <run> <left.json> <right.json>";
+const USAGE: &str = "verify-change [--round N] --plan <base-ref> | verify-change [--round N] <base-ref> <project> <run> <left.json> <right.json>";
 
-fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, String> {
+fn manifest(root: &Path, base_ref: &str, head: &str, round: u8) -> Result<ReviewManifest, String> {
     ensure_clean_working_tree(root)?;
     let base_tip = resolve_commit_sha(root, base_ref)?;
     let base = run_git_trimmed(root, &["merge-base", &base_tip, head])?;
@@ -30,7 +31,7 @@ fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, S
         base_sha: &base,
         head_sha: head,
         range_base_sha: &base,
-        round: 1,
+        round,
         diff_text: &diff.diff_text,
         expected_paths: Some(&diff.expected_paths),
         diff_truncated: diff.truncated,
@@ -39,6 +40,9 @@ fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, S
     });
     if m.integrity != DiffIntegrity::Complete || m.reviewable_paths().is_empty() {
         return Err("incomplete_or_empty_diff".into());
+    }
+    if !m.secret_excluded_paths().is_empty() || !m.policy_paths_touched.is_empty() {
+        return Err("human_review_required".into());
     }
     Ok(m)
 }
@@ -65,18 +69,21 @@ fn regressions(root: &Path, sha: &str) -> Result<BTreeSet<String>, String> {
 
 fn checked_output(root: &Path, path: &str, out: &str) -> Result<(), String> {
     let invalid = || format!("missing_or_mismatched_steps: {path}");
-    let raw = fs::read(root.join(path)).map_err(|_| invalid())?;
-    let spec: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    let raw = fs::read_to_string(root.join(path)).map_err(|_| invalid())?;
+    let spec = parse_and_validate_journey(&raw).map_err(|_| invalid())?;
+    let expected = spec
+        .steps
+        .iter()
+        .filter(|step| step.tier != StepTier::T1)
+        .count();
     let result: Value = serde_json::from_str(out).map_err(|_| invalid())?;
     let reports = result["reports"].as_array().ok_or_else(invalid)?;
-    let id = spec["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)?;
-    if result["t0"] != "pass"
+    if !spec.tiers.contains(&JourneyTier::T0Fake)
+        || expected == 0
+        || result["t0"] != "pass"
         || reports.len() != 1
-        || reports[0]["id"] != id
-        || reports[0]["stepsExecuted"].as_u64().unwrap_or_default() == 0
+        || reports[0]["id"] != spec.id
+        || reports[0]["stepsExecuted"].as_u64() != Some(expected as u64)
     {
         return Err(invalid());
     }
@@ -121,6 +128,7 @@ fn verify(
     root: &Path,
     dir: &Path,
     args: [&str; 5],
+    round: u8,
     target_dir: Option<PathBuf>,
     runner: &mut dyn CommandRunner,
 ) -> Result<Value, String> {
@@ -142,7 +150,7 @@ fn verify(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return Err("cannot_revoke_receipt".into()),
     }
-    let m = manifest(root, base, &head)?;
+    let m = manifest(root, base, &head, round)?;
     let pair = review_pair(&m, [&submission(root, left)?, &submission(root, right)?])?;
     let suites = regressions(root, &head)?;
     let count = suites.len();
@@ -194,7 +202,7 @@ fn verify(
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "receipt_write_failed")?;
     if resolve_commit_sha(root, "HEAD")? != head
-        || manifest(root, base, &head)?.canonical_sha256() != m.canonical_sha256()
+        || manifest(root, base, &head, round)?.canonical_sha256() != m.canonical_sha256()
     {
         return Err("checkout_changed".into());
     }
@@ -219,10 +227,20 @@ fn execute(args: &[String]) -> Result<Value, String> {
         .and_then(|p| p.canonicalize())
         .map_err(|_| "invalid_working_directory")?;
     ensure_root(&root)?;
+    let (round, args) = match args {
+        [flag, value, rest @ ..] if flag == "--round" => {
+            let n = value.parse::<u8>().map_err(|_| "invalid_round")?;
+            if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&n) {
+                return Err("invalid_round".into());
+            }
+            (n, rest)
+        }
+        _ => (1, args),
+    };
     match args {
         [flag, base] if flag == "--plan" => {
             let head = resolve_commit_sha(&root, "HEAD")?;
-            let m = manifest(&root, base, &head)?;
+            let m = manifest(&root, base, &head, round)?;
             Ok(
                 json!({"base_sha":m.base_sha,"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":m.round,"paths":m.reviewable_paths()}),
             )
@@ -231,6 +249,7 @@ fn execute(args: &[String]) -> Result<Value, String> {
             &root,
             &PathBuf::from(env::var_os(DIRECTORY_ENV).ok_or("missing_evidence_directory")?),
             [base, project, run, a, b],
+            round,
             env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
             &mut ProcessCommandRunner,
         ),
@@ -262,13 +281,53 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
 mod tests {
     use super::*;
 
+    fn journey(tiers: &[&str]) -> String {
+        let steps = tiers
+            .iter()
+            .enumerate()
+            .map(|(i, tier)| {
+                json!({
+                    "id":format!("s{i}"), "tier":tier, "actor":"clientA", "intent":"read",
+                    "api":{"method":"GET","path":"/api/snapshot","expectStatus":200}
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"schemaVersion":1,"id":"smoke","title":"run", "category":"regression",
+            "ciBucket":"ci2","clients":["clientA"],"tiers":["T0_fake","T1_live"],"steps":steps})
+        .to_string()
+    }
+
+    #[test]
+    fn only_exact_nonempty_fake_step_counts_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |tiers: &[&str], count: usize| {
+            fs::write(dir.path().join("spec"), journey(tiers)).unwrap();
+            let out = json!({"t0":"pass","reports":[{"id":"smoke","stepsExecuted":count}]});
+            checked_output(dir.path(), "spec", &out.to_string()).is_ok()
+        };
+        let mixed = ["T0", "both", "T1"];
+        let accepted: Vec<_> = (0..=3).filter(|n| check(&mixed, *n)).collect();
+        assert_eq!(accepted, vec![2]);
+        assert!(!check(&["T1"], 1));
+        assert!(!check(&["unknown"], 1));
+        assert!(!check(&[], 1));
+    }
+
     struct Fixture(&'static str);
     impl CommandRunner for Fixture {
         fn run(&mut self, spec: &CommandSpec) -> Result<CommandOutput, String> {
             if self.0 == "dirty" && spec.id.starts_with("journey:") {
                 fs::write(spec.cwd.join("untracked"), b"changed").unwrap();
             }
-            let stdout=json!({"t0":"pass","reports":[{"id":if self.0=="wrong"{"other"}else{"smoke"},"stepsExecuted":usize::from(self.0!="empty")}]}).to_string();
+            let count = match self.0 {
+                "empty" => 0,
+                "partial" => 1,
+                "extra" => 3,
+                _ => 2,
+            };
+            let id = if self.0 == "wrong" { "other" } else { "smoke" };
+            let stdout =
+                json!({"t0":"pass","reports":[{"id":id,"stepsExecuted":count}]}).to_string();
             Ok(CommandOutput {
                 stdout,
                 stderr: String::new(),
@@ -292,7 +351,7 @@ mod tests {
         fs::create_dir_all(root.join("tools")).unwrap();
         fs::write(
             root.join("tests/journeys/regression/test.journey.json"),
-            r#"{"id":"smoke"}"#,
+            journey(&["T0", "both", "T1"]),
         )
         .unwrap();
         fs::write(root.join("tools/ci-unrun-tests-pending.txt"), "").unwrap();
@@ -313,7 +372,11 @@ mod tests {
         let base = commit();
         fs::write(root.join("feature.rs"), "fn example() {}\n").unwrap();
         let head = commit();
-        let m = manifest(&root, &base, &head).unwrap();
+        let m = manifest(&root, &base, &head, 1).unwrap();
+        assert_ne!(
+            m.canonical_sha256(),
+            manifest(&root, &base, &head, 2).unwrap().canonical_sha256()
+        );
         let review = |id: &str| {
             let p = dir.join(id);
             fs::write(&p,json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"feature.rs","state":{"status":"reviewed"}}]}).to_string()).unwrap();
@@ -334,13 +397,21 @@ mod tests {
                 &root,
                 &dir,
                 [&base, "desk", "r", &a, &b],
+                1,
                 Some(dir.join("target")),
                 &mut Fixture(mode),
             )
         };
         let target = Target::new("desk", "r", &head).unwrap();
         let path = target.path(&dir);
-        for mode in ["build_server_and_runner", "empty", "wrong", "dirty"] {
+        for mode in [
+            "build_server_and_runner",
+            "empty",
+            "wrong",
+            "partial",
+            "extra",
+            "dirty",
+        ] {
             assert_eq!(check("success").unwrap()["regressions"], 1);
             let bytes = fs::read(&path).unwrap();
             assert!(target.accepts(&bytes));
