@@ -1322,6 +1322,7 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
     let wire = SkillsWireState::from_embedded(None).expect("embedded wire");
     for (id, expected_ver) in [
         ("app-qa", "1.0.0"),
+        ("qa", "1.1.0"),
         ("codebase-gardener", "1.0.0"),
         ("control-desk", "1.0.5"),
         ("deep-research", "1.0.0"),
@@ -1339,6 +1340,16 @@ fn embedded_lock_publish_config_and_affinities_have_exact_three_way_parity() {
         let skill = &got["result"]["structuredContent"]["skill"];
         assert_eq!(skill["id"], id);
         assert_eq!(skill["version"], expected_ver);
+        if id == "qa" {
+            let files = skill["files"].as_array().expect("files");
+            let path = "references/behavior-verification.md";
+            assert!(
+                files.iter().any(|f| f["relPath"] == path
+                    && f["text"].as_str().is_some_and(|body| !body.is_empty()))
+            );
+            assert!(files.iter().any(|f| f["relPath"] == "SKILL.md"
+                && f["text"].as_str().is_some_and(|body| body.contains(path))));
+        }
         if id == "control-desk" {
             let files = skill["files"].as_array().expect("files");
             assert!(

@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 90);
+    assert_eq!(releases.len(), 91);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1577,4 +1577,39 @@ fn comment_authoring_discipline_is_not_auto_injected_but_remains_keyword_discove
         queried_ids.contains(&"comment-authoring-discipline"),
         "{queried_ids:?}"
     );
+}
+
+#[test]
+fn behavior_qa_routes_requests_without_capturing_validation_code() {
+    let workspace = TempWorkspace::new("behavior-qa");
+    workspace.write(
+        "Cargo.toml",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+    );
+    for (query, expected) in [
+        ("검증", true),
+        ("애디 오스마니 검증법으로 검증해줘", true),
+        (
+            "실제 동작을 확인하고 실패 대조군과 재현 절차를 검증해",
+            true,
+        ),
+        (
+            "다른 창에서 승인했을 때 실시간으로 반영되는지 오스마니 방식으로 검증해줘.",
+            true,
+        ),
+        ("Verify behavior with a negative control", true),
+        ("입력값 검증 로직을 구현해", false),
+        ("애디 오스마니 검증법이 뭐지?", false),
+        ("단위 테스트로 입력 검증해줘", false),
+        ("온콜 장애 재현 계획", false),
+    ] {
+        let resolution =
+            resolve_auto_skills(&workspace.root, AutoSkillTaskKind::Coding, Some(query), 6)
+                .expect("resolve");
+        assert_eq!(
+            resolution.skills.iter().any(|s| s.id == "qa"),
+            expected,
+            "{query}"
+        );
+    }
 }

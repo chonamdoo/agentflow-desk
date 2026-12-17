@@ -1782,8 +1782,64 @@ fn is_meaningful_query_token(token: &str) -> bool {
     token.len() >= 3 || SHORT_DOMAIN_TOKENS.contains(&token)
 }
 
+pub fn requests_behavior_qa(query: &str) -> bool {
+    let normalized = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let text = normalized.trim_end_matches(['.', '!', '?']);
+    if matches!(
+        text,
+        "검증" | "검증해" | "검증해줘" | "검증해 줘" | "검증해주세요" | "행동 검증" | "동작 검증"
+    ) {
+        return true;
+    }
+    if [
+        "단위 테스트",
+        "코드 리뷰",
+        "검증하지 마",
+        "검증하지 말",
+        "검증은 제외",
+        "검증법이 뭐",
+        "설명해",
+        "do not verify",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+    {
+        return false;
+    }
+    text.starts_with("verify behavior ")
+        || text == "verify behavior"
+        || text.contains("osmani-style verification")
+        || ([
+            "오스마니",
+            "실제 동작",
+            "행동 검증",
+            "동작 검증",
+            "실패 대조군",
+            "동작하는지",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+            && [
+                "검증해",
+                "검증 부탁",
+                "검증을 진행",
+                "검증하자",
+                "검증 진행",
+                "검증하세요",
+            ]
+            .iter()
+            .any(|phrase| text.contains(phrase)))
+}
+
 fn tokenize_query(query: &str) -> Vec<String> {
     let mut tokens = BTreeSet::new();
+    if requests_behavior_qa(query) {
+        tokens.insert("qa".to_string());
+    }
     for part in query.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.') {
         let lower = part.trim().to_ascii_lowercase();
         if is_meaningful_query_token(&lower) {

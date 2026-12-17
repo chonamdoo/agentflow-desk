@@ -16,7 +16,7 @@ use af_desk_db::{
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
@@ -4127,6 +4127,8 @@ pub fn infer_session_auto_skills_policy(
                 (None, Some(b)) => Some(b.to_string()),
                 (None, None) => None,
             }
+        } else if turn_prompt.is_some_and(requests_behavior_qa) {
+            Some(purpose_part.map_or_else(|| "qa".to_owned(), |purpose| format!("{purpose} qa")))
         } else {
             purpose_part.map(ToString::to_string)
         }

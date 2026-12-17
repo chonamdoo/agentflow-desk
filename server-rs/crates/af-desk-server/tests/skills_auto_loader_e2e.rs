@@ -3243,3 +3243,45 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
         }
     }
 }
+
+#[tokio::test]
+async fn behavior_qa_follows_the_current_turn_without_reusing_the_previous_request() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("qa-turn-{provider}"));
+        env.init_kotlin_android_repo();
+        let db = env.open_empty_db();
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Demo",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "purpose": "Kotlin",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        for (prompt, expected) in [
+            ("입력값 검증 로직을 구현해", false),
+            ("애디 오스마니 검증법으로 검증해줘", true),
+            ("문구를 다듬어줘", false),
+            ("/skill:qa smoke", true),
+        ] {
+            let prepared =
+                prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, prompt)
+                    .await;
+            assert_eq!(
+                prepared.loaded_receipt.iter().any(|r| r.slug == "qa"),
+                expected,
+                "{provider} {prompt}"
+            );
+        }
+    }
+}
