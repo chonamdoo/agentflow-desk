@@ -62,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -643,10 +644,16 @@ private fun HomeTopChrome(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val config = LocalConfiguration.current
+    val minHeight = com.agentflow.mobile.ui.components.tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
+            .heightIn(min = minHeight)
+            .padding(
+                horizontal = if (statusPill.tone == StatusTone.DONE) AgentFlowSpacing.s2u else AgentFlowSpacing.s3u,
+                vertical = AgentFlowSpacing.s1u,
+            ),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -736,7 +743,7 @@ private fun FloatingConnectionStatusPill(
                 scaleY = scale
             }
             .testTag("home-status-pill")
-            .semantics { contentDescription = pill.label }
+            .semantics { if (pill.tone == StatusTone.DONE) contentDescription = pill.label }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

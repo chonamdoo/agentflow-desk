@@ -65,32 +65,42 @@ internal fun ShellScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val shellColors = remember(tokens) { tokens.mobileShell() }
-    CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
-        BoxWithConstraints(modifier.fillMaxSize()) {
-            val rail = maxWidth >= 600.dp
-            Scaffold(
-                modifier = Modifier.fillMaxSize().background(shellColors.bg).onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
-                    if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
-                    val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
-                    onAction(action)
-                    true
-                },
-                containerColor = shellColors.bg,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
-                bottomBar = {
-                    if (!rail) ShellNavigation(state, onAction)
-                },
-            ) { innerPadding ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .consumeWindowInsets(innerPadding)
-                        .imePadding(),
-                ) {
-                    if (rail) ShellNavigation(state, onAction, rail = true)
-                    Box(Modifier.weight(1f)) { content() }
+    val contentColors = if (state.tab == TopLevelTab.HOME) shellColors else tokens
+    BoxWithConstraints(modifier.fillMaxSize()) {
+        val rail = maxWidth >= 600.dp
+        Scaffold(
+            modifier = Modifier.fillMaxSize().background(contentColors.bg).onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
+                if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
+                val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
+                onAction(action)
+                true
+            },
+            containerColor = contentColors.bg,
+            contentColor = contentColors.fg,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
+            bottomBar = {
+                if (!rail) {
+                    CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
+                        ShellNavigation(state, onAction)
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
+                    .imePadding(),
+            ) {
+                if (rail) {
+                    CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {
+                        ShellNavigation(state, onAction, rail = true)
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    CompositionLocalProvider(LocalAgentFlowColors provides contentColors, content = content)
                 }
             }
         }

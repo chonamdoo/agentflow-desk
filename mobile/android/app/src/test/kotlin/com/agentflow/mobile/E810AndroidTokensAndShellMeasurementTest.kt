@@ -40,6 +40,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.ui.buildTopLevelTabSpecs
 import com.agentflow.mobile.core.designsystem.components.TextAction
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -179,7 +180,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(360f, dock.right.value, 0.5f)
             assertEquals(740f, dock.bottom.value, 0.5f)
             assertEquals(73f, dockH, 0.5f)
-            assertEquals(316f / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
+            assertEquals((320f - (tabs.size - 1) * AgentFlowDockMetrics.tabGap.value) / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
             assertEquals(49f, tabHomeH, 0.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
         }
@@ -291,7 +292,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(390f, dock.right.value, 0.5f)
             assertEquals(844f, dock.bottom.value, 0.5f)
             assertEquals(73f, (dock.bottom - dock.top).value, 0.5f)
-            assertEquals(346f / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
+            assertEquals((350f - (tabs.size - 1) * AgentFlowDockMetrics.tabGap.value) / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
             assertEquals(49f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }
     }
