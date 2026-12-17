@@ -8,6 +8,28 @@ final class BackgroundButtonTests: XCTestCase {
         "backgroundButton": .string("새로고침")
     ]
 
+    func testDesktopChangeInvalidatesBackgroundPress() throws {
+        let point = CGPoint(x: -12, y: 47)
+        let stationary: [UInt32] = [2, 0, 0, 0]
+        let snapshot = try BackgroundInputGuard(target: 10, active: false, foreground: 9, pointer: point, motion: stationary)
+        XCTAssertTrue(snapshot.unchanged(active: false, foreground: 9, pointer: point, motion: stationary))
+        for index in stationary.indices {
+            var moved = stationary
+            moved[index] += 2
+            XCTAssertFalse(snapshot.unchanged(active: false, foreground: 9, pointer: point, motion: moved))
+        }
+        XCTAssertFalse(snapshot.unchanged(active: true, foreground: 9, pointer: point, motion: stationary))
+        XCTAssertFalse(snapshot.unchanged(active: false, foreground: 8, pointer: point, motion: stationary))
+        XCTAssertFalse(snapshot.unchanged(active: false, foreground: nil, pointer: point, motion: stationary))
+        XCTAssertFalse(snapshot.unchanged(active: false, foreground: 9, pointer: .zero, motion: stationary))
+        XCTAssertFalse(snapshot.unchanged(active: false, foreground: 9, pointer: nil, motion: stationary))
+        XCTAssertThrowsError(try BackgroundInputGuard(target: 10, active: false, foreground: 9, pointer: nil, motion: stationary))
+        XCTAssertThrowsError(try BackgroundInputGuard(target: 10, active: false, foreground: 10, pointer: point, motion: stationary))
+        XCTAssertThrowsError(try BackgroundInputGuard(
+            target: 10, active: false, foreground: 9, pointer: CGPoint(x: CGFloat.nan, y: 47), motion: stationary
+        ))
+    }
+
     func testButtonRequiresUnambiguousExactMatchInWholeWindow() throws {
         let request = try BackgroundButton(.object(fields))
         let labels = ["", "새로고침", "새로고침 취소", "새로고침"]
