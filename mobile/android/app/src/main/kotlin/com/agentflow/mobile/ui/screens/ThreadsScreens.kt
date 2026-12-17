@@ -1383,11 +1383,11 @@ private fun BotThreadHeader(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SecondaryActionButton(
-                    label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
-                    onClick = { onToggleBotPaused(!bot.isPaused) },
-                    modifier = Modifier.weight(1f),
+                BotPauseButton(
+                    bot = bot,
                     enabled = canToggle && !isTogglingBotState && !isDeletingBot,
+                    modifier = Modifier.weight(1f),
+                    onToggle = onToggleBotPaused,
                 )
                 DangerActionButton(
                     label = if (isDeletingBot) "삭제 중…" else "봇 삭제",

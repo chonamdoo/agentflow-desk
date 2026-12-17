@@ -30,7 +30,6 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -146,11 +145,11 @@ fun BotCatalogScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         ) {
-                            SecondaryActionButton(
-                                label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
-                                onClick = { onToggleBotPaused(bot.botId, !bot.isPaused) },
+                            BotPauseButton(
+                                bot = bot,
                                 enabled = canToggle && !busy,
                                 modifier = Modifier.weight(1f),
+                                onToggle = { paused -> onToggleBotPaused(bot.botId, paused) },
                             )
                             DangerActionButton(
                                 label = "삭제",
