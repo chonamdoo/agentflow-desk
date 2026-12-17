@@ -29,7 +29,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useCallback, useState } from "react";
+import { type CSSProperties, type ReactNode, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -487,6 +487,46 @@ function SettingsFooter() {
   );
 }
 
+function scrollActiveNavIntoView(node: HTMLElement | null) {
+  const rail = node?.closest<HTMLElement>(".set-rail-content");
+  const index = node?.closest<HTMLElement>(".set-index");
+  if (!node || !rail || !index || !rail.clientHeight) return;
+
+  const reveal = () => {
+    const target = getComputedStyle(index).overflowY === "auto" ? index : rail;
+    const box = target.getBoundingClientRect();
+    const item = node.getBoundingClientRect();
+    if (item.top < box.top) target.scrollTop -= Math.ceil(box.top - item.top);
+    else if (item.bottom > box.bottom) target.scrollTop += Math.ceil(item.bottom - box.bottom);
+  };
+  reveal();
+  if (typeof ResizeObserver === "undefined") return;
+
+  const height = rail.clientHeight;
+  const railTop = rail.scrollTop;
+  const indexTop = index.scrollTop;
+  const controller = new AbortController();
+  const observer = new ResizeObserver(() => {
+    if (controller.signal.aborted || rail.clientHeight === height) return;
+    stop();
+    if (rail.clientHeight && rail.scrollTop === railTop && index.scrollTop === indexTop) reveal();
+  });
+  function stop() {
+    controller.abort();
+    observer.disconnect();
+  }
+  const watchScroll = () => {
+    if (rail.scrollTop !== railTop || index.scrollTop !== indexTop) stop();
+  };
+  const options = { signal: controller.signal, passive: true, capture: true };
+  for (const event of ["wheel", "touchstart", "pointerdown", "keydown", "input"]) {
+    rail.addEventListener(event, stop, options);
+  }
+  rail.addEventListener("scroll", watchScroll, options);
+  observer.observe(rail);
+  return stop;
+}
+
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
@@ -503,16 +543,6 @@ export function SettingsPage({ section }: { section: string }) {
   const router = useRouter({ warn: false });
   const { t } = useI18n();
   const width = resolveSidebarWidth(null, useWindowWidth());
-  const scrollActiveNavIntoView = useCallback((node: HTMLElement | null) => {
-    if (!node || typeof node.scrollIntoView !== "function") return;
-    const reveal = () => node.scrollIntoView({ block: "nearest" });
-    reveal();
-    const rail = node.closest(".set-rail-content");
-    if (!rail || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(reveal);
-    observer.observe(rail);
-    return () => observer.disconnect();
-  }, []);
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
       router.history.back();

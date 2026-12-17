@@ -129,6 +129,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(page.getByTestId("settings-agent-default").locator(picker)).toHaveCount(1);
     await expect(defaults.locator(".card")).toHaveCount(0);
     await expect(defaults.locator(picker).first()).toHaveCSS("height", "40px");
+    await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
     const section = page.getByTestId("provider-accounts-section");
     await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
     const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
@@ -153,7 +154,25 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await page.setViewportSize({ width: 820, height: 460 });
     await page.reload();
     await expect(summary).toBeInViewport();
-    await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
+    const selected = rail.locator('[data-section="providers"]');
+    await expect(selected).toBeInViewport({ ratio: 1 });
+    const filter = rail.getByRole("searchbox", { name: "작업 공간 링크 필터" });
+    await rail.locator(".set-rail-content").evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect(selected).not.toBeInViewport();
+    await page.setViewportSize({ width: 820, height: 420 });
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        ),
+    );
+    await expect(filter).toBeInViewport({ ratio: 1 });
+    await filter.fill("일정");
+    await expect(links.getByRole("link")).toHaveCount(1);
+    await expect(filter).toBeFocused();
+    await expect(filter).toBeInViewport({ ratio: 1 });
     await rail.locator('[data-section="about"]').click();
     await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
     await rail.getByTestId("settings-exit-btn").click();

@@ -163,7 +163,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
   });
 
-  it("unifies updates and network under Device & updates while preserving /settings/network deep links and scrolling active rail item into view", async () => {
+  it("unifies updates and network under Device & updates while preserving /settings/network deep links without scrolling outer containers", async () => {
     mockDesktopViewport(1280);
     const scrollIntoViewSpy = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -182,7 +182,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(await screen.findByTestId("network-settings")).toBeTruthy();
     const updatesNav = rail.querySelector('[data-section="updates"]');
     expect(updatesNav?.getAttribute("aria-current")).toBe("page");
-    expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
     first.unmount();
 
     await renderSettingsInShell(["/", "/settings/network"]);
