@@ -15,7 +15,7 @@ import type { createFetcher } from "./http";
 
 export const providerAccountsKey = ["provider-accounts"] as const;
 export const failoverSettingsKey = ["provider-accounts", "failover-settings"] as const;
-export const providerUsageLimitsKey = ["provider-accounts", "usage-limits"] as const;
+export const providerUsageLimitsKey = ["usage", "limits"] as const;
 
 export const ACCOUNT_FAILOVER_PROVIDERS = ["claude", "codex", "agy"] as const;
 export type AccountFailoverProvider = (typeof ACCOUNT_FAILOVER_PROVIDERS)[number];
@@ -788,7 +788,7 @@ export function useProviderUsageLimits(opts: { enabled?: boolean } = {}) {
     queryKey: providerUsageLimitsKey,
     queryFn: () => client.providerAccounts.getUsageLimits(),
     enabled: opts.enabled ?? true,
-    staleTime: 30_000,
+    staleTime: (q) => (q.state.data?.summary?.refreshAfterSeconds ?? 60) * 1000,
     retry: false,
   });
 }

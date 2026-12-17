@@ -3025,7 +3025,7 @@ class UsageViewModel @Inject constructor(
 ) : ViewModel() {
     suspend fun sessionUsage(host: HostProfile, id: String) = usageRepository.sessionUsage(host, id)
 
-    suspend fun subscriptionWindows() = usageRepository.load().map { it.windows }
+    fun subscriptionLimits(host: HostProfile) = usageRepository.subscriptionLimits(host)
 
     private val mutableState = MutableStateFlow<Loadable<UsageSnapshot>>(Loadable.Idle)
     val state: StateFlow<Loadable<UsageSnapshot>> = mutableState.asStateFlow()

@@ -101,17 +101,24 @@ pub(super) fn groups(
     let defaults = state.active_account_ids_by_provider();
     let mut result: Vec<Service> = Vec::new();
     meters.retain(|m| {
-        if !state.accounts.iter().any(|a| {
-            a.account.id == m.account_key
-                && a.account.provider_kind == m.provider_kind
-                && a.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
-        }) {
+        let summary = state.summary_entry(m);
+        if summary.is_none()
+            && !state.accounts.iter().any(|a| {
+                a.account.id == m.account_key
+                    && a.account.provider_kind == m.provider_kind
+                    && a.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
+            })
+        {
             return true;
         }
         let id = state.registry.normalize_or_raw(&m.provider_kind);
         let at = result.iter().position(|g| g.id == id).unwrap_or_else(|| {
             result.push(Service {
-                title: format_provider_display_name(&state.registry, &id),
+                title: summary
+                    .map(|entry| entry.display_name.trim())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_provider_display_name(&state.registry, &id)),
                 default: defaults.get(&id).cloned(),
                 active: active
                     .filter(|(provider, _)| state.registry.normalize_or_raw(provider) == id)
@@ -121,7 +128,11 @@ pub(super) fn groups(
             });
             result.len() - 1
         });
-        result[at].accounts.push(m.clone());
+        let mut detail = m.clone();
+        if summary.is_some() {
+            state.append_subscription_windows(&mut detail);
+        }
+        result[at].accounts.push(detail);
         false
     });
     for group in &mut result {
@@ -141,6 +152,7 @@ pub(super) fn groups(
 }
 
 const HIT: f32 = space::legacy::PX36;
+const SERVICE_HEIGHT: f32 = HIT + space::S4U;
 const GAP: f32 = space::S1U;
 const INSET: f32 = space::S4U;
 
@@ -149,7 +161,7 @@ fn popup_position(
     footer: f32,
     anchor: Option<(f32, f32)>,
 ) -> (Option<f32>, f32, f32) {
-    let bottom = footer + HIT + space::both_sides(space::S2U);
+    let bottom = footer + SERVICE_HEIGHT + space::both_sides(space::S2U);
     let Some((start, end)) = anchor else {
         return (None, bottom, (viewport - bottom - space::S5U).max(0.));
     };
@@ -171,6 +183,42 @@ pub(super) fn visible_services(width: f32, count: usize) -> usize {
     } else {
         count
     }
+}
+
+fn percentage(value: Option<u8>) -> String {
+    value.map_or_else(|| "—".to_owned(), |p| format!("{p}%"))
+}
+
+pub(super) fn compact_meter(
+    index: usize,
+    meter: &StatusBarQuotaMeter,
+    palette: &'static ThemePalette,
+) -> impl IntoElement + use<> {
+    let amount = percentage(meter.remaining_percent);
+    let note = meter
+        .primary_window
+        .as_ref()
+        .map(|w| format!("{} {amount}", w.window_label_ko))
+        .or_else(|| meter.status_label_ko.clone())
+        .unwrap_or_default();
+    div()
+        .id(("status-quota-meter", index))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(space::S1U))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(if meter.is_limited {
+            palette.failed
+        } else {
+            palette.fg
+        }))
+        .child(provider_mark(&meter.provider_kind, component_size::ICON_MD))
+        .child(amount)
+        .tooltip(build_room_hint_tooltip(
+            format!("{} · {note}", meter.label),
+            palette,
+        ))
 }
 
 fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &ThemePalette) -> Div {
@@ -289,8 +337,19 @@ fn summary_account(services: &[Service]) -> Option<(&StatusBarQuotaMeter, &'stat
 }
 
 impl Service {
-    fn ring_color(&self, palette: &ThemePalette) -> u32 {
-        let current = self.accounts.first().and_then(primary);
+    pub(super) fn current(
+        &self,
+        state: &ProviderAccountsViewState,
+    ) -> Option<&StatusBarQuotaWindow> {
+        let meter = self.accounts.first()?;
+        if state.summary_entry(meter).is_some() {
+            meter.primary_window.as_ref()
+        } else {
+            primary(meter)
+        }
+    }
+
+    fn ring_color(&self, current: Option<&StatusBarQuotaWindow>, palette: &ThemePalette) -> u32 {
         let percent = current.and_then(|w| w.remaining_percent);
         if current.is_some_and(|w| w.is_limited) || percent == Some(0) {
             palette.failed
@@ -441,11 +500,8 @@ impl DeskApp {
                 cx.notify();
             }));
         for service in services.iter().take(3) {
-            let percent = service
-                .accounts
-                .first()
-                .and_then(primary)
-                .and_then(|w| w.remaining_percent);
+            let current = service.current(state);
+            let percent = current.and_then(|w| w.remaining_percent);
             let size = component_size::AVATAR_MD;
             row = row.child(
                 div()
@@ -465,7 +521,7 @@ impl DeskApp {
                             .size(px(size))
                             .child(div().absolute().size(px(size)).child(usage_ring(
                                 percent.map(f32::from),
-                                service.ring_color(palette),
+                                service.ring_color(current, palette),
                                 size,
                                 palette,
                             )))
@@ -474,11 +530,7 @@ impl DeskApp {
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(
-                                        percent
-                                            .map(|p| format!("{p}%"))
-                                            .unwrap_or_else(|| "–".into()),
-                                    ),
+                                    .child(percentage(percent)),
                             ),
                     ),
             );
@@ -580,8 +632,10 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(HIT))
-                .rounded_full()
+                .w(px(HIT))
+                .h(px(SERVICE_HEIGHT))
+                .flex_col()
+                .rounded(px(radius::MD))
                 .relative()
                 .cursor_pointer()
                 .track_focus(handle)
@@ -605,10 +659,10 @@ impl DeskApp {
         };
         for group in &groups[..visible] {
             let meter = &group.accounts[0];
-            let current = primary(meter);
+            let current = group.current(&self.provider_accounts_state);
             let percent = current.and_then(|w| w.remaining_percent);
             let rest = current
-                .filter(|w| w.is_limited)
+                .filter(|w| w.is_limited && percent.is_none())
                 .map(|w| format!("{} 한도 도달", quota_period_name(&w.window_id).1))
                 .or_else(|| {
                     current
@@ -626,20 +680,34 @@ impl DeskApp {
                 meter.label,
                 group.accounts.len()
             );
-            let color = group.ring_color(palette);
-            row =
-                row.child(
-                    button(Selection::Provider(group.id.clone()), label)
-                        .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
-                            usage_ring(
-                                percent.map(f32::from),
-                                color,
-                                component_size::CONTROL_SM,
-                                palette,
-                            ),
-                        ))
-                        .child(provider_mark(&group.id, component_size::ICON_MD)),
-                );
+            let color = group.ring_color(current, palette);
+            row = row.child(
+                button(Selection::Provider(group.id.clone()), label)
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(HIT))
+                            .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
+                                usage_ring(
+                                    percent.map(f32::from),
+                                    color,
+                                    component_size::CONTROL_SM,
+                                    palette,
+                                ),
+                            ))
+                            .child(provider_mark(&group.id, component_size::ICON_MD)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(space::S4U))
+                            .text_color(rgb(palette.fg))
+                            .child(percentage(percent)),
+                    ),
+            );
         }
         if groups.len() > visible {
             let n = groups.len() - visible;
@@ -889,6 +957,9 @@ mod tests {
         assert_eq!(top, Some(250. + GAP));
         assert_eq!(height, 900. - 32. - INSET - 250. - GAP);
         assert_eq!(popup_position(0., 0., None).2, 0.);
+        let (top, bottom, _) = popup_position(640., 32., None);
+        assert_eq!(top, None);
+        assert!(bottom >= 32. + SERVICE_HEIGHT);
     }
 
     #[test]

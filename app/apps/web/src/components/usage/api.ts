@@ -13,6 +13,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { serverOrigin, useClient } from "@/lib/api";
 import { createFetcher } from "@/lib/api/http";
+import { providerUsageLimitsKey } from "@/lib/api/provider-accounts-api";
 import { mockUsageApi } from "./mock-data";
 
 /** The `/api/usage` endpoints (§12.6). */
@@ -120,7 +121,7 @@ export const usageKeys = {
   breakdown: (q: UsageBreakdownQuery) => ["usage", "breakdown", q] as const,
   session: (id: string) => ["usage", "session", id] as const,
   project: (id: string) => ["usage", "project", id] as const,
-  limits: ["usage", "limits"] as const,
+  limits: providerUsageLimitsKey,
   budgets: ["usage", "budgets"] as const,
   settings: ["usage", "settings"] as const,
 };
@@ -177,12 +178,20 @@ export function useProjectSpend(projectId: string) {
   });
 }
 
-export function useRateLimits() {
+function refreshDelay(data: RateLimitsResponse | undefined) {
+  return (data?.summary?.refreshAfterSeconds ?? 60) * 1000;
+}
+
+export function useRateLimits(enabled = true) {
   const api = useUsageApi();
   return useQuery({
     queryKey: usageKeys.limits,
     queryFn: () => api.limits(),
-    refetchInterval: 60_000,
+    enabled,
+    staleTime: (query) => refreshDelay(query.state.data),
+    refetchInterval: (query) => refreshDelay(query.state.data),
+    refetchIntervalInBackground: false,
+    retry: false,
   });
 }
 

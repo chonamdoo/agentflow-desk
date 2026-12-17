@@ -1,4 +1,8 @@
-import type { ProviderAccountWithStatus, RateLimitWindow } from "@codeden/contracts";
+import type {
+  ProviderAccountWithStatus,
+  RateLimitsResponse,
+  RateLimitWindow,
+} from "@codeden/contracts";
 import { Link } from "@tanstack/react-router";
 import { ChevronRight, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -22,7 +26,10 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { shellMetrics } from "@/lib/shell-metrics";
 
+type Entry = NonNullable<RateLimitsResponse["summary"]>["entries"][number];
+
 type Account = {
+  entry?: Entry;
   id: string;
   label: string;
   active: boolean;
@@ -30,7 +37,7 @@ type Account = {
   windows: RateLimitWindow[];
 };
 
-type Service = { provider: string; accounts: Account[] };
+type Service = { displayName?: string; provider: string; accounts: Account[] };
 
 function groupSubscriptions(
   items: ProviderAccountWithStatus[],
@@ -73,10 +80,61 @@ function groupSubscriptions(
   return [...services.values()];
 }
 
+function summaryServices(
+  data: RateLimitsResponse,
+  activeId: string | null | undefined,
+  now: number,
+  hostLabel: string,
+) {
+  const services = new Map<string, Service>();
+  for (const entry of data.summary?.entries ?? []) {
+    const { provider, accountId, displayName } = entry;
+    const service: Service = services.get(provider) ?? { provider, displayName, accounts: [] };
+    const expired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
+    const windows =
+      entry.state === "available" && !expired
+        ? data.windows.filter(
+            (w) => w.provider === provider && w.accountId === accountId && currentLimit(w, now),
+          )
+        : [];
+    const row: Account = {
+      id: accountId,
+      label: entry.accountLabel ?? (entry.source === "host" ? hostLabel : displayName),
+      active: activeId === accountId,
+      signedOut: false,
+      windows,
+      entry: expired ? { ...entry, state: "expired", remainingPercent: null } : entry,
+    };
+    if (row.active) service.accounts.unshift(row);
+    else service.accounts.push(row);
+    services.set(provider, service);
+  }
+  return [...services.values()];
+}
+
+function statusKey(account: Account) {
+  if (account.signedOut) return "subscriptions.login";
+  switch (account.entry?.state) {
+    case "unmetered":
+      return "subscriptions.unmetered";
+    case "expired":
+    case "stale":
+      return "subscriptions.stale";
+    default:
+      return "subscriptions.unknown";
+  }
+}
+
 function summary(current: Account, warnPercent: number) {
   const known = current.windows.filter((w) => remainingLimit(w) !== null);
-  const primary = known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0];
-  const left = remainingLimit(primary);
+  const primary = current.entry
+    ? known.find((w) => w.windowId === current.entry?.windowId)
+    : (known.find((w) => isFiveHourWindow(w.windowId)) ?? known[0]);
+  const left = current.entry
+    ? current.entry.state === "available"
+      ? current.entry.remainingPercent
+      : null
+    : remainingLimit(primary);
   const warn =
     left === 0 || primary?.status === "warning" || (left !== null && 100 - left >= warnPercent);
   return { primary, left, warn };
@@ -164,13 +222,14 @@ function ServiceButton({
     ? t("subscriptions.strip")
     : overflow
       ? t("subscriptions.more")
-      : (PROVIDER_NAMES[first.provider] ?? first.provider);
+      : (first.displayName ?? PROVIDER_NAMES[first.provider] ?? first.provider);
   const { primary, left, warn } = summary(current, warnPercent);
-  const detail = current.signedOut
-    ? t("subscriptions.login")
-    : left === null || !primary
-      ? t("subscriptions.unknown")
-      : `${quotaPeriod(primary, lang)} ${t("subscriptions.remaining", { pct: left })}`;
+  const detail =
+    left === null
+      ? t(statusKey(current))
+      : [primary && quotaPeriod(primary, lang), t("subscriptions.remaining", { pct: left })]
+          .filter(Boolean)
+          .join(" ");
   const label = bundle
     ? [
         title,
@@ -178,13 +237,11 @@ function ServiceButton({
           const a = s.accounts[0];
           const pct = a ? summary(a, warnPercent).left : null;
           return (
-            (PROVIDER_NAMES[s.provider] ?? s.provider) +
+            (s.displayName ?? PROVIDER_NAMES[s.provider] ?? s.provider) +
             " " +
-            (a?.signedOut
-              ? t("subscriptions.login")
-              : pct === null
-                ? t("subscriptions.unknown")
-                : t("subscriptions.remaining", { pct }))
+            (pct === null
+              ? t(a ? statusKey(a) : "subscriptions.unknown")
+              : t("subscriptions.remaining", { pct }))
           );
         }),
       ].join(" · ")
@@ -247,9 +304,9 @@ function ServiceButton({
           </Button>
         </div>
         <div className="divide-y divide-line px-[var(--s5u)]">
-          {services.map(({ provider, accounts }) => (
+          {services.map(({ provider, accounts, displayName }) => (
             <section key={provider} className="py-[var(--s3u)]">
-              {overflow && <strong>{PROVIDER_NAMES[provider] ?? provider}</strong>}
+              {overflow && <strong>{displayName ?? PROVIDER_NAMES[provider] ?? provider}</strong>}
               <div className="divide-y divide-dashed divide-line">
                 {accounts.map((a) => (
                   <div
@@ -262,7 +319,9 @@ function ServiceButton({
                     )}
                     {!a.windows.length ? (
                       <p className="text-fg3">
-                        {t(a.signedOut ? "subscriptions.login" : "subscriptions.unknown")}
+                        {a.entry?.state === "available" && a.entry.remainingPercent !== null
+                          ? t("subscriptions.remaining", { pct: a.entry.remainingPercent })
+                          : t(statusKey(a))}
                       </p>
                     ) : (
                       <div
@@ -351,17 +410,20 @@ function ServiceButton({
 
 function SubscriptionRow({
   bundle,
+  data,
   items,
   activeId,
 }: {
   bundle: boolean;
+  data: RateLimitsResponse;
   items: ProviderAccountWithStatus[];
   activeId?: string | null;
 }) {
   const { t } = useI18n();
-  const { data } = useRateLimits();
   const now = useNow();
-  const services = groupSubscriptions(items, data?.windows ?? [], activeId, now);
+  const services = data.summary
+    ? summaryServices(data, activeId, now, t("subscriptions.host"))
+    : groupSubscriptions(items, data.windows, activeId, now);
   const [capacity, setCapacity] = useState(Infinity);
   const ref = useRef<HTMLFieldSetElement>(null);
   useLayoutEffect(() => {
@@ -413,8 +475,25 @@ export function SubscriptionStrip({
   activeId?: string | null;
   bundle?: boolean;
 }) {
-  const { data, isError } = useProviderAccountsList();
-  if (isError || !data || data.isBOff) return null;
+  const limits = useRateLimits();
+  const fallback = useProviderAccountsList({ enabled: !!limits.data && !limits.data.summary });
+  const { t } = useI18n();
+  if (fallback.data?.isBOff) return null;
+  if (limits.isError || (!limits.data?.summary && fallback.isError)) {
+    return (
+      <Link className="text-xs text-fg3" to="/reports">
+        {t("subscriptions.failed")}
+      </Link>
+    );
+  }
+  if (!limits.data) return null;
+  if (limits.data.summary) {
+    return limits.data.summary.entries.length ? (
+      <SubscriptionRow bundle={bundle} data={limits.data} items={[]} activeId={activeId} />
+    ) : null;
+  }
+  const data = fallback.data;
+  if (!data) return null;
   const items = data.accounts.filter(
     ({ account, status }) =>
       account.enabled &&
@@ -424,6 +503,6 @@ export function SubscriptionStrip({
   );
   items.sort((a, b) => a.account.priority - b.account.priority);
   return items.length ? (
-    <SubscriptionRow bundle={bundle} items={items} activeId={activeId} />
+    <SubscriptionRow bundle={bundle} data={limits.data} items={items} activeId={activeId} />
   ) : null;
 }

@@ -385,6 +385,25 @@ export type RateLimitWindow = z.infer<typeof RateLimitWindow>;
 
 /** `GET /api/usage/limits`. */
 export const RateLimitsResponse = z.object({
+  summary: z
+    .object({
+      refreshAfterSeconds: z.int().positive().max(86400),
+      entries: z.array(
+        z.object({
+          provider: z.string().min(1),
+          accountId: z.string().min(1),
+          displayName: z.string().min(1),
+          accountLabel: z.string().nullable(),
+          source: z.enum(["host", "account"]),
+          state: z.string(),
+          remainingPercent: z.int().min(0).max(100).nullable(),
+          observedAt: z.string().nullable(),
+          resetsAt: z.string().nullable(),
+          windowId: z.string().nullable(),
+        }),
+      ),
+    })
+    .optional(),
   windows: z.array(RateLimitWindow),
   warnPercent: z.int(),
   billing: z.record(ProviderId, BillingMode),

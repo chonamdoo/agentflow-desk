@@ -454,7 +454,7 @@ fun AgentFlowAppShell(
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
-                    host = activeHost,
+                    host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
                     onUsage = { push(AppDestination.Usage) },
                     onScope = { push(AppDestination.Scope) },
                     onBots = { push(AppDestination.Bots) },
@@ -462,7 +462,7 @@ fun AgentFlowAppShell(
                     onOperations = { push(AppDestination.HealthStudio) },
                     onProjectTool = { push(AppDestination.Projects(it)) },
                     onSettingsTool = { push(AppDestination.Settings(it)) },
-                    readLimits = usageViewModel::subscriptionWindows,
+                    readLimits = usageViewModel::subscriptionLimits,
                 ),
                 com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
                     com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
