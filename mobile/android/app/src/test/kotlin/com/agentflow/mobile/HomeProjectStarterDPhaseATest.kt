@@ -3,6 +3,7 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import com.agentflow.mobile.core.designsystem.components.AgentFlowStartArrangement
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
@@ -266,8 +267,10 @@ class HomeProjectStarterDPhaseATest {
             composeRule.onAllNodesWithTag("home-loading-state").assertCountEquals(0)
             val welcome = composeRule.onNodeWithTag("home-welcome-header").getUnclippedBoundsInRoot()
             val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed().getUnclippedBoundsInRoot()
-            assertEquals(60f, (title.top - welcome.top).value, 0.5f)
-            composeRule.onNodeWithText("내 봇과 그룹").assertIsDisplayed()
+            val titleTop = AgentFlowStartMetrics.logo + AgentFlowStartMetrics.logoGap
+            assertEquals(titleTop.value, (title.top - welcome.top).value, 0.5f)
+            val directory = composeRule.onNodeWithText("내 봇과 그룹").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(directory.top >= title.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
             composeRule.onAllNodesWithTag("home-starter-hint").assertCountEquals(0)
 
             val row1 = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -1334,6 +1337,9 @@ class HomeProjectStarterDPhaseATest {
             }
         }
 
+        val prompt = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
+        val directory = composeRule.onNodeWithText("내 봇과 그룹").getUnclippedBoundsInRoot()
+        assertTrue(directory.top >= prompt.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
         for (heightDp in listOf(740, 480, 312, 740)) {
             viewportHeightDp = heightDp
             composeRule.waitForIdle()

@@ -177,6 +177,9 @@ object AgentFlowStartMetrics {
     val groupGap = AgentFlowSpacing.s3u
     val logoGap = AgentFlowSpacing.s3_5u
     val directoryGap = AgentFlowSpacing.s1u
+    val directoryMinWidth = BuildConfig.MOBILE_START_DIRECTORY_MIN_WIDTH.dp
+    val directoryIcon = AgentFlowComponentSize.iconMd + AgentFlowSpacing.s0_5u
+    val directoryArrow = AgentFlowComponentSize.iconMd - AgentFlowSpacing.s0_5u
     val referenceHeader = AgentFlowLegacySpacing.dp56
     val referenceComposerGap = AgentFlowLegacySpacing.dp3
     val logo = BuildConfig.START_LOGO.dp

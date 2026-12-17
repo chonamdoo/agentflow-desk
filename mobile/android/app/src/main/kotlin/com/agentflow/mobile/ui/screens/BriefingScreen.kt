@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.Box
@@ -44,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,7 +66,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -74,6 +75,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -854,11 +856,10 @@ private fun HomeIdleCanvas(
     val neutralStart = showStarters && selectedProject == null && heroStatusPill == null &&
         attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
     val arrangement = if (neutralStart) {
-        AgentFlowStartArrangement(
-            config.screenWidthDp,
-            tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp),
-            WindowInsets.systemBars,
-        )
+        val bars = WindowInsets.systemBars
+        val width = config.screenWidthDp
+        val header = tabTopBarMinHeight(width, config.screenHeightDp)
+        remember(width, header, bars) { AgentFlowStartArrangement(width, header, bars) }
     } else {
         Arrangement.spacedBy(AgentFlowStartMetrics.groupGap, Alignment.CenterVertically)
     }
@@ -936,8 +937,7 @@ private fun HomeIdleCanvas(
                 val lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio
                 BrandLogo(size = AgentFlowStartMetrics.logo)
                 val titleSlot = if (neutralStart) {
-                    val height = with(LocalDensity.current) { lineHeight.toDp() } + AgentFlowStartMetrics.directoryGap
-                    Modifier.padding(top = AgentFlowStartMetrics.logoGap).heightIn(min = height)
+                    Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
                 } else {
                     Modifier
                 }
@@ -948,6 +948,15 @@ private fun HomeIdleCanvas(
                         style = MaterialTheme.typography.titleLarge.copy(
                             fontSize = headingSize,
                             lineHeight = lineHeight,
+                            lineHeightStyle = if (neutralStart) {
+                                LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both,
+                                    mode = LineHeightStyle.Mode.Tight,
+                                )
+                            } else {
+                                MaterialTheme.typography.titleLarge.lineHeightStyle
+                            },
                             fontWeight = FontWeight.Bold,
                         ),
                         color = tokens.fg,
@@ -957,10 +966,16 @@ private fun HomeIdleCanvas(
                 if (selectedProject != null) {
                     Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 } else {
-                    TextButton(onClick = onOpenBots) {
-                        Icon(DsIcons.BotFace, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accentTintInk)
+                    TextButton(
+                        onClick = onOpenBots,
+                        modifier = if (neutralStart) Modifier.widthIn(min = AgentFlowStartMetrics.directoryMinWidth) else Modifier,
+                        contentPadding = if (neutralStart) PaddingValues(AgentFlowSpacing.s2u) else ButtonDefaults.TextButtonContentPadding,
+                    ) {
+                        val botSize = if (neutralStart) AgentFlowStartMetrics.directoryIcon else AgentFlowComponentSize.iconMd
+                        val arrowSize = if (neutralStart) AgentFlowStartMetrics.directoryArrow else AgentFlowComponentSize.iconMd
+                        Icon(DsIcons.BotFace, null, Modifier.size(botSize), tint = tokens.accentTintInk)
                         Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accentTintInk)
-                        Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
+                        Icon(DsIcons.Chevron, null, Modifier.size(arrowSize), tint = tokens.accent)
                     }
                 }
                 if (heroStatusPill != null) {
