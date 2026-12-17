@@ -111,8 +111,11 @@ private struct SessionInspection: View {
     }
 
     private func load(_ request: Request) async {
-        guard !Task.isCancelled, let session = request.session else { return }
+        guard !Task.isCancelled else { return }
         loaded = nil
+        git = nil
+        actions = nil
+        guard let session = request.session else { return }
         let scope = WorkspaceRequest(connection.state)
         var branch: WorkspaceClient.BranchStatus?
         var count: Int?
@@ -121,13 +124,20 @@ private struct SessionInspection: View {
                 branch = try await client.branchStatus(session.id)
             } catch {
                 guard !Task.isCancelled, scope.accepts(connection, error: error) else { return }
-                if case DomainError.unauthorized = error { return }
+                if case DomainError.unauthorized = error {
+                    loaded = request
+                    return
+                }
             }
             guard !Task.isCancelled, scope.accepts(connection) else { return }
             do {
                 count = try await client.commandCount(session)
             } catch {
                 guard !Task.isCancelled, scope.accepts(connection, error: error) else { return }
+                if case DomainError.unauthorized = error {
+                    loaded = request
+                    return
+                }
             }
         }
         guard !Task.isCancelled, scope.accepts(connection) else { return }
