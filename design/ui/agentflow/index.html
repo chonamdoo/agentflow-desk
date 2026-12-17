@@ -5566,6 +5566,7 @@ function mountMobileConversation(kind,platform,screenId,navigation){
     }
     continue
    }
+   find(':scope>.mh-back',head)?.remove()
    const old=find(':scope>[data-id=back],:scope>[data-k=rail],:scope>[data-do=menu],:scope>[data-act=menu],:scope>[data-id=go-projects],:scope>.icon-circle[aria-label="프로젝트 목록"]',head)
    let trigger=find('.mh-hamburger',head)
    if(!trigger){
@@ -6163,8 +6164,12 @@ function preparePhoneDocument(doc,kind){
    else if(!restoring&&document.documentElement.classList.contains('af-handheld'))mobileTrail.push(page)
   }`)
  .replace('function exitHub(){',`function exitHub(){
-  if(!mobileTrail.length)return parent.postMessage({mobileBack:true},'*')
-  if(fromHub!=='봇')return window.afReturnToParent()
+  if(document.documentElement.classList.contains('af-handheld')){
+   if(!mobileTrail.length)return parent.postMessage({mobileBack:true},'*')
+   if(fromHub==='봇'&&members[fromRoom])room=fromRoom
+   if(fromHub==='봇'&&!members.length)return go('')
+   return window.afReturnToParent()
+  }
  `)
  if(kind==='mob')return doc.replace('function draw(){',`function draw(){
   if(initial===labels[0][2]){
@@ -6175,7 +6180,7 @@ function preparePhoneDocument(doc,kind){
     return true
    }
   }
- `).replace("if(id==='back'){if(!history.length)", "if(id==='back'){if(!history.length&&initial===labels[0][2])return parent.postMessage({mobileBack:true},'*');if(!history.length)")
+ `).replace("if(id==='back'){if(!history.length)", "if(id==='back'){if(!history.length&&initial===labels[0][2]&&document.documentElement.classList.contains('af-handheld'))return parent.postMessage({mobileBack:true},'*');if(!history.length)")
  .replace("page=v==='project'&&project!==0?'projects':v", "page=v==='project'?'projects':v")
  if(kind!=='new')return doc
  return doc.replace("(mobile&&k!=='pickModel')","(mobile&&!/^(attach|dropFile[0-9]+|pickModel)$/.test(k))")
@@ -6376,7 +6381,7 @@ window.addEventListener('message',e=>{
   reviewProjects.set(id,name)
   rvSwitch(id,rvMode);change(3);return
  }
- if(m?.mobileBack)return previous.length?back():openScreen('d-start',false)
+ if(m?.mobileBack&&names.indexOf(dev.value)>1)return previous.length?back():openScreen('d-start',false)
  if(m?.back)return back()
  if(m?.go||m?.jump){if(m.jump)saved={item};openScreen(m.go||m.jump,true,typeof m.railTarget==="string"?m.railTarget:null)}
  if(modes.includes(m?.frameTheme)&&theme.value!==m.frameTheme){theme.value=m.frameTheme;config()}

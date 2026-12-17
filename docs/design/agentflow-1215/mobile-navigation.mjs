@@ -3,8 +3,8 @@ const rule = { always: "true", wide: "wide", never: "false" };
 const upper = name => name.replace(/[A-Z]/g, letter => "_" + letter).toUpperCase();
 
 export function mobileNavigation(policy, html) {
-  if (Object.keys(policy).length !== depths.length ||
-      depths.some(name => !Object.hasOwn(rule, policy[name]))) {
+  if (!policy || Object.keys(policy).length !== depths.length ||
+      depths.some(name => typeof policy[name] !== "string" || !Object.hasOwn(rule, policy[name]))) {
     throw new Error("Invalid mobile navigation policy");
   }
   const block = /^window\.afMobileNavigation = .+;$/gm;
