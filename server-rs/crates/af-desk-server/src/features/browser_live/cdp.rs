@@ -149,6 +149,7 @@ struct ActiveScreencast {
 }
 
 struct CdpCommand {
+    decision: Option<decision::KeyDecision>,
     method: &'static str,
     params: Value,
     session: Option<String>,
@@ -242,6 +243,7 @@ impl LiveCdpClient {
             let (reply, response) = oneshot::channel();
             self.commands
                 .send(CdpCommand {
+                    decision: None,
                     method,
                     params,
                     session,
@@ -1194,7 +1196,7 @@ impl CdpConnection {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { return };
-                    let result = tokio::time::timeout(CDP_TIMEOUT, self.exchange(&command)).await;
+                    let result = tokio::time::timeout(CDP_TIMEOUT, self.execute(&command)).await;
                     match result {
                         Ok(Ok(payload)) => {
                             let res = payload
@@ -1202,6 +1204,9 @@ impl CdpConnection {
                                 .cloned()
                                 .ok_or_else(|| LiveBrowserError::gateway(format!("Browser command failed: {}", command.method)));
                             let _ = command.reply.send(res);
+                        }
+                        Ok(Err(err)) if err.code == "stale_observation" => {
+                            let _ = command.reply.send(Err(err));
                         }
                         Ok(Err(err)) => {
                             let _ = command.reply.send(Err(err));

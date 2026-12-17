@@ -138,7 +138,9 @@ fetch('/wait-otp-arm').then(() => {
                             "Decision",
                             r#"<main>Choose</main><script>
 fetch('/wait-otp-arm').then(()=>{document.body.style.background='green';requestAnimationFrame(()=>requestAnimationFrame(()=>fetch('/otp-armed')))});
-onkeydown=e=>{if(e.key==='ArrowRight')fetch('/clicked-green')}</script>"#,
+let pressed=false;
+onkeydown=e=>{pressed=e.key==='ArrowRight' && e.keyCode===39};
+onkeyup=e=>{if(pressed && e.key==='ArrowRight' && e.keyCode===39)fetch('/clicked-green');pressed=false}</script>"#,
                         ),
                         "/color-click" => (
                             "Color Click Fixture",
@@ -1333,6 +1335,17 @@ async fn visual_decision_delivers_only_the_current_choice_once() {
     .await
     .expect("ArrowRight reached the page");
     assert_eq!(fixture.clicked_green.load(Ordering::Relaxed), 1);
+    let (status, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/browser/navigate"),
+            Some(json!({"url":fixture.url("/login")})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let blocked = decision_msg(&mut ws, observe()).await;
+    assert_eq!(blocked["code"], "sensitive_page");
+    assert!(blocked.get("data").is_none());
     drop((ws, other));
     h.shutdown().await;
 }

@@ -47,7 +47,6 @@ fn canonical_answer(raw: &str) -> Result<String, CliTurnError> {
 
 pub(super) enum DecisionFormat {
     File(PathBuf),
-    Inline,
     ValidatedText,
 }
 
@@ -57,6 +56,14 @@ impl Drop for DecisionFormat {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+pub(crate) fn supported_subscription(model: &ChatTurnModel) -> bool {
+    model.subscription_only
+        && matches!(
+            SupportedProvider::from_id(&model.provider),
+            Ok(SupportedProvider::Codex | SupportedProvider::Claude)
+        )
 }
 
 impl DecisionFormat {
@@ -72,8 +79,8 @@ impl DecisionFormat {
                 file.write_all(SCHEMA.as_bytes()).map_err(error)?;
                 Ok(format)
             }
-            SupportedProvider::Claude => Ok(Self::Inline),
-            SupportedProvider::Agy => Ok(Self::ValidatedText),
+            SupportedProvider::Claude => Ok(Self::ValidatedText),
+            SupportedProvider::Agy => Err(unsupported()),
         }
     }
 
@@ -101,18 +108,13 @@ impl DecisionFormat {
                 );
             }
             (
-                Self::Inline,
+                Self::ValidatedText,
                 TurnTransport::OneShotCli {
                     spawn,
                     dialect: StreamDialect::ClaudeStreamJson,
                     ..
                 },
-            ) => {
-                spawn
-                    .args
-                    .splice(0..0, ["--json-schema".to_owned(), SCHEMA.to_owned()]);
-            }
-            (Self::ValidatedText, TurnTransport::AcpSession { .. }) => {}
+            ) => {}
             _ => return Err(unsupported()),
         }
         Ok(())
@@ -135,7 +137,7 @@ pub(super) async fn run(
     let selection = turn
         .model_selection
         .as_ref()
-        .filter(|s| s.subscription_only)
+        .filter(|s| supported_subscription(s))
         .ok_or_else(unsupported)?;
     let mut cli = BotCliTurn::resolve_without_context(runtime, turn).await?;
     if cli.cwd_kind != BotCwdKind::Isolated
@@ -237,24 +239,32 @@ mod tests {
         drop(schema);
         assert!(!path.exists());
         let mut claude = transport(StreamDialect::ClaudeStreamJson);
-        assert!(
-            DecisionFormat::ValidatedText
-                .configure(&mut claude)
-                .is_err()
-        );
-        DecisionFormat::Inline.configure(&mut claude).unwrap();
+        let format = DecisionFormat::new(SupportedProvider::Claude.id(), &dir).unwrap();
+        format.configure(&mut claude).unwrap();
         let TurnTransport::OneShotCli { spawn, .. } = claude else {
             panic!()
         };
-        assert_eq!(spawn.args[..2], ["--json-schema", SCHEMA]);
+        assert_eq!(spawn.args, ["exec", "--json"]);
+        assert!(
+            format
+                .configure(&mut transport(StreamDialect::CodexJsonl))
+                .is_err()
+        );
+        assert!(DecisionFormat::new(SupportedProvider::Agy.id(), &dir).is_err());
     }
 
     #[test]
-    fn structured_terminal_and_refusal_are_distinct() {
-        let mut result = json!({"type":"result","is_error":false,"result":"","structured_output":{"choice":"wait"}});
-        let response = |v: &Value| crate::providers::claude::parse_claude_output("", Some(v)).text;
-        assert_eq!(response(&result), r#"{"choice":"wait"}"#);
+    fn validated_text_requires_one_complete_terminal_answer() {
+        let mut result = json!({"type":"result","is_error":false,"result":r#"{"choice":"wait"}"#});
+        let response = |v: &Value| {
+            let out = crate::providers::claude::parse_claude_output("", Some(v));
+            canonical_answer(&out.text)
+        };
+        assert_eq!(response(&result).unwrap(), r#"{"choice":"wait"}"#);
         result["is_error"] = json!(true);
-        assert!(response(&result).is_empty());
+        assert!(response(&result).is_err());
+        result["is_error"] = json!(false);
+        result["result"] = json!("I suggest left");
+        assert!(response(&result).is_err());
     }
 }

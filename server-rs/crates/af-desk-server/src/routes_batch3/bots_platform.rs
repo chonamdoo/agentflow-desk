@@ -5659,16 +5659,15 @@ async fn handle_bot_subroute(
                     ));
                 }
                 if mode != "horizontal"
-                    || !selection.as_ref().is_some_and(|model| {
-                        model.subscription_only
-                            && crate::providers::SupportedProvider::from_id(&model.provider).is_ok()
-                    })
+                    || !selection.as_ref().is_some_and(
+                        crate::bot_chat_runner::visual_decision::supported_subscription,
+                    )
                     || !matches!(uploads.files(), [image] if image.is_image)
                 {
                     return Some(ctx.err(
                         StatusCode::BAD_REQUEST,
                         "invalid_visual_decision",
-                        "Expected horizontal, one image and an explicit subscription model",
+                        "Expected horizontal, one image and a supported subscription model",
                     ));
                 }
             }
