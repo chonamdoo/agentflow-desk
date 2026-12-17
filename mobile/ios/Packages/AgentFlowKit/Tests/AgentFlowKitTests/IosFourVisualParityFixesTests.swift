@@ -25,6 +25,15 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         )
     }
 
+    func testBotHeaderFollowsPauseThenReturnsToLiveState() {
+        let paused = BotLiveRunView.headerState(isPaused: true, hasInterrupt: false, isRunning: true)
+        XCTAssertEqual(paused.character, .paused)
+        XCTAssertEqual(paused.card, .paused)
+        XCTAssertEqual(BotLiveRunView.headerState(isPaused: false, hasInterrupt: true, isRunning: true).card, .needsYou)
+        XCTAssertEqual(BotLiveRunView.headerState(isPaused: false, hasInterrupt: false, isRunning: true).card, .working)
+        XCTAssertEqual(BotLiveRunView.headerState(isPaused: false, hasInterrupt: false, isRunning: false).card, .idle)
+    }
+
     func testBotLiveRunViewAnchorsToBottomOnlyWhenConversationHasActivity() {
         XCTAssertFalse(
             BotLiveRunView.shouldAnchorToBottom(persistedCount: 0, streamCount: 0, isRunning: false)
