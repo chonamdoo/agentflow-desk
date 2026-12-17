@@ -2,10 +2,10 @@ use super::{
     CdpCommand, CdpConnection, LiveBrowserError, LiveBrowserResult, LiveCdpClient, Message,
     SharedCdpState, parse_ws_json,
 };
-use crate::bot_chat_runner::visual_decision::{Choice, parse_choice};
 use crate::features::browser_core::redaction::{
     has_active_sensitive_fields, has_sensitive_inputs_in_html,
 };
+use crate::visual_choice::{Choice, parse_choice};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
