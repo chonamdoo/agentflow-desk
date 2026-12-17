@@ -1,4 +1,20 @@
+import UIKit
 import XCTest
+
+extension XCUIApplication {
+    @MainActor
+    func openBotsFromHomeDrawer() {
+        let home = buttons["main-tab-home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 15))
+        home.tap()
+        let drawer = buttons["home-drawer-button"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: 10))
+        drawer.tap()
+        let bots = buttons["home-drawer-bots"]
+        XCTAssertTrue(bots.waitForExistence(timeout: 5))
+        bots.tap()
+    }
+}
 
 final class WorkspaceRealServerUITests: XCTestCase {
     @MainActor
@@ -14,6 +30,11 @@ final class WorkspaceRealServerUITests: XCTestCase {
         }
         let drawer = app.buttons["home-drawer-button"]
         XCTAssertTrue(drawer.waitForExistence(timeout: 12))
+        let tabs = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).allElementsBoundByIndex
+        let wideTablet = UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 600
+        let expected = ["main-tab-home", "main-tab-confirmations", "main-tab-projects"] + (wideTablet ? ["main-tab-bots"] : [])
+        XCTAssertEqual(tabs.map(\.identifier), expected)
+        XCTAssertTrue(tabs.allSatisfy { $0.isHittable && $0.frame.width >= 44 && $0.frame.height >= 44 })
         let tools = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["composer-plus", "home-composer-plus"])).firstMatch
         XCTAssertTrue(tools.waitForExistence(timeout: 5))
         XCTAssertTrue(tools.isHittable)
@@ -25,17 +46,39 @@ final class WorkspaceRealServerUITests: XCTestCase {
         let input = app.descendants(matching: .any)["home-composer-field"].firstMatch
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         XCTAssertLessThanOrEqual(last.frame.maxY, input.frame.minY)
+        let composer = app.descendants(matching: .any)["composer-container"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(composer.frame.height, 111)
+        XCTAssertLessThanOrEqual(last.frame.maxY, composer.frame.minY)
+        XCTAssertTrue(composer.frame.contains(tools.frame))
+        let rects = tabs.map(\.frame)
+        for (left, right) in zip(rects, rects.dropFirst()) {
+            XCTAssertLessThan(left.maxX, right.minX)
+            XCTAssertEqual(left.width, right.width, accuracy: 1)
+            XCTAssertEqual(left.midY, right.midY, accuracy: 1)
+        }
+        XCTAssertTrue(rects.allSatisfy { $0.minY >= composer.frame.maxY + 11 })
         print("HOME_GEOMETRY width=\(app.frame.width) last=\(last.frame.maxY) input=\(input.frame.minY) plus=\(tools.frame.width)x\(tools.frame.height)")
         capture("home")
         tools.tap()
         let close = app.buttons["composer-tools-close"]
         XCTAssertTrue(close.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["파일 추가"].exists)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "음성 입력")).firstMatch.exists)
+        let titles = ["파일 추가", "봇 · 파일 멘션", "스킬 호출", "음성 입력"]
+        let primary = titles.map { app.buttons.matching(NSPredicate(format: "label == %@", $0)).firstMatch }
+        for (row, title) in zip(primary, titles) {
+            XCTAssertTrue(row.waitForExistence(timeout: 5), title)
+            XCTAssertGreaterThanOrEqual(row.frame.height, 44, title)
+        }
+        for (current, next) in zip(primary, primary.dropFirst()) {
+            XCTAssertLessThanOrEqual(current.frame.maxY, next.frame.minY)
+        }
+        let permission = app.buttons["실행 권한"]
+        XCTAssertTrue(permission.exists)
+        XCTAssertEqual(permission.value as? String, "표준")
         capture("input-tools")
         close.tap()
         drawer.tap()
-        XCTAssertTrue(app.buttons["내 봇과 그룹"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["home-drawer-bots"].waitForExistence(timeout: 5))
         let closeDrawer = app.buttons["home-drawer-close"]
         XCTAssertTrue(closeDrawer.isHittable)
         XCTAssertTrue(app.buttons["내 사용량"].isHittable)
@@ -57,7 +100,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
 
         @MainActor func openVision() {
             app.launch()
-            let projects = app.buttons["프로젝트"].firstMatch
+            let projects = app.buttons["main-tab-projects"].firstMatch
             XCTAssertTrue(projects.waitForExistence(timeout: 15))
             projects.tap()
             let chooser = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '프로젝트 선택' OR label == '프로젝트 전환'")).firstMatch

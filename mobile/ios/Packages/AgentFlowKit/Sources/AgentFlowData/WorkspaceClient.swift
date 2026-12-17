@@ -380,3 +380,118 @@ extension WorkspaceClient {
         }
     }
 }
+
+extension WorkspaceClient {
+    package struct WorkflowList: Decodable, Sendable {
+        package struct Workflow: Decodable, Sendable, Identifiable {
+            package struct Definition: Decodable, Sendable {
+                package struct Step: Decodable, Sendable {
+                    package let stepName: String
+                    package let kind: String
+                }
+                package let steps: [Step]
+            }
+
+            package let workflowId: String
+            package let botId: String
+            package let name: String
+            package let enabled: Bool
+            package let skillIds: [String]
+            package let definition: Definition
+            package var id: String { workflowId }
+        }
+
+        package let botId: String
+        package let workflows: [Workflow]
+    }
+
+    package func workflowList(for botId: String) async throws -> WorkflowList {
+        try await execute { context in
+            let data: WorkflowList = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/bots/\(try segment(botId))/workflows",
+                bearerToken: context.token
+            )
+            guard data.botId == botId, data.workflows.allSatisfy({ $0.botId == botId }),
+                  Set(data.workflows.map(\.id)).count == data.workflows.count else { throw Self.mismatch }
+            return data
+        }
+    }
+
+    package func runHistory(for botId: String) async throws -> [WorkflowRunSummary] {
+        try await execute { context in
+            let data: WorkflowRunsResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/bots/workflows",
+                queryItems: [URLQueryItem(name: "botId", value: botId)],
+                bearerToken: context.token
+            )
+            let rows = data.workflows.map(DtoMapper.mapWorkflowRun)
+            guard rows.allSatisfy({ $0.botId == botId }), Set(rows.map(\.id)).count == rows.count else { throw Self.mismatch }
+            return rows
+        }
+    }
+}
+
+extension WorkspaceClient {
+    package enum ComposerDestination: Hashable, Sendable {
+        case home
+        case bot(String)
+        case project(String)
+        case session(String)
+
+        package var hasFiles: Bool {
+            switch self {
+            case .project, .session: true
+            case .home, .bot: false
+            }
+        }
+    }
+
+    package func composerNames(for destination: ComposerDestination, skills: Bool) async throws -> [String] {
+        let path: String
+        switch destination {
+        case .home: path = "/api"
+        case .project(let id): path = "/api/projects/\(try segment(id))"
+        case .session(let id): path = "/api/sessions/\(try segment(id))"
+        case .bot(let id): path = "/api/bots/\(try segment(id))"
+        }
+        return try await execute { context in
+            func load<T: Decodable & Sendable>(_ suffix: String) async throws -> T {
+                try await api.get(baseURL: context.profile.baseURL, path: path + suffix, bearerToken: context.token)
+            }
+            if !skills {
+                guard destination.hasFiles else { return [] }
+                struct Entry: Decodable {
+                    let path: String
+                    let kind: String
+                }
+                struct Folder: Decodable { let entries: [Entry] }
+                let folder: Folder = try await load("/files")
+                return folder.entries.filter { $0.kind == "file" }.map(\.path)
+            }
+            if case .bot(let id) = destination {
+                struct Pin: Decodable {
+                    let skillId: String
+                    let name: String?
+                }
+                struct Pinned: Decodable {
+                    let botId: String
+                    let skills: [Pin]
+                }
+                let pinned: Pinned = try await load("/skills")
+                guard pinned.botId == id else { throw Self.mismatch }
+                return pinned.skills.map { pin in
+                    guard let name = pin.name, !name.isEmpty else { return pin.skillId }
+                    return name
+                }
+            }
+            struct Command: Decodable {
+                let name: String
+                let kind: String
+            }
+            let commands: [Command] = try await load("/commands")
+            return commands.filter { $0.kind == "skill" }.map(\.name)
+        }
+    }
+}

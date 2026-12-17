@@ -1,3 +1,4 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
@@ -82,35 +83,64 @@ struct UnifiedComposerReplyTargetConfig {
 
 enum ComposerLayoutMetrics {
     static let maxWidth = AgentFlowComponentSize.composerMaxWidth
-    static let minHeight = AgentFlowComponentSize.composerMinHeight
-    static let radius = AgentFlowComponentSize.composerRadius
-    static let inputFontSize: CGFloat = 16
-    static let inputMinHeight: CGFloat = 24
+    static let minHeight = AgentFlowLayout.composerHeight
+    static let radius = AgentFlowRadius.lg
+    static let inputFontSize = AgentFlowTypeSize.body
+    static let inputMinHeight = AgentFlowSpace.u6
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
+    static let toolInset = AgentFlowSpace.u4 + AgentFlowBorder.hairline
+    static let toolTopInset = AgentFlowSpace.u2 + AgentFlowBorder.hairline
+    static let toolGap = AgentFlowSpace.u2
+    static let toolGroupGap = AgentFlowSpace.u3 + AgentFlowSpace.u3 + AgentFlowBorder.hairline
+    static var toolPanelHeight: CGFloat {
+        let primary = buttonTouchTarget * 4 + toolGap * 3
+        let secondary = buttonTouchTarget * 6 + toolGap * 5
+        return toolTopInset + buttonTouchTarget + primary + toolGroupGap + secondary + toolInset
+    }
+    static let modelLabelMinWidth = buttonTouchTarget * 6
+    static let effortPickerMinWidth = buttonTouchTarget * 9
     static let buttonTextGap: CGFloat = 10
     static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
 
+struct ComposerTextMetrics {
+    var size = ComposerLayoutMetrics.inputFontSize
+
+    var lineHeight: CGFloat {
+        ceil(ComposerLayoutMetrics.inputMinHeight * size / ComposerLayoutMetrics.inputFontSize)
+    }
+
+    var lineCount: Int {
+        min(ComposerLayoutMetrics.visibleLines, max(1, Int(ComposerLayoutMetrics.inputMaxHeight / lineHeight)))
+    }
+}
+
 private struct ComposerTypography: ViewModifier {
+    let metrics: ComposerTextMetrics
+
     func body(content: Content) -> some View {
         let field = content
-            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+            .font(.system(size: metrics.size, weight: .regular))
             .padding(.horizontal, AgentFlowSpace.u1)
         if #available(iOS 26, macOS 26, *) {
-            field.lineHeight(.exact(points: ComposerLayoutMetrics.inputMinHeight))
+            field.lineHeight(.exact(points: metrics.lineHeight))
         } else {
-            field.modifier(ComposerFallbackTypography())
+            field.modifier(ComposerFallbackTypography(metrics: metrics))
         }
     }
 }
 
 struct ComposerFallbackTypography: ViewModifier {
+    var metrics = ComposerTextMetrics()
+
     #if os(macOS)
-    private static let naturalHeight = NSHostingView(
-        rootView: Text("Ag").font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular)).fixedSize()
-    ).fittingSize.height
+    private static let standardHeight = measureHeight(size: ComposerLayoutMetrics.inputFontSize)
+
+    private static func measureHeight(size: CGFloat) -> CGFloat {
+        NSHostingView(rootView: Text("Ag").font(.system(size: size, weight: .regular)).fixedSize()).fittingSize.height
+    }
     #endif
 
     private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
@@ -119,11 +149,11 @@ struct ComposerFallbackTypography: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+        let natural = UIFont.systemFont(ofSize: metrics.size).lineHeight
         #else
-        let natural = Self.naturalHeight
+        let natural = metrics.size == ComposerLayoutMetrics.inputFontSize ? Self.standardHeight : Self.measureHeight(size: metrics.size)
         #endif
-        let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
+        let leading = max(0, metrics.lineHeight - natural)
         content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
     }
 }
@@ -188,17 +218,21 @@ struct ComposerCandidateList: View {
 }
 
 struct UnifiedChatComposer: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
+    private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
-    @State private var availableWidth = ComposerLayoutMetrics.maxWidth
     private enum InputTool {
-        case camera, photos, file, voice, recall, mention
+        case camera, photos, file, voice, recall, mention, skills
         case room(String)
         case quick(String)
     }
 
     @State private var showingTools = false
+    @State private var choosingSkill = false
+    @State private var suggestionCursorToken = 0
     @State private var pendingTool: InputTool?
     @State private var usageState = ComposerUsageState()
     @State private var showCameraSheet = false
@@ -209,6 +243,8 @@ struct UnifiedChatComposer: View {
     #endif
     @Binding var text: String
     let placeholder: String
+    let compactPlaceholder: String?
+    private var prompt: String { dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder }
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
@@ -216,6 +252,7 @@ struct UnifiedChatComposer: View {
     let isStopping: Bool
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
+    let directoryTarget: WorkspaceClient.ComposerDestination?
     let candidateTitle: String?
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
@@ -238,6 +275,7 @@ struct UnifiedChatComposer: View {
     init(
         text: Binding<String>,
         placeholder: String,
+        compactPlaceholder: String? = nil,
         isSending: Bool,
         canSend: Bool,
         isInputDisabled: Bool = false,
@@ -245,6 +283,7 @@ struct UnifiedChatComposer: View {
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
+        directoryTarget: WorkspaceClient.ComposerDestination? = nil,
         candidateTitle: String? = nil,
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
@@ -266,6 +305,7 @@ struct UnifiedChatComposer: View {
     ) {
         self._text = text
         self.placeholder = placeholder
+        self.compactPlaceholder = compactPlaceholder
         self.isSending = isSending
         self.canSend = canSend
         self.isInputDisabled = isInputDisabled
@@ -273,6 +313,7 @@ struct UnifiedChatComposer: View {
         self.isStopping = isStopping
         self.onStop = onStop
         self.isFocused = isFocused
+        self.directoryTarget = directoryTarget
         self.candidateTitle = candidateTitle
         self.candidates = candidates
         self.quickActions = quickActions
@@ -304,7 +345,12 @@ struct UnifiedChatComposer: View {
         return ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
     }
 
-    private var canUseVoice: Bool { !isInputDisabled && !isSending }
+    private var canEditDraft: Bool { !isInputDisabled && !isSending }
+    private var canUseVoice: Bool { canEditDraft }
+
+    private var mentionOptions: ComposerMentionOptions {
+        ComposerMentionOptions(target: directoryTarget, hasBotTitle: candidateTitle != nil, canAttach: attachments != nil)
+    }
 
     private var hasTools: Bool {
         canUseVoice
@@ -326,8 +372,6 @@ struct UnifiedChatComposer: View {
         let shadowY = AgentFlowElevation.lift2.shadowY()
         let inRoom = replyTargetConfig != nil && modelConfig == nil
         let currentAttachments = attachments?.wrappedValue ?? []
-        let compact = availableWidth < ComposerLayoutMetrics.buttonTouchTarget * 6
-        let showEffort = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 9
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             VoiceStatusBanner(
                 state: voiceController.state,
@@ -335,7 +379,20 @@ struct UnifiedChatComposer: View {
                 onDismiss: { voiceController.dismissBanner() }
             )
 
-            if !candidates.isEmpty {
+            if canEditDraft, let directoryTarget {
+                ComposerDirectorySuggestions(
+                    target: directoryTarget,
+                    text: $text,
+                    choosingSkill: $choosingSkill,
+                    bots: candidates,
+                    attachments: currentAttachments,
+                    addFile: attachments == nil ? nil : { showFileImporter = true },
+                    onInsert: {
+                        suggestionCursorToken += 1
+                        isFocused.wrappedValue = true
+                    }
+                )
+            } else if !candidates.isEmpty {
                 ComposerCandidateList(title: candidateTitle, items: candidates)
             }
 
@@ -441,45 +498,26 @@ struct UnifiedChatComposer: View {
 
                 HStack(spacing: AgentFlowSpace.u1) {
                     composerInputField(palette: palette)
-                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .topLeading)
+                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
-                HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                    if hasTools {
-                        plusMenuButton(palette: palette)
-                    }
-                    Spacer(minLength: 0)
+                ComposerActionRow(
+                    showTools: hasTools,
+                    toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
+                    onTools: {
+                        isFocused.wrappedValue = false
+                        showingTools = true
+                    },
+                    model: modelConfig
+                ) {
                     if inRoom, let replyTargetConfig {
                         replyTargetMenu(replyTargetConfig, palette: palette)
                     }
-                    if let modelConfig {
-                        if let target = modelConfig.target {
-                            ComposerModelPicker(
-                                repository: modelConfig.repository,
-                                target: target,
-                                currentModel: modelConfig.currentModel,
-                                selection: modelConfig.selection,
-                                compact: compact,
-                                showEffort: showEffort
-                            )
-                            .composerDisabled(modelConfig.isDisabled)
-                        } else {
-                            ComposerModelControlLabel(
-                                title: modelConfig.selection.wrappedValue?.label
-                                    ?? modelConfig.currentModel
-                                    ?? "기본 모델",
-                                compact: compact,
-                                isDisabled: true
-                            )
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                        }
-                    }
+                } primary: {
                     primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
-                        .layoutPriority(1)
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.horizontal, AgentFlowSpace.u2 + AgentFlowBorder.hairline)
             .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: ComposerLayoutMetrics.maxWidth, minHeight: ComposerLayoutMetrics.minHeight)
             .background(
@@ -516,10 +554,21 @@ struct UnifiedChatComposer: View {
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }
-        .padding(.horizontal, AgentFlowSpace.u4)
+        .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
         .padding(.top, AgentFlowSpace.u1)
-        .padding(.bottom, AgentFlowSpace.u2)
+        .padding(.bottom, AgentFlowLayout.composerBottomInset)
+        .onChange(of: directoryTarget) { _, _ in
+            choosingSkill = false
+            pendingTool = nil
+            showingTools = false
+        }
+        .onChange(of: usageSource?.generation) { _, _ in
+            choosingSkill = false
+            pendingTool = nil
+            showingTools = false
+        }
         .onChange(of: usageSource?.profile) { _, _ in
+            choosingSkill = false
             pendingTool = nil
             showingTools = false
             usageState.resetForConnectionChange()
@@ -529,7 +578,7 @@ struct UnifiedChatComposer: View {
             showingTools = false
             usageState.transition(to: next)
         }
-        .sheet(isPresented: $showingTools, onDismiss: performTool) {
+        .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -581,11 +630,13 @@ struct UnifiedChatComposer: View {
     private func composerTextField(palette: AgentFlowPalette) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             SelectableComposerTextField(
+                textMetrics: textMetrics,
                 placeholder: placeholder,
+                prompt: prompt,
                 text: $text,
                 isFocused: isFocused,
                 isInputDisabled: isInputDisabled,
-                cursorEndRequestToken: cursorEndRequestToken,
+                cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
                 textFieldIdentifier: textFieldIdentifier,
                 foregroundColor: palette.fg,
                 placeholderColor: palette.fg3,
@@ -595,7 +646,7 @@ struct UnifiedChatComposer: View {
                 onSubmit: submitWithVoiceStop
             )
         } else {
-            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundColor(palette.fg3), axis: .vertical)
+            TextField(placeholder, text: $text, prompt: Text(prompt).foregroundColor(palette.fg3), axis: .vertical)
                 .textFieldStyle(.plain)
                 .focusEffectDisabled(true)
                 .focused(isFocused)
@@ -608,7 +659,7 @@ struct UnifiedChatComposer: View {
                     voiceController.handleManualEdit(updatedText: updated)
                 }
                 .composerDisabled(isInputDisabled)
-                .modifier(ComposerTypography())
+                .modifier(ComposerTypography(metrics: textMetrics))
                 .foregroundStyle(palette.fg)
                 .frame(
                     maxWidth: .infinity,
@@ -616,6 +667,7 @@ struct UnifiedChatComposer: View {
                     alignment: .topLeading
                 )
                 .clipped()
+                .accessibilityLabel(Text(placeholder))
                 .accessibilityIdentifier(textFieldIdentifier)
         }
     }
@@ -623,12 +675,12 @@ struct UnifiedChatComposer: View {
     @ViewBuilder
     private func composerInputField(palette: AgentFlowPalette) -> some View {
         Text(text.isEmpty ? " " : text)
-            .lineLimit(ComposerLayoutMetrics.visibleLines)
-            .modifier(ComposerTypography())
+            .lineLimit(textMetrics.lineCount)
+            .modifier(ComposerTypography(metrics: textMetrics))
             .frame(
                 maxWidth: .infinity,
-                minHeight: ComposerLayoutMetrics.inputMinHeight,
-                maxHeight: ComposerLayoutMetrics.inputMaxHeight,
+                minHeight: textMetrics.lineHeight,
+                maxHeight: textMetrics.lineHeight * CGFloat(textMetrics.lineCount),
                 alignment: .topLeading
             )
             .fixedSize(horizontal: false, vertical: true)
@@ -755,125 +807,103 @@ struct UnifiedChatComposer: View {
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
+        case .skills:
+            guard canEditDraft, directoryTarget != nil, usageSource?.workspace != nil else { return }
+            choosingSkill = true
+            isFocused.wrappedValue = true
         case .mention:
-            guard !isInputDisabled, !isSending, candidateTitle != nil else { return }
-            text += text.isEmpty || text.last?.isWhitespace == true ? "@" : " @"
+            guard canEditDraft, mentionOptions.title != nil else { return }
+            choosingSkill = false
+            text = ComposerDirectoryQuery.mention(in: text)
+            suggestionCursorToken += 1
             isFocused.wrappedValue = true
         }
     }
 
-    private func plusMenuButton(palette: AgentFlowPalette) -> some View {
-        Button {
-            isFocused.wrappedValue = false
-            showingTools = true
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
-                .foregroundStyle(palette.fg)
-                .frame(minWidth: ComposerLayoutMetrics.buttonTouchTarget, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: ComposerActionFramePreferenceKey.self,
-                    value: ["composer-plus": proxy.frame(in: .global)]
-                )
+    private func inputTools(palette: AgentFlowPalette, inRoom: Bool) -> some View {
+        let shortcuts = onQuickAction == nil ? [] : quickActions.filter(\.isComposerShortcut)
+        let extraActions = onQuickAction == nil ? [] : quickActions.filter { !$0.isComposerShortcut }
+        let allowsFiles = attachments != nil && !isInputDisabled
+        let allowsRecall = onRecallQuote != nil && !isInputDisabled && !inRoom
+        return ComposerToolsPanel(close: { showingTools = false }) {
+            if allowsFiles {
+                ComposerToolRow(title: "파일 추가", icon: "paperclip") { selectTool(.file) }
             }
-        )
-        .accessibilityLabel("입력 도구")
-        .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(1)
+            if canEditDraft, let title = mentionOptions.title {
+                ComposerToolRow(title: title, icon: "at", shortcut: "@") { selectTool(.mention) }
+            }
+            if canEditDraft, directoryTarget != nil, usageSource?.workspace != nil {
+                ComposerToolRow(title: "스킬 호출", icon: "command", shortcut: "/") { selectTool(.skills) }
+            }
+            if canUseVoice {
+                ComposerToolRow(
+                    title: voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
+                    icon: voiceController.state.isActive ? "mic.slash" : "mic"
+                ) { selectTool(.voice) }
+                .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
+            }
+            if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !extraActions.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
+                toolDivider(palette)
+            }
+            ForEach(roomTools) { tool in
+                ComposerToolRow(title: tool.title, icon: tool.systemImage) { selectTool(.room(tool.id)) }
+                    .accessibilityIdentifier(tool.id)
+            }
+            if allowsRecall {
+                ComposerToolRow(title: "이전 지시 인용", icon: "text.quote") { selectTool(.recall) }
+                    .accessibilityIdentifier("composer-recall-quote-menu-item")
+            }
+            quickToolRows(shortcuts)
+            #if os(iOS)
+            if allowsFiles {
+                ComposerToolRow(title: "사진 선택", icon: "photo.on.rectangle") { selectTool(.photos) }
+                if CameraImagePickerSheet.isCameraAvailable {
+                    ComposerToolRow(title: "카메라 촬영", icon: "camera") { selectTool(.camera) }
+                }
+            }
+            #endif
+            if let usageSource {
+                ComposerPermissionRow(source: usageSource)
+                if let scope = usageScope {
+                    ComposerUsageButton(
+                        repository: usageSource.repository,
+                        compactionRepository: usageSource.compactionRepository,
+                        scope: scope,
+                        busy: isRunning || isSending,
+                        state: $usageState,
+                        canMutate: usageSource.canMutateCompaction,
+                        mutationDisabledReason: usageSource.mutationDisabledReason
+                    )
+                    .id(scope)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                }
+                HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
+                        .frame(width: AgentFlowComponentSize.iconLg)
+                        .accessibilityHidden(true)
+                    MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
+                }
+                .padding(.horizontal, AgentFlowSpace.u3)
+                .frame(maxWidth: .infinity, minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
+            }
+            quickToolRows(extraActions)
+        }
     }
 
-    private func inputTools(palette: AgentFlowPalette, inRoom: Bool) -> some View {
-        NavigationStack {
-            List {
-                Section {
-                    if attachments != nil && !isInputDisabled {
-                        Button { selectTool(.file) } label: {
-                            Label("파일 추가", systemImage: "paperclip")
-                        }
-                        #if os(iOS)
-                        Button { selectTool(.photos) } label: {
-                            Label("사진 선택", systemImage: "photo.on.rectangle")
-                        }
-                        if CameraImagePickerSheet.isCameraAvailable {
-                            Button { selectTool(.camera) } label: {
-                                Label("카메라 촬영", systemImage: "camera")
-                            }
-                        }
-                        #endif
-                    }
-                    if canUseVoice {
-                        if candidateTitle != nil {
-                            Button { selectTool(.mention) } label: {
-                                Label("봇 멘션", systemImage: "at")
-                            }
-                        }
-                        Button { selectTool(.voice) } label: {
-                            Label(voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
-                                  systemImage: voiceController.state.isActive ? "mic.slash" : "mic")
-                        }
-                        .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
-                    }
-                }
-                Section {
-                    ForEach(roomTools) { tool in
-                        Button { selectTool(.room(tool.id)) } label: {
-                            Label(tool.title, systemImage: tool.systemImage)
-                        }
-                        .accessibilityIdentifier(tool.id)
-                    }
-                    if onRecallQuote != nil, !isInputDisabled, !inRoom {
-                        Button { selectTool(.recall) } label: {
-                            Label("이전 지시 인용", systemImage: "text.quote")
-                        }
-                        .accessibilityIdentifier("composer-recall-quote-menu-item")
-                    }
-                    if onQuickAction != nil {
-                        ForEach(quickActions) { item in
-                            Button { selectTool(.quick(item.id)) } label: {
-                                Label(item.title, systemImage: item.systemImage)
-                            }
-                            .accessibilityIdentifier(item.id)
-                        }
-                    }
-                }
-                if let usageSource {
-                    Section {
-                        if let scope = usageScope {
-                            ComposerUsageButton(
-                                repository: usageSource.repository,
-                                compactionRepository: usageSource.compactionRepository,
-                                scope: scope,
-                                busy: isRunning || isSending,
-                                state: $usageState,
-                                canMutate: usageSource.canMutateCompaction,
-                                mutationDisabledReason: usageSource.mutationDisabledReason
-                            )
-                            .id(scope)
-                        }
-                        MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
-                    }
-                }
-            }
-            .tint(palette.fg)
-            .navigationTitle("입력 도구")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { showingTools = false }
-                        .accessibilityIdentifier("composer-tools-close")
-                }
-            }
+    private func quickToolRows(_ actions: [HomeComposerQuickAction]) -> some View {
+        ForEach(actions) { item in
+            ComposerToolRow(title: item.title, icon: item.systemImage) { selectTool(.quick(item.id)) }
+                .accessibilityIdentifier(item.id)
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
+    }
+
+    private func toolDivider(_ palette: AgentFlowPalette) -> some View {
+        Rectangle()
+            .fill(palette.line)
+            .frame(height: AgentFlowBorder.hairline)
+            .padding(.vertical, AgentFlowSpace.u1)
     }
 
     @ViewBuilder
@@ -889,23 +919,11 @@ struct UnifiedChatComposer: View {
             attachments: currentAttachments
         ) {
             Button {} label: {
-                Circle()
-                    .fill(palette.composerColors.stoppingFill)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: 34, height: 34)
-                    .overlay {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(palette.composerColors.stoppingInk)
-                    }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(Circle())
+                ComposerCircleFace(fill: palette.composerColors.stoppingFill) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(palette.composerColors.stoppingInk)
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .composerDisabled(true)
@@ -931,23 +949,10 @@ struct UnifiedChatComposer: View {
                 voiceController.stopListening()
                 onStop()
             } label: {
-                Circle()
-                    .fill(isDark ? palette.s3 : palette.action)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: 34, height: 34)
-                    .overlay {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                            .foregroundStyle(isDark ? palette.fg : palette.actionInk)
-                    }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(Circle())
+                ComposerCircleFace(fill: isDark ? palette.s2 : palette.action) {
+                    ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
+                        .foregroundStyle(isDark ? palette.fg : palette.actionInk)
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .background(
@@ -964,29 +969,16 @@ struct UnifiedChatComposer: View {
             Button {
                 submitWithVoiceStop()
             } label: {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                    .fill(canSend ? palette.action : palette.s3)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
-                    .overlay {
-                        if isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(canSend ? palette.actionInk : palette.fg3)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
-                                .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
-                        }
+                ComposerCircleFace(fill: canSend ? palette.action : palette.s2) {
+                    if isSending {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(canSend ? palette.actionInk : palette.fg3)
+                    } else {
+                        ShellActionSymbol("arrow.up", weight: .semibold)
+                            .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
                     }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .composerDisabled(!canSend)
@@ -1126,7 +1118,9 @@ struct UnifiedChatComposer: View {
 
 @available(iOS 18.0, macOS 15.0, *)
 private struct SelectableComposerTextField: View {
+    let textMetrics: ComposerTextMetrics
     let placeholder: String
+    let prompt: String
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
     let isInputDisabled: Bool
@@ -1140,7 +1134,7 @@ private struct SelectableComposerTextField: View {
     @State private var appliedCursorToken: Int = 0
 
     var body: some View {
-        TextField(placeholder, text: $text, selection: $textSelection, prompt: Text(placeholder).foregroundColor(placeholderColor), axis: .vertical)
+        TextField(placeholder, text: $text, selection: $textSelection, prompt: Text(prompt).foregroundColor(placeholderColor), axis: .vertical)
             .textFieldStyle(.plain)
             .focusEffectDisabled(true)
             .focused(isFocused)
@@ -1163,7 +1157,7 @@ private struct SelectableComposerTextField: View {
                 textSelection = TextSelection(insertionPoint: text.endIndex)
             }
             .composerDisabled(isInputDisabled)
-            .modifier(ComposerTypography())
+            .modifier(ComposerTypography(metrics: textMetrics))
             .foregroundStyle(foregroundColor)
             .frame(
                 maxWidth: .infinity,
@@ -1171,6 +1165,7 @@ private struct SelectableComposerTextField: View {
                 alignment: .topLeading
             )
             .clipped()
+            .accessibilityLabel(Text(placeholder))
             .accessibilityIdentifier(textFieldIdentifier)
     }
 }

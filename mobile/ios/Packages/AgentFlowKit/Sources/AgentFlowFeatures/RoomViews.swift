@@ -1502,6 +1502,11 @@ public struct RoomDetailView: View {
                     isCompleted: room?.isCompleted == true,
                     sendMode: store.state.selectedSendMode
                 ),
+                compactPlaceholder: Self.compactComposerPlaceholder(
+                    hasPendingAskOwner: hasPendingAskOwner,
+                    isRunning: isRoomRunning,
+                    sendMode: store.state.selectedSendMode
+                ),
                 isSending: store.state.isSending,
                 canSend: canSendNow,
                 isInputDisabled: !canCompose,
@@ -1677,6 +1682,16 @@ public struct RoomDetailView: View {
             liveHeartbeatLabel: cardState == .running ? progress.label : nil,
             note: isLate ? .lateSilence(seconds: max(20, Int(silenceSeconds.rounded(.down)))) : nil
         )
+    }
+
+    static func compactComposerPlaceholder(hasPendingAskOwner: Bool, isRunning: Bool, sendMode: RoomSendMode) -> String {
+        if hasPendingAskOwner { return "답변 입력" }
+        guard isRunning else { return "메시지 입력" }
+        switch sendMode {
+        case .steer: return "방향 추가"
+        case .stopAndSend: return "중단 후 전송"
+        case .queue: return "대기열 추가"
+        }
     }
 
     static func composerPlaceholder(

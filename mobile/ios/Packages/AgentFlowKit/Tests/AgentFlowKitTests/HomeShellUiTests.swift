@@ -231,7 +231,7 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(HomeComposerStateHelper.trimmedPrompt("  안녕  \n"), "안녕")
 
         let connectedActions = HomeComposerStateHelper.quickActions(isConnected: true)
-        XCTAssertEqual(connectedActions.count, 4)
+        XCTAssertEqual(connectedActions.prefix(2).map(\.destination), [.openBots, .chooseProject])
         XCTAssertTrue(connectedActions.contains { $0.destination == .openConfirmations })
         XCTAssertTrue(connectedActions.contains { $0.destination == .openProjects })
 
@@ -246,7 +246,12 @@ final class HomeShellUiTests: XCTestCase {
             estopActive: true,
             activeHostLabel: "Mac Studio"
         )
-        XCTAssertEqual(items.map(\.id), [.projects, .bots, .approvals, .schedules, .qa, .notifications, .halt, .usage, .settings, .pair])
+        let navigation = items.filter { HomeQuickAccessItem.navigation.contains($0.id) }
+        let tools = items.filter { HomeQuickAccessItem.tools.contains($0.id) }
+        XCTAssertEqual(navigation.map(\.title), ["최근 대화", "프로젝트", "내 봇과 그룹", "확인함"])
+        XCTAssertEqual(tools.map(\.title), ["작업 흐름", "일정", "연결 · 채널", "Diff · PR", "운영 점검", "새 작업"])
+        XCTAssertEqual(Set(items.map(\.id)).count, items.count)
+        XCTAssertEqual(Set(items.map(\.id)), Set(HomeQuickAccessAction.allCases).subtracting([.compose, .search]))
 
         let qa = items.first { $0.id == .qa }
         XCTAssertEqual(qa?.title, "모바일 QA")

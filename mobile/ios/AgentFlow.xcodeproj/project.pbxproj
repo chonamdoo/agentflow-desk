@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		71139AC154050F21DD254312 = {isa = PBXBuildFile; fileRef = FC7516C6D11080846B6248D7; };
 		0DE4F2CC973E34A8794B56F6 /* AgentFlowDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 2030C8B42096531DC14659BE /* AgentFlowDomain */; };
 		2C5EB402E83A2D8E57D7846C /* ApprovalRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */; };
 		440FAE4C4FEB7B0447F6AB20 /* WorkspaceRealServerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97B5E21554F0F53030FDAD6D /* WorkspaceRealServerUITests.swift */; };
@@ -32,6 +33,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		FC7516C6D11080846B6248D7 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "../../design/ui/agentflow/icons/ios/AppIcon.appiconset/AppIcon-iphone-60@3x.png"; sourceTree = SOURCE_ROOT; };
 		4572EA2BE82E541EFA4D9420 /* ApprovalRealServerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalRealServerUITests.swift; sourceTree = "<group>"; };
 		5FB9FC63A5577140B446B4AC /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		663B210E4718C00A8CCE36F3 /* AgentFlowUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = AgentFlowUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -94,6 +96,7 @@
 		D86B617D90747EA9CC93CCB9 = {
 			isa = PBXGroup;
 			children = (
+				FC7516C6D11080846B6248D7,
 				E150ADE05688B2E1E7B42C87 /* AgentFlowApp */,
 				B7A75995099EFD6131CF0D44 /* Packages */,
 				02A2ED6D724A67AE90C9471F /* UITests */,
@@ -206,6 +209,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				71139AC154050F21DD254312,
 				F0B137AF87E2ACBC1BFCF3C7 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
