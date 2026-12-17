@@ -17,6 +17,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -373,6 +374,35 @@ class StateJourneyRealServerAvdTest {
             Log.i("StateJourney893", "stage=t1_pass bots=$initialBotCount")
         } finally {
             finishAllMainActivities()
+        }
+    }
+
+    @Test
+    fun standardDeviceKeepsReplyExamplesPrivateInGeneralSettings() {
+        val args = InstrumentationRegistry.getArguments()
+        val server = requireNotNull(args.getString("afdesk_server_url")).trimEnd('/')
+        val owner = requireNotNull(args.getString("afdesk_owner_token"))
+        require(Uri.parse(server).host == "127.0.0.1" && owner.isNotBlank())
+        val pair = issuePairUri(server, owner, MobileScope.MOBILE_STANDARD.wire)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pair), context, MainActivity::class.java)
+        composeRule.withRealServerMainActivity(intent) {
+            completeInitialPairing(skipOptionalPermissions = true)
+            waitForText("확인", 15_000L)
+            composeRule.onNode(isSelectable() and hasText("확인")).performClick()
+            composeRule.onNode(hasContentDescription("설정")).assertIsDisplayed().performClick()
+            waitForScrollableText("일반", 10_000L)
+            scrollToAndClick("일반")
+            waitForScrollableText("앱 정보", 10_000L)
+            composeRule.onNode(hasText("앱 정보")).performScrollTo().assertIsDisplayed()
+            composeRule.onNode(hasText("후속 제안 표시")).assertExists()
+            composeRule.waitUntil(10_000L) {
+                composeRule.onAllNodesWithTag("reply-style-unavailable").fetchSemanticsNodes().size == 1
+            }
+            composeRule.waitForIdle()
+            listOf("개인 답장 예문", "예문 저장", "모두 삭제하고 철회").forEach {
+                composeRule.onAllNodesWithText(it, substring = true, useUnmergedTree = true).assertCountEquals(0)
+            }
         }
     }
 
