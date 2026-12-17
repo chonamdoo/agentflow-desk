@@ -59,6 +59,9 @@ struct ConnectionDirectory: View {
     let pair: () -> Void
     let device: () -> Void
     @State private var page: ChannelDestination?
+    @State private var next: ChannelAction?
+
+    private enum ChannelAction { case pair, device }
 
     var body: some View {
         SectionHeading(text: "설치한 도구, 채널과 연결 권한")
@@ -67,10 +70,18 @@ struct ConnectionDirectory: View {
             Divider()
         }
         .onChange(of: DirectoryScope(connection.state)) { _, _ in page = nil }
-        .sheet(item: $page) { item in
+        .sheet(item: $page, onDismiss: {
+            let action = next
+            next = nil
+            if action == .pair { pair() }
+            if action == .device { device() }
+        }) { item in
             NavigationStack {
                 if item == .manual {
                     ChannelGuide.manual
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("닫기") { page = nil } }
+                        }
                 } else {
                     let scope = DirectoryScope(connection.state)
                     ChannelBrowser(directory: self, initial: item, scope: scope)
@@ -81,8 +92,8 @@ struct ConnectionDirectory: View {
     }
 
     func showDevice(pairing: Bool) {
+        next = pairing ? .pair : .device
         page = nil
-        if pairing { pair() } else { device() }
     }
 }
 
