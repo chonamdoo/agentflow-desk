@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useState } from "react";
 import { Button, DsIcon, FilterChip } from "@/components/ui/design-system";
@@ -150,7 +151,7 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
 }
 
 function HealthStudioPageView({
-  initialTab,
+  initialTab: activeTab,
   repro,
   reproUnavailableReason,
   onRefreshRepro,
@@ -169,7 +170,11 @@ function HealthStudioPageView({
   ) => Promise<boolean>;
 }) {
   const queryClient = useQueryClient();
-  const [activeTab, setActiveTab] = useState<HealthStudioTab>(initialTab);
+  const navigate = useNavigate();
+  function selectTab(tab: HealthStudioTab) {
+    if (tab === activeTab) return;
+    void navigate({ to: "/health-studio", search: tab === "health" ? {} : { tab } });
+  }
   const [windowDays, setWindowDays] = useState<HealthWindowDays>(DEFAULT_HEALTH_WINDOW_DAYS);
   const [hillClimbStartError, setHillClimbStartError] = useState<string | null>(null);
   const [startingHillClimb, setStartingHillClimb] = useState(false);
@@ -257,14 +262,14 @@ function HealthStudioPageView({
         >
           <FilterChip
             pressed={activeTab === "health"}
-            onClick={() => setActiveTab("health")}
+            onClick={() => selectTab("health")}
             data-testid="health-studio-tab-health"
           >
             봇·스킬 건강
           </FilterChip>
           <FilterChip
             pressed={activeTab === "repro"}
-            onClick={() => setActiveTab("repro")}
+            onClick={() => selectTab("repro")}
             data-testid="health-studio-tab-repro"
           >
             온콜 자동 재현
@@ -272,7 +277,7 @@ function HealthStudioPageView({
           </FilterChip>
           <FilterChip
             pressed={activeTab === "hill-climb"}
-            onClick={() => setActiveTab("hill-climb")}
+            onClick={() => selectTab("hill-climb")}
             data-testid="health-studio-tab-hill-climb"
           >
             힐클라이밍 스튜디오

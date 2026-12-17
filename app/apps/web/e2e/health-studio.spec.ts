@@ -153,6 +153,24 @@ test.describe("HealthStudio real server E2E", () => {
     await server?.stop();
   });
 
+  test("keeps the selected operations tab on reload and history navigation", async ({ page }) => {
+    await openHealthStudio(page, server);
+    const base = page.url();
+    await page.getByTestId("health-studio-tab-repro").click();
+    await expect(page).toHaveURL(`${base}?tab=repro`, { timeout: 3000 });
+    await page.reload();
+    await expect(page.getByTestId("oncall-repro-form")).toBeVisible();
+    await page.getByTestId("health-studio-tab-hill-climb").click();
+    await expect(page).toHaveURL(`${base}?tab=hill-climb`);
+    await page.goBack();
+    await expect(page.getByTestId("oncall-repro-form")).toBeVisible();
+    await page.goForward();
+    await expect(page.getByTestId("hill-climb-start-form")).toBeVisible();
+    await page.getByTestId("health-studio-tab-health").click();
+    await expect(page).toHaveURL(base);
+    await expect(page.getByTestId("health-studio-bot-panel")).toBeVisible();
+  });
+
   test("loads real bot health summary, creates/approves oncall repro plan, and runs real hill-climb CLI with reload persistence", async ({
     page,
   }) => {
