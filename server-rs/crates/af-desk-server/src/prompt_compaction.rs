@@ -1144,6 +1144,35 @@ fn enforce_section_caps(cp: &mut StructuredCheckpoint) {
     }
 }
 
+fn checkpoint_seq(line: &str, prefix: &str) -> Option<i64> {
+    line.strip_prefix(prefix)?.split_once("] ")?.0.parse().ok()
+}
+
+fn evict_older_decision(cp: &mut StructuredCheckpoint) -> bool {
+    let latest = cp
+        .current_state_and_evidence
+        .iter()
+        .chain(&cp.goal)
+        .chain(&cp.constraints_and_decisions)
+        .chain(&cp.open_risks_and_next_steps)
+        .filter_map(|line| {
+            checkpoint_seq(line, "[user #").or_else(|| checkpoint_seq(line, "[user-open #"))
+        })
+        .max();
+    let Some(latest) = latest else {
+        return false;
+    };
+    let Some(index) = cp
+        .constraints_and_decisions
+        .iter()
+        .position(|line| checkpoint_seq(line, "[decision #").is_some_and(|seq| seq < latest))
+    else {
+        return false;
+    };
+    cp.constraints_and_decisions.remove(index);
+    true
+}
+
 fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
     if !cp.earlier_summary.is_empty() {
         cp.earlier_summary.remove(0);
@@ -1163,6 +1192,9 @@ fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
         .position(|anchor| !looks_like_file_line_anchor(anchor))
     {
         cp.file_and_identifier_anchors.remove(pos);
+        return true;
+    }
+    if evict_older_decision(cp) {
         return true;
     }
     if let Some(pos) = cp

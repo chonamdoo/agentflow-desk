@@ -1596,3 +1596,68 @@ fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
         second.len()
     );
 }
+
+#[test]
+fn recent_user_correction_survives_two_bounded_handoffs() {
+    let message = |seq, role: &str, content: &str| CompactionMessage {
+        seq,
+        role: role.to_owned(),
+        content: content.to_owned(),
+        tool_events: vec![],
+    };
+    let goal = "보고서의 표를 고쳐 줘";
+    let correction = "정정할게. 첫 표가 아니라 세 번째 표야";
+    let original = [
+        message(1, "user", goal),
+        message(
+            2,
+            "assistant",
+            "Decision: rewrite the first table with a detailed comparison of the previous and current results.",
+        ),
+    ];
+    let first = compact_structured_checkpoint(None, &original, None, 8192).render_bounded(8192);
+    assert!(first.contains("[decision #2]"));
+    let revised = [message(3, "user", correction)];
+    let full = compact_structured_checkpoint(Some(&first), &revised, None, 8192);
+    let budget = full.render_bounded(8192).len() - 1;
+    assert!(full.render_bounded(8192).contains(correction));
+    let second = compact_structured_checkpoint(Some(&first), &revised, None, budget);
+    let handoff = second.render_bounded(budget);
+    assert!(handoff.contains(correction), "{handoff}");
+    assert!(handoff.contains(goal));
+    assert!(!handoff.contains("[decision #2]"));
+    assert!(handoff.len() <= budget);
+    let third = compact_structured_checkpoint(
+        Some(&handoff),
+        &[message(4, "assistant", "reading the working copy")],
+        None,
+        budget,
+    );
+    assert_eq!(third.watermark_seq, 4);
+    let last = third.render_bounded(budget);
+    assert_eq!(last.matches(correction).count(), 1);
+    assert!(last.contains(goal));
+    assert!(last.len() <= budget);
+}
+
+#[test]
+fn compaction_priority_never_confuses_user_constraints_or_later_decisions_with_old_notes() {
+    let mut checkpoint = super::StructuredCheckpoint::default();
+    checkpoint.constraints_and_decisions.extend([
+        "[user #2] 기존 변경은 반드시 유지".to_string(),
+        "[decision #9] first draft".to_string(),
+        "[decision #11] updated after correction".to_string(),
+    ]);
+    checkpoint
+        .current_state_and_evidence
+        .push("[user #10] 두 번째 표야".to_string());
+    assert!(super::evict_older_decision(&mut checkpoint));
+    assert!(!super::evict_older_decision(&mut checkpoint));
+    assert_eq!(
+        checkpoint.constraints_and_decisions,
+        [
+            "[user #2] 기존 변경은 반드시 유지",
+            "[decision #11] updated after correction",
+        ]
+    );
+}
