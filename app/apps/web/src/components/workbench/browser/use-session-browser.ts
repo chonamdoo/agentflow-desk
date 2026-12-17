@@ -99,8 +99,24 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
     setAgentActing(false);
     setDialogs([]);
     lastFrame.current = null;
-    const offConn = ch.onConnection(setConnection);
+    let activePage: string | undefined;
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    const offConn = ch.onConnection((state) => {
+      if (state !== "open") clearTimeout(refresh);
+      setConnection(state);
+    });
     const offMsg = ch.onMessage((msg) => {
+      if (msg.type === "state" || msg.type === "tabs") {
+        const active = msg.tabs.find((tab) => tab.active);
+        const page = active && `${active.tabId} ${active.url}`;
+        if (page !== activePage || msg.type === "state") {
+          clearTimeout(refresh);
+          activePage = page;
+          if (page && msg.type === "tabs" && msg.engine === "runner") {
+            refresh = setTimeout(() => ch.watch(), 250);
+          }
+        }
+      }
       if (msg.type === "state") {
         setOpen(msg.open);
         setTabs(msg.tabs);
@@ -139,6 +155,7 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       }
     });
     return () => {
+      clearTimeout(refresh);
       offConn();
       offMsg();
       ch.close();

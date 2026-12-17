@@ -87,6 +87,7 @@ export function VisualDecisionPanel({
         },
       );
       if (!controller.signal.aborted) {
+        if (result.sent) viewer.watch();
         const labels = ko
           ? { left: "왼쪽", right: "오른쪽", wait: "대기", stop: "중단" }
           : { left: "Left", right: "Right", wait: "Wait", stop: "Stop" };
