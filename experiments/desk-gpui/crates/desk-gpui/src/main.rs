@@ -13260,6 +13260,9 @@ impl DeskApp {
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
             self.provider_accounts_state.sync_from_snapshot(snap);
+            let role_providers = self.enabled_picker_providers();
+            self.settings_pane
+                .update(cx, |pane, _| pane.role_providers = role_providers);
             let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let cli_ids = self
                 .provider_accounts_state

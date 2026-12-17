@@ -507,8 +507,13 @@ impl DeskApp {
                         )
                         .child(
                             div()
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
                                 .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg2))
+                                .text_color(rgb(palette.text_secondary))
                                 .child("구독"),
                         ),
                     )

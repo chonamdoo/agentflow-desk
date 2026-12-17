@@ -906,6 +906,7 @@ pub struct SettingsPane {
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
+    pub role_providers: Vec<PickerProvider>,
     pub projects: Vec<Project>,
     pub project_ci_env: HashMap<String, bool>,
     pub selected_project_id: Option<String>,
@@ -977,6 +978,7 @@ impl SettingsPane {
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
+            role_providers: Vec::new(),
             projects: Vec::new(),
             project_ci_env: HashMap::new(),
             selected_project_id: None,
@@ -1195,6 +1197,10 @@ impl SettingsPane {
             self.sync_compaction_input();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
+        self.role_providers = crate::model_picker::parse_picker_providers_with_settings(
+            raw_providers,
+            &self.settings.models,
+        );
         self.projects = projects
             .iter()
             .filter(|p| p.archived_at.is_none())
@@ -2028,101 +2034,184 @@ impl SettingsPane {
         cx.notify();
     }
 
-    fn cycle_role_provider(&mut self, role: &str, cx: &mut Context<Self>) {
-        let enabled: Vec<String> = self
-            .enabled_raw_providers()
-            .into_iter()
-            .map(|p| p.id.clone())
-            .collect();
-        let current = self.settings.providers.role_defaults(role).provider;
-        let mut choices = vec!["auto".to_string()];
-        choices.extend(enabled);
-        let next_idx = choices
+    fn enabled_role_providers(&self) -> Vec<&PickerProvider> {
+        self.role_providers
             .iter()
-            .position(|c| c == &current)
-            .map(|ix| (ix + 1) % choices.len())
-            .unwrap_or(0);
-        let next_provider = choices[next_idx].clone();
-        let next_model = if next_provider == "auto" {
-            None
-        } else {
-            self.raw_providers
-                .iter()
-                .find(|p| p.id == next_provider)
-                .and_then(|p| p.models.iter().find(|m| m.is_default).or(p.models.first()))
-                .map(|m| m.id.clone())
-        };
-        let next_effort = next_model.as_deref().and_then(|mid| {
-            self.raw_providers
-                .iter()
-                .find(|p| p.id == next_provider)
-                .and_then(|p| p.models.iter().find(|m| m.id == mid))
-                .and_then(|m| {
-                    m.default_effort
-                        .clone()
-                        .or_else(|| m.efforts.first().cloned())
-                })
-        });
-        let defaults = desk_protocol::RoleDefaults {
-            provider: next_provider,
-            model: next_model,
-            effort: next_effort,
-        };
-        match role {
-            "orchestrator" => self.settings.providers.orchestrator = defaults.clone(),
-            "pm" => self.settings.providers.pm = defaults.clone(),
-            _ => self.settings.providers.agent = defaults.clone(),
-        }
-        self.dispatch_settings_patch(json!({
-            "providers": {
-                role: defaults
-            }
-        }));
-        cx.notify();
+            .filter(|p| !self.settings.providers.disabled.contains(&p.id))
+            .collect()
     }
 
-    fn cycle_role_model(&mut self, role: &str, cx: &mut Context<Self>) {
-        let current = self.settings.providers.role_defaults(role);
-        if current.provider == "auto" {
-            return;
+    fn role_choice(
+        providers: &[&PickerProvider],
+        provider_id: &str,
+        model_id: Option<&str>,
+    ) -> Option<desk_protocol::RoleDefaults> {
+        if provider_id == "auto" {
+            return model_id
+                .is_none()
+                .then(desk_protocol::RoleDefaults::default);
         }
-        let Some(provider) = self.raw_providers.iter().find(|p| p.id == current.provider) else {
-            return;
-        };
-        if provider.models.is_empty() {
-            return;
-        }
-        let next_idx = current
-            .model
-            .as_deref()
-            .and_then(|mid| provider.models.iter().position(|m| m.id == mid))
-            .map(|ix| (ix + 1) % provider.models.len())
-            .unwrap_or(0);
-        let next_model = &provider.models[next_idx];
-        let next_effort = if provider.supports_effort {
-            next_model
-                .default_effort
-                .clone()
-                .or_else(|| next_model.efforts.first().cloned())
+        let provider = providers.iter().find(|p| p.id == provider_id)?;
+        let model = if let Some(requested) = model_id {
+            Some(provider.models.iter().find(|model| model.id == requested)?)
         } else {
-            None
+            provider
+                .models
+                .iter()
+                .find(|m| m.is_default)
+                .or(provider.models.first())
         };
-        let defaults = desk_protocol::RoleDefaults {
-            provider: current.provider,
-            model: Some(next_model.id.clone()),
-            effort: next_effort,
-        };
-        match role {
-            "orchestrator" => self.settings.providers.orchestrator = defaults.clone(),
-            "pm" => self.settings.providers.pm = defaults.clone(),
-            _ => self.settings.providers.agent = defaults.clone(),
-        }
-        self.dispatch_settings_patch(json!({
-            "providers": {
-                role: defaults
+        let effort = model.filter(|_| provider.supports_effort).and_then(|m| {
+            m.default_effort
+                .clone()
+                .or_else(|| m.efforts.first().cloned())
+        });
+        Some(desk_protocol::RoleDefaults {
+            provider: provider.id.clone(),
+            model: model.map(|m| m.id.clone()),
+            effort,
+        })
+    }
+
+    fn role_entry(
+        &self,
+        role: &'static str,
+        label: String,
+        provider_id: String,
+        model_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> crate::ui_components::choice_menu::Entry {
+        let listener = cx.listener(move |this, _: &(), _, cx| {
+            let current = this.settings.providers.role_defaults(role);
+            if model_id.is_some() && provider_id != current.provider
+                || model_id.is_none() && current.provider == provider_id
+            {
+                return;
             }
-        }));
-        cx.notify();
+            let Some(defaults) = Self::role_choice(
+                &this.enabled_role_providers(),
+                &provider_id,
+                model_id.as_deref(),
+            ) else {
+                return;
+            };
+            if current.model == defaults.model && current.provider == defaults.provider {
+                return;
+            }
+            match role {
+                "orchestrator" => this.settings.providers.orchestrator = defaults.clone(),
+                "pm" => this.settings.providers.pm = defaults.clone(),
+                "agent" => this.settings.providers.agent = defaults.clone(),
+                _ => return,
+            }
+            this.dispatch_settings_patch(json!({"providers":{(role):defaults}}));
+            cx.notify();
+        });
+        crate::ui_components::choice_menu::Entry {
+            label,
+            action: Rc::new(move |w, c| listener(&(), w, c)),
+        }
+    }
+
+    fn role_menus(
+        &self,
+        role: &'static str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use crate::ui_components::{
+            build_room_hint_tooltip, choice_menu::ChoiceMenu, render_secondary_button_frame,
+        };
+        let providers = self.enabled_role_providers();
+        let current = self.settings.providers.role_defaults(role);
+        let selected = providers.iter().find(|p| p.id == current.provider);
+        let menu = |kind: &str,
+                    items: Vec<crate::ui_components::choice_menu::Entry>,
+                    index: Option<usize>,
+                    fallback: String| {
+            let id = match (role, kind) {
+                ("orchestrator", "prov") => "orchestrator-provider-menu",
+                ("pm", "prov") => "pm-provider-menu",
+                ("agent", "prov") => "agent-provider-menu",
+                ("orchestrator", _) => "orchestrator-model-menu",
+                ("pm", _) => "pm-model-menu",
+                _ => "agent-model-menu",
+            };
+            let label = index
+                .and_then(|i| items.get(i))
+                .map(|item| item.label.clone())
+                .unwrap_or(fallback);
+            let trigger = render_secondary_button_frame(
+                gpui::SharedString::from(format!("settings-role-{kind}-{role}")),
+                palette,
+            )
+            .w(px(crate::theme::settings_layout::ROLE_BUTTON_WIDTH))
+            .max_w_full()
+            .min_h(px(crate::theme::component_size::CONTROL_MD + space::S1_5U))
+            .text_size(px(type_scale::UI))
+            .text_color(rgb(palette.text_primary))
+            .bg(rgb(palette.surface_card))
+            .tooltip(build_room_hint_tooltip(label.clone(), palette))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(icon_svg(
+                IconName::ChevronDown,
+                crate::theme::component_size::ICON_MD,
+                Hsla::from(rgb(palette.fg2)),
+            ));
+            ChoiceMenu {
+                id,
+                items,
+                current: index,
+                palette,
+                trigger,
+            }
+        };
+        let mut provider_items =
+            vec![self.role_entry(role, "기본 모델".into(), "auto".into(), None, cx)];
+        provider_items.extend(
+            providers
+                .iter()
+                .map(|p| self.role_entry(role, p.display_name.clone(), p.id.clone(), None, cx)),
+        );
+        let provider_index = if current.provider == "auto" {
+            Some(0)
+        } else {
+            providers
+                .iter()
+                .position(|p| p.id == current.provider)
+                .map(|i| i + 1)
+        };
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(menu(
+                "prov",
+                provider_items,
+                provider_index,
+                current.provider.clone(),
+            ));
+        if let Some(p) = selected.filter(|p| !p.models.is_empty()) {
+            let model_items = p
+                .models
+                .iter()
+                .map(|m| {
+                    self.role_entry(role, m.label.clone(), p.id.clone(), Some(m.id.clone()), cx)
+                })
+                .collect();
+            let model_index = p
+                .models
+                .iter()
+                .position(|m| current.model.as_ref() == Some(&m.id));
+            controls = controls.child(menu(
+                "model",
+                model_items,
+                model_index,
+                current.model.unwrap_or_else(|| "기본 모델".into()),
+            ));
+        }
+        controls
     }
 
     fn resolve_next_utility_model_choice(
@@ -3572,44 +3661,7 @@ impl SettingsPane {
                 title, palette,
             ));
         for (role, label, help) in roles {
-            let def = self.settings.providers.role_defaults(role);
-            let prov_label = if def.provider == "auto" {
-                "자동".to_string()
-            } else {
-                def.provider.clone()
-            };
-            let model_label = def.model.clone().unwrap_or_else(|| "기본 모델".to_string());
-            let controls = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .child(
-                    Self::render_action_button(
-                        format!("settings-role-prov-{role}"),
-                        format!("프로바이더: {prov_label}"),
-                        false,
-                        palette,
-                        move |this, _, cx| this.cycle_role_provider(role, cx),
-                        cx,
-                    )
-                    .tab_index(0)
-                    .focus(|style| style.border_color(palette.active_border())),
-                )
-                .when(def.provider != "auto", |d| {
-                    d.child(
-                        Self::render_action_button(
-                            format!("settings-role-model-{role}"),
-                            format!("모델: {model_label}"),
-                            false,
-                            palette,
-                            move |this, _, cx| this.cycle_role_model(role, cx),
-                            cx,
-                        )
-                        .tab_index(0)
-                        .focus(|style| style.border_color(palette.active_border())),
-                    )
-                });
+            let controls = self.role_menus(role, palette, cx);
             let row = if spacious {
                 crate::ui_components::render_settings_detail_row(label, help, palette)
                     .child(controls.max_w_full())
@@ -7202,6 +7254,39 @@ pub fn measure_settings_pane_layout_in_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_role_choice_is_explicit_and_rejects_stale_entries() {
+        use crate::model_picker::PickerModelOption;
+        let model = |id: &str, is_default| PickerModelOption {
+            id: id.into(),
+            label: id.into(),
+            resolved_id: None,
+            description: None,
+            efforts: vec!["high".into()],
+            default_effort: None,
+            is_default,
+        };
+        let provider = PickerProvider {
+            id: "alpha".into(),
+            display_name: "Alpha".into(),
+            discovery_status: None,
+            discovery_error: None,
+            supports_effort: true,
+            models: vec![model("first", false), model("default", true)],
+        };
+        let choice = |id| SettingsPane::role_choice(&[&provider], "alpha", id);
+        assert_eq!(choice(None).unwrap().model.as_deref(), Some("default"));
+        let picked = choice(Some("first")).unwrap();
+        assert_eq!(picked.model.as_deref(), Some("first"));
+        assert_eq!(picked.effort.as_deref(), Some("high"));
+        assert!(choice(Some("gone")).is_none());
+        assert!(SettingsPane::role_choice(&[], "alpha", None).is_none());
+        assert_eq!(
+            SettingsPane::role_choice(&[], "auto", None),
+            Some(desk_protocol::RoleDefaults::default())
+        );
+    }
 
     #[test]
     fn settings_tabs_and_shortcut_cheatsheet_cover_all_groups() {

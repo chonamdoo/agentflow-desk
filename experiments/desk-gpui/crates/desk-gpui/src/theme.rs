@@ -540,6 +540,9 @@ pub mod workspace_content {
 }
 
 pub mod settings_layout {
+    pub const ROLE_BUTTON_WIDTH: f32 = super::dim::legacy::D124;
+    pub const MENU_WIDTH: f32 = super::dim::legacy::D240;
+    pub const MENU_HEIGHT: f32 = super::dim::legacy::D280;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
@@ -548,6 +551,7 @@ pub mod stored_page_layout {
     pub const GRID_MIN: f32 = 760.0;
     pub const TITLE_MIN_WIDTH: f32 = 200.0;
     pub const CHART_MAX_HEIGHT: f32 = 64.0;
+    pub const PREVIEW_FRAME_MIN: f32 = super::dim::legacy::D120;
     pub const COLUMN_MIN_WIDTH: f32 = 60.0;
 }
 

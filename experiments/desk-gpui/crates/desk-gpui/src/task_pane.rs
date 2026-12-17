@@ -1602,57 +1602,66 @@ impl TaskListPane {
         let on_settings = self.callbacks.on_select_settings.clone();
         let on_open_web = self.callbacks.on_open_web.clone();
         let on_toggle_theme = self.callbacks.on_toggle_theme.clone();
-        let theme_icon = match self.theme_mode {
-            ThemeMode::Dark => IconName::Sun,
-            ThemeMode::Light => IconName::Moon,
+        let theme_label = match self.theme_mode {
+            ThemeMode::Dark => "라이트 테마",
+            ThemeMode::Light => "다크 테마",
         };
-
+        let utilities = crate::ui_components::choice_menu::ChoiceMenu {
+            id: "sidebar-utilities",
+            trigger: render_sidebar_footer_icon_btn(
+                "sidebar-footer-more",
+                IconName::Dots,
+                "추가 작업",
+                palette,
+            ),
+            items: vec![
+                crate::ui_components::choice_menu::Entry {
+                    label: "웹으로 열기".into(),
+                    action: Rc::new(move |_, _| on_open_web()),
+                },
+                crate::ui_components::choice_menu::Entry {
+                    label: theme_label.into(),
+                    action: Rc::new(move |_, _| on_toggle_theme()),
+                },
+            ],
+            current: None,
+            palette,
+        };
         let footer = div()
             .w_full()
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgba(palette.line))
-            .px(px(space::S2U))
-            .py(px(space::S2_5U))
+            .px(px(space::S3U))
+            .py(px(space::S1U))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+            .gap(px(space::S1U))
             .child(
-                div()
-                    .text_size(px(type_scale::legacy::T12))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .whitespace_nowrap()
-                    .child("AgentFlow"),
+                crate::ui_components::render_navigation_item(
+                    "sidebar-footer-settings",
+                    "설정",
+                    IconName::Settings,
+                    settings_active,
+                    palette,
+                )
+                .w_auto()
+                .min_w_0()
+                .flex_1()
+                .on_click(move |_, _, _| on_settings()),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1U))
-                    .child(render_sidebar_footer_icon_btn(
-                        "sidebar-footer-settings",
-                        IconName::Settings,
-                        settings_active,
+            .when_some(self.on_open_search.clone(), |d, handler| {
+                d.child(
+                    render_sidebar_footer_icon_btn(
+                        "sidebar-footer-history",
+                        IconName::History,
+                        "대화 기록 검색",
                         palette,
-                        move || on_settings(),
-                    ))
-                    .child(render_sidebar_footer_icon_btn(
-                        "sidebar-footer-web",
-                        IconName::ExternalLink,
-                        false,
-                        palette,
-                        move || on_open_web(),
-                    ))
-                    .child(render_sidebar_footer_icon_btn(
-                        "sidebar-footer-theme",
-                        theme_icon,
-                        false,
-                        palette,
-                        move || on_toggle_theme(),
-                    )),
-            );
+                    )
+                    .on_click(move |_, _, _| handler()),
+                )
+            })
+            .child(utilities);
 
         let footer = if let Some(version) = self.update_notice_version.as_deref() {
             let on_open_notice = self
@@ -2618,40 +2627,29 @@ fn render_primary_sidebar_row(
 fn render_sidebar_footer_icon_btn(
     id: &'static str,
     icon: IconName,
-    active: bool,
+    label: &'static str,
     palette: &'static ThemePalette,
-    on_click: impl Fn() + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    let icon_color = if active {
-        rgb(palette.fg)
-    } else {
-        rgb(palette.fg3)
-    };
     div()
         .id(id)
-        .relative()
-        .size(px(space::legacy::PX26))
-        .rounded(px(radius::SM))
+        .tab_index(0)
+        .size(px(component_size::CONTROL_MD))
+        .rounded(px(radius::MD))
         .flex()
+        .flex_shrink_0()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .bg(if active {
-            palette.sidebar_active_bg()
-        } else {
-            crate::theme::transparent()
-        })
-        .hover(|s| s.bg(rgb(palette.s2)))
-        .active(|s| s.bg(rgb(palette.s3)))
-        .border_1()
-        .border_color(if active {
-            rgba(palette.line2)
-        } else {
-            crate::theme::transparent()
-        })
-        .when(active, |d| d.shadow(palette.lift_1()))
-        .on_click(move |_, _, _| on_click())
-        .child(icon_svg(icon, 14.0, Hsla::from(icon_color)))
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            label, palette,
+        ))
+        .child(icon_svg(
+            icon,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.text_secondary)),
+        ))
 }
 
 fn probe_single_child(
