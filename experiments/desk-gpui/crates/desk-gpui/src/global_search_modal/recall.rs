@@ -51,29 +51,34 @@ fn selection(
     .map_err(|_| "선택할 수 있는 기억 수를 확인하세요.")
 }
 
-fn without_revoked(current: &RecallSelection, id: &str) -> Option<RecallSelection> {
+fn without_revoked(
+    current: &RecallSelection,
+    id: &str,
+    rebuild: impl FnOnce(Vec<QuoteRef>, Vec<String>) -> Result<Option<RecallSelection>, &'static str>,
+) -> Result<Option<RecallSelection>, &'static str> {
     let excluded = current
         .exclusions()
         .iter()
         .filter(|s| *s != id)
         .cloned()
         .collect();
-    selection(current.quotes().to_vec(), excluded).unwrap_or_default()
+    rebuild(current.quotes().to_vec(), excluded)
 }
 
 impl Host {
-    fn remove_revoked(&self, id: &str, cx: &mut App) {
+    fn remove_revoked(&self, id: &str, cx: &mut App) -> Result<(), &'static str> {
         if self.client(cx).is_none() {
-            return;
+            return Ok(());
         }
         self.pane.update(cx, |pane, cx| {
             if let Some(current) = pane.recall_selection()
                 && current.exclusions().iter().any(|s| s == id)
             {
-                let next = without_revoked(current, id);
+                let next = without_revoked(current, id, selection)?;
                 pane.remove_revoked_recall(next, cx);
             }
-        });
+            Ok(())
+        })
     }
 
     fn client(&self, cx: &App) -> Option<DeskClient> {
@@ -309,12 +314,13 @@ impl GlobalSearchModal {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let mut rebuild_error = None;
                 if changing {
                     this.memory_change_pending = false;
                     if result.as_ref().is_ok_and(|outcome| outcome.is_ok())
                         && let Some((host, id)) = &revoked
                     {
-                        host.remove_revoked(id, cx);
+                        rebuild_error = host.remove_revoked(id, cx).err();
                     }
                     cx.notify();
                 }
@@ -335,6 +341,10 @@ impl GlobalSearchModal {
                     .is_none()
                 {
                     this.notice(offline_search_error_message(), cx);
+                    return;
+                }
+                if let Some(message) = rebuild_error {
+                    this.notice(message, cx);
                     return;
                 }
                 this.recall.page = Some(match result {
@@ -799,13 +809,27 @@ mod tests {
         let selected = selection(vec![], vec!["m1".into(), "m2".into()])
             .unwrap()
             .unwrap();
-        let kept = without_revoked(&selected, "m1").unwrap();
+        let kept = without_revoked(&selected, "m1", selection)
+            .unwrap()
+            .unwrap();
         assert_eq!(kept.exclusions(), ["m2"]);
         assert_ne!(
             serde_json::to_value(&selected).unwrap()["clientMessageId"],
             serde_json::to_value(&kept).unwrap()["clientMessageId"]
         );
-        assert!(without_revoked(&kept, "m2").is_none());
+        assert!(without_revoked(&kept, "m2", selection).unwrap().is_none());
+    }
+
+    #[test]
+    fn recall_revocation_failure_preserves_remaining_exclusions() {
+        let mut selected = selection(vec![], vec!["m1".into(), "m2".into()]).unwrap();
+        let result = without_revoked(selected.as_ref().unwrap(), "m1", |_, excluded| {
+            assert_eq!(excluded, ["m2"]);
+            Err("요청 번호를 만들 수 없어요.")
+        })
+        .map(|next| selected = next);
+        assert_eq!(result, Err("요청 번호를 만들 수 없어요."));
+        assert_eq!(selected.unwrap().exclusions(), ["m1", "m2"]);
     }
 
     #[test]
