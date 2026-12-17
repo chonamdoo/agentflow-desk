@@ -202,7 +202,7 @@ pub fn review_pair(manifest: &ReviewManifest, inputs: [&str; 2]) -> Result<Revie
         return Err("independent_reviews_required");
     }
     Ok(Reviews {
-        head: manifest.head_sha.clone(),
+        head: manifest.head_sha.to_ascii_lowercase(),
         manifest: sha,
         submissions: inputs.map(|raw| sha256_hex(raw.as_bytes())),
     })
@@ -260,7 +260,8 @@ mod tests {
     }
     #[test]
     fn reject_crossed_target_empty_run_and_incomplete_receipts() {
-        let m = manifest();
+        let mut m = manifest();
+        m.head_sha.make_ascii_uppercase();
         let reviews = || {
             review_pair(
                 &m,
