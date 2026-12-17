@@ -2,6 +2,49 @@ import XCTest
 
 final class StateJourneyRealServerUITests: XCTestCase {
     @MainActor
+    func testPausedBotHeaderAndComposerBounds() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let server = try XCTUnwrap(env["AFDESK_SERVER_URL"])
+        let owner = try XCTUnwrap(env["AFDESK_OWNER_TOKEN"])
+        let name = "개인 봇"
+        _ = try ensureTargetBot(baseURLString: server, ownerToken: owner, displayName: name)
+        let uri = try mintPairUri(baseURLString: server, ownerToken: owner, scope: "mobile:standard")
+        let app = XCUIApplication()
+        app.launch()
+        app.open(try XCTUnwrap(URL(string: uri)))
+        _ = completePairingFlow(app)
+        app.openBotsFromHomeDrawer()
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let pause = app.buttons["bot-pause-resume-button"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 10))
+        let chip = app.buttons["bot-deep-drill-toggle"]
+        let composer = app.descendants(matching: .any)["bot-composer-field"].firstMatch
+        XCTAssertTrue(chip.waitForExistence(timeout: 8))
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        print("Bot detail bounds", app.frame.width, app.scrollViews.firstMatch.frame.maxY, chip.frame.minY, chip.frame.maxY, composer.frame.minY)
+        XCTAssertLessThanOrEqual(chip.frame.maxY, composer.frame.minY)
+        XCTAssertLessThanOrEqual(app.scrollViews.firstMatch.frame.maxY, chip.frame.minY)
+        XCTAssertFalse(app.staticTexts["모바일 QA 요청을 처리하지 못했습니다"].exists)
+        pause.tap()
+        let confirm = app.buttons["멈추기"].firstMatch
+        if confirm.waitForExistence(timeout: 2) {
+            confirm.tap()
+        }
+        let paused = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 일시정지'")).firstMatch
+        XCTAssertTrue(paused.waitForExistence(timeout: 10))
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = "paused-bot"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        pause.tap()
+        let idle = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 쉬는 중'")).firstMatch
+        XCTAssertTrue(idle.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testRealAppLifecycleDeepLinkKeyboardAndRevocationConvergence() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
