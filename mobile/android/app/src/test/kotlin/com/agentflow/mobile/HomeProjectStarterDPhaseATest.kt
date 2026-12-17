@@ -275,9 +275,55 @@ class HomeProjectStarterDPhaseATest {
             assertTrue(row1.right.value <= 360.5f)
             assertTrue(row2.right.value <= 360.5f)
             assertTrue(row3.right.value <= 360.5f)
-            assertTrue((row1.bottom - row1.top).value >= 48f)
+            assertEquals(58f, (row1.bottom - row1.top).value, 0.5f)
+            assertEquals(12f, row1.left.value, 0.5f)
+            val plus = composeRule.onNodeWithTag("composer-plus-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertEquals(22f, plus.left.value, 0.5f)
             assertTrue((row2.bottom - row2.top).value >= 48f)
             assertTrue((row3.bottom - row3.top).value >= 48f)
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "sw720dp-w720dp-h960dp-xhdpi")
+    fun tabletStartersStackLabelsAndShareWideComposerInsets() {
+        var dark by mutableStateOf(false)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = dark) {
+                BriefingScreen(
+                    home = HomeUiState(activeHost = sampleHost(), snapshot = sampleSnapshot()),
+                    state = BriefingUiState(sessionId = "sess-orch-1"),
+                    unreadCount = 0,
+                    pendingConfirmCount = 0,
+                    estopActive = false,
+                    nowMs = 1_765_000_000_000L,
+                    onEdit = {},
+                    onSend = {},
+                    onRetry = {},
+                    onOpenSettings = {},
+                    onOpenNotifications = {},
+                    onOpenHalt = {},
+                    onOpenPairing = {},
+                    onOpenApprovals = {},
+                    activeScope = MobileScope.MOBILE_STANDARD.wire,
+                )
+            }
+        }
+        for (isDark in listOf(false, true)) {
+            dark = isDark
+            composeRule.waitForIdle()
+            val first = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val next = composeRule.onNodeWithTag("home-starter-row-organize-todos").assertIsDisplayed().getUnclippedBoundsInRoot()
+            val label = composeRule.onNodeWithText("글 다듬기", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val plus = composeRule.onNodeWithTag("composer-plus-button", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val send = composeRule.onNodeWithTag("composer-primary-action", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            assertEquals(16f, first.left.value, 0.5f)
+            assertEquals(688f, (first.right - first.left).value, 0.5f)
+            assertEquals(98f, (first.bottom - first.top).value, 0.5f)
+            assertEquals(8f, (next.top - first.bottom).value, 0.5f)
+            assertTrue(label.top - first.top >= 60.dp)
+            assertEquals(28f, plus.left.value, 0.5f)
+            assertEquals(692f, send.right.value, 0.5f)
         }
     }
 

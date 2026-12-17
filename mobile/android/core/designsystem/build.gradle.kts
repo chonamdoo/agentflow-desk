@@ -40,7 +40,7 @@ android {
         buildConfigField("int", "DRAWER_MAX_WIDTH", drawerWidth.toString())
         buildConfigField("int", "DRAWER_BACKDROP_WIDTH", drawerBackdrop.toString())
         for (theme in listOf("light", "dark")) {
-            for (name in listOf("s2", "fg", "fg2", "fg3", "fg4", "line", "line2", "action", "tile_bg", "tile_fg", "done")) {
+            for (name in listOf("s1", "s2", "merged", "fg", "fg2", "fg3", "fg4", "line", "line2", "action", "tile_bg", "tile_fg", "done")) {
                 val color = (shellColors.getValue(name)[theme] as Map<*, *>)["web"] as String
                 require(color.matches(Regex("#[0-9a-fA-F]{6}")))
                 buildConfigField("int", "SHELL_${name.uppercase()}_${theme.uppercase()}", "0xff${color.drop(1)}")
@@ -48,6 +48,9 @@ android {
             val canvas = (palette[theme] as Map<*, *>)["canvas"] as String
             require(canvas.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "SHELL_CANVAS_${theme.uppercase()}", "0xff${canvas.drop(1)}")
+            val mintSoft = (palette[theme] as Map<*, *>)["mintSoft"] as String
+            require(mintSoft.matches(Regex("#[0-9a-fA-F]{6}")))
+            buildConfigField("int", "SHELL_MINT_SOFT_${theme.uppercase()}", "0xff${mintSoft.drop(1)}")
             val sidebar = (palette[theme] as Map<*, *>)["sidebar"] as String
             require(sidebar.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "DRAWER_${theme.uppercase()}", "0xff${sidebar.drop(1)}")
