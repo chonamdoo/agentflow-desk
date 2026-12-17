@@ -614,9 +614,9 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let modelChipRect = try XCTUnwrap(composerFrames["composer-model-chip-box"])
         let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
         XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
-        let modelInset = modelChipRect.maxX - modelChevronRect.maxX - AgentFlowBorder.hairline
-        XCTAssertEqual(modelInset, 12, accuracy: 0.5)
-        XCTAssertEqual(modelInset, replyInset, accuracy: 0.5)
+        let modelInset = modelChipRect.maxX - modelChevronRect.maxX
+        XCTAssertEqual(modelInset, AgentFlowSpace.u1_5, accuracy: 0.5)
+        XCTAssertEqual(modelChipRect.minX - plusRect.maxX, AgentFlowSpace.u2, accuracy: 0.5)
         for target in [modelChipRect, replyChipRect] {
             XCTAssertGreaterThanOrEqual(target.height, 44)
             XCTAssertGreaterThanOrEqual(target.width, 44)
@@ -863,24 +863,60 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testCommonComposerActionRowKeepsSelectionByToolsAcrossWidths() throws {
+        for theme in [ColorScheme.light, .dark] {
+            for width in [CGFloat(240), 320, 390, 768] {
+                for category in [DynamicTypeSize.large, .accessibility5] {
+                    let frames = Self.measureComposerFrames(
+                        text: "초안",
+                        attachments: [],
+                        scheme: theme,
+                        width: width,
+                        category: category
+                    )
+                    let tools = try XCTUnwrap(frames["composer-plus"])
+                    let model = try XCTUnwrap(frames["composer-model-chip-box"])
+                    let send = try XCTUnwrap(frames["composer-send"])
+                    let field = try XCTUnwrap(frames["composer-field"])
+                    for control in [tools, model, send] {
+                        XCTAssertGreaterThanOrEqual(control.width, 44)
+                        XCTAssertGreaterThanOrEqual(control.height, 44)
+                        XCTAssertEqual(control.midY, tools.midY, accuracy: 0.5)
+                    }
+                    XCTAssertEqual(tools.minX, field.minX, accuracy: 0.5)
+                    XCTAssertEqual(send.maxX, field.maxX, accuracy: 0.5)
+                    XCTAssertEqual(model.minX - tools.maxX, AgentFlowSpace.u2, accuracy: 0.5)
+                    XCTAssertGreaterThanOrEqual(send.minX - model.maxX, AgentFlowSpace.u2)
+                    if width == 240 || category.isAccessibilitySize {
+                        XCTAssertEqual(model.width, AgentFlowComponentSize.composerCompactButton, accuracy: 0.5)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
     private static func measureComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],
-        scheme: ColorScheme
+        scheme: ColorScheme,
+        width: CGFloat = 390,
+        category: DynamicTypeSize = .large
     ) -> [String: CGRect] {
         final class Box: @unchecked Sendable {
             var frames: [String: CGRect] = [:]
         }
         let box = Box()
         let view = ComposerGeometryHarness(initialText: text, initialAttachments: attachments)
-            .frame(width: 390)
+            .frame(width: width)
+            .environment(\.dynamicTypeSize, category)
             .environment(\.colorScheme, scheme)
             .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
                 box.frames = next
             }
         let host = NSHostingView(rootView: view)
         let fitting = host.fittingSize
-        host.frame = CGRect(x: 0, y: 0, width: 390, height: max(260, fitting.height))
+        host.frame = CGRect(x: 0, y: 0, width: width, height: max(260, fitting.height))
         host.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
         host.layoutSubtreeIfNeeded()

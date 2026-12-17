@@ -89,6 +89,8 @@ enum ComposerLayoutMetrics {
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
+    static let modelLabelMinWidth = buttonTouchTarget * 6
+    static let effortPickerMinWidth = buttonTouchTarget * 9
     static let buttonTextGap: CGFloat = 10
     static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
@@ -191,7 +193,6 @@ struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
-    @State private var availableWidth = ComposerLayoutMetrics.maxWidth
     private enum InputTool {
         case camera, photos, file, voice, recall, mention
         case room(String)
@@ -326,8 +327,6 @@ struct UnifiedChatComposer: View {
         let shadowY = AgentFlowElevation.lift2.shadowY()
         let inRoom = replyTargetConfig != nil && modelConfig == nil
         let currentAttachments = attachments?.wrappedValue ?? []
-        let compact = availableWidth < ComposerLayoutMetrics.buttonTouchTarget * 6
-        let showEffort = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 9
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             VoiceStatusBanner(
                 state: voiceController.state,
@@ -444,42 +443,23 @@ struct UnifiedChatComposer: View {
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .topLeading)
                 }
 
-                HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                    if hasTools {
-                        plusMenuButton(palette: palette)
-                    }
-                    Spacer(minLength: 0)
+                ComposerActionRow(
+                    showTools: hasTools,
+                    toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
+                    onTools: {
+                        isFocused.wrappedValue = false
+                        showingTools = true
+                    },
+                    model: modelConfig
+                ) {
                     if inRoom, let replyTargetConfig {
                         replyTargetMenu(replyTargetConfig, palette: palette)
                     }
-                    if let modelConfig {
-                        if let target = modelConfig.target {
-                            ComposerModelPicker(
-                                repository: modelConfig.repository,
-                                target: target,
-                                currentModel: modelConfig.currentModel,
-                                selection: modelConfig.selection,
-                                compact: compact,
-                                showEffort: showEffort
-                            )
-                            .composerDisabled(modelConfig.isDisabled)
-                        } else {
-                            ComposerModelControlLabel(
-                                title: modelConfig.selection.wrappedValue?.label
-                                    ?? modelConfig.currentModel
-                                    ?? "기본 모델",
-                                compact: compact,
-                                isDisabled: true
-                            )
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                        }
-                    }
+                } primary: {
                     primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
-                        .layoutPriority(1)
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
-            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.horizontal, AgentFlowSpace.u2 + AgentFlowBorder.hairline)
             .padding(.vertical, AgentFlowSpace.u2)
             .frame(maxWidth: ComposerLayoutMetrics.maxWidth, minHeight: ComposerLayoutMetrics.minHeight)
             .background(
@@ -762,32 +742,6 @@ struct UnifiedChatComposer: View {
         }
     }
 
-    private func plusMenuButton(palette: AgentFlowPalette) -> some View {
-        Button {
-            isFocused.wrappedValue = false
-            showingTools = true
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
-                .foregroundStyle(palette.fg)
-                .frame(minWidth: ComposerLayoutMetrics.buttonTouchTarget, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: ComposerActionFramePreferenceKey.self,
-                    value: ["composer-plus": proxy.frame(in: .global)]
-                )
-            }
-        )
-        .accessibilityLabel("입력 도구")
-        .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
-        .fixedSize(horizontal: true, vertical: false)
-        .layoutPriority(1)
-    }
-
     private func inputTools(palette: AgentFlowPalette, inRoom: Bool) -> some View {
         NavigationStack {
             List {
@@ -899,23 +853,11 @@ struct UnifiedChatComposer: View {
             attachments: currentAttachments
         ) {
             Button {} label: {
-                Circle()
-                    .fill(palette.composerColors.stoppingFill)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: 34, height: 34)
-                    .overlay {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(palette.composerColors.stoppingInk)
-                    }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(Circle())
+                ComposerCircleFace(fill: palette.composerColors.stoppingFill) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(palette.composerColors.stoppingInk)
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .composerDisabled(true)
@@ -941,23 +883,11 @@ struct UnifiedChatComposer: View {
                 voiceController.stopListening()
                 onStop()
             } label: {
-                Circle()
-                    .fill(isDark ? palette.s3 : palette.action)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: 34, height: 34)
-                    .overlay {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                            .foregroundStyle(isDark ? palette.fg : palette.actionInk)
-                    }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(Circle())
+                ComposerCircleFace(fill: isDark ? palette.s2 : palette.action) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                        .foregroundStyle(isDark ? palette.fg : palette.actionInk)
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .background(
@@ -974,29 +904,17 @@ struct UnifiedChatComposer: View {
             Button {
                 submitWithVoiceStop()
             } label: {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                    .fill(canSend ? palette.action : palette.s3)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
-                            .strokeBorder(canSend ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .frame(width: ComposerLayoutMetrics.buttonTouchTarget, height: ComposerLayoutMetrics.buttonTouchTarget)
-                    .overlay {
-                        if isSending {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(canSend ? palette.actionInk : palette.fg3)
-                        } else {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
-                                .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
-                        }
+                ComposerCircleFace(fill: canSend ? palette.action : palette.s2) {
+                    if isSending {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(canSend ? palette.actionInk : palette.fg3)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
+                            .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
                     }
-                    .frame(
-                        minWidth: ComposerLayoutMetrics.buttonTouchTarget,
-                        minHeight: ComposerLayoutMetrics.buttonTouchTarget
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .composerDisabled(!canSend)
