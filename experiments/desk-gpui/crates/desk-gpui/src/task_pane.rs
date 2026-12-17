@@ -1433,7 +1433,7 @@ impl TaskListPane {
         window: &mut Window,
         cx: &mut Context<Self>,
         navigation: Option<(gpui::Div, ScrollHandle)>,
-        subscription_strip: Option<gpui::Div>,
+        subscription: Option<crate::subscription_rail::SubscriptionFooter>,
     ) -> impl IntoElement + use<> {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
@@ -1628,6 +1628,14 @@ impl TaskListPane {
             current: None,
             palette,
         };
+        let (usage, subscription_strip) = match subscription {
+            Some(crate::subscription_rail::SubscriptionFooter::Inline(button)) => {
+                (Some(button), None)
+            }
+            Some(crate::subscription_rail::SubscriptionFooter::Services(row)) => (None, Some(row)),
+            None => (None, None),
+        };
+        let footer_probe = self.layout_probe.clone();
         let footer = div()
             .w_full()
             .flex_shrink_0()
@@ -1640,6 +1648,19 @@ impl TaskListPane {
             .flex()
             .items_center()
             .gap(px(space::S1U))
+            .when(usage.is_some(), |row| {
+                row.pr(px(space::S1U))
+                    .gap(px(space::S0_5U))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(probe) = &footer_probe
+                            && let Ok(mut map) = probe.lock()
+                            && let [settings, usage, ..] = bounds.as_slice()
+                        {
+                            map.insert("sidebar-footer-settings", *settings);
+                            map.insert("subscription-empty-usage", *usage);
+                        }
+                    })
+            })
             .child(
                 crate::ui_components::render_navigation_item(
                     "sidebar-footer-settings",
@@ -1653,6 +1674,7 @@ impl TaskListPane {
                 .flex_1()
                 .on_click(move |_, _, _| on_settings()),
             )
+            .children(usage)
             .when_some(self.on_open_search.clone(), |d, handler| {
                 d.child(
                     crate::ui_components::render_toolbar_icon_button(
