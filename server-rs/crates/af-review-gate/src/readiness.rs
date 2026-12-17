@@ -156,7 +156,7 @@ impl Reviews {
 
 pub fn review_pair(manifest: &ReviewManifest, inputs: [&str; 2]) -> Result<Reviews, &'static str> {
     let count = manifest.reviewable_paths().len();
-    if count == 0 || manifest.round != 1 {
+    if count == 0 || !(1..=crate::rounds::MAX_REVIEW_ROUNDS).contains(&manifest.round) {
         return Err("expected_full_review");
     }
     let sha = manifest.canonical_sha256();
@@ -228,7 +228,7 @@ mod tests {
         })
     }
     fn review(m: &ReviewManifest, id: &str) -> Value {
-        json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":m.head_sha,"manifest_sha256":m.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"src/file.rs","state":{"status":"reviewed"}}]})
+        json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":m.head_sha,"manifest_sha256":m.canonical_sha256(),"round":m.round,"verdict":"approve","coverage":[{"path":"src/file.rs","state":{"status":"reviewed"}}]})
     }
     #[test]
     fn independence_is_separate_from_approval_and_coverage() {
@@ -257,6 +257,21 @@ mod tests {
         b["reviewer"]["session"] = json!("another");
         b["reviewer"]["model"] = json!("vendor/alpha");
         assert_eq!(check(&b).unwrap_err(), "independent_reviews_required");
+    }
+    #[test]
+    fn later_reviews_must_match_the_bound_round_and_cap() {
+        for round in 0..=4 {
+            let mut m = manifest();
+            m.round = round;
+            let a = review(&m, "alpha").to_string();
+            let mut b = review(&m, "beta");
+            assert_eq!(
+                review_pair(&m, [&a, &b.to_string()]).is_ok(),
+                (1..=3).contains(&round)
+            );
+            b["round"] = json!(round + 1);
+            assert!(review_pair(&m, [&a, &b.to_string()]).is_err());
+        }
     }
     #[test]
     fn reject_crossed_target_empty_run_and_incomplete_receipts() {
