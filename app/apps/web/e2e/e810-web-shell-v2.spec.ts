@@ -283,14 +283,39 @@ touchTest(
       }
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
-    const footer = box.locator(".message-footer");
+    const footer = page.locator(".message-footer");
     const outer = await requireBox(box, "composer");
     const strip = await requireBox(footer, "workspace");
-    expect(strip.y + strip.height).toBeCloseTo(outer.y + outer.height - 1, 1);
+    expect(strip.y).toBeCloseTo(outer.y + outer.height, 1);
+    expect(strip.width).toBeCloseTo(outer.width, 1);
+    for (const name of [/^@ /, /^\/ /]) {
+      const invoke = box.getByRole("button", { name });
+      for (let i = 0; i < 2; i++) {
+        await invoke.click();
+        await expect(input).toBeFocused();
+        await expect(input).toHaveAttribute("aria-expanded", "true");
+        await expect(input).toHaveValue("/초안 그대로 @");
+        await input.press("Escape");
+      }
+    }
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(input).toHaveValue("/초안 그대로 @");
     await expect(submit).toHaveCSS("width", "44px");
     await expect(submit).toHaveCSS("height", "44px");
+    for (const width of [360, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const model = box.locator('button[data-composer-picker="model"]');
+      await expect(model).toBeVisible();
+      expect(
+        await model.evaluate((button) => {
+          const bounds = button.getBoundingClientRect();
+          return Array.from(button.children).every((child) => {
+            const rect = child.getBoundingClientRect();
+            return rect.width === 0 || (rect.left >= bounds.left && rect.right <= bounds.right);
+          });
+        }),
+      ).toBe(true);
+    }
     for (const [lines, height] of [
       [2, 48],
       [4, 96],

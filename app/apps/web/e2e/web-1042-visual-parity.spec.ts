@@ -118,6 +118,26 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     .locator(".message-box")
     .first()
     .evaluate((box) => box.getBoundingClientRect().width);
+  expect(panelWidth).toBe(594.828125);
+  await expect(frame).toHaveCSS("height", "146px");
+  expect((await requireBox(frame, "session composer")).y).toBeCloseTo(568, 1);
+  const sessionInput = frame.locator(".message-body");
+  await sessionInput.fill("초안");
+  await frame.getByRole("button", { name: /^@ / }).click();
+  await expect(sessionInput).toHaveValue("초안 @");
+  await expect(sessionInput).toHaveAttribute("aria-expanded", "true");
+  await sessionInput.press("Escape");
+  await frame.getByRole("button", { name: /^\/ / }).click();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
+  await expect(sessionInput).toHaveAttribute("aria-expanded", "true");
+  await sessionInput.press("Escape");
+  const panelGrip = page.getByRole("separator", { name: "Resize panel" });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "444");
+  await expect.poll(async () => (await requireBox(frame, "wide composer")).width).toBe(676.171875);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   expect(Math.round(sessionTextareaBox.height)).toBe(
     panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
   );

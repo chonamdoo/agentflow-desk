@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
@@ -170,6 +171,36 @@ export function ComposerBox({
     }
   }, [focusToken, ref]);
 
+  const invoke = (key: "@" | "/") => {
+    const field = ref.current;
+    if (
+      !field ||
+      composingRef.current ||
+      epoch !== getComposerDraftAuthEpoch() ||
+      draftsLocked(useConnectionStore.getState())
+    )
+      return;
+    const text = field.value;
+    const before = text.trimEnd();
+    const next =
+      key === "/"
+        ? text.startsWith("/")
+          ? text
+          : text
+            ? `/ ${text}`
+            : "/"
+        : /(^|\s)@$/.test(text)
+          ? text
+          : `${text}${text && text === before ? " " : ""}@`;
+    const caret = key === "/" ? 1 : next.length;
+    flushSync(() => {
+      if (next !== text) setText(draftKey, next);
+      onCaret?.(caret);
+      onOpenSuggestions?.();
+    });
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(caret, caret);
+  };
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();
     if (files.length === 0 || draftsLocked(connection)) return;
@@ -282,6 +313,16 @@ export function ComposerBox({
           />
           <DictationStrip dictation={dictation} />
           <ComposerToolbar>
+            {onCaret && onOpenSuggestions && (
+              <div className="message-shortcuts">
+                <button type="button" onClick={() => invoke("@")}>
+                  <strong>@</strong> {t("composer.mention")}
+                </button>
+                <button type="button" onClick={() => invoke("/")}>
+                  <strong>/</strong> {t("composer.skillsGroup")}
+                </button>
+              </div>
+            )}
             <input
               ref={fileInput}
               type="file"
@@ -301,12 +342,8 @@ export function ComposerBox({
               {children}
             </div>
           </ComposerToolbar>
-          {footer && (
-            <div className="message-footer flex flex-wrap items-center gap-1.5 border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/40 px-3 py-1.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
-              {footer}
-            </div>
-          )}
         </ComposerFrame>
+        {footer && <div className="message-footer">{footer}</div>}
       </div>
     </div>
   );

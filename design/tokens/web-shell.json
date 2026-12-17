@@ -6,6 +6,12 @@
     "brandInset": 18,
     "logo": 30
   },
+  "conversationPanel": {
+    "min": 340,
+    "max": 900,
+    "workspaceShare": 0.38,
+    "minChatWidth": 320
+  },
   "mobileDrawer": {
     "maxWidth": 300,
     "viewportShare": 0.86
