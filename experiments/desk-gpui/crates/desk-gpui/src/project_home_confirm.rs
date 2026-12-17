@@ -16,14 +16,17 @@ pub enum PreSendTargetKind {
         project_id: String,
         stale_epoch: bool,
     },
+    #[cfg(any(test, feature = "test-support"))]
     PersonalBot {
         bot_id: String,
     },
+    #[cfg(any(test, feature = "test-support"))]
     GroupRoom {
         room_id: String,
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAudienceSummary {
     pub room_name: String,
@@ -31,6 +34,7 @@ pub struct GroupAudienceSummary {
     pub replier_line: String,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn format_group_readers_label(readers: &[String]) -> String {
     match readers.len() {
         0 => "참여 봇 없음".to_string(),
@@ -39,6 +43,7 @@ pub fn format_group_readers_label(readers: &[String]) -> String {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn format_group_replier_label(replier: &str) -> String {
     let trimmed = replier.trim();
     if trimmed.is_empty() {
@@ -50,6 +55,7 @@ pub fn format_group_replier_label(replier: &str) -> String {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_group_audience_summary(
     room_name: &str,
     readers: &[String],
@@ -135,6 +141,7 @@ pub fn build_project_target_summary(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_personal_bot_target_summary(
     bot_id: &str,
     bot_name: &str,
@@ -158,6 +165,7 @@ pub fn build_personal_bot_target_summary(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_group_room_target_summary(
     room_id: &str,
     room_name: &str,
@@ -219,7 +227,6 @@ impl TargetSuggestion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreSendReadiness {
     Ready,
-    OfflineRoomQueue,
     ResolvePreviousRequest,
     BlockedOffline,
     BlockedEstop,
@@ -233,9 +240,6 @@ impl PreSendReadiness {
             Self::Ready => None,
             Self::ResolvePreviousRequest => Some(
                 "앞선 요청의 대상을 확인하거나 요청을 취소한 뒤 보내 주세요. 새 초안은 그대로 유지돼요.",
-            ),
-            Self::OfflineRoomQueue => Some(
-                "오프라인이에요. 보내기를 누르면 기기에 보관해요. 다시 연결한 뒤 전송을 확인하세요.",
             ),
             Self::BlockedOffline => {
                 Some("오프라인 상태예요. 다시 연결한 뒤 보내 주세요. 초안은 그대로 유지돼요.")

@@ -437,6 +437,7 @@ impl CodeReviewSettingsState {
         })
     }
 
+    #[cfg(feature = "test-support")]
     pub fn update_backup(
         &mut self,
         slot_index: usize,
@@ -3559,7 +3560,10 @@ mod tests {
             p.revision = Some("rev-2".to_string());
         }
         state.apply_status_result("proj-961", Some(refresh_seq), Ok(status.clone()));
-        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+        assert_eq!(
+            state.status.as_ref().unwrap().revision.as_deref(),
+            Some("rev-2")
+        );
         let draft_after_refresh = state.active_draft().expect("draft kept");
         assert_eq!(draft_after_refresh.max_rounds, 2);
         assert_eq!(draft_after_refresh.revision.as_deref(), Some("rev-1"));
@@ -3583,7 +3587,9 @@ mod tests {
         let draft_after_floor = state.active_draft().expect("draft kept after floor");
         assert_eq!(draft_after_floor.revision.as_deref(), Some("rev-1"));
 
-        let (save_req, _) = state.begin_save_policy().expect("save sends original rev-1");
+        let (save_req, _) = state
+            .begin_save_policy()
+            .expect("save sends original rev-1");
         assert_eq!(save_req.revision.as_deref(), Some("rev-1"));
         assert_eq!(save_req.policy.revision.as_deref(), Some("rev-1"));
     }
@@ -3615,7 +3621,10 @@ mod tests {
             Some("mutation_refused")
         );
         assert_eq!(state.active_draft().unwrap().max_rounds, 2);
-        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-1"));
+        assert_eq!(
+            state.status.as_ref().unwrap().revision.as_deref(),
+            Some("rev-1")
+        );
 
         assert!(state.request_floor_toggle());
         let (_floor_req, floor_seq) = state.begin_confirm_floor().expect("floor req");
@@ -3679,11 +3688,17 @@ mod tests {
                 status: rev2_status,
             }),
         );
-        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+        assert_eq!(
+            state.status.as_ref().unwrap().revision.as_deref(),
+            Some("rev-2")
+        );
 
         state.apply_status_result("proj-961", Some(stale_load_seq), Ok(rev1_status.clone()));
         state.apply_status_result("proj-961", None, Ok(rev1_status));
-        assert_eq!(state.status.as_ref().unwrap().revision.as_deref(), Some("rev-2"));
+        assert_eq!(
+            state.status.as_ref().unwrap().revision.as_deref(),
+            Some("rev-2")
+        );
     }
 
     #[test]

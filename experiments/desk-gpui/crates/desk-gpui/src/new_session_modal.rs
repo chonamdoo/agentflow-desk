@@ -1663,6 +1663,7 @@ impl NewSessionModal {
         }
     }
 
+    #[cfg(feature = "test-support")]
     pub fn open_modal(&mut self, cx: &mut Context<Self>) {
         self.state.modal_open = true;
         self.ensure_starter_issues_loaded(cx);

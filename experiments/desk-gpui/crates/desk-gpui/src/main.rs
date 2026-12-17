@@ -16276,10 +16276,12 @@ impl DeskApp {
                     .lock()
                     .expect("home_project_target") = Some(target);
             }
+            #[cfg(any(test, feature = "test-support"))]
             project_home_confirm::PreSendTargetKind::PersonalBot { bot_id } => {
                 self.reconcile_home_target_change(None, cx);
                 let _ = self.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
             }
+            #[cfg(any(test, feature = "test-support"))]
             project_home_confirm::PreSendTargetKind::GroupRoom { room_id } => {
                 self.reconcile_home_target_change(None, cx);
                 let _ = self.backend.ui_tx.try_send(BackendMsg::SelectRoom(room_id));
