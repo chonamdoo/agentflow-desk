@@ -1596,3 +1596,105 @@ fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
         second.len()
     );
 }
+
+#[test]
+fn recent_user_correction_survives_two_bounded_handoffs() {
+    let message = |seq, role: &str, content: &str| CompactionMessage {
+        seq,
+        role: role.to_owned(),
+        content: content.to_owned(),
+        tool_events: vec![],
+    };
+    let goal = "보고서의 표를 고쳐 줘";
+    let correction = "정정할게. 첫 표가 아니라 세 번째 표야";
+    let original = [
+        message(1, "user", goal),
+        message(
+            2,
+            "assistant",
+            "Decision: rewrite the first table with a detailed comparison of the previous and current results.",
+        ),
+    ];
+    let first = compact_structured_checkpoint(None, &original, None, 8192).render_bounded(8192);
+    assert!(first.contains("[decision #2]"));
+    let revised = [message(3, "user", correction)];
+    let full = compact_structured_checkpoint(Some(&first), &revised, None, 8192);
+    let budget = full.render_bounded(8192).len() - 1;
+    assert!(full.render_bounded(8192).contains(correction));
+    let second = compact_structured_checkpoint(Some(&first), &revised, None, budget);
+    let handoff = second.render_bounded(budget);
+    assert!(handoff.contains(correction), "{handoff}");
+    assert!(handoff.contains(goal));
+    assert!(handoff.contains("[decision #2]"));
+    assert_eq!(second, full);
+    assert!(handoff.len() <= budget);
+    let third = compact_structured_checkpoint(
+        Some(&handoff),
+        &[message(4, "assistant", "reading the working copy")],
+        None,
+        budget,
+    );
+    assert_eq!(third.watermark_seq, 4);
+    let last = third.render_bounded(budget);
+    assert_eq!(last.matches(correction).count(), 1);
+    assert!(last.contains(goal));
+    assert!(last.len() <= budget);
+}
+
+#[test]
+fn explicit_correction_has_priority_only_over_ordinary_notes() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.constraints_and_decisions.extend([
+        "[user #2] 기존 변경은 반드시 유지".to_string(),
+        "[decision #9] first draft".to_string(),
+        "[decision #11] updated after correction".to_string(),
+    ]);
+    cp.current_state_and_evidence.extend([
+        "[failure #4] failed to read input".to_string(),
+        "[user #10] 정정: 두 번째 표야".to_string(),
+    ]);
+    let budget = cp.render_raw(true).len();
+    let mut extra = cp.clone();
+    extra
+        .current_state_and_evidence
+        .push("[user #12] 좋아 진행해".to_string());
+    let handoff = extra.render_bounded(budget);
+    assert_eq!(super::parse_structured_checkpoint(&handoff), cp);
+    let tighter = cp.render_bounded(budget - 1);
+    assert!(!tighter.contains("[user #10]"));
+    assert!(tighter.contains("[failure #4]"));
+    assert_eq!(
+        super::parse_structured_checkpoint(&tighter).constraints_and_decisions,
+        cp.constraints_and_decisions
+    );
+}
+
+#[test]
+fn mere_acknowledgement_keeps_the_decision_and_its_reason() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.goal.push("[user #1] 보고서의 표를 고쳐 줘".to_string());
+    let reason = "[decision #2] keep table A because it includes the baseline";
+    cp.constraints_and_decisions.push(reason.to_string());
+    cp.current_state_and_evidence
+        .push("[user #3] 좋아 진행해".to_string());
+    let budget = cp.render_bounded(8192).len() - 1;
+    let compacted = cp.render_bounded(budget);
+    assert!(compacted.contains(reason), "{compacted}");
+    assert!(compacted.len() <= budget);
+}
+
+#[test]
+fn unrelated_correction_cannot_invalidate_database_and_cache_reasons() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.goal.push("[user #1] 보고서 작성".to_string());
+    cp.constraints_and_decisions.extend([
+        "[decision #2] choose PostgreSQL because we need transactions".to_string(),
+        "[decision #5] cache static files because they rarely change".to_string(),
+    ]);
+    cp.current_state_and_evidence
+        .push("[user #6] 정정: 파일 이름은 report_v2.md야".to_string());
+    let budget = cp.render_bounded(8192).len() - 1;
+    let handoff = cp.render_bounded(budget);
+    assert!(handoff.len() <= budget);
+    assert_eq!(super::parse_structured_checkpoint(&handoff), cp);
+}
