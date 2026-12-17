@@ -9,7 +9,15 @@ import { decisionBots, decisionModels, runVisualDecision } from "./visual-decisi
 
 const selectClass = "h-8 min-w-0 rounded-md border border-border bg-background px-2 text-xs";
 
-export function VisualDecisionPanel({ sessionId, tabId }: { sessionId: string; tabId: string }) {
+export function VisualDecisionPanel({
+  sessionId,
+  tabId,
+  blocked,
+}: {
+  sessionId: string;
+  tabId: string;
+  blocked: boolean;
+}) {
   const client = useClient();
   const ko = useI18n().lang === "ko";
   const [open, setOpen] = useState(false);
@@ -22,6 +30,9 @@ export function VisualDecisionPanel({ sessionId, tabId }: { sessionId: string; t
   const current = useRef<AbortController | null>(null);
   const bindPanel = useCallback((panel: HTMLDivElement | null) => {
     if (!panel) current.current?.abort();
+  }, []);
+  const stopWaiting = useCallback((node: HTMLSpanElement | null) => {
+    if (node) current.current?.abort();
   }, []);
   const bots = useQuery({
     queryKey: ["decision-bots"],
@@ -41,7 +52,8 @@ export function VisualDecisionPanel({ sessionId, tabId }: { sessionId: string; t
     JSON.stringify([m.provider, m.accountId, m.model]);
   const selected = models.data?.find((m) => key(m) === modelId);
   const busy = phase !== "idle";
-  const canRun = !!goal.trim() && !!selected && bots.data?.some((b) => b.botId === botId);
+  const canRun =
+    !blocked && !!goal.trim() && !!selected && bots.data?.some((b) => b.botId === botId);
   async function run() {
     if (!canRun || !selected || current.current) return;
     const controller = new AbortController();
@@ -236,7 +248,11 @@ export function VisualDecisionPanel({ sessionId, tabId }: { sessionId: string; t
             )}
           </div>
           <div className="flex h-9 items-center gap-2">
-            <span role="status" className="min-w-0 flex-1 text-muted-foreground">
+            <span
+              ref={blocked && phase === "waiting" ? stopWaiting : undefined}
+              role="status"
+              className="min-w-0 flex-1 text-muted-foreground"
+            >
               {status}
             </span>
             {busy ? (
