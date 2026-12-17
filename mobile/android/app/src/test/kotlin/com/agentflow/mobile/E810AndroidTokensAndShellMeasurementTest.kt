@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -68,21 +69,25 @@ class E810AndroidTokensAndShellMeasurementTest {
     fun edgeToEdgeReservesSystemBarsOnceAndKeepsTheDockGap() {
         var bottom by mutableStateOf(48.dp)
         var side by mutableStateOf(0.dp)
+        var keyboard by mutableStateOf(0.dp)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
+                val ime = WindowInsets(bottom = keyboard)
                 val safe = WindowInsets(top = 24.dp, right = side, bottom = bottom)
                 Scaffold(
-                    modifier = Modifier.agentFlowWindow(safe),
+                    modifier = Modifier.agentFlowWindow(AgentFlowTokens.colors.bg, safe),
                     bottomBar = {
                         AgentFlowTabBar(
                             tabs = listOf(TabSpec("홈", DsIcons.TabHome)),
                             selectedIndex = 0,
                             onSelect = {},
                             modifier = Modifier.testTag("system-dock"),
+                            imeInsets = ime,
                         )
                     },
                 ) { padding ->
-                    Box(Modifier.fillMaxSize().padding(padding).windowInsetsPadding(safe).testTag("safe-content"))
+                    Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
+                        .windowInsetsPadding(ime).testTag("safe-content"))
                 }
             }
         }
@@ -100,6 +105,45 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(content.bottom.value, dock.top.value, 0.5f)
             assertEquals(740f - nav, dock.bottom.value, 0.5f)
             assertEquals(18f, dock.bottom.value - tab.bottom.value, 0.5f)
+
+            composeRule.runOnIdle { keyboard = 300.dp }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("홈").assertDoesNotExist()
+            val typing = composeRule.onNodeWithTag("safe-content").getUnclippedBoundsInRoot()
+            assertEquals(440f, typing.bottom.value, 0.5f)
+
+            composeRule.runOnIdle { keyboard = 0.dp }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("홈").assertIsDisplayed()
+            assertEquals(content, composeRule.onNodeWithTag("safe-content").getUnclippedBoundsInRoot())
+        }
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w740dp-h360dp-land-xhdpi")
+    fun sideNavigationReservesCutoutAndKeyboardOnlyResizesContent() {
+        var keyboard by mutableStateOf(0.dp)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                val safe = WindowInsets(left = 32.dp, top = 24.dp, right = 48.dp)
+                Row(Modifier.agentFlowWindow(AgentFlowTokens.colors.bg, safe)) {
+                    Box(Modifier.width(72.dp).fillMaxSize().testTag("rail"))
+                    Box(Modifier.weight(1f).fillMaxSize().windowInsetsPadding(WindowInsets(bottom = keyboard))
+                        .testTag("detail"))
+                }
+            }
+        }
+        val rail = composeRule.onNodeWithTag("rail").getUnclippedBoundsInRoot()
+        assertEquals(32f, rail.left.value, 0.5f)
+        assertEquals(24f, rail.top.value, 0.5f)
+        assertEquals(360f, rail.bottom.value, 0.5f)
+        for (height in listOf(164, 0)) {
+            composeRule.runOnIdle { keyboard = height.dp }
+            val detail = composeRule.onNodeWithTag("detail").getUnclippedBoundsInRoot()
+            assertEquals(rail, composeRule.onNodeWithTag("rail").getUnclippedBoundsInRoot())
+            assertEquals(rail.right, detail.left)
+            assertEquals(692f, detail.right.value, 0.5f)
+            assertEquals(360f - height, detail.bottom.value, 0.5f)
         }
     }
 

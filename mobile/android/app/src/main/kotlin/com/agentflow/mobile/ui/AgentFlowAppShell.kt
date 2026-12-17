@@ -18,6 +18,7 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
@@ -25,7 +26,10 @@ import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -155,9 +159,8 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     else -> reported
 }
 
-@Composable
-internal fun Modifier.agentFlowWindow(insets: WindowInsets = WindowInsets.safeDrawing): Modifier =
-    fillMaxSize().background(AgentFlowTokens.colors.bg).windowInsetsPadding(insets)
+internal fun Modifier.agentFlowWindow(background: Color, insets: WindowInsets): Modifier =
+    fillMaxSize().background(background).windowInsetsPadding(insets)
 
 @Composable
 fun AgentFlowAppShell(
@@ -527,7 +530,7 @@ fun AgentFlowAppShell(
         }
 
     Scaffold(
-        modifier = Modifier.agentFlowWindow().onPreviewKeyEvent { event ->
+        modifier = Modifier.agentFlowWindow(tokens.bg, WindowInsets.systemBars.union(WindowInsets.displayCutout)).onPreviewKeyEvent { event ->
             if ((!event.isCtrlPressed && !event.isMetaPressed) || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             val destination = when (event.key) {
                 Key.K -> AppDestination.Search
@@ -578,7 +581,7 @@ fun AgentFlowAppShell(
                     }
                 }
             }
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.weight(1f).imePadding()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost,

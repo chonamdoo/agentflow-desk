@@ -633,11 +633,10 @@ fun AgentFlowTabBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     visible: Boolean = true,
+    imeInsets: WindowInsets = WindowInsets.ime,
 ) {
     val tokens = AgentFlowTokens.colors
-    val density = LocalDensity.current
-    val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    val showDock = visible && !imeVisible
+    val showDock = visible && imeInsets.getBottom(LocalDensity.current) == 0
 
     AnimatedVisibility(
         visible = showDock,
