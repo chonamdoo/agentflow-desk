@@ -59,8 +59,9 @@ export const draftInput = (draft: Draft): UserInputInit => ({
 
 /** Enter sends; Shift+Enter and IME composition keep typing. */
 export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
-  !e.repeat &&
-  (matchesCombo(e.nativeEvent, "enter") || matchesCombo(e.nativeEvent, "mod+enter")) &&
+  e.key === "Enter" &&
+  !e.shiftKey &&
+  ((!e.ctrlKey && !e.metaKey && !e.altKey) || matchesCombo(e.nativeEvent, "mod+enter")) &&
   !e.nativeEvent.isComposing &&
   e.keyCode !== 229 &&
   e.nativeEvent.keyCode !== 229;

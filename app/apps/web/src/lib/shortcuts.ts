@@ -123,17 +123,23 @@ export function matchesCombo(e: KeyEvent, combo: string, options?: ComboFormatOp
     return false;
   const mac = options?.mac ?? isMacPlatform();
   const parts = combo.toLowerCase().split("+");
-  const key = parts.pop();
+  let key = parts.pop();
+  if (!key && combo.endsWith("+") && parts.pop() === "") key = "+";
   if (!key) return false;
   const mod = parts.includes("mod");
   if (e.metaKey !== (mac && mod) || e.ctrlKey !== (parts.includes("ctrl") || (!mac && mod)))
     return false;
-  if (e.altKey !== parts.includes("alt") || e.shiftKey !== parts.includes("shift")) return false;
+  if (e.altKey !== parts.includes("alt")) return false;
+  const shiftedSymbol =
+    e.shiftKey && !parts.includes("shift") && key === e.key && /^[^a-z0-9.,]$/.test(key);
+  if (e.shiftKey !== parts.includes("shift") && !shiftedSymbol) return false;
   if (e.key.toLowerCase() === key) return true;
-  if (key === "\\") return e.code === "Backslash";
-  if (key === "." && mod) return e.code === "Period";
-  if (key === "," && mod) return e.code === "Comma";
   if (e.key === "Dead" && !e.altKey) return false;
+  if (!/^[!-~]$/.test(e.key)) {
+    if (key === "\\") return e.code === "Backslash";
+    if (key === "." && mod) return e.code === "Period";
+    if (key === "," && mod) return e.code === "Comma";
+  }
   return shortcutKey(e) === key;
 }
 

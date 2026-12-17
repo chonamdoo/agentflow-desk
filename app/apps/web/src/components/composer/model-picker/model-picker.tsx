@@ -273,9 +273,9 @@ export function ModelPicker({
     if (!listen || disabled) return;
     const combo = shortcut("modelPicker").combo;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || e.repeat || !matchesCombo(e, combo)) return;
+      if (e.defaultPrevented || !matchesCombo(e, combo)) return;
       e.preventDefault();
-      onShortcut();
+      if (!e.repeat) onShortcut();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

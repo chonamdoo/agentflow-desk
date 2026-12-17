@@ -114,9 +114,10 @@ export function PlanApprovalCard({
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
             onKeyDown={(e) => {
-              if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter") && !busy) {
+              if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
-                keepPlanning();
+                if (e.repeat) return;
+                if (!busy) keepPlanning();
               }
             }}
             placeholder="What should change in the plan? (optional)"

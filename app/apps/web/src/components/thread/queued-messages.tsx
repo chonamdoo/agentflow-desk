@@ -194,7 +194,10 @@ function QueuedRow({
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setDraft(null);
-                if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter")) save();
+                if (matchesCombo(e.nativeEvent, "mod+enter")) {
+                  e.preventDefault();
+                  if (!e.repeat) save();
+                }
               }}
               className="min-h-16 text-xs"
             />

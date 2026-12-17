@@ -136,6 +136,24 @@ describe("OS-aware keyboard shortcuts", () => {
       ),
     ).toBe(false);
   });
+  it("respects printed symbols and layout-specific letters", () => {
+    const e = {
+      key: "v",
+      code: "Period",
+      metaKey: true,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+    };
+    expect(matchesCombo(e, "mod+.", { mac: true })).toBe(false);
+    expect(matchesCombo({ ...e, key: "w", code: "Comma" }, "mod+,", { mac: true })).toBe(false);
+    expect(
+      matchesCombo({ ...e, key: "/", code: "Digit7", shiftKey: true }, "mod+/", { mac: true }),
+    ).toBe(true);
+    expect(
+      matchesCombo({ ...e, key: "+", code: "Equal", shiftKey: true }, "mod++", { mac: true }),
+    ).toBe(true);
+  });
   it("renders SettingsShortcuts with active OS indicator and macOS/Windows toggle", () => {
     renderWithClient(<SettingsShortcuts />);
 

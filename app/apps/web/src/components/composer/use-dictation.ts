@@ -160,9 +160,9 @@ export function useDictation({
         }
         return;
       }
-      if (!e.repeat && matchesCombo(e, combo)) {
+      if (matchesCombo(e, combo)) {
         e.preventDefault();
-        handlers.current.toggle();
+        if (!e.repeat) handlers.current.toggle();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {

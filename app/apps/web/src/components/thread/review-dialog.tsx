@@ -218,8 +218,9 @@ function ReviewForm({
             disabled={review.isPending}
             onChange={(e) => setFocus(e.target.value)}
             onKeyDown={(e) => {
-              if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter")) {
+              if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
+                if (e.repeat) return;
                 submit();
               }
             }}

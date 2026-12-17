@@ -214,8 +214,9 @@ function CommentCard({
                 e.stopPropagation();
                 cancel(sessionId, comment.id);
               }
-              if (!e.repeat && matchesCombo(e.nativeEvent, "mod+enter")) {
+              if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
+                if (e.repeat) return;
                 save(sessionId, comment.id);
               }
             }}
