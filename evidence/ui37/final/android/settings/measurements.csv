@@ -1,0 +1,29 @@
+viewport_dp,theme,action_to_enter_scene,scene,app_tabs,selected_tab,status_bottom_px,navigation_top_px,navigation_height_px,close_target_px,back_to_settings,file
+360x740,light,확인,before,3,확인,48,1384,96,,False,phone-light-before.png
+360x740,light,설정,index,0,,48,1384,96,"(592, 62, 688, 158)",False,phone-light-index.png
+360x740,light,모델 · 계정,detail,0,,48,1384,96,"(592, 62, 688, 158)",True,phone-light-detail.png
+360x740,light,system back,back,0,,48,1384,96,"(592, 62, 688, 158)",False,phone-light-back.png
+360x740,light,설정 닫기,exit,3,확인,48,1384,96,,False,phone-light-exit.png
+360x740,light,설정 → 모델 · 계정 → 스크롤,scroll,0,,48,1384,96,"(592, 62, 688, 158)",True,phone-light-scroll.png
+360x740,light,설정 닫기,closed,3,확인,48,1384,96,,False,phone-light-closed.png
+360x740,dark,확인,before,3,확인,48,1384,96,,False,phone-dark-before.png
+360x740,dark,설정,index,0,,48,1384,96,"(592, 62, 688, 158)",False,phone-dark-index.png
+360x740,dark,모델 · 계정,detail,0,,48,1384,96,"(592, 62, 688, 158)",True,phone-dark-detail.png
+360x740,dark,설정,back,0,,48,1384,96,"(592, 62, 688, 158)",False,phone-dark-back.png
+360x740,dark,system back,exit,3,확인,48,1384,96,,False,phone-dark-exit.png
+360x740,dark,설정 → 모델 · 계정 → 스크롤,scroll,0,,48,1384,96,"(592, 62, 688, 158)",True,phone-dark-scroll.png
+360x740,dark,설정 닫기,closed,3,확인,48,1384,96,,False,phone-dark-closed.png
+720x960,light,확인,before,4,확인,48,1800,120,,False,tablet-light-before.png
+720x960,light,설정,index,0,,48,1800,120,"(1312, 74, 1408, 170)",False,tablet-light-index.png
+720x960,light,모델 · 계정,detail,0,,48,1800,120,"(1312, 74, 1408, 170)",True,tablet-light-detail.png
+720x960,light,system back,back,0,,48,1800,120,"(1312, 74, 1408, 170)",False,tablet-light-back.png
+720x960,light,설정 닫기,exit,4,확인,48,1800,120,,False,tablet-light-exit.png
+720x960,light,설정 → 모델 · 계정 → 스크롤,scroll,0,,48,1800,120,"(1312, 74, 1408, 170)",True,tablet-light-scroll.png
+720x960,light,설정 닫기,closed,4,확인,48,1800,120,,False,tablet-light-closed.png
+720x960,dark,확인,before,4,확인,48,1800,120,,False,tablet-dark-before.png
+720x960,dark,설정,index,0,,48,1800,120,"(1312, 74, 1408, 170)",False,tablet-dark-index.png
+720x960,dark,모델 · 계정,detail,0,,48,1800,120,"(1312, 74, 1408, 170)",True,tablet-dark-detail.png
+720x960,dark,설정,back,0,,48,1800,120,"(1312, 74, 1408, 170)",False,tablet-dark-back.png
+720x960,dark,system back,exit,4,확인,48,1800,120,,False,tablet-dark-exit.png
+720x960,dark,설정 → 모델 · 계정 → 스크롤,scroll,0,,48,1800,120,"(1312, 74, 1408, 170)",True,tablet-dark-scroll.png
+720x960,dark,설정 닫기,closed,4,확인,48,1800,120,,False,tablet-dark-closed.png

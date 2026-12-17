@@ -1,0 +1,4 @@
+COMPOSER_JOURNEY|surface=bots_1to1_composer|card=672.0x146.0@(24.0,590.0)|input=[39.0..681.0]|pad_x=0.0|wrapper_inset=14.0|caret_empty=39.0|caret_home=39.0|caret_mid=92.0|caret_right_edge=671.0|caret_end=247.3|clamped_max=679.0|chars=115|clipping=0|overlap=0
+COMPOSER_JOURNEY|surface=bots_room_composer|card=672.0x146.0@(24.0,563.0)|input=[39.0..681.0]|pad_x=0.0|wrapper_inset=14.0|caret_empty=39.0|caret_home=39.0|caret_mid=92.0|caret_right_edge=671.0|caret_end=247.3|clamped_max=679.0|chars=115|clipping=0|overlap=0
+COMPOSER_JOURNEY|surface=thread_composer|card=672.0x146.0@(24.0,590.0)|input=[39.0..681.0]|pad_x=0.0|wrapper_inset=14.0|caret_empty=39.0|caret_home=39.0|caret_mid=104.7|caret_right_edge=669.0|caret_end=161.1|clamped_max=679.0|chars=100|clipping=0|overlap=0
+composer_real_server_journey: PASSED head=unknown server_shutdown=clean temp_cleanup=clean

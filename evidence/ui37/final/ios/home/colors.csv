@@ -1,0 +1,19 @@
+theme,card,version,surface,ink
+light,글 다듬기,reference,#e3ecff,#1f4ab4
+light,글 다듬기,before,#e5ebf5,#2a58ae
+light,글 다듬기,app,#e3ecff,#1f4ab4
+light,할 일 정리하기,reference,#def7f0,#08685b
+light,할 일 정리하기,before,#e2eee7,#0d6e3b
+light,할 일 정리하기,app,#def7f0,#08685b
+light,프로젝트 이어가기,reference,#eef2f7,#34435b
+light,프로젝트 이어가기,before,#e0ecf5,#0062a8
+light,프로젝트 이어가기,app,#eef2f7,#34435b
+dark,글 다듬기,reference,#21385d,#bed6ff
+dark,글 다듬기,before,#2a374a,#95bcff
+dark,글 다듬기,app,#21385d,#bed6ff
+dark,할 일 정리하기,reference,#133d39,#7ce7cf
+dark,할 일 정리하기,before,#253a3d,#6dd4a0
+dark,할 일 정리하기,app,#133d39,#7ce7cf
+dark,프로젝트 이어가기,reference,#202938,#d6dfed
+dark,프로젝트 이어가기,before,#253947,#70cfe8
+dark,프로젝트 이어가기,app,#202938,#d6dfed

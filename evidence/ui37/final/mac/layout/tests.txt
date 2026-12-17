@@ -1,0 +1,22 @@
+test subscription_rail::tests::subscription_rail_popup_uses_more_space_without_covering_the_anchor ... ok
+test subscription_rail::tests::subscription_rail_reserves_overflow_only_when_needed ... ok
+test tests::workspace_content_stored_pages_leave_other_capability_warnings_intact ... ok
+test subscription_rail::tests::subscription_rail_tab_stays_inside_the_popup_in_both_directions ... ok
+test theme::tests::subscription_rail_selection_and_headings_keep_contrast_in_both_modes ... ok
+test theme::tests::workspace_content_navigation_uses_shared_surface_and_readable_ink ... ok
+test provider_accounts_view::tests::subscription_rail_compact_management_keeps_errors_and_live_checks_visible ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_omits_navigation_on_empty_decks ... ok
+test subscription_rail::tests::subscription_rail_preserves_five_hour_precedence_and_unknowns ... ok
+test subscription_rail::tests::subscription_rail_summary_prefers_active_then_default_across_services ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_is_local_to_each_deck_and_leaves_other_cards_intact ... ok
+test theme::tests::workspace_content_settings_separate_navigation_target_and_row_metrics ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_clamps_the_visible_row_label_and_both_directions_after_shrink ... ok
+test tests::workspace_content_caps_settings_without_a_visible_navigation_rail ... ok
+test tests::workspace_content_models_keep_navigation_when_the_toolbar_cannot_show_it ... ok
+test provider_accounts_view::tests::subscription_rail_ignores_obsolete_percentages_and_nonmetered_accounts ... ok
+test provider_accounts_view::tests::subscription_rail_groups_only_visible_subscriptions_prioritizing_active_account ... ok
+test provider_accounts_view::tests::subscription_rail_reads_host_without_registration_and_keeps_account_boundaries ... ok
+test tests::settings_shortcuts_ssot_matches_live_app_keybindings_g77 ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 928 filtered out; finished in 0.01s
+test subscriptions_are_listed_with_provider_mode_and_label_before_account_management ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.37s

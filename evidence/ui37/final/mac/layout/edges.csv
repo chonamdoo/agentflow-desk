@@ -1,0 +1,7 @@
+theme,stage,solid_left_at_y750_pt,solid_right_at_y750_pt,solid_top_at_x210_pt,solid_bottom_at_x210_pt,rgb_x210_y738_5,rgb_x210_y739,rgb_x210_y781_5,rgb_x210_y782,rgb_x210_y782_5
+light,reference,12.5,258,739.5,781,f1f5fc,e8effe,e8effe,f1f5fc,f6f8fb
+light,before,12.5,258,739.5,781,f6f8fb,f6f8fb,f6f8fb,f6f8fb,f6f8fb
+light,after,12.5,258,739.5,781,f6f8fb,f6f8fb,f6f8fb,f6f8fb,f6f8fb
+dark,reference,12.5,258,739.5,781,192334,1e314f,1e314f,192334,161c26
+dark,before,12.5,258,739.5,781,161c26,161c26,161c26,161c26,161c26
+dark,after,12.5,258,739.5,781,161c26,161c26,161c26,161c26,161c26
