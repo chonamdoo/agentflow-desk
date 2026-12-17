@@ -2370,16 +2370,15 @@ async fn assert_memory_note_forgotten(fixture: &ServerFixture, bot_id: &str) {
 }
 
 async fn assert_memory_list_excludes_revoked(fixture: &ServerFixture, bot_id: &str) {
-    let (st, _, raw) = fixture
-        .request(
-            Method::GET,
-            &format!("/api/bots/{bot_id}/memory"),
-            Value::Null,
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{raw}");
-    assert!(raw.contains(C55_KEEP), "{raw}");
-    assert!(!raw.contains(C55_REVOKED), "{raw}");
+    for path in [
+        format!("/api/bots/{bot_id}/memory"),
+        format!("/api/bots/{bot_id}/memory/pack"),
+    ] {
+        let (st, _, raw) = fixture.request(Method::GET, &path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(raw.contains(C55_KEEP), "{path}: {raw}");
+        assert!(!raw.contains(C55_REVOKED), "{path}: {raw}");
+    }
 }
 
 fn assert_c55_delivered_memory(provider: &str, label: &str, args: &str, expect_revoked: usize) {
@@ -2409,7 +2408,23 @@ async fn assert_direct_memory_revocation_survives_offline_restore(
     let root = std::env::temp_dir().join(format!("c55-{provider}-{}", uuid::Uuid::new_v4()));
     let logs = root.join("cli-logs");
     fs::create_dir_all(&logs).expect("create cli logs");
-    let script = claude_or_codex_logging_script(&logs, &format!("c55-{provider}"));
+    let session = format!("c55-{provider}");
+    let script = match provider {
+        "agy" => mock_acp_script(&logs, "normal", &session, None, &[]),
+        "claude" | "codex" => claude_or_codex_logging_script(&logs, &session),
+        _ => panic!("unknown test harness: {provider}"),
+    };
+    let capture = |turn: usize| {
+        if provider == "agy" {
+            let rpc =
+                fs::read_to_string(logs.join(format!("rpc-{turn}.jsonl"))).expect("session log");
+            assert!(rpc.contains(r#""method":"session/new""#));
+            assert!(!rpc.contains(r#""method":"session/resume""#));
+            rpc
+        } else {
+            fs::read_to_string(logs.join(format!("args-{turn}.txt"))).expect("turn args")
+        }
+    };
     let bot_id = format!("bot-c55-{provider}");
     let other_id = format!("bot-c55-{provider}-other");
     let fixture = ServerFixture::start_with_script(root.clone(), &script).await;
@@ -2418,19 +2433,17 @@ async fn assert_direct_memory_revocation_survives_offline_restore(
         .set_test_disk_free_bytes(Some(4 * 1024 * 1024 * 1024));
 
     for (id, name) in [(&bot_id, "C55 Memory Bot"), (&other_id, "C55 Other Bot")] {
-        let (st, created, _) = fixture
-            .request(
-                Method::POST,
-                "/api/bots",
-                json!({
-                    "botId": id,
-                    "slug": id,
-                    "displayName": name,
-                    "role": "researcher",
-                    "executionMode": "single_pass"
-                }),
-            )
-            .await;
+        let mut request = json!({
+            "botId": id,
+            "slug": id,
+            "displayName": name,
+            "role": "researcher",
+            "executionMode": "single_pass"
+        });
+        if provider == "agy" && id == &bot_id {
+            request["writeMode"] = json!("workspace_write");
+        }
+        let (st, created, _) = fixture.request(Method::POST, "/api/bots", request).await;
         assert_eq!(st, StatusCode::CREATED, "{created}");
     }
     let (st_patch, patched, _) = fixture
@@ -2479,7 +2492,7 @@ async fn assert_direct_memory_revocation_survives_offline_restore(
         .to_string();
 
     send_direct_bot_turn(&fixture, &bot_id, "c55 turn 1", 1).await;
-    let args1 = fs::read_to_string(logs.join("args-1.txt")).expect("args 1");
+    let args1 = capture(1);
     assert_c55_delivered_memory(provider, "turn 1", &args1, 1);
 
     let (st_del, deleted, _) = fixture
@@ -2492,7 +2505,7 @@ async fn assert_direct_memory_revocation_survives_offline_restore(
     assert_eq!(st_del, StatusCode::OK, "{deleted}");
 
     send_direct_bot_turn(&fixture, &bot_id, "c55 turn 2", 2).await;
-    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+    let args2 = capture(2);
     assert!(
         !args2.contains(forbidden_resume),
         "{provider} turn 2 must not resume: {args2}"
@@ -2539,7 +2552,7 @@ async fn assert_direct_memory_revocation_survives_offline_restore(
     assert_memory_note_forgotten(&fixture, &bot_id).await;
 
     send_direct_bot_turn(&fixture, &bot_id, "c55 turn after restore", 1).await;
-    let args3 = fs::read_to_string(logs.join("args-3.txt")).expect("args 3");
+    let args3 = capture(3);
     assert_c55_delivered_memory(provider, "post-restore turn", &args3, 0);
 
     fixture.finish().await;
@@ -2553,6 +2566,11 @@ async fn claude_direct_memory_injection_revocation_and_offline_restore_parity_e2
 #[tokio::test]
 async fn codex_direct_memory_injection_revocation_and_offline_restore_parity_e2e() {
     assert_direct_memory_revocation_survives_offline_restore("codex", "exec\nresume\n").await;
+}
+
+#[tokio::test]
+async fn agy_direct_memory_injection_revocation_and_offline_restore_parity_e2e() {
+    assert_direct_memory_revocation_survives_offline_restore("agy", "session/resume").await;
 }
 
 const R1420_KEEP: &str = "R1420_KEEP_SENTINEL";
