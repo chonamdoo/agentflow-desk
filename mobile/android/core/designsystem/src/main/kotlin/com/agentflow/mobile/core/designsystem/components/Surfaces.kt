@@ -77,8 +77,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -668,7 +670,6 @@ fun AgentFlowTabBar(
         ) {
             Row(
                 modifier = Modifier
-                    .widthIn(max = 420.dp)
                     .fillMaxWidth()
                     .clip(capsuleShape)
                     .background(tokens.s2, capsuleShape)
@@ -719,7 +720,10 @@ private fun FloatingDockTabItem(
             .clip(itemShape)
             .background(indicatorColor, itemShape)
             .border(AgentFlowBorder.hairline, if (selected) tokens.accent else Color.Transparent, itemShape)
-            .semantics { this.selected = selected }
+            .semantics {
+                this.selected = selected
+                if (tab.badgeCount > 0) stateDescription = "대기 중 ${tab.badgeCount}건"
+            }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -758,6 +762,7 @@ fun AgentFlowTabIcon(
             modifier = modifier,
             badge = {
                 Badge(
+                    modifier = Modifier.clearAndSetSemantics {},
                     containerColor = tokens.needs,
                     contentColor = tokens.emberInk,
                 ) {

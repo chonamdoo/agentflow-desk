@@ -20,6 +20,7 @@ import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -39,6 +40,7 @@ import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.ShellScreen
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -123,8 +125,13 @@ class ShellNavigationTest {
 
     @Test
     @Config(qualifiers = "w760dp-h740dp-xhdpi")
-    fun railKeepsTheSelectedTabAfterRecreation() {
+    fun wideScreenKeepsThreeBottomTabsAndPendingCountAfterRecreation() {
         navigationRoundTrip()
+        val screen = compose.onRoot().fetchSemanticsNode().boundsInRoot
+        val tabs = compose.onAllNodes(isSelectable()).fetchSemanticsNodes().map { it.boundsInRoot }
+        assertEquals(3, tabs.size)
+        assertTrue(tabs.all { it.top > screen.center.y && it.top == tabs.first().top })
+        assertTrue(tabs.sumOf { it.width.toDouble() } > screen.width * 0.8)
         compose.onNode(hasStateDescription("대기 중 2건") and hasText("확인")).assertIsDisplayed()
         compose.onAllNodesWithText("2").assertCountEquals(0)
     }

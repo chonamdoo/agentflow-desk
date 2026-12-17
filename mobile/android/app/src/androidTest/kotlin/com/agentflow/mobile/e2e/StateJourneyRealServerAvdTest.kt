@@ -20,6 +20,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -201,6 +202,15 @@ class StateJourneyRealServerAvdTest {
             )
             assertTrue("Home must show connected status", waitForNode("연결됨", 15_000L))
             assertNoPairingPromptVisible()
+
+            val screen = composeRule.onRoot().fetchSemanticsNode().boundsInRoot
+            val bottomTabs = listOf("홈", "확인", "프로젝트").map { label ->
+                composeRule.onNode(isSelectable() and hasText(label)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            }
+            assertTrue(
+                "All top-level tabs must share the bottom row",
+                bottomTabs.all { it.top > screen.center.y && it.top == bottomTabs.first().top },
+            )
 
             composeRule.openBotsFromDrawer()
             assertTrue(
