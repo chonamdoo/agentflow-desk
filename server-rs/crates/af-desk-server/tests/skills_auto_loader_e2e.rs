@@ -3281,6 +3281,10 @@ async fn behavior_qa_follows_the_current_turn_without_reusing_the_previous_reque
             .expect("session");
         for (prompt, expected) in [
             ("입력값 검증 로직을 구현해", false),
+            ("이거 검증해줘", true),
+            ("테스트 코드 작성해줘", false),
+            ("테스트해봐", true),
+            ("단위 테스트만 해봐", false),
             ("애디 오스마니 검증법으로 검증해줘", true),
             ("문구를 다듬어줘", false),
             ("/skill:qa smoke", true),

@@ -1782,6 +1782,116 @@ fn is_meaningful_query_token(token: &str) -> bool {
     token.len() >= 3 || SHORT_DOMAIN_TOKENS.contains(&token)
 }
 
+fn is_qa_request_ending(rest: &str) -> bool {
+    let mut ending = rest.strip_prefix(['을', '를', '도', '만']).unwrap_or(rest);
+    while let Some(next) = ["좀", "한번", "다시"]
+        .iter()
+        .find_map(|adverb| ending.strip_prefix(adverb))
+    {
+        ending = next;
+    }
+    let imperative = ending.split(',').next().unwrap_or_default();
+    let command = imperative
+        .strip_prefix("진행")
+        .or_else(|| imperative.strip_prefix("실행"))
+        .unwrap_or(imperative);
+    if matches!(imperative, "진행" | "실행")
+        || [
+            "해",
+            "해줘",
+            "해주세요",
+            "해줄래",
+            "해줄래요",
+            "해봐",
+            "해봐줘",
+            "해보자",
+            "해보세요",
+            "해볼래",
+            "해볼까",
+            "해볼까요",
+            "해줘요",
+            "하자",
+            "하세요",
+            "부탁",
+            "부탁해",
+            "부탁해요",
+            "부탁드립니다",
+            "부탁드려요",
+            "부탁합니다",
+            "돌려",
+            "돌려줘",
+            "돌려주세요",
+            "돌려봐",
+        ]
+        .contains(&command)
+    {
+        return true;
+    }
+    let Some(report) = ending
+        .strip_suffix("줘")
+        .or_else(|| ending.strip_suffix("주세요"))
+    else {
+        return false;
+    };
+    let Some(result) = ["하고", "해주고", "해보고", "해서"]
+        .iter()
+        .find_map(|prefix| report.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let result = result.trim_start_matches(',');
+    let verb = ["결과를", "결과만", "결과"]
+        .iter()
+        .find_map(|prefix| result.strip_prefix(prefix));
+    matches!(
+        verb.unwrap_or(result),
+        "알려" | "보고해" | "보여" | "정리해"
+    ) || verb == Some("설명해")
+}
+
+fn korean_qa_request(sentence: &str) -> bool {
+    if [
+        "단위테스트로",
+        "단위테스트만",
+        "유닛테스트로",
+        "유닛테스트만",
+        "코드리뷰로",
+        "코드리뷰만",
+        "검증하지마",
+        "검증하지말",
+        "검증은제외",
+        "테스트하지마",
+        "테스트하지말",
+        "테스트는제외",
+        "검증법이뭐",
+        "unit테스트로",
+        "unit테스트만",
+    ]
+    .iter()
+    .any(|phrase| sentence.contains(phrase))
+    {
+        return false;
+    }
+    ["검증", "테스트"].into_iter().any(|action| {
+        sentence.match_indices(action).any(|(start, verb)| {
+            let target = &sentence[..start];
+            let rest = &sentence[start + verb.len()..];
+            let target = ["으로만", "으로", "만", "을", "를"]
+                .iter()
+                .find_map(|suffix| target.strip_suffix(suffix))
+                .unwrap_or(target);
+            let non_behavior = match action {
+                "테스트" => &["단위", "유닛", "unit"][..],
+                _ => &["입력값", "입력", "스키마", "유효성"][..],
+            };
+            !non_behavior.iter().any(|prefix| target.ends_with(prefix))
+                && !target.ends_with("왜")
+                && !target.ends_with("어떻게")
+                && is_qa_request_ending(rest)
+        })
+    })
+}
+
 pub fn requests_behavior_qa(query: &str) -> bool {
     let normalized = query
         .split_whitespace()
@@ -1789,51 +1899,18 @@ pub fn requests_behavior_qa(query: &str) -> bool {
         .join(" ")
         .to_ascii_lowercase();
     let text = normalized.trim_end_matches(['.', '!', '?']);
-    if matches!(
-        text,
-        "검증" | "검증해" | "검증해줘" | "검증해 줘" | "검증해주세요" | "행동 검증" | "동작 검증"
-    ) {
-        return true;
-    }
-    if [
-        "단위 테스트로",
-        "단위 테스트만",
-        "코드 리뷰로",
-        "코드 리뷰만",
-        "검증하지 마",
-        "검증하지 말",
-        "검증은 제외",
-        "검증법이 뭐",
-        "do not verify",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    let compact = text.replace(' ', "");
+    if text.contains("do not verify")
+        || compact.contains("번역해:")
+        || compact.contains("번역해줘:")
     {
         return false;
     }
-    text.starts_with("verify behavior ")
+    matches!(compact.as_str(), "검증" | "행동검증" | "동작검증")
+        || text.starts_with("verify behavior ")
         || text == "verify behavior"
         || text.contains("osmani-style verification")
-        || ([
-            "오스마니",
-            "실제 동작",
-            "행동 검증",
-            "동작 검증",
-            "실패 대조군",
-            "동작하는지",
-        ]
-        .iter()
-        .any(|phrase| text.contains(phrase))
-            && [
-                "검증해",
-                "검증 부탁",
-                "검증을 진행",
-                "검증하자",
-                "검증 진행",
-                "검증하세요",
-            ]
-            .iter()
-            .any(|phrase| text.contains(phrase)))
+        || compact.split(['.', '!', '?']).any(korean_qa_request)
 }
 
 fn tokenize_query(query: &str) -> Vec<String> {

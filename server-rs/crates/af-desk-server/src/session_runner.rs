@@ -4897,6 +4897,7 @@ async fn prepare_session_turn_context_with_options(
         };
     };
 
+    let mut behavior_qa_attached = false;
     let skill_mcp = if options
         .skill_mcp_permission
         .is_some_and(|perm| perm.allows_skill_mcp(IsolationScope::Session))
@@ -4925,13 +4926,23 @@ async fn prepare_session_turn_context_with_options(
         .ok()
         .flatten();
         if let Some(active) = prepared_mcp {
-            let (compact_section, _, _) =
+            let (mut compact_section, included, _) =
                 crate::agent_instructions::format_auto_skills_mcp_compact_section(
                     &injection.resolution,
                     &injection.loaded_receipt,
                     MAX_AUTO_SKILLS_PROMPT_BYTES,
                 );
             if !compact_section.is_empty() {
+                if requests_behavior_qa(prompt)
+                    && let Some(procedure) = included
+                        .into_iter()
+                        .filter_map(|index| injection.resolution.skills.get(index))
+                        .find_map(crate::skill_mcp::behavior_qa_procedure)
+                    && compact_section.len() + procedure.len() <= MAX_AUTO_SKILLS_PROMPT_BYTES
+                {
+                    compact_section.push_str(&procedure);
+                    behavior_qa_attached = true;
+                }
                 injection.prompt_section = compact_section;
                 staged_skills_dir = None;
                 Some(Arc::new(active))
@@ -4951,6 +4962,7 @@ async fn prepare_session_turn_context_with_options(
 
     if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
         let needs_full_injection = !has_resume
+            || behavior_qa_attached
             || turn_requires_full_resumed_skill_reinjection(
                 compacted_turn,
                 &current_fp,
@@ -5001,11 +5013,12 @@ async fn prepare_session_turn_context_with_options(
             skill_mcp,
         }
     } else {
-        let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
-            compacted_turn,
-            &current_fp,
-            prior_fp.as_deref(),
-        );
+        let needs_full_reinjection = behavior_qa_attached
+            || turn_requires_full_resumed_skill_reinjection(
+                compacted_turn,
+                &current_fp,
+                prior_fp.as_deref(),
+            );
         let reminder_section =
             (!needs_full_reinjection).then(|| resumed_skill_reminder_section(&injection));
         let skill_prefix = if needs_full_reinjection {
