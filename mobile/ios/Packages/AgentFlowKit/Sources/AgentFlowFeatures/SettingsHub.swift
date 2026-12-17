@@ -73,15 +73,76 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+@Observable
+final class SettingsModelLoader {
+    struct Request: Equatable {
+        let session: WorkspaceRequest
+        let profile: RemoteHostProfile?
+        let scope: DirectoryScope
+        let healthy: Bool?
+        let retry: Int
+
+        init(_ state: ConnectionState, background: Bool, retry: Int) {
+            session = WorkspaceRequest(state)
+            profile = state.requiresRepair || background ? nil : state.activeProfile
+            scope = DirectoryScope(state)
+            healthy = state.health?.ok
+            self.retry = retry
+        }
+    }
+
+    enum Outcome {
+        case loaded(WorkspaceClient.ModelSettings)
+        case failed(String)
+    }
+
+    private var current: Request?
+    private var outcome: Outcome?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    deinit { task?.cancel() }
+
+    func result(for request: Request) -> Outcome? {
+        current == request ? outcome : nil
+    }
+
+    @discardableResult
+    func start(
+        _ request: Request,
+        connection: ConnectionStore,
+        fetch: @escaping @MainActor () async throws -> WorkspaceClient.ModelSettings
+    ) -> Task<Void, Never> {
+        if request == current, let task { return task }
+        task?.cancel()
+        current = request
+        outcome = nil
+        let next = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, self?.current == request, request.scope == DirectoryScope(connection.state) else { return }
+            do {
+                guard request.profile != nil else { throw DomainError.noActiveProfile }
+                let value = try await fetch()
+                guard !Task.isCancelled, self?.current == request,
+                      request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
+                self?.outcome = .loaded(value)
+            } catch {
+                guard !Task.isCancelled, self?.current == request,
+                      request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
+                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요.")
+            }
+        }
+        task = next
+        return next
+    }
+}
+
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
     @State private var query = ""
     @State private var page: DeskPreference?
-    @State private var models: WorkspaceClient.ModelSettings?
-    @State private var failure: String?
+    @State private var loader = SettingsModelLoader()
     @State private var retry = 0
-    @State private var loadedRequest: ModelRequest?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
@@ -91,27 +152,10 @@ struct SettingsHub: View {
         _page = State(initialValue: initialPage)
     }
 
-    private struct ModelRequest: Equatable {
-        let session: WorkspaceRequest
-        let profile: RemoteHostProfile?
-        let scope: DirectoryScope
-        let healthy: Bool?
-        let retry: Int
-    }
-
     var body: some View {
         let connection = settings.connection
-        let state = connection.state
-        let request = ModelRequest(
-            session: WorkspaceRequest(state),
-            profile: state.requiresRepair || scenePhase == .background ? nil : state.activeProfile,
-            scope: DirectoryScope(state), healthy: state.health?.ok, retry: retry
-        )
-        let images = ImagePreferences(
-            settings: loadedRequest == request ? models : nil,
-            failure: loadedRequest == request ? failure : nil,
-            retry: { retry += 1 }
-        )
+        let request = SettingsModelLoader.Request(connection.state, background: scenePhase == .background, retry: retry)
+        let images = ImagePreferences(outcome: loader.result(for: request)) { retry += 1 }
         let matches = DeskPreference.matches(
             query,
             utilityModelAvailable: images.utilityModelAvailable,
@@ -149,32 +193,21 @@ struct SettingsHub: View {
         .screenBackground(palette)
         .navigationDestination(item: $page) { detail in
             settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
-                .task(id: request) { await loadModels(for: request) }
+                .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
                 .onKeyPress(.escape) {
                     page = nil
                     return .handled
                 }
         }
-        .task(id: request) { await loadModels(for: request) }
+        .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
     }
 
-    private func loadModels(for request: ModelRequest) async {
+    private func loadModels(for request: SettingsModelLoader.Request) {
         let connection = settings.connection
-        let state = connection.state
-        guard loadedRequest != request, request.scope == DirectoryScope(state), request.session.accepts(connection) else { return }
-        models = nil
-        failure = nil
-        loadedRequest = nil
-        do {
-            guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
-            let result = try await client.modelSettings()
-            guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
-            models = result
-        } catch {
-            guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
-            failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
+        loader.start(request, connection: connection) {
+            guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+            return try await client.modelSettings()
         }
-        loadedRequest = request
     }
 
     private func select(_ item: DeskPreference) {
@@ -324,6 +357,15 @@ struct ImagePreferences: View {
     let settings: WorkspaceClient.ModelSettings?
     let failure: String?
     let retry: () -> Void
+
+    init(outcome: SettingsModelLoader.Outcome?, retry: @escaping () -> Void) {
+        switch outcome {
+        case .loaded(let value): (settings, failure) = (value, nil)
+        case .failed(let message): (settings, failure) = (nil, message)
+        case nil: (settings, failure) = (nil, nil)
+        }
+        self.retry = retry
+    }
 
     var utilityModelAvailable: Bool { settings?.utilityModelAvailable == true }
     var parallelReviewAvailable: Bool { settings?.parallelReviewAvailable == true }
