@@ -1,13 +1,16 @@
-import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { PanelRight } from "lucide-react";
 import { useEffect } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
-import { useRoleSession } from "@/components/orchestration/role-chat";
+import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
+import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
+import { useI18n } from "@/lib/i18n";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
@@ -25,7 +28,7 @@ import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
-import { MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
+import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { useShellChromeMode } from "./shell-routes";
@@ -33,18 +36,7 @@ import { ShortcutsDialog, useGlobalShortcuts } from "./shortcuts";
 import { Sidebar } from "./sidebar/sidebar";
 import { SidebarRail } from "./sidebar/sidebar-rail";
 import { UpdateBanner } from "./update-banner";
-
-/** The session shown in the centre, if the current route is a thread. */
-export function useCurrentSessionId(): string | undefined {
-  const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const orchestrator = useRoleSession("orchestrator", null);
-  const pm = useRoleSession("pm", params.projectId ?? null);
-  if (params.sessionId) return params.sessionId;
-  if (pathname === "/") return orchestrator?.id;
-  if (params.projectId && pathname.endsWith("/pm")) return pm?.id;
-  return undefined;
-}
+import "@/routes/pm-start.css";
 
 function useFirstRunRedirect() {
   const { data } = useSnapshot();
@@ -66,8 +58,15 @@ export function AppShell() {
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
-  const sessionId = useCurrentSessionId();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { t } = useI18n();
+  const params = useParams({ strict: false });
+  const orchestrator = useRoleSession("orchestrator", null);
+  const pmProjectId = pathname.replace(/\/$/, "").endsWith("/pm") ? params.projectId : undefined;
+  const { session: pmSession, starterProject: pmProject } = usePmWorkspace(pmProjectId);
+  const sessionId =
+    params.sessionId ??
+    (pathname === "/" ? orchestrator?.id : pmProjectId ? pmSession?.id : undefined);
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
@@ -148,7 +147,30 @@ export function AppShell() {
               isDisconnected && "pointer-events-none opacity-60",
             )}
           >
-            {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
+            {pmProject ? (
+              <div className="pm-start-bar">
+                {shellChrome.isPhone ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <MobileNavButton />
+                    <span className="truncate font-semibold">{pmProject.name}</span>
+                  </div>
+                ) : (
+                  <AmbientTopBar key="shell-top-bar" />
+                )}
+                <Button variant="ghost" size="sm" asChild>
+                  <Link
+                    to="/projects/$projectId"
+                    params={{ projectId: pmProject.id }}
+                    search={{ tab: "work" }}
+                  >
+                    <PanelRight aria-hidden="true" />
+                    {t("pm.start.panel")}
+                  </Link>
+                </Button>
+              </div>
+            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+              <AmbientTopBar key="shell-top-bar" />
+            )}
             <HostDisconnectBanner />
             <HostModeBanner />
             <FirstRunAfBanner />
@@ -159,7 +181,12 @@ export function AppShell() {
               <Outlet />
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
-              <AmbientStatusFooter key="shell-desktop-footer" sessionActive={Boolean(sessionId)} />
+              pmProject ? null : (
+                <AmbientStatusFooter
+                  key="shell-desktop-footer"
+                  sessionActive={Boolean(sessionId)}
+                />
+              )
             ) : effectiveBottomChrome === "mobile-tabs" ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"

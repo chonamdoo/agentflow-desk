@@ -172,7 +172,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
 
-            composeRule.openBotsFromHeader()
+            composeRule.openBotsFromProjectMenu()
             assertTrue(
                 "Bot list must prioritize 개인 봇 (3 bots) and 그룹 대화 (2 rooms)",
                 waitForCondition(15_000L) {
@@ -446,7 +446,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
 
-            composeRule.openBotsFromHeader()
+            composeRule.openBotsFromProjectMenu()
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
         }

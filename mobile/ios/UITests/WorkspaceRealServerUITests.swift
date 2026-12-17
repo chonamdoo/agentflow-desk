@@ -16,6 +16,7 @@ extension XCUIApplication {
         while Date() < deadline, close.frame.width < 44 || close.frame.height < 44 {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         }
+        XCTAssertEqual(descendants(matching: .any).matching(identifier: "settings-close").count, 1)
         XCTAssertTrue(close.isHittable)
         XCTAssertGreaterThanOrEqual(close.frame.width, 44)
         XCTAssertGreaterThanOrEqual(close.frame.height, 44)
@@ -130,7 +131,8 @@ final class WorkspaceRealServerUITests: XCTestCase {
             let project = app.buttons["project-choice-\(projectId)"]
             XCTAssertTrue(project.waitForExistence(timeout: 10))
             project.tap()
-            let vision = app.buttons["프로젝트 비전"]
+            app.buttons["project-manage"].tap()
+            let vision = app.buttons["project-vision"]
             XCTAssertTrue(vision.waitForExistence(timeout: 5))
             vision.tap()
             XCTAssertTrue(editor.waitForExistence(timeout: 15))
@@ -250,6 +252,11 @@ final class WorkspaceRealServerUITests: XCTestCase {
         let project = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'project-choice-' AND label CONTAINS 'atlas-api'")).firstMatch
         XCTAssertTrue(project.waitForExistence(timeout: 10), "변경 파일 1,001개가 있는 격리 프로젝트 atlas-api가 필요합니다.")
         project.tap()
+        let manage = app.buttons["project-manage"]
+        XCTAssertTrue(manage.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["project-pm"].isHittable)
+        XCTAssertTrue(app.buttons["project-tasks"].isHittable)
+        manage.tap()
         let note = app.buttons["project-local-note"].firstMatch
         XCTAssertTrue(note.waitForExistence(timeout: 5))
         let back = app.buttons["project-detail-back"]
@@ -274,7 +281,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
         text.tap()
         text.typeText("Plan")
         app.buttons["저장"].tap()
-        app.buttons["작업과 PR"].firstMatch.tap()
+        app.buttons["project-tasks"].tap()
         XCTAssertFalse(note.exists)
         if split {
             XCTAssertTrue(projects.isHittable)
@@ -291,9 +298,10 @@ final class WorkspaceRealServerUITests: XCTestCase {
             XCTAssertTrue(project.waitForExistence(timeout: 5))
             project.tap()
         }
-        XCTAssertTrue(note.waitForExistence(timeout: 5))
-        app.buttons["작업과 PR"].firstMatch.tap()
-        app.buttons["개요"].firstMatch.tap()
+        XCTAssertTrue(manage.waitForExistence(timeout: 5))
+        app.buttons["project-tasks"].tap()
+        app.buttons["project-overview"].tap()
+        manage.tap()
         XCTAssertTrue(note.waitForExistence(timeout: 5))
         note.tap()
         XCTAssertTrue(text.waitForExistence(timeout: 5))

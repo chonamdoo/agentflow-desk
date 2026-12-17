@@ -84,6 +84,8 @@ import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.MobileQuickMenuSheet
+import com.agentflow.mobile.ui.screens.ProjectDrawer
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
 import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
@@ -670,7 +672,37 @@ fun AgentFlowAppShell(
                     } else key(activeHost.id) {
                         val selection = if (route.start == ProjectStart.LIST) projectTabSelection
                             else rememberSaveable { mutableStateOf<String?>(null) }
+                        var drawer by remember { mutableStateOf<ProjectDrawer?>(null) }
+                        fun dismiss() { drawer = null }
+                        drawer?.let { initial ->
+                            MobileQuickMenuSheet(
+                                statusPill = null,
+                                initiallyRecent = initial == ProjectDrawer.RECENT,
+                                projects = workspaceSnapshot.projects,
+                                onSearch = { dismiss(); push(AppDestination.Search) },
+                                onSession = { project, session -> dismiss(); openSession(session.sessionId, project.name) },
+                                onOpenApprovals = { dismiss(); selectTab(TopLevelTab.APPROVALS) },
+                                onOpenBots = { dismiss(); push(AppDestination.Bots) },
+                                onSelect = { id ->
+                                    dismiss()
+                                    briefingViewModel.selectProjectTarget(id)
+                                    selectTab(TopLevelTab.HOME)
+                                },
+                                disabled = briefingState.isSending,
+                                unreadCount = unread,
+                                pendingQaCount = qaState.pendingApprovalCount,
+                                estopActive = workspaceSnapshot.estop.active,
+                                onDismiss = ::dismiss,
+                                onOpenProjects = { dismiss(); selection.value = null },
+                                onOpenQaList = { dismiss(); qaViewModel.loadRequests(); push(AppDestination.QaList) },
+                                onOpenNotifications = { dismiss(); push(AppDestination.Notifications) },
+                                onOpenHalt = { dismiss(); push(AppDestination.GlobalHalt) },
+                                onOpenSettings = { dismiss(); push(AppDestination.Settings()) },
+                                onOpenPairing = { dismiss(); push(AppDestination.Pairing) },
+                            )
+                        }
                         WorkspaceScreen(
+                            onOpenDrawer = { drawer = it },
                             start = route.start,
                             splitProjects = splitProjects,
                             selected = selection.value,

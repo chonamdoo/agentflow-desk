@@ -430,6 +430,11 @@ impl InstallArtifactSource for GatedArtifactSource {
     }
 }
 
+#[test]
+fn kotlin_launch_uses_standard_io_instead_of_opening_a_socket() {
+    assert_eq!(LspLanguage::Kotlin.default_args(), ["--stdio"]);
+}
+
 #[tokio::test]
 async fn ls2_discovery_compatibility_manual_guide_and_rediscover() {
     let root = std::env::temp_dir().join(format!("af-ls2-discover-{}", Uuid::new_v4()));

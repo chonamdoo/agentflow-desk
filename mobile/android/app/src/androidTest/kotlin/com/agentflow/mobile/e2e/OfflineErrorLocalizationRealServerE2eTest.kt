@@ -109,8 +109,8 @@ class OfflineErrorLocalizationRealServerE2eTest {
             )
             scrollToAndClick(projectName)
             logSafeScreen("after_project_open")
-            if (waitForCondition(4_000L) { hasAnyNodeWithText("작업 · PR") } && !hasAnyNodeWithText(sessionTitle)) {
-                scrollToAndClick("작업 · PR")
+            if (waitForCondition(4_000L) { hasAnyNodeWithText("이슈 · PR") } && !hasAnyNodeWithText(sessionTitle)) {
+                scrollToAndClick("이슈 · PR")
             }
             assertTrue(
                 "Seeded session '$sessionTitle' must be listed under '$projectName' (labels=${safeVisibleLabels()})",

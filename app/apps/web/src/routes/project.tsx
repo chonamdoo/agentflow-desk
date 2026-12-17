@@ -50,6 +50,7 @@ import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
 import { OpenFactoryViewButton } from "@/components/factory/factory-actions";
 import { FactoryPanel } from "@/components/factory/factory-panel";
 import { ProjectGithub } from "@/components/github/project-github";
+import { usePmWorkspace } from "@/components/orchestration/role-chat";
 import { ArchivedSessionsList, SessionsList } from "@/components/project/lists";
 import { NowNext } from "@/components/project/now-next";
 import { ProjectExecution } from "@/components/project/project-execution";
@@ -113,11 +114,14 @@ export function ProjectPage({
   projectId,
   tab,
   sessionView = "active",
+  focusPm = false,
 }: {
   projectId: string;
   tab: ProjectTab;
   sessionView?: SessionView;
+  focusPm?: boolean;
 }) {
+  const { starterProject } = usePmWorkspace(focusPm ? projectId : undefined);
   const { data } = useSnapshot();
   const client = useClient();
   const queryClient = useQueryClient();
@@ -626,6 +630,15 @@ export function ProjectPage({
       });
     }
   };
+
+  if (starterProject) {
+    return (
+      <div className="pm-workspace flex min-h-0 flex-1 flex-col" data-testid="project-chat-view">
+        <AfHoldBanner projectId={effectiveAfProjId} />
+        <PmPage projectId={projectId} embedded focused />
+      </div>
+    );
+  }
 
   return (
     <>

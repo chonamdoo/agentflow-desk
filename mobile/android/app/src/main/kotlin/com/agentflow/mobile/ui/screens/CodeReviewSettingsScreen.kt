@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -12,10 +13,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -68,10 +71,15 @@ internal fun CodeReviewSettingsRoute(
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: ReviewConfigViewModel = hiltViewModel(),
+    changingConfigurations: () -> Boolean = LocalActivity.current.let { activity -> { activity?.isChangingConfigurations == true } },
     onCloseSettings: (() -> Unit)? = null,
 ) {
     val entry = rememberSaveable { UUID.randomUUID().toString() }
     LaunchedEffect(host, writable, entry) { viewModel.bind(host, writable, entry) }
+    val isChangingConfigurations by rememberUpdatedState(changingConfigurations)
+    DisposableEffect(viewModel, entry) {
+        onDispose { if (!isChangingConfigurations()) viewModel.leave(entry) }
+    }
     val state by viewModel.state.collectAsStateWithLifecycle()
     CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier, onCloseSettings)
 }
@@ -163,7 +171,7 @@ internal fun CodeReviewSettingsScreen(
                         Modifier.testTag("code-review-server-may-have-changed"),
                         tone = NoticeTone.WARN,
                     )
-                    if (!state.saving) {
+                    if (!state.saving && state.saveError?.isConflict != true && !state.requiresReload) {
                         SecondaryActionButton("최신 정책 불러오기 (입력 중인 초안은 버립니다)", viewModel::reload, Modifier.fillMaxWidth().testTag("code-review-reload-after-return"))
                     }
                 }

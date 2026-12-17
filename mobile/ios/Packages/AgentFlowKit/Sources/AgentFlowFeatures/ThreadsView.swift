@@ -650,6 +650,7 @@ public struct BotLiveRunView: View {
     @State private var lastSubmittedPrompt: String?
     @State private var lastSubmittedAttachments: [ChatAttachmentDraft] = []
     @State private var deleteAlertPresented = false
+    @State private var pauseConfirmPresented = false
     @State private var dashboardMemoryViewModel = BotDashboardMemoryViewModel()
     @State private var workspaceSheetPresentation: WorkspaceSheetPresentation?
     @State private var evidencePageSummary: BotPageSummary?
@@ -1473,6 +1474,15 @@ public struct BotLiveRunView: View {
                 lastEventAt = Date()
             }
         }
+        .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
+            Button("취소", role: .cancel) {}
+            Button(UserFacingCopy.pauseThisBotConfirmAction) {
+                onToggleBotState?(false)
+            }
+            .accessibilityIdentifier("bot-pause-confirm-button")
+        } message: {
+            Text(UserFacingCopy.pauseThisBotScopeNotice(botName: botName))
+        }
         .alert(UserFacingCopy.deleteBotConfirmTitle, isPresented: $deleteAlertPresented) {
             Button("삭제", role: .destructive) {
                 onDeleteBot?()
@@ -1946,7 +1956,11 @@ public struct BotLiveRunView: View {
             HStack(spacing: AgentFlowSpace.u2) {
                 if let onToggleBotState {
                     Button {
-                        onToggleBotState(isPaused)
+                        if isPaused {
+                            onToggleBotState(true)
+                        } else {
+                            pauseConfirmPresented = true
+                        }
                     } label: {
                         Text(botToggleBusy ? "처리 중…" : (isPaused ? UserFacingCopy.resumeBotLabel : UserFacingCopy.pauseThisBotLabel))
                             .frame(maxWidth: .infinity)

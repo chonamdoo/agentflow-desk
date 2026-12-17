@@ -1,6 +1,6 @@
 import type { Project, StarterIssueItem, UiLanguage } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { useNavigate } from "@tanstack/react-router";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -18,8 +18,8 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -31,15 +31,12 @@ import {
   canApplyUndoDraft,
   getStarterCopy,
   hasExistingDraftContent,
-  hasLatestTurnFailed,
   isSameStarterPrompt,
-  isSessionDirectlyFailed,
   isStarterIssuesAllowedForMaterial,
   resolveStarterIssueNoticeKind,
   type StarterBlockKind,
   type StarterIssueSendBlockReason,
   type StarterUndoSnapshot,
-  selectLatestProjectAgentSession,
   shouldAutoCollapseStarters,
   starterIssueFailure,
 } from "@/lib/new-session-starters";
@@ -151,8 +148,6 @@ export function NewSessionStarters({
   const authLocked = useConnectionStore((s) => draftsLocked(s) || s.auth !== "ok");
   const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
   const accountScope = useConnectionStore((s) => s.accountScope ?? "");
-  const sessions = useSnapshotData((s) => s.sessions, []);
-  const inbox = useSnapshotData((s) => s.inbox, []);
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
 
@@ -738,98 +733,20 @@ export function NewSessionStarters({
     issueNoticeKind === "none" ? null : copy.issueStatusNotices[issueNoticeKind];
 
   const remainingMobileCount = Math.max(0, copy.examples.length - 1);
-  const latestAgentSession = useMemo(
-    () =>
-      selectLatestProjectAgentSession(sessions, project, {
-        draftsLocked: authLocked,
-        hostHeld,
-        draftAccessAllowed: draftActionAllowed(draftEpoch),
-        blockKind,
-      }),
-    [sessions, project, authLocked, hostHeld, draftEpoch, blockKind],
-  );
-  const directlyFailed = useMemo(
-    () => (latestAgentSession ? isSessionDirectlyFailed(latestAgentSession, inbox) : false),
-    [latestAgentSession, inbox],
-  );
-  const shouldProbeLatestTurn =
-    latestAgentSession !== null &&
-    !directlyFailed &&
-    latestAgentSession.status === "idle" &&
-    !offline;
-  const latestTurnQuery = useQuery({
-    queryKey: [
-      "starter-failed-session",
-      project.id,
-      latestAgentSession?.id ?? "",
-      latestAgentSession?.updatedAt ?? "",
-      draftEpoch,
-      hostInstanceId,
-      accountScope,
-    ],
-    queryFn: () =>
-      client.getSessionSnapshot(latestAgentSession?.id ?? "", { turns: 1, countEarlier: false }),
-    enabled: shouldProbeLatestTurn,
-    staleTime: 30_000,
-    retry: false,
-  });
-  const latestRootThreadId =
-    latestTurnQuery.data?.session.rootThreadId ??
-    latestTurnQuery.data?.threads.find((thread) => thread.parentThreadId === null)?.id ??
-    null;
-  const probedTurnFailed =
-    shouldProbeLatestTurn &&
-    latestTurnQuery.data !== undefined &&
-    latestTurnQuery.data.session.id === latestAgentSession.id &&
-    latestTurnQuery.data.session.projectId === project.id &&
-    latestTurnQuery.data.session.updatedAt === latestAgentSession.updatedAt &&
-    hasLatestTurnFailed(latestTurnQuery.data.turns, latestRootThreadId);
-  const lastFailure =
-    latestAgentSession && (directlyFailed || probedTurnFailed) ? latestAgentSession : null;
-
   return (
     <section
       ref={mountRef}
       data-testid="new-session-starters"
+      tabIndex={-1}
       aria-label={copy.heading}
       className="mt-[var(--s4u)] w-full text-left sm:mt-[var(--s6u)]"
     >
-      {lastFailure && (
-        <div
-          data-testid="starter-failed-session-section"
-          data-project-id={project.id}
-          data-session-id={lastFailure.id}
-          className="mb-[var(--s3u)]"
-        >
-          <Link
-            to="/sessions/$sessionId"
-            params={{ sessionId: lastFailure.id }}
-            data-testid="starter-last-failure-link"
-            data-project-id={project.id}
-            data-session-id={lastFailure.id}
-            className="flex min-h-[var(--sz-control-lg)] w-full flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1_5u)] rounded-[var(--r-xl)] border border-[color-mix(in_oklch,var(--failed)_34%,var(--line))] bg-[var(--s1)] px-[var(--s4u)] py-[var(--s3u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors hover:border-[var(--line-2)] hover:bg-[var(--s2)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
-          >
-            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-[var(--s2u)]">
-              <Badge tone="failed" icon="blocked">
-                {copy.previousFailureBadge}
-              </Badge>
-              <span
-                data-testid="starter-last-failure-title"
-                className="min-w-0 flex-1 truncate text-[length:var(--t-ui)] font-medium leading-[var(--lh-ui)] text-[var(--fg)]"
-              >
-                {lastFailure.title || lastFailure.purpose}
-              </span>
-            </span>
-            <span className="inline-flex shrink-0 items-center gap-[var(--s1u)] text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-medium text-[var(--fg2)]">
-              <span>{copy.previousFailureAction}</span>
-              <ArrowUpRight
-                className="size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3)]"
-                aria-hidden="true"
-              />
-            </span>
-          </Link>
-        </div>
-      )}
+      <PreviousSessionFailure
+        project={project}
+        lang={lang}
+        blockKind={blockKind}
+        draftEpoch={draftEpoch}
+      />
       {canUndo && (
         <div
           role="status"

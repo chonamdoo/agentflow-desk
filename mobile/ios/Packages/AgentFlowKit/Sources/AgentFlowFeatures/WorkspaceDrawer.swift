@@ -1,0 +1,185 @@
+import AgentFlowDomain
+import SwiftUI
+
+struct WorkspaceDrawer: ViewModifier {
+    @Binding var quickAccessPresented: Bool
+    @Binding var searching: Bool
+    let onTarget: (ProjectSummary) -> Void
+    let orchestrator: OrchestratorStore
+    var usesHomeTarget = true
+    let connection: ConnectionStore
+    let projects: ProjectsStore?
+    let appUpdates: AppUpdateStore?
+    let unreadCount: Int
+    let qaPendingCount: Int
+    let estopActive: Bool
+    let onOpenConfirmations: () -> Void
+    let onOpenProjects: () -> Void
+    let onOpenWork: (String) -> Void
+    let onOpenWorkflow: () -> Void
+    let onOpenConnections: () -> Void
+    let onOpenDiagnostics: () -> Void
+    let onOpenProjectSession: (String, String, String) -> Void
+    let onOpenQa: () -> Void
+    let onOpenNotifications: () -> Void
+    let onOpenHalt: () -> Void
+    let onOpenSettings: () -> Void
+    let onNewSession: (ProjectSummary) -> Void
+    let onOpenBots: () -> Void
+    let onOpenSchedules: () -> Void
+    let onOpenUsage: () -> Void
+    let onOpenAppUpdates: () -> Void
+    let onPair: () -> Void
+    @State private var showingRecent = false
+    private enum ProjectAction: Identifiable {
+        case work
+        case newSession
+
+        var id: Self { self }
+    }
+
+    @State private var choosingFor: ProjectAction?
+    @State private var pendingOpenUpdatesAfterQuickAccess = false
+    @State private var pendingQuickAccessAction: HomeQuickAccessAction?
+
+    func body(content: Content) -> some View {
+        let state = orchestrator.state
+        content
+            .accessibilityHidden(quickAccessPresented)
+            .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
+                HomeQuickAccessSheet(
+                    items: HomeQuickAccessItem.items(
+                        unreadCount: unreadCount,
+                        qaPendingCount: qaPendingCount,
+                        estopActive: estopActive,
+                        activeHostLabel: connection.state.activeProfile?.label
+                    ),
+                    activeHostLabel: connection.state.activeProfile?.label,
+                    onSelect: { action in
+                        pendingQuickAccessAction = action
+                        quickAccessPresented = false
+                    },
+                    onClose: {
+                        quickAccessPresented = false
+                    },
+                    projects: projects?.state.projects ?? [],
+                    onTarget: usesHomeTarget && state.isSending ? nil : { project in
+                        onTarget(project)
+                        quickAccessPresented = false
+                    },
+                    installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
+                    availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
+                    onOpenAppUpdates: {
+                        pendingOpenUpdatesAfterQuickAccess = true
+                        quickAccessPresented = false
+                    },
+                    selectedAccount: state.selectedModel?.accountId,
+                    workspaceAvailable: connection.state.activeProfile != nil && projects != nil
+                )
+            }
+            .sheet(item: $choosingFor) { action in
+                if let projects {
+                    ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
+                        if let project { open(action, for: project) }
+                    }
+                }
+            }
+            .sheet(isPresented: $showingRecent) {
+                if let projects {
+                    NavigationStack {
+                        let recent = WorkspaceMatches.recentConversations(projects.state.projects)
+                        List {
+                            if recent.isEmpty { Text("최근 대화가 없습니다.") }
+                            ForEach(recent) { conversation in
+                                let project = conversation.project
+                                let session = conversation.session
+                                Button {
+                                    showingRecent = false
+                                    onOpenProjectSession(project.id, project.name, session.id)
+                                } label: {
+                                    NavRowLabel(title: session.title, subtitle: project.name)
+                                }
+                            }
+                        }
+                        .navigationTitle("최근 대화")
+                    }
+                }
+            }
+            .sheet(isPresented: $searching) {
+                if let projects {
+                    TranscriptSearch(store: projects, connection: connection) { session, project in
+                        searching = false
+                        onOpenProjectSession(project.id, project.name, session.id)
+                    }
+                }
+            }
+            .onChange(of: DirectoryScope(connection.state)) { _, _ in
+                quickAccessPresented = false
+                pendingQuickAccessAction = nil
+                pendingOpenUpdatesAfterQuickAccess = false
+                choosingFor = nil
+                showingRecent = false
+                searching = false
+            }
+    }
+
+    private func open(_ action: ProjectAction, for project: ProjectSummary) {
+        switch action {
+        case .work: onOpenWork(project.id)
+        case .newSession: onNewSession(project)
+        }
+    }
+
+    private func executePendingQuickAccess() {
+        if pendingOpenUpdatesAfterQuickAccess {
+            pendingOpenUpdatesAfterQuickAccess = false
+            onOpenAppUpdates()
+            return
+        }
+        guard let action = pendingQuickAccessAction else { return }
+        pendingQuickAccessAction = nil
+        switch action {
+        case .recent:
+            if connection.state.activeProfile == nil { onPair() }
+            else if projects != nil { showingRecent = true }
+            else { onOpenProjects() }
+        case .workflow:
+            onOpenWorkflow()
+        case .connections:
+            onOpenConnections()
+        case .diagnostics:
+            onOpenDiagnostics()
+        case .changes, .compose, .newTask:
+            guard connection.state.activeProfile != nil else { onPair(); return }
+            guard let projects else { onOpenProjects(); return }
+            let intent: ProjectAction = action == .changes ? .work : .newSession
+            if usesHomeTarget, let project = projects.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
+                open(intent, for: project)
+            } else {
+                choosingFor = intent
+            }
+        case .search:
+            searching = true
+        case .bots:
+            onOpenBots()
+        case .approvals:
+            onOpenConfirmations()
+        case .schedules:
+            onOpenSchedules()
+        case .usage:
+            onOpenUsage()
+        case .projects:
+            onOpenProjects()
+        case .qa:
+            onOpenQa()
+        case .notifications:
+            onOpenNotifications()
+        case .halt:
+            onOpenHalt()
+        case .settings:
+            onOpenSettings()
+        case .pair:
+            onPair()
+        }
+    }
+}

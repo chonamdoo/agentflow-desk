@@ -39,6 +39,8 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefsState
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.ui.components.NavigationGroupRow
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import java.time.LocalTime
@@ -63,6 +65,24 @@ internal enum class SettingsPage(val area: SettingsArea, val title: String, val 
     INCIDENTS(SettingsArea.SYSTEM, "안전 · 장애 이력", "장애 기록과 대응"),
     ABOUT(SettingsArea.SYSTEM, "앱 정보", "앱과 서버 버전"),
 }
+
+private val SettingsPage.icon
+    get() = when (this) {
+        SettingsPage.GENERAL -> DsIcons.Settings
+        SettingsPage.ALERTS -> DsIcons.Bell
+        SettingsPage.KEYS -> DsIcons.Keyboard
+        SettingsPage.MODELS -> DsIcons.Layers
+        SettingsPage.ACCESS -> DsIcons.Shield
+        SettingsPage.BOTS -> DsIcons.BotFace
+        SettingsPage.CHANNELS -> DsIcons.Channels
+        SettingsPage.FLOW -> DsIcons.Flow
+        SettingsPage.REVIEW -> DsIcons.Changes
+        SettingsPage.APPROVED_MEMORY -> DsIcons.CheckCircle
+        SettingsPage.COST -> DsIcons.Gauge
+        SettingsPage.DEVICES -> DsIcons.Device
+        SettingsPage.INCIDENTS -> DsIcons.Warning
+        SettingsPage.ABOUT -> DsIcons.Info
+    }
 
 @Composable
 internal fun SettingsLayerList(
@@ -109,13 +129,15 @@ internal fun SettingsIndex(
             listOf(page.title, page.detail, page.area.label).any { it.contains(query.trim(), ignoreCase = true) }
         }.groupBy { it.area }
     }
-    SettingsLayerList(onClose, modifier) {
-        item { SearchInput("설정 찾기", query, update) }
+    SettingsLayerList(onClose, modifier, spacing = Dp.Hairline) {
+        item { SearchInput("설정 검색", query, update) }
         if (groups.isEmpty()) item { Text("검색 결과가 없습니다") }
         groups.forEach { (area, pages) ->
-            item(key = area.name) { SectionLabel(area.label) }
-            pages.forEach { page ->
-                item(key = page.name) { SettingsRow(page.title, subtitle = page.detail, onClick = { open(page) }) }
+            item(key = area.name) { SectionLabel(area.label, Modifier.padding(vertical = AgentFlowSpacing.s3u)) }
+            pages.forEachIndexed { index, page ->
+                item(key = page.name) {
+                    NavigationGroupRow(page.title, page.detail, page.icon, index, pages.size, onClick = { open(page) })
+                }
             }
         }
     }

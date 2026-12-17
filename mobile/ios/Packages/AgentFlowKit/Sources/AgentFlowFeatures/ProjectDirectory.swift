@@ -36,6 +36,57 @@ struct ProjectDirectory {
     }
 }
 
+struct WorkspaceMatches {
+    struct Conversation: Identifiable {
+        struct ID: Hashable {
+            let project: String
+            let session: String
+        }
+
+        let project: ProjectSummary
+        let session: ProjectSessionSummary
+
+        var id: ID { ID(project: project.id, session: session.id) }
+    }
+
+    let projects: [ProjectSummary]
+    let conversations: [Conversation]
+
+    private static func activeConversations(_ directory: [ProjectSummary]) -> [Conversation] {
+        directory.flatMap { project in
+            project.sessions.compactMap { session -> Conversation? in
+                guard session.projectId == project.id, !session.isArchived else { return nil }
+                return Conversation(project: project, session: session)
+            }
+        }
+    }
+
+    static func recentConversations(_ directory: [ProjectSummary]) -> [Conversation] {
+        activeConversations(directory).sorted {
+            ($0.session.updatedAt ?? .distantPast) > ($1.session.updatedAt ?? .distantPast)
+        }
+    }
+
+    init(_ directory: [ProjectSummary], query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !terms.isEmpty else {
+            projects = []
+            conversations = []
+            return
+        }
+        func matches(_ value: String) -> Bool {
+            terms.allSatisfy { value.localizedStandardContains($0) }
+        }
+        projects = directory.filter { matches($0.name) }
+        let candidates = Self.activeConversations(directory).filter {
+            matches($0.project.name + " " + $0.session.title)
+        }
+        let exact = candidates.filter { $0.session.title == trimmed }
+        conversations = exact.isEmpty ? candidates : exact
+    }
+}
+
 struct WorkspaceRequest: Equatable {
     private let profileId: String?
     private let pairingAttemptId: UInt64

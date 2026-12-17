@@ -168,6 +168,47 @@ python3 tools/dev-check.py changed main
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
 - 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
 
+<a id="reclaim-merged"></a>
+
+#### 병합 뒤 산출물 보존과 작업 공간 회수
+
+병합이 끝나면 근거를 먼저 남기고, 그 작업이 소유한 작업 트리와 `/tmp/af-*`만 휴지통으로 옮깁니다. 영구 삭제는 하지 않습니다. 휴지통 비우기는 소유자가 직접 합니다.
+
+```sh
+python3 tools/reclaim-merged.py
+python3 tools/reclaim-merged.py --pr 1716 --apply
+```
+
+- 기본은 계획만 출력합니다. `--apply`를 붙여야 옮깁니다. `--pr`은 여러 번 쓸 수 있고, 없으면 끝난 PR 전체를 봅니다.
+- 기본은 `MERGED` PR만 회수합니다. 병합 없이 닫힌 PR은 `--include-closed`를 붙일 때만 회수합니다. 포크 PR은 로컬 브랜치의 주인으로 보지 않습니다.
+- PR 목록이 조회 상한(5,000건)에 닿으면 잘린 목록으로 판단하지 않고 종료 코드 2로 멈춥니다.
+- 작업 트리는 아래 조건을 모두 만족할 때만 옮깁니다. 하나라도 어기면 `keep`과 이유를 남깁니다.
+
+  | 조건 | 어길 때 이유 |
+  |---|---|
+  | 기본 체크아웃, `--repo` 작업 트리, 현재 폴더를 품은 작업 트리가 아님(`realpath` 기준) | `current-repo-or-cwd` |
+  | `git worktree lock`이 없음 | `locked` |
+  | `.codex-attachments` 또는 `server-rs/target` 아래가 아님(`realpath` 기준) | `protected-path` |
+  | 안에 다른 등록 작업 트리가 없음 | `contains-worktree` |
+  | 브랜치에 같은 저장소 PR이 있음 | `no-pr`, `detached-no-pr` |
+  | 같은 브랜치에 열린 PR이 없고 최신 PR이 회수 상태 | `open-pr`, `state-*` |
+  | 추적하지 않는 파일까지 변경 0건 | `dirty-<건수>` |
+  | 로컬 HEAD가 PR head와 같거나 그 조상(`refs/pull/<n>/head`로 복구 가능) | `local-commits-not-in-pr` |
+  | 어느 프로세스도 경로 안의 파일을 열거나 작업 폴더로 쓰거나 명령 인수(`-C <경로>`, `--root=<경로>` 포함)로 받지 않음 | `in-use` |
+  | `lsof`·`ps` 조사가 성공함 | `probe-failed` |
+
+- 사용 중 판정은 경로 경계로 비교합니다. `/tmp`와 `/private/tmp`, `/var`와 `/private/var`는 같은 경로로 봅니다.
+- `/tmp/af-<번호>*`는 아래 조건을 모두 만족할 때만 옮깁니다. 번호가 없거나 주인이 없는 폴더는 표에 넣지 않습니다.
+  - 번호가 병합된 PR 번호이거나, 그 PR이 `Closes`로 닫은 이슈이고 그 이슈가 `CLOSED`임. 제목에만 나온 번호는 주인으로 보지 않습니다(`issue-not-closed`).
+  - 등록 작업 트리가 아니고 그 안이나 밖에 작업 트리가 없음(`registered-worktree`).
+  - `.lock` 파일이 아님(`lock-file`), 보호 경로가 아님, 열린 PR이 같은 번호를 언급하지 않음(`issue-has-open-pr`), 사용 중이 아님.
+- 옮기기 직전에 작업 트리 목록·PR 상태·프로세스를 다시 조사해 같은 판정이 나올 때만 옮깁니다. 바뀌었으면 `changed-before-move:<이유>`로 남깁니다.
+- 옮기기 전에 무시된 파일 중 `*.log`, `*.jsonl`, `*receipt*`, `*evidence*`를 기록 폴더의 `evidence/<순번>-<폴더 이름>/`로 복사합니다. `/tmp/af-*` 항목도 같습니다. 파일 이름은 `git status -z`로 읽어 한글·공백을 지킵니다. 경로 밖을 가리키는 링크는 복사하지 않습니다. `target`·`node_modules`·`build`·`.build`·`.gradle`·`dist` 안은 보지 않습니다. 합계가 200 MiB를 넘으면 옮기지 않고 `evidence-over-cap-<바이트>`로 남깁니다.
+- 무시된 비밀 파일(`.env*`, `local.properties`, `*.pem`, `*.key`, `*.p12`, `*.keystore`)은 계획 표의 마지막 열에 개수로 보이고, `record.json`에 경로가 남습니다. 내용은 복사하지 않습니다.
+- 기록은 `~/.agentflow-evidence/reclaim/<시각>/`에 남습니다. `record.jsonl`은 항목마다 옮기기 전(`before-move`)과 후(`moved`), 건너뜀(`skipped`)을 바로 씁니다. `record.json`·`record.md`는 끝에 PR, 상태, 병합 SHA, PR head, 로컬 HEAD, 크기(`du -sk`), 결정, 이유와 실행 전후 여유 공간(KiB)을 씁니다. `AF_RECLAIM_LEDGER`나 `--ledger`로 위치를 바꿉니다. `record.md` 표를 병합 기록 댓글에 붙입니다.
+- 옮긴 항목은 `~/.Trash/af-reclaim-<시각>/`에 있습니다. 옮긴 작업 트리만 `git worktree remove --force`로 등록을 지웁니다. 로컬 브랜치와 공용 캐시는 지우지 않습니다. 휴지통을 비우기 전에는 여유 공간이 늘지 않습니다.
+- 시험은 `python3 tools/test-reclaim-merged.py`로 실행합니다.
+
 
 ## 주요 기능 (v0.7.14)
 

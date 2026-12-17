@@ -64,6 +64,30 @@ private final class ParityStubSigner: BiometricSigner, @unchecked Sendable {
 }
 
 final class BotParityTests: XCTestCase {
+    func testLegacyCalendarPreservesUpcomingAndDistinguishesEmptyWindow() throws {
+        let payload = """
+        {"upcoming":[
+          {"routineId":"scheduled","botId":"a","status":"upcoming","scheduledAtMs":1000},
+          {"routineId":"running","botId":"b","status":"running","scheduledAtMs":2000}
+        ]}
+        """
+        func mapped(_ json: String) throws -> ScheduleCalendarSnapshot {
+            let dto = try JSONDecoder().decode(ScheduleCalendarResponseDTO.self, from: Data(json.utf8))
+            return DtoMapper.mapScheduleCalendar(dto)
+        }
+        let legacy = try mapped(payload)
+        XCTAssertNil(legacy.calendarOccurrences)
+        XCTAssertEqual(legacy.upcomingRows.map(\.routineId), ["scheduled", "running"])
+        XCTAssertEqual(legacy.upcomingHeading, "예정 및 실행 중")
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.first)]).upcomingHeading, "예정된 실행")
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.last)]).upcomingHeading, "실행 중")
+        let empty = try mapped(payload.replacingOccurrences(of: "{\"upcoming\":", with: "{\"occurrences\":[],\"upcoming\":"))
+        XCTAssertEqual(empty.calendarOccurrences, [])
+        XCTAssertEqual(empty.upcomingRows.map(\.routineId), ["running"])
+        XCTAssertEqual(empty.upcomingHeading, "실행 중")
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: legacy.upcoming).upcomingRows, legacy.upcoming)
+    }
+
     private func makeRepo(scope: MobileScope = .standard) async throws -> LiveAgentFlowRepository {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ParityMockURLProtocol.self]
@@ -624,6 +648,49 @@ final class BotParityTests: XCTestCase {
         XCTAssertTrue(routine.isPaused)
     }
 
+    func testScheduleCalendarRangeQuerySendsWindowAndMapsOccurrences() async throws {
+        let repo = try await makeRepo(scope: .standard)
+        let recorder = ScheduleQueryRecorder()
+        ParityMockURLProtocol.configure { request in
+            let url = request.url!
+            guard url.path == "/api/schedules/calendar" else { throw URLError(.badURL) }
+            recorder.record(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
+            let json = """
+            {
+              "timezone": "Asia/Seoul",
+              "routines": [],
+              "upcoming": [],
+              "occurrences": [
+                {"id": "run:r-1", "routineId": "bot-1:rt-a", "botId": "bot-1", "botName": "딥 드릴", "title": "주간 요약", "scheduledAtMs": 1765524600000, "status": "completed", "runId": "r-1", "scheduleSummary": "매주 금 16:30"},
+                {"routineId": "bot-2:rt-b", "botId": "bot-2", "title": "아침 점검", "scheduledAtMs": 1765670400000, "status": "paused"}
+              ]
+            }
+            """
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+
+        let cal = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: 1765119600000, endMs: 1765724400000)
+        let query = recorder.last
+        XCTAssertEqual(query["startMs"], "1765119600000")
+        XCTAssertEqual(query["endMs"], "1765724400000")
+        XCTAssertEqual(query["tzOffsetMinutes"], "540")
+        XCTAssertEqual(cal.occurrences.count, 2)
+        XCTAssertEqual(cal.occurrences[0].id, "run:r-1")
+        XCTAssertEqual(cal.occurrences[0].runId, "r-1")
+        XCTAssertEqual(cal.occurrences[0].statusLabel, "완료")
+        XCTAssertEqual(cal.occurrences[1].id, "occ:bot-2:rt-b:1765670400000")
+        XCTAssertEqual(cal.occurrences[1].botName, "bot-2")
+        XCTAssertTrue(cal.occurrences[1].isPaused)
+        XCTAssertEqual(cal.occurrences[1].statusLabel, "일시정지")
+
+        _ = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540)
+        XCTAssertNil(recorder.last["startMs"])
+        XCTAssertNil(recorder.last["endMs"])
+
+        _ = try await repo.fetchScheduleCalendar(tzOffsetMinutes: 540, startMs: 1765724400000, endMs: 1765119600000)
+        XCTAssertNil(recorder.last["startMs"])
+    }
+
     func testScheduleCalendarParseCrudAndRunNow() async throws {
         XCTAssertTrue(MobileBotActionGate.canManageBotRoutines(scope: .standard, estopActive: false, hostMode: .normal))
         XCTAssertFalse(MobileBotActionGate.canManageBotRoutines(scope: .readonly, estopActive: false, hostMode: .normal))
@@ -728,6 +795,8 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(cal.routines.first?.deepDrill, true)
         XCTAssertEqual(cal.routines.last?.deepDrill, false)
         XCTAssertEqual(cal.upcoming.count, 1)
+        XCTAssertNil(cal.calendarOccurrences)
+        XCTAssertEqual(cal.upcomingRows, cal.upcoming)
 
         let parsed = try await repo.parseNaturalLanguageSchedule(text: "매일 밤 10시 딥드릴로 업스트림 기능 비교 분석", tzOffsetMinutes: 540)
         XCTAssertTrue(parsed.deepDrill)
@@ -755,5 +824,22 @@ final class BotParityTests: XCTestCase {
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "mobile_readonly")
         }
+    }
+}
+
+private final class ScheduleQueryRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: String] = [:]
+
+    func record(_ queryItems: [URLQueryItem]) {
+        lock.lock()
+        defer { lock.unlock() }
+        items = Dictionary(queryItems.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { _, last in last })
+    }
+
+    var last: [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
     }
 }

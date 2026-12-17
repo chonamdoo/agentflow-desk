@@ -1003,6 +1003,7 @@ public struct ScheduleUpcomingItem: Identifiable, Codable, Sendable, Equatable, 
     public let scheduleSummary: String
 
     public var id: String { "\(botId):\(routineId):\(scheduledAtMs)" }
+    public var isRunning: Bool { status.lowercased() == "running" }
 
     public init(
         routineId: String,
@@ -1027,15 +1028,36 @@ public struct ScheduleCalendarSnapshot: Codable, Sendable, Equatable {
     public let timezone: String
     public let routines: [BotRoutineSummary]
     public let upcoming: [ScheduleUpcomingItem]
+    public let calendarOccurrences: [ScheduleCalendarOccurrence]?
+
+    private enum CodingKeys: String, CodingKey {
+        case timezone, routines, upcoming
+        case calendarOccurrences = "occurrences"
+    }
+
+    public var occurrences: [ScheduleCalendarOccurrence] { calendarOccurrences ?? [] }
+
+    public var upcomingRows: [ScheduleUpcomingItem] {
+        guard calendarOccurrences != nil else { return upcoming }
+        return upcoming.filter(\.isRunning)
+    }
+
+    public var upcomingHeading: String {
+        guard calendarOccurrences == nil else { return "실행 중" }
+        guard upcoming.contains(where: \.isRunning) else { return "예정된 실행" }
+        return upcoming.allSatisfy(\.isRunning) ? "실행 중" : "예정 및 실행 중"
+    }
 
     public init(
         timezone: String = "Asia/Seoul",
         routines: [BotRoutineSummary] = [],
-        upcoming: [ScheduleUpcomingItem] = []
+        upcoming: [ScheduleUpcomingItem] = [],
+        occurrences: [ScheduleCalendarOccurrence]? = nil
     ) {
         self.timezone = timezone
         self.routines = routines
         self.upcoming = upcoming
+        self.calendarOccurrences = occurrences
     }
 }
 

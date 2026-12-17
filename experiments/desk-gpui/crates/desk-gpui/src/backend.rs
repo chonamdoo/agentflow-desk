@@ -131,6 +131,7 @@ pub struct ThreadLoadedPayload {
     pub project_archived: bool,
     pub project_id: Option<String>,
     pub last_user_prompt: Option<(String, String)>,
+    pub subagents: Option<desk_protocol::SubagentParentProjection>,
 }
 
 pub enum BackendMsg {
@@ -313,6 +314,7 @@ pub enum BackendMsg {
         session_id: String,
         error_code: Option<String>,
     },
+    SubagentStopFailed(Arc<desk_protocol::SubagentStopPlan>),
     ThreadLoaded {
         session_id: String,
         generation: u64,
@@ -923,7 +925,9 @@ impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
             self,
-            Self::BotsLoaded { .. }
+            Self::ThreadLoaded { .. }
+                | Self::SubagentStopFailed(_)
+                | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
                 | Self::BotImportCommitted(_)
@@ -2652,10 +2656,9 @@ impl BackendController {
     }
 
     pub fn request_thread(&self, session_id: String, generation: u64) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (Some(client), tx) = self.scoped_client() else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_session_snapshot(&session_id, None)
@@ -2696,6 +2699,7 @@ impl BackendController {
                     }
                     let provider = snap.session.provider.clone();
                     let views = build_thread_items(&snap);
+                    let subagents = Some(build_subagent_projection(&snap));
                     let work_items = snap.work_items;
                     let seq = snap.seq;
                     let archived = snap
@@ -2718,6 +2722,7 @@ impl BackendController {
                         project_archived,
                         project_id,
                         last_user_prompt,
+                        subagents,
                     })
                 });
             let _ = tx
@@ -2761,6 +2766,31 @@ impl BackendController {
                 })
                 .await;
         });
+    }
+
+    pub fn interrupt_subagent(
+        &self,
+        connection: u64,
+        plan: Arc<desk_protocol::SubagentStopPlan>,
+    ) -> bool {
+        let Some(client) = self.client_for_view(connection) else {
+            return false;
+        };
+        if client.is_session_revoked() {
+            return false;
+        }
+        let tx = self.scoped_tx(connection);
+        self.runtime.spawn(async move {
+            if tx.current()
+                && client
+                    .interrupt_session(&plan.target_session_id)
+                    .await
+                    .is_err()
+            {
+                let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
+            }
+        });
+        true
     }
 
     pub fn interrupt_session(&self, session_id: String) {
@@ -11139,6 +11169,19 @@ impl PendingHookBatch {
     }
 }
 
+pub fn build_subagent_projection(
+    snap: &SessionSnapshot,
+) -> desk_protocol::SubagentParentProjection {
+    let parent_autonomy = desk_protocol::SubagentAutonomyLevel::from_raw(
+        snap.session.autonomy.as_deref().unwrap_or_default(),
+    );
+    desk_protocol::SubagentParentProjection::from_snapshot(
+        snap,
+        desk_protocol::LiveStreamSupport::Unknown,
+        parent_autonomy,
+    )
+}
+
 pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut out = Vec::new();
     let mut dated_user_days = HashSet::new();
@@ -13207,6 +13250,78 @@ mod tests {
             created_at: "2026-11-26T20:44:00Z".to_string(),
             updated_at: "2026-11-26T20:44:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn subagent_projection_keeps_parent_autonomy_and_stops_only_the_controllable_child() {
+        use serde_json::json;
+
+        let mut session = sample_session();
+        session.autonomy = Some("supervised".to_string());
+        let child = |id: &str, controllable: bool| {
+            let mut v = json!({"kind":"subagent","id":id,"status":"in_progress","childThreadId":format!("child-{id}"),"description":format!("작업 {id}")});
+            if controllable {
+                v["controllable"] = json!(true);
+                v["controlSessionId"] = json!(format!("ctl-{id}"));
+            }
+            make_record("t1", 1, serde_json::from_value(v).unwrap())
+        };
+        let snap = SessionSnapshot {
+            seq: 1,
+            session,
+            project_archived: false,
+            threads: vec![],
+            turns: vec![],
+            items: vec![
+                child("a", true),
+                child("b", false),
+                make_record(
+                    "t1",
+                    2,
+                    serde_json::from_value(json!({"kind":"assistant_message","id":"m1","text":"부모 결과","status":"completed"})).unwrap(),
+                ),
+            ],
+            work_items: vec![],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        let projection = build_subagent_projection(&snap);
+        assert_eq!(
+            projection.parent_autonomy,
+            desk_protocol::SubagentAutonomyLevel::Supervised
+        );
+        assert_eq!(
+            projection.provider_support,
+            desk_protocol::LiveStreamSupport::Unknown
+        );
+        assert_eq!(projection.parent_final_result.as_deref(), Some("부모 결과"));
+        let mut coord = desk_protocol::SubagentControlCoordinator::from_projection(projection);
+        let ctx = desk_protocol::SubagentStopContext {
+            session_id: "sess-1".to_string(),
+            parent_thread_id: coord.projection().root_thread_id.clone(),
+            parent_autonomy: coord.projection().parent_autonomy,
+            is_read_only_client: false,
+            auth_revoked: false,
+            connected: true,
+        };
+        let plan = coord.request_stop_child("child-a", &ctx).expect("stop a");
+        assert_eq!(plan.target_session_id, "ctl-a");
+        assert_eq!(
+            coord.request_stop_child("child-b", &ctx),
+            Err(desk_protocol::SubagentStopDenial::ObservationOnly)
+        );
+        assert_eq!(coord.side_effect_count(), 1);
+        coord.set_connected(false);
+        assert_eq!(
+            coord.request_stop_child("child-a", &ctx),
+            Err(desk_protocol::SubagentStopDenial::Offline)
+        );
+        coord.set_connected(true);
+        coord.reconcile_projection(build_subagent_projection(&snap));
+        assert!(coord.is_stopping("child-a"));
+        assert_eq!(coord.projection().running_children_count(), 2);
+        assert_eq!(coord.side_effect_count(), 1);
     }
 
     #[test]

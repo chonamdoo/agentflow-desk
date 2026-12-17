@@ -61,8 +61,8 @@ class DeepLinkRecreationRealServerE2eTest {
             waitForScrollableText(expectedProject, timeoutMs = 20_000L)
             scrollToAndClick(expectedProject)
 
-            waitForScrollableText("작업 · PR", timeoutMs = 15_000L)
-            scrollToAndClick("작업 · PR")
+            waitForScrollableText("이슈 · PR", timeoutMs = 15_000L)
+            scrollToAndClick("이슈 · PR")
 
             waitForScrollableText(expectedSession, timeoutMs = 20_000L)
             scrollToAndClick(expectedSession)

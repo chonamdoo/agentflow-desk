@@ -545,57 +545,79 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     expect(link.textContent).not.toContain("$0.00");
   });
 
-  it("auto-focuses Home orchestrator StartComposer on desktop initial mount even after checkingDrafts unlocks", async () => {
-    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
-    renderWithClient(<StartComposer kind="orchestrator" projectId={null} />, createMockClient(), {
-      withRouter: true,
-    });
-    const ta = await screen.findByRole("textbox");
-    expect(document.activeElement).not.toBe(ta);
-    act(() => {
-      useConnectionStore.setState({ checkingDrafts: false });
-    });
-    await waitFor(() => expect(document.activeElement).toBe(ta));
-  });
+  it.each(["orchestrator", "pm"] as const)(
+    "auto-focuses %s StartComposer on desktop initial mount even after checkingDrafts unlocks",
+    async (kind) => {
+      useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
+      renderWithClient(
+        <StartComposer
+          kind={kind}
+          focusedStart={kind === "pm"}
+          projectId={kind === "pm" ? "p-storefront" : null}
+        />,
+        createMockClient(),
+        {
+          withRouter: true,
+        },
+      );
+      const ta = await screen.findByRole("textbox");
+      expect(document.activeElement).not.toBe(ta);
+      act(() => {
+        useConnectionStore.setState({ checkingDrafts: false });
+      });
+      await waitFor(() => expect(document.activeElement).toBe(ta));
+    },
+  );
 
-  it("never steals user focus or modal focus when StartComposer unlocks after checkingDrafts", async () => {
-    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
-    const first = renderWithClient(
-      <>
-        <button type="button" data-testid="other-focusable">
-          Other
-        </button>
-        <StartComposer kind="orchestrator" projectId={null} />
-      </>,
-      createMockClient(),
-      { withRouter: true },
-    );
-    const otherBtn = await screen.findByTestId("other-focusable");
-    otherBtn.focus();
-    expect(document.activeElement).toBe(otherBtn);
-    act(() => {
-      useConnectionStore.setState({ checkingDrafts: false });
-    });
-    expect(document.activeElement).toBe(otherBtn);
-    first.unmount();
+  it.each(["orchestrator", "pm"] as const)(
+    "never steals user focus or modal focus when %s StartComposer unlocks after checkingDrafts",
+    async (kind) => {
+      useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
+      const first = renderWithClient(
+        <>
+          <button type="button" data-testid="other-focusable">
+            Other
+          </button>
+          <StartComposer
+            kind={kind}
+            focusedStart={kind === "pm"}
+            projectId={kind === "pm" ? "p-storefront" : null}
+          />
+        </>,
+        createMockClient(),
+        { withRouter: true },
+      );
+      const otherBtn = await screen.findByTestId("other-focusable");
+      otherBtn.focus();
+      expect(document.activeElement).toBe(otherBtn);
+      act(() => {
+        useConnectionStore.setState({ checkingDrafts: false });
+      });
+      expect(document.activeElement).toBe(otherBtn);
+      first.unmount();
 
-    useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
-    renderWithClient(
-      <>
-        <div role="dialog" aria-modal="true" data-testid="open-modal">
-          Modal
-        </div>
-        <StartComposer kind="orchestrator" projectId={null} />
-      </>,
-      createMockClient(),
-      { withRouter: true },
-    );
-    const ta = await screen.findByRole("textbox");
-    act(() => {
-      useConnectionStore.setState({ checkingDrafts: false });
-    });
-    expect(document.activeElement).not.toBe(ta);
-  });
+      useConnectionStore.setState({ auth: "ok", checkingDrafts: true });
+      renderWithClient(
+        <>
+          <div role="dialog" aria-modal="true" data-testid="open-modal">
+            Modal
+          </div>
+          <StartComposer
+            kind={kind}
+            focusedStart={kind === "pm"}
+            projectId={kind === "pm" ? "p-storefront" : null}
+          />
+        </>,
+        createMockClient(),
+        { withRouter: true },
+      );
+      const ta = await screen.findByRole("textbox");
+      act(() => {
+        useConnectionStore.setState({ checkingDrafts: false });
+      });
+      expect(document.activeElement).not.toBe(ta);
+    },
+  );
 
   it("links project title in AmbientTopBar back to /projects/$projectId when no session is active", async () => {
     const client = createMockClient();

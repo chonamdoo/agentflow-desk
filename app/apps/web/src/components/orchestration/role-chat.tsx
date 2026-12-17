@@ -1,6 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUp } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { ArrowUp, ChevronDown, SlidersHorizontal } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -23,6 +24,7 @@ import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
 import { Button } from "@/components/ui/button";
 import { HomeProjectRequestCard, HomeProjectTargetPicker } from "@/components/ui/design-system";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useClient } from "@/lib/api";
 import type { OrchestrationRole } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
@@ -70,8 +72,19 @@ export function useRoleSession(
   }, undefined);
 }
 
+export function usePmWorkspace(projectId: string | undefined) {
+  const project = useProject(projectId);
+  const session = useRoleSession("pm", projectId ?? null);
+  const starterProject =
+    projectId && project && !session && !project.archivedAt && !project.killSwitch
+      ? project
+      : undefined;
+  return { session, starterProject };
+}
+
 export function StartComposer({
   kind: role,
+  focusedStart = false,
   projectId,
   homeController,
   pinnedBanner,
@@ -79,6 +92,7 @@ export function StartComposer({
   onSendSuccess,
 }: {
   kind: OrchestrationRole;
+  focusedStart?: boolean;
   projectId: string | null;
   homeController?: HomeProjectRequestController;
   pinnedBanner?: ReactNode;
@@ -119,6 +133,13 @@ export function StartComposer({
   } | null>(null);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
+  const roleDefaults = snapshot?.settings.providers[role];
+  const configuredProvider = project?.defaultProvider ?? roleDefaults?.provider;
+  const providerLabel =
+    !configuredProvider || configuredProvider === "auto"
+      ? t("pm.start.auto")
+      : (snapshot?.runner.providers.find((item) => item.id === configuredProvider)?.displayName ??
+        configuredProvider);
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
@@ -374,16 +395,34 @@ export function StartComposer({
       <ComposerBox
         draftKey={key}
         placeholder={t(
-          isEmptyOrchestratorProjects
-            ? "composer.placeholder.orchestratorEmpty"
-            : composerPlaceholderKeys[role],
+          focusedStart
+            ? "pm.start.placeholder"
+            : isEmptyOrchestratorProjects
+              ? "composer.placeholder.orchestratorEmpty"
+              : composerPlaceholderKeys[role],
         )}
+        attachText={focusedStart ? t("pm.start.attach") : undefined}
+        beforeAttach={
+          focusedStart && project ? (
+            <Button variant="ghost" size="icon" className="pm-options" asChild>
+              <Link
+                to="/projects/$projectId"
+                params={{ projectId: project.id }}
+                search={{ tab: "settings" }}
+                aria-label={t("project.settingsBtn")}
+              >
+                <SlidersHorizontal aria-hidden="true" />
+              </Link>
+            </Button>
+          ) : undefined
+        }
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
-        focusOnMount={role === "orchestrator" && !drawerNav}
+        projectStart={focusedStart}
+        focusOnMount={(role === "orchestrator" || focusedStart) && !drawerNav}
         combobox={
           suggestions.open
             ? {
@@ -419,7 +458,37 @@ export function StartComposer({
           </>
         }
         options={
-          activeHomeController ? (
+          focusedStart && project ? (
+            <>
+              <Button variant="ghost" size="sm" className="pm-provider" asChild>
+                <Link to="/settings/$section" params={{ section: "providers" }}>
+                  <span className="truncate">
+                    {[
+                      providerLabel,
+                      project.defaultModel ??
+                        (!project.defaultProvider ? roleDefaults?.model : null),
+                      project.defaultEffort ??
+                        (!project.defaultProvider ? roleDefaults?.effort : null),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || t("project.settingsBtn")}
+                  </span>
+                  <ChevronDown aria-hidden="true" />
+                </Link>
+              </Button>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button variant="ghost" size="sm" type="button" className="pm-permission">
+                    {t("role.readonly")}
+                    <ChevronDown aria-hidden="true" />
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" side="top" aria-label={t("role.readonly")}>
+                  {t("role.readonlyTip")}
+                </PopoverContent>
+              </Popover>
+            </>
+          ) : activeHomeController ? (
             <div className="flex min-w-0 flex-1 items-center">
               <HomeProjectTargetPicker
                 projects={activeHomeController.projects}
@@ -431,16 +500,18 @@ export function StartComposer({
           ) : undefined
         }
         footer={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
-            <span
-              className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
-              data-testid="role-first-message-hint"
-            >
-              {t("role.firstMessageStarts", {
-                role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
-              })}
-            </span>
-          </div>
+          focusedStart ? undefined : (
+            <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
+              <span
+                className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+                data-testid="role-first-message-hint"
+              >
+                {t("role.firstMessageStarts", {
+                  role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
+                })}
+              </span>
+            </div>
+          )
         }
       >
         <Button
@@ -449,9 +520,11 @@ export function StartComposer({
           data-composer-submit=""
           onClick={() => void submit()}
           disabled={!canSend || isBusy}
-          aria-label={t("role.send")}
+          aria-label={t(focusedStart ? "pm.start.send" : "role.send")}
         >
-          <span className="message-submit-label">{t("role.send")}</span>
+          <span className="message-submit-label">
+            {t(focusedStart ? "pm.start.send" : "role.send")}
+          </span>
           <ArrowUp />
         </Button>
       </ComposerBox>
@@ -461,6 +534,7 @@ export function StartComposer({
 
 export function RoleChat({
   kind: role,
+  focusedStart = false,
   projectId,
   empty,
   hideHeader = false,
@@ -472,6 +546,7 @@ export function RoleChat({
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
+  focusedStart?: boolean;
   empty: (draftKey: string, isComposing: boolean) => ReactNode;
   hideHeader?: boolean;
   hideDesktopHeader?: boolean;
@@ -570,6 +645,7 @@ export function RoleChat({
         {starters}
       </div>
       <StartComposer
+        focusedStart={focusedStart}
         kind={role}
         projectId={projectId}
         homeController={isHome ? homeController : undefined}

@@ -149,13 +149,16 @@ private struct SettingsCloseAction: ToolbarContent {
 
     private var closeItem: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
-            AgentFlowCircleIconButton(
-                systemName: "xmark",
-                accessibilityLabel: "설정 닫기",
-                accessibilityIdentifier: "settings-close",
-                action: close
-            )
-            .keyboardShortcut("w", modifiers: .command)
+            HStack(spacing: 0) {
+                AgentFlowCircleIconButton(
+                    systemName: "xmark",
+                    accessibilityLabel: "설정 닫기",
+                    accessibilityIdentifier: "settings-close",
+                    action: close
+                )
+                .keyboardShortcut("w", modifiers: .command)
+            }
+            .accessibilityElement(children: .contain)
         }
     }
 }

@@ -4,9 +4,9 @@ import {
   type TranscriptSearchRole,
 } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Loader2, SearchX, TextSearch } from "lucide-react";
+import { Loader2, Search, SearchX, TextSearch, X } from "lucide-react";
 import type * as React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { EmptyState, Hotkey } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { OwnerSearchResults } from "@/components/recall/recall-panels";
@@ -14,6 +14,13 @@ import { SnippetText } from "@/components/search/snippet-text";
 import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { FilterChip } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -26,7 +33,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
-import { useProject, useSession, useSnapshotData } from "@/lib/queries";
+import { useProject, useSession, useSessionLookups, useSnapshotData } from "@/lib/queries";
 import { getRecallCopy } from "@/lib/recall";
 import {
   hitKindLabel,
@@ -36,7 +43,9 @@ import {
   useDebouncedValue,
   useTranscriptSearchPages,
 } from "@/lib/search";
+import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
+import { useResolvedTheme } from "@/stores/theme";
 import { PageHeader } from "./page-header";
 
 const PAGE = 50;
@@ -69,7 +78,15 @@ function HitBadge({ children }: { children: string }) {
   );
 }
 
-function HitRow({ hit, terms }: { hit: TranscriptSearchHit; terms: string[] }) {
+function HitRow({
+  hit,
+  terms,
+  onOpen,
+}: {
+  hit: TranscriptSearchHit;
+  terms: string[];
+  onOpen?: () => void;
+}) {
   const session = useSession(hit.sessionId);
   const project = useProject(session?.projectId);
   const { t } = useI18n();
@@ -79,6 +96,16 @@ function HitRow({ hit, terms }: { hit: TranscriptSearchHit; terms: string[] }) {
       to="/sessions/$sessionId"
       params={{ sessionId: hit.sessionId }}
       search={hitLinkSearch(hit)}
+      onClick={(event) => {
+        if (
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey &&
+          event.button === 0
+        )
+          onOpen?.();
+      }}
       className="lrow block px-4 py-3.5 no-underline focus-visible:bg-[var(--s2,var(--accent))]/65 focus-visible:outline-none"
     >
       <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
@@ -112,11 +139,37 @@ function HitRow({ hit, terms }: { hit: TranscriptSearchHit; terms: string[] }) {
   );
 }
 
-function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }) {
+function Results({
+  q,
+  filters,
+  provider,
+  onOpen,
+}: {
+  q: string;
+  filters: TranscriptSearchFilters;
+  provider?: string;
+  onOpen?: () => void;
+}) {
   const { t } = useI18n();
-  const { hits, query, error, offline, unauthorized, searching, hasMore, loadingMore, loadMore } =
-    useTranscriptSearchPages(q, { ...filters, limit: PAGE });
-  const scopeKey = `${q}\0${filters.projectId ?? ""}\0${filters.role ?? ""}\0${filters.includeArchived === false ? "0" : "1"}`;
+  const {
+    hits: pageHits,
+    query,
+    error,
+    offline,
+    unauthorized,
+    searching,
+    hasMore,
+    loadingMore,
+    loadMore,
+  } = useTranscriptSearchPages(q, { ...filters, limit: PAGE });
+  const records = useSessionLookups(
+    provider && pageHits ? pageHits.map((hit) => hit.sessionId) : [],
+  );
+  const hits = provider
+    ? pageHits?.filter((hit) => records.get(hit.sessionId)?.provider === provider)
+    : pageHits;
+  const unresolved = provider && pageHits?.some((hit) => !records.get(hit.sessionId)?.provider);
+  const scopeKey = `${provider ?? ""}\0${q}\0${filters.projectId ?? ""}\0${filters.role ?? ""}\0${filters.includeArchived === false ? "0" : "1"}`;
   const [locationState, setLocationState] = useState<{ scopeKey: string; value: string }>({
     scopeKey,
     value: ALL,
@@ -126,17 +179,29 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
 
   if (!q.trim()) {
     return (
-      <div className="space-y-4">
-        <EmptyState icon={<TextSearch />} title={t("search.emptyTitle")} className="py-16">
-          {t("search.emptyBody")}
-        </EmptyState>
+      <div className="flex flex-col items-center gap-[calc(var(--s2_5u)+var(--border-hairline))] px-[var(--s3_5u)] py-[var(--s7u)] text-center">
+        <span className="mb-[var(--s1u)] grid size-[var(--s8u)] place-items-center rounded-[var(--r-xl)] bg-[var(--tile-bg)] text-[var(--tile-fg)]">
+          <Search
+            size={shellMetrics.transcriptSearch.iconSize}
+            strokeWidth={shellMetrics.transcriptSearch.iconStroke}
+          />
+        </span>
+        <h2 className="text-base font-bold">
+          {t(onOpen ? "search.dialogTitle" : "search.emptyTitle")}
+        </h2>
+        <p className="text-[length:var(--search-label,var(--t-ui))] leading-[1.65] text-fg3">
+          {t(onOpen ? "search.dialogBody" : "search.emptyBody")}
+        </p>
         <div
-          className="flex flex-wrap items-center justify-center gap-1.5"
+          className="flex flex-wrap justify-center gap-[var(--s1u)]"
           data-testid="search-location-chips"
         >
           {SEARCHABLE_LOCATIONS.map((label) => (
-            <span key={label} className="chip font-mono text-3xs">
-              {label}
+            <span
+              key={label}
+              className="rounded-[var(--r-pill)] bg-s2 px-[var(--s2_5u)] py-[var(--s1u)] text-xs leading-[1.55] text-fg3"
+            >
+              {t(`search.${label}`)}
             </span>
           ))}
         </div>
@@ -166,9 +231,9 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       </div>
     );
   }
-  if (hits.length === 0 && !hasMore) {
+  if (hits.length === 0 && !hasMore && !unresolved) {
     const filtered = Boolean(
-      filters.projectId || filters.role || filters.includeArchived === false,
+      provider || filters.projectId || filters.role || filters.includeArchived === false,
     );
     return (
       <EmptyState icon={<SearchX />} title={t("search.noMatchesTitle")} className="py-16">
@@ -190,6 +255,16 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
 
   return (
     <div className={searching ? "opacity-70 transition-opacity" : undefined}>
+      {provider && hasMore && (
+        <p role="status" className="text-xs text-fg3">
+          {t("search.loadedOnly")}
+        </p>
+      )}
+      {unresolved && (
+        <p role="status" className="text-xs text-fg3">
+          {t("search.unknownProvider")}
+        </p>
+      )}
       {locationCounts.size > 0 && (
         <div
           className="mb-3 flex flex-wrap items-center gap-1.5"
@@ -211,7 +286,7 @@ function Results({ q, filters }: { q: string; filters: TranscriptSearchFilters }
       )}
       <div data-testid="search-results-list" className="lst">
         {visibleHits.map((hit) => (
-          <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} terms={terms} />
+          <HitRow key={`${hit.sessionId}:${hit.itemId}`} hit={hit} terms={terms} onOpen={onOpen} />
         ))}
       </div>
       {hasMore && (
@@ -372,5 +447,196 @@ export function SearchPage({ q, filters }: { q: string; filters: TranscriptSearc
         </div>
       </div>
     </>
+  );
+}
+
+function SearchFilter({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string | undefined;
+  options: { id: string; label: string }[];
+  onChange: (value: string | undefined) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className={fieldClass}>
+      {label}
+      <Select
+        value={value ? `id:${value}` : ALL}
+        onValueChange={(v) => onChange(v === ALL ? undefined : v.slice(3))}
+      >
+        <SelectTrigger
+          aria-label={label}
+          className="w-full min-w-0 border-line bg-bg ps-[calc(var(--s2_5u)+var(--border-hairline))] py-[calc(var(--s2u)+var(--border-hairline))] text-sm font-[number:var(--search-field-weight)] leading-[1.55] data-[size=default]:h-auto pointer-coarse:min-h-[var(--sz-control-lg)] [&>svg]:size-[var(--search-icon)] [&>svg]:text-fg2"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={ALL}>{t("search.any")}</SelectItem>
+          {options.map(({ id, label }) => (
+            <SelectItem key={id} value={`id:${id}`}>
+              {label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
+const fieldClass =
+  "grid min-w-0 grid-cols-1 gap-[var(--search-field-gap)] text-[length:var(--search-label)] leading-[1.55] font-semibold";
+
+export function TranscriptSearchDialog({
+  onClose,
+  trigger,
+}: {
+  onClose: () => void;
+  trigger: React.RefObject<HTMLButtonElement | null>;
+}) {
+  const { t } = useI18n();
+  const [text, setText] = useState("");
+  const q = useDebouncedValue(text.trim(), 200);
+  const inputId = useId();
+  const [projectId, setProject] = useState<string>();
+  const [provider, setProvider] = useState<string>();
+  const projects = useSnapshotData((s) => s.projects, []);
+  const providers = useSnapshotData((s) => s.runner.providers, []);
+  const sessions = useSnapshotData((s) => s.sessions, []);
+  const labels = new Map(providers.map((p) => [p.id, p.displayName]));
+  for (const s of sessions) {
+    if (s.provider && !labels.has(s.provider)) labels.set(s.provider, s.provider);
+  }
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const ready = text.trim() === q;
+  function navigateResults(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (
+      event.nativeEvent.isComposing ||
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      !ready
+    )
+      return;
+    const links = Array.from(list.current?.querySelectorAll<HTMLAnchorElement>("a[href]") ?? []);
+    if (!links.length) return;
+    const index = event.target instanceof HTMLAnchorElement ? links.indexOf(event.target) : -1;
+    if (index === -1 && event.target !== input.current) return;
+    if (event.key === "Enter" && index === -1) {
+      event.preventDefault();
+      links[0]?.click();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next =
+        event.key === "ArrowDown"
+          ? (index + 1) % links.length
+          : index <= 0
+            ? links.length - 1
+            : index - 1;
+      links[next]?.focus();
+    }
+  }
+  const sizes = shellMetrics.transcriptSearch;
+  const theme = useResolvedTheme();
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <DialogContent
+        className="gap-0 overflow-x-hidden rounded-[var(--r-lg)] border border-line bg-bg p-0 pb-0 ring-0 sm:max-w-[min(var(--search-width),calc(100%-2rem))]"
+        style={
+          {
+            ...glassDialogStyle(theme),
+            "--search-width": `${sizes.width}px`,
+            "--search-label": `${sizes.label}px`,
+            "--search-field-weight": sizes.fieldWeight,
+            "--search-icon": `${sizes.iconSize}px`,
+            "--search-field-gap": `${sizes.labelGap}px`,
+          } as React.CSSProperties
+        }
+        overlayStyle={{ backgroundColor: shellMetrics.glassDialog.scrim[theme] }}
+        showCloseButton={false}
+        aria-describedby={undefined}
+        onKeyDown={navigateResults}
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          input.current?.focus();
+        }}
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          trigger.current?.focus();
+        }}
+      >
+        <DialogHeader className="flex-row items-center justify-between border-b border-line bg-s1 px-[var(--s5u)] py-[var(--s3_5u)]">
+          <DialogTitle className="text-base font-bold">{t("search.dialogTitle")}</DialogTitle>
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-9 w-[var(--sz-control-lg)] pointer-coarse:h-[var(--sz-control-lg)]"
+              aria-label={t("search.close")}
+            >
+              <X className="size-[var(--search-icon)]" strokeWidth={sizes.iconStroke} />
+            </Button>
+          </DialogClose>
+        </DialogHeader>
+        <div
+          className="grid min-w-0 grid-cols-1 gap-[var(--s3_5u)]"
+          style={{ padding: `${sizes.verticalInset}px ${sizes.horizontalInset}px` }}
+        >
+          <label htmlFor={inputId} className={fieldClass}>
+            {t("search.dialogLabel")}
+            <Input
+              ref={input}
+              id={inputId}
+              type="search"
+              maxLength={200}
+              className="h-10 border-line bg-bg px-[calc(var(--s2_5u)+var(--border-hairline))] font-[number:var(--search-field-weight)] leading-[1.55] focus-visible:border-line focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-action focus-visible:outline-offset-1 focus-visible:ring-0 md:text-sm pointer-coarse:h-[var(--sz-control-lg)]"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              placeholder={t("search.dialogPlaceholder")}
+            />
+          </label>
+          <div className="grid min-w-0 grid-cols-2 gap-[calc(var(--s3u)+var(--border-hairline))]">
+            <SearchFilter
+              label={t("search.projectAria")}
+              value={projectId}
+              options={projects.map((p) => ({ id: p.id, label: p.name }))}
+              onChange={setProject}
+            />
+            <SearchFilter
+              label={t("search.provider")}
+              value={provider}
+              options={Array.from(labels, ([id, label]) => ({ id, label }))}
+              onChange={setProvider}
+            />
+          </div>
+          <div
+            ref={list}
+            className="min-w-0 overflow-y-auto"
+            style={{ maxHeight: `${sizes.resultsViewportPercent}dvh` }}
+          >
+            {ready ? (
+              <Results q={q} filters={{ projectId }} provider={provider} onOpen={onClose} />
+            ) : (
+              <Skeleton className="h-12 w-full" />
+            )}
+          </div>
+          <small className="mt-[var(--s1u)] text-xs leading-[1.6] text-fg3">
+            {t("search.dialogKeys")}
+          </small>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }

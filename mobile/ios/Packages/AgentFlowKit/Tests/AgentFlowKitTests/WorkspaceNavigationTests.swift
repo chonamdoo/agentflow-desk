@@ -6,6 +6,20 @@ import XCTest
 
 final class WorkspaceNavigationTests: XCTestCase {
     @MainActor
+    func testProjectDrawerSwitchAndBackStayOnTheOriginatingTab() {
+        let router = AppRouter()
+        router.push(.projectWork(projectId: "one"))
+        router.selectedTab = .projects
+        router.push(.projectWork(projectId: "one"))
+        router.changeWorkProject(from: "one", to: "two")
+        XCTAssertEqual(router.projectsPath, [.projectWork(projectId: "two")])
+        router.changeWorkProject(from: "two", to: nil)
+        XCTAssertEqual(router.selectedTab, .projects)
+        XCTAssertEqual(router.shellDepth, .root)
+        XCTAssertEqual(router.homePath, [.projectWork(projectId: "one")])
+    }
+
+    @MainActor
     func testNotesSurviveTabChangesButRejectPreviousConnectionWrites() throws {
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
         let profile = RemoteHostProfile(id: "local", label: "Desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317")))
@@ -146,6 +160,47 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(ProjectDirectory.matches(projects, query: "API").first?.id, "p100")
         XCTAssertTrue(ProjectDirectory.matches(projects, query: "없는 대상").isEmpty)
         XCTAssertEqual(ProjectDirectory.matches(projects, query: "").last?.id, "p100")
+    }
+
+    func testProjectSearchMatchesTermsInProjectAndConversationWithoutCrossingOwners() {
+        let first = ProjectSummary(
+            id: "a", name: "결제 API", path: "/a", activeSessions: 0, needsYouCount: 0, cardState: .idle,
+            sessions: [
+                ProjectSessionSummary(id: "same", projectId: "a", title: "정산 점검", status: "done"),
+                ProjectSessionSummary(id: "old", projectId: "a", title: "정산", status: "archived"),
+                ProjectSessionSummary(id: "stale", projectId: "b", title: "정산", status: "done")
+            ]
+        )
+        let second = ProjectSummary(
+            id: "b", name: "배포", path: "/b", activeSessions: 0, needsYouCount: 0, cardState: .idle,
+            sessions: [ProjectSessionSummary(id: "same", projectId: "b", title: "정산", status: "done")]
+        )
+        let directory = [first, second]
+        let recent = WorkspaceMatches.recentConversations(directory)
+        XCTAssertEqual(Set(recent.map(\.id)), [
+            WorkspaceMatches.Conversation.ID(project: "a", session: "same"),
+            WorkspaceMatches.Conversation.ID(project: "b", session: "same")
+        ])
+        let combined = WorkspaceMatches(directory, query: "  정산  api ")
+        XCTAssertTrue(combined.projects.isEmpty)
+        XCTAssertEqual(combined.conversations.map(\.project.id), ["a"])
+        let exact = WorkspaceMatches(directory, query: "정산")
+        XCTAssertEqual(exact.conversations.map(\.project.id), ["b"])
+        XCTAssertEqual(Set(WorkspaceMatches(directory, query: "정").conversations.map(\.id)).count, 2)
+        XCTAssertEqual(WorkspaceMatches(directory, query: "api 결제").projects.map(\.id), ["a"])
+        XCTAssertTrue(WorkspaceMatches(directory, query: "   ").conversations.isEmpty)
+    }
+
+    func testAssignedBotRequiresActivePmOnThisProjectAndKeepsAllManagementRoutes() {
+        let target = project(1)
+        let pm = ProjectSessionSummary(id: "manager", projectId: target.id, title: "담당", status: "done", role: "pm")
+        XCTAssertEqual(target.visibleManager(fallback: pm), pm)
+        XCTAssertNil(project(2).visibleManager(fallback: pm))
+        XCTAssertNil(target.visibleManager(fallback: ProjectSessionSummary(id: "a", projectId: target.id, title: "PM", status: "done")))
+        XCTAssertNil(target.visibleManager(fallback: ProjectSessionSummary(id: "b", projectId: target.id, title: "보관", status: "archived", role: "pm")))
+        XCTAssertEqual(ProjectPage.tabs, [.overview, .tasks, .pm])
+        XCTAssertEqual(Set(ProjectPage.tabs + ProjectPage.tools), Set(ProjectPage.allCases))
+        XCTAssertTrue(ProjectPage.tools.allSatisfy { $0.tab == .overview })
     }
 
     func testPinnedRecentAndArchivedFromServerDoNotOverlap() throws {

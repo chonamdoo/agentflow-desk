@@ -36,6 +36,26 @@
     "windowMinWidth": 136,
     "viewportInset": 12
   },
+  "glassDialog": {
+    "scrim": {
+      "light": "rgba(14,24,46,.32)",
+      "dark": "rgba(1,7,16,.63)"
+    },
+    "letterSpacing": -0.33,
+    "shadowOffset": 12,
+    "shadowBlur": 36
+  },
+  "transcriptSearch": {
+    "width": 750,
+    "horizontalInset": 22,
+    "verticalInset": 18,
+    "resultsViewportPercent": 36,
+    "fieldWeight": 450,
+    "iconSize": 18,
+    "iconStroke": 1.8,
+    "label": 13,
+    "labelGap": 7
+  },
   "headerHeight": 60,
   "homeLogo": 52,
   "macHeaderHeight": 58,

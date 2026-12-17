@@ -55,7 +55,32 @@ test("sidebar groups settings, recent conversations and utilities above subscrip
       "/reports",
     );
     await actions.getByRole("button", { name: "전체 검색" }).click();
-    await expect(page.getByRole("combobox")).toBeFocused();
+    const search = page.getByRole("dialog", { name: "전체 대화 기록 검색" });
+    const field = search.getByRole("searchbox");
+    await expect(field).toBeFocused();
+    await expect(field).toHaveCSS("height", "40px");
+    await expect(field).toHaveCSS("outline-style", "solid");
+    await expect(search).toHaveCSS("width", "750px");
+    await expect(search.getByRole("combobox", { name: "프로젝트" })).toBeVisible();
+    await expect(search.getByRole("combobox", { name: "프로바이더" })).toBeVisible();
+    await expect(search.getByTestId("search-location-chips").getByText("승인")).toBeVisible();
+    await page.setViewportSize({ width: 1024, height: 480 });
+    await expect(field).toHaveCSS("width", "704px");
+    await expect
+      .poll(() => search.evaluate((el) => el.scrollHeight - el.clientHeight))
+      .toBeLessThanOrEqual(46);
+    await search.locator("small").scrollIntoViewIfNeeded();
+    await expect(search.locator("small")).toBeInViewport({ ratio: 1 });
+    await expect(search.getByRole("combobox", { name: "프로젝트" })).toBeInViewport();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const request = page.waitForResponse(
+      (r) =>
+        r.url().includes("/api/search/transcripts?") &&
+        new URL(r.url()).searchParams.get("q") === "unmatched-query",
+    );
+    await field.fill("unmatched-query");
+    expect((await request).ok()).toBe(true);
+    await expect(search.getByText("일치하는 결과 없음")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(more).toBeFocused();
     const { project } = await (

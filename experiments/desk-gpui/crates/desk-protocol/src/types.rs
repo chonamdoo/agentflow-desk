@@ -617,7 +617,23 @@ pub enum RunnerState {
     Unknown,
 }
 
-/// Static description of a provider loaded by a runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveStreamSupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+impl LiveStreamSupport {
+    pub const fn from_option(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Supported,
+            Some(false) => Self::Unsupported,
+            None => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
@@ -627,6 +643,61 @@ pub struct ProviderInfo {
     pub capabilities: Value,
     #[serde(default)]
     pub models: Vec<Value>,
+}
+
+impl ProviderInfo {
+    pub fn subagents_capability(&self) -> Option<bool> {
+        self.capabilities.get("subagents").and_then(Value::as_bool)
+    }
+
+    pub fn live_todo_stream(&self) -> Option<bool> {
+        self.capabilities
+            .get("liveTodoStream")
+            .and_then(Value::as_bool)
+    }
+
+    pub fn live_subagent_stream(&self) -> Option<bool> {
+        self.capabilities
+            .get("liveSubagentStream")
+            .and_then(Value::as_bool)
+    }
+
+    pub fn live_todo_support(&self) -> LiveStreamSupport {
+        LiveStreamSupport::from_option(self.live_todo_stream())
+    }
+
+    pub fn live_subagent_support(&self) -> LiveStreamSupport {
+        LiveStreamSupport::from_option(self.live_subagent_stream())
+    }
+}
+
+impl Snapshot {
+    fn runner_provider_info(&self, provider_id: &str) -> Option<&ProviderInfo> {
+        let key = provider_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let canonical = ProviderRegistry::from_snapshot(self)
+            .canonical_id(key)
+            .unwrap_or(key)
+            .to_string();
+        self.runner
+            .providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(key) || p.id.eq_ignore_ascii_case(&canonical))
+    }
+
+    pub fn live_todo_support_for_provider(&self, provider_id: &str) -> LiveStreamSupport {
+        self.runner_provider_info(provider_id)
+            .map(ProviderInfo::live_todo_support)
+            .unwrap_or(LiveStreamSupport::Unknown)
+    }
+
+    pub fn live_subagent_support_for_provider(&self, provider_id: &str) -> LiveStreamSupport {
+        self.runner_provider_info(provider_id)
+            .map(ProviderInfo::live_subagent_support)
+            .unwrap_or(LiveStreamSupport::Unknown)
+    }
 }
 
 /// Runner connection summary in `Snapshot.runner` and `runner` WS frames.
