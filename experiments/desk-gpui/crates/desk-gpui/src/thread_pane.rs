@@ -3381,10 +3381,12 @@ impl ThreadPane {
         if self
             .subagents
             .as_mut()
-            .is_some_and(|coord| coord.stop_failed(plan))
+            .is_some_and(|coord| coord.invalidate_sent_control(plan))
         {
-            self.error_message =
-                Some("하위 작업을 멈추지 못했습니다. 다시 시도해 주세요.".to_string());
+            self.error_message = Some(
+                "멈춤 요청 결과를 확인하지 못했습니다. 하위 작업 상태를 다시 확인해 주세요."
+                    .to_string(),
+            );
         }
     }
 

@@ -1065,6 +1065,41 @@ impl DeskClient {
         self.post_url_json(url, &body).await
     }
 
+    pub async fn stop_subagent(&self, plan: &crate::SubagentStopPlan) -> Result<(), DeskError> {
+        let session = validate_safe_path_segment(&plan.session_id, "session")?;
+        if session == "."
+            || session != plan.session_id
+            || plan.item_id.trim().is_empty()
+            || plan.control_id.is_empty()
+            || plan.control_id.trim() != plan.control_id
+        {
+            return Err(DeskError::InvalidConfig(
+                "invalid subagent stop target".into(),
+            ));
+        }
+        let mut url = self.session_url(session, "subagents")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push("stop");
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({"itemId":plan.item_id,"controlId":plan.control_id}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let status = response.status();
+        let body: serde_json::Value = decode_json_response(response).await?;
+        if status != reqwest::StatusCode::ACCEPTED
+            || !matches!(
+                body.get("status").and_then(serde_json::Value::as_str),
+                Some("requested" | "unknown")
+            )
+        {
+            return Err(DeskError::Protocol("invalid subagent stop response".into()));
+        }
+        Ok(())
+    }
+
     /// Calls `POST /api/sessions/:id/interrupt` to interrupt an active turn.
     pub async fn interrupt_session(&self, session_id: &str) -> Result<(), DeskError> {
         let url = self.session_url(session_id, "interrupt")?;
@@ -2727,6 +2762,63 @@ mod tests {
         page["sessions"][0]["archivedAt"] = json!(null);
         assert!(parse_archived_sessions_page(page, "p").is_err());
         assert!(parse_archived_sessions_page(json!({"sessions": []}), "p").is_err());
+    }
+
+    #[tokio::test]
+    async fn subagent_stop_uses_parent_and_never_falls_back_to_interrupt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (status, result) in [
+                ("202 Accepted", "requested"),
+                ("202 Accepted", "unknown"),
+                ("409 Conflict", "subagent_stale"),
+                ("200 OK", "cancelled"),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let body = loop {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, data)) = text.split_once("\r\n\r\n")
+                        && let Ok(body) = serde_json::from_str::<serde_json::Value>(data)
+                    {
+                        assert!(
+                            headers
+                                .starts_with("POST /api/sessions/parent/subagents/stop HTTP/1.1")
+                        );
+                        break body;
+                    }
+                };
+                assert_eq!(body, json!({"itemId":"record","controlId":"opaque"}));
+                let response = json!({"status":result}).to_string();
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let plan = crate::SubagentStopPlan {
+            session_id: "parent".into(),
+            item_id: "record".into(),
+            control_id: "opaque".into(),
+            child_thread_id: "child".into(),
+            parent_thread_id: "root".into(),
+        };
+        client.stop_subagent(&plan).await.unwrap();
+        client.stop_subagent(&plan).await.unwrap();
+        assert!(matches!(
+            client.stop_subagent(&plan).await,
+            Err(DeskError::HttpStatus { status: 409, .. })
+        ));
+        assert!(matches!(
+            client.stop_subagent(&plan).await,
+            Err(DeskError::Protocol(_))
+        ));
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -115,6 +115,52 @@ struct HomeTopChrome: View {
     }
 }
 
+struct StarterSuggestionCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    let systemImage: String
+    let trailingSystemImage: String
+    let tone: HomeStarterItem.IconTone
+    var compactHeight = false
+    let action: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let tile = tone.colors(in: palette)
+        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                    .fill(tile.background)
+                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
+                    .overlay {
+                        Image(systemName: systemImage)
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                            .foregroundStyle(tile.foreground)
+                    }
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: AgentFlowSpace.u2)
+                Image(systemName: trailingSystemImage)
+                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                    .foregroundStyle(palette.fg3)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+            .frame(maxWidth: .infinity, minHeight: compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight, alignment: .leading)
+            .background(containerShape.fill(palette.s1))
+            .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            .contentShape(containerShape)
+        }
+        .buttonStyle(TactileCardButtonStyle())
+    }
+}
+
 struct HomeStartSection: View {
     @ScaledMetric(relativeTo: .title) private var scaledTitle = AgentFlowTypeSize.title
     @Environment(\.colorScheme) private var colorScheme
@@ -130,7 +176,6 @@ struct HomeStartSection: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
 
         let heading = AgentFlowFont.startHeading(width: width, scaledTitle: scaledTitle)
         let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
@@ -210,39 +255,15 @@ struct HomeStartSection: View {
             if showStarters {
                 VStack(spacing: AgentFlowSpace.u2) {
                     ForEach(items) { item in
-                        let tile = item.iconTone.colors(in: palette)
-                        Button {
+                        StarterSuggestionCard(
+                            title: item.title,
+                            systemImage: item.systemImage,
+                            trailingSystemImage: item.trailingSystemImage,
+                            tone: item.iconTone,
+                            compactHeight: compactHeight
+                        ) {
                             onSelectStarter(item)
-                        } label: {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                    .fill(tile.background)
-                                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
-                                    .overlay {
-                                        Image(systemName: item.systemImage)
-                                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                                            .foregroundStyle(tile.foreground)
-                                    }
-                                    .accessibilityHidden(true)
-                                Text(item.title)
-                                    .font(AgentFlowFont.ui.weight(.semibold))
-                                    .foregroundStyle(palette.fg)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Spacer(minLength: AgentFlowSpace.u2)
-                                Image(systemName: item.trailingSystemImage)
-                                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
-                                    .foregroundStyle(palette.fg3)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, AgentFlowSpace.u4)
-                            .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-                            .frame(maxWidth: .infinity, minHeight: compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight, alignment: .leading)
-                            .background(containerShape.fill(palette.s1))
-                            .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                            .contentShape(containerShape)
                         }
-                        .buttonStyle(TactileCardButtonStyle())
                         .accessibilityIdentifier("home-starter-\(item.id)")
                     }
                 }

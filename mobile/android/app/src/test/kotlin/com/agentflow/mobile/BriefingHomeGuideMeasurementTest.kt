@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -198,9 +199,9 @@ class BriefingHomeGuideMeasurementTest {
                         onOpenApprovals = {},
                         activeScope = "mobile:standard",
                         projects = projects,
-                        onReadMaterialKind = { _, id ->
+                        onReadMaterial = { _, id ->
                             materialReads++
-                            if (id == "proj-1") materialKind else null
+                            if (id == "proj-1") RecentProjectMaterial(materialKind, if (materialKind == "notes") "낭독회" else "자료") else null
                         },
                         onOpenProjectSession = { pid, name, sid ->
                             openedSessions.add(Triple(pid, name, sid))
@@ -225,11 +226,11 @@ class BriefingHomeGuideMeasurementTest {
             assertTrue("Recent row width >= 44dp (isDark=$isDark)", (recentBounds.right - recentBounds.left).value >= 44f)
             assertTrue("Recent row height >= 44dp (isDark=$isDark)", (recentBounds.bottom - recentBounds.top).value >= 44f)
 
-            val rows = listOf(example1, example2, "다음 할 일 정리하기").map {
+            val rows = listOf(example1, example2, "아이디어 모으기").map {
                 composeRule.onNodeWithText(it).getUnclippedBoundsInRoot()
             }
             assertTrue(rows.zipWithNext().all { (a, b) -> a.bottom <= b.top && a.left == b.left })
-            for (label in listOf(example1, example2, "다음 할 일 정리하기")) {
+            for (label in listOf(example1, example2, "아이디어 모으기")) {
                 val row = composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
                 assertTrue(row.bottom - row.top >= 48.dp && row.right <= 360.5.dp)
             }
@@ -248,12 +249,14 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithText(example2).performScrollTo().performClick()
         assertEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.", draft)
         assertEquals(0, materialReads)
-        val variants = mapOf("document" to "polish-writing", "notes" to "check-preparations", "code" to "review-change",
+        val variants = mapOf("document" to "paragraph", "notes" to "check-preparations", "code" to "review-change",
             "data" to "summarize-data", "other" to "neutral-first-line")
         for ((kind, tag) in variants) {
             materialKind = kind
             canReadMaterials = true
             composeRule.onNodeWithTag("home-starter-row-$tag").performScrollTo().assertIsDisplayed()
+            if (kind == "document") composeRule.onNodeWithText("제목 제안받기").performScrollTo().assertIsDisplayed()
+            if (kind == "notes") composeRule.onNodeWithText("초대 문구 쓰기").performScrollTo().assertIsDisplayed()
             canReadMaterials = false
             composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
         }
@@ -266,7 +269,7 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
         selectedProjectId = "proj-2"
         composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
         selectedProjectId = null
         composeRule.onNodeWithText("프로젝트 이어가기").performScrollTo().performClick()
         composeRule.onNodeWithText("닫기").performClick()
@@ -314,12 +317,12 @@ class BriefingHomeGuideMeasurementTest {
                     onOpenApprovals = {},
                     activeScope = "mobile:standard",
                     projects = projects,
-                    onReadMaterialKind = { _, id ->
+                    onReadMaterial = { _, id ->
                         val deferred = CompletableDeferred<String?>()
                         readProjectIds.add(id)
                         pendingReads.add(deferred)
                         try {
-                            deferred.await()
+                            deferred.await()?.let { RecentProjectMaterial(it, "행사") }
                         } catch (e: CancellationException) {
                             cancelledReads++
                             throw e
@@ -332,7 +335,7 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.waitForIdle()
         assertEquals(1, pendingReads.size)
         composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
 
         pendingReads[0].complete("code")
         composeRule.waitForIdle()
@@ -343,14 +346,14 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.waitForIdle()
         assertEquals(2, pendingReads.size)
         composeRule.onAllNodesWithTag("home-starter-row-review-change").assertCountEquals(0)
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
         composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
 
         snapshotTime = "2026-12-13T00:00:30Z"
         composeRule.waitForIdle()
         assertEquals(3, pendingReads.size)
         assertEquals(1, cancelledReads)
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
         composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
 
         pendingReads[2].complete("data")
@@ -362,7 +365,7 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home-starter-row-summarize-data").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("빠진 준비 확인").assertCountEquals(0)
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
 
         snapshotTime = "2026-12-13T00:00:45Z"
         composeRule.waitForIdle()
@@ -384,7 +387,7 @@ class BriefingHomeGuideMeasurementTest {
         pendingReads[3].complete("code")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
 
         composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().performClick()
         assertEquals("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요.", draft)
@@ -405,7 +408,7 @@ class BriefingHomeGuideMeasurementTest {
         pendingReads[5].complete("code")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
-        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
     }
 
     @Test

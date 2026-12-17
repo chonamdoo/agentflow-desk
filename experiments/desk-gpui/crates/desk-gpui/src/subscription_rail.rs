@@ -35,6 +35,7 @@ impl Selection {
 
 pub(super) struct SubscriptionFocus {
     trigger: FocusHandle,
+    empty: FocusHandle,
     rail: HashMap<Selection, FocusHandle>,
     close: FocusHandle,
     report: FocusHandle,
@@ -53,6 +54,7 @@ impl SubscriptionFocus {
     pub(super) fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
             trigger: cx.focus_handle().tab_stop(true),
+            empty: cx.focus_handle().tab_stop(true),
             rail: HashMap::new(),
             close: cx.focus_handle(),
             report: cx.focus_handle(),
@@ -61,7 +63,7 @@ impl SubscriptionFocus {
     }
 
     pub(super) fn rail_focused(&self, window: &Window) -> bool {
-        self.rail.values().any(|handle| handle.is_focused(window))
+        self.empty.is_focused(window) || self.rail.values().any(|handle| handle.is_focused(window))
     }
 
     pub(super) fn cycle(&self, window: &mut Window, reverse: bool) {
@@ -624,6 +626,36 @@ impl DeskApp {
         self.subscription_focus
             .rail
             .retain(|key, _| !key.selected(groups, visible).is_empty());
+        if groups.is_empty() {
+            return div().flex_shrink_0().child(
+                row.child(
+                    render_row_between()
+                        .h(px(HIT))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(palette.fg3))
+                                .child(self.provider_accounts_state.empty_subscription_label()),
+                        )
+                        .child(
+                            crate::ui_components::render_settings_button(
+                                "subscription-empty-usage",
+                                "내 사용량",
+                                palette,
+                            )
+                            .track_focus(&self.subscription_focus.empty)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.switch_session_submode(CenterMode::Reports, window, cx);
+                                },
+                            )),
+                        ),
+                ),
+            );
+        }
         let mut button = |key: Selection, label: String| {
             let handle = self
                 .subscription_focus

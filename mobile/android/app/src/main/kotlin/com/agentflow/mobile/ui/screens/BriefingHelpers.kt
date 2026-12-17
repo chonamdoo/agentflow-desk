@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BoardProjection
@@ -51,6 +52,8 @@ data class HomeComposerPermissionMode(
 )
 
 enum class HomeStarterIcon {
+    HEADLINE,
+    IDEAS,
     EDIT,
     CHECKLIST,
     FOLDER,
@@ -209,20 +212,47 @@ object HomeBriefingHelpers {
         return trimmed
     }
 
-    fun homeStartItems(selectedProject: RegisteredProject?, recentKind: String? = null): List<HomeStarterItem> {
+    fun homeStartItems(selectedProject: RegisteredProject?, material: RecentProjectMaterial? = null): List<HomeStarterItem> {
         if (selectedProject == null) return HOME_NEUTRAL_STARTERS
-        val materialStarter = when (recentKind) {
-            "document" -> HOME_NEUTRAL_STARTERS.first()
-            "notes" -> HomeStarterItem("check-preparations", "빠진 준비 확인", HomeStarterIcon.CHECKLIST,
-                HomeStarterAction.InsertPrompt("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요."))
-            "code" -> HomeStarterItem("review-change", "변경 검토하기", HomeStarterIcon.CHECKLIST,
-                HomeStarterAction.InsertPrompt("변경 사항을 검토할 때 확인할 점을 정리해 주세요."))
-            "data" -> HomeStarterItem("summarize-data", "자료 요약하기", HomeStarterIcon.EDIT,
-                HomeStarterAction.InsertPrompt("자료에서 확인할 수 있는 주요 특징을 정리해 주세요."))
-            else -> return PROJECT_NEUTRAL_FALLBACK_STARTERS
+        if (material == null) return PROJECT_NEUTRAL_FALLBACK_STARTERS
+        val next = HomeStarterItem("next-steps", "다음 할 일 정리", HomeStarterIcon.CHECKLIST,
+            HomeStarterAction.InsertPrompt("다음에 할 일을 순서대로 정리해 주세요."))
+        return when (material.kind) {
+            "document", "notes" -> if (EVENT_MARKERS.any { material.title.contains(it) }) {
+                listOf(
+                    HomeStarterItem("check-preparations", "빠진 준비 확인", HomeStarterIcon.CHECKLIST,
+                        HomeStarterAction.InsertPrompt("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요.")),
+                    HomeStarterItem("invitation", "초대 문구 쓰기", HomeStarterIcon.EDIT,
+                        HomeStarterAction.InsertPrompt("행사 안내를 짧은 초대 문구로 작성해 줘.")),
+                    next,
+                )
+            } else {
+                listOf(
+                    HomeStarterItem("paragraph", "첫 문단 다듬기", HomeStarterIcon.EDIT,
+                        HomeStarterAction.InsertPrompt("원고 첫 문단을 내 말투를 살려 다듬어 줘.")),
+                    HomeStarterItem("headline", "제목 제안받기", HomeStarterIcon.HEADLINE,
+                        HomeStarterAction.InsertPrompt("이 글의 분위기에 어울리는 제목을 제안해 줘.")),
+                    next,
+                )
+            }
+            "code" -> listOf(
+                HomeStarterItem("review-change", "변경 내용 검토", HomeStarterIcon.CHECKLIST,
+                    HomeStarterAction.InsertPrompt("최근 변경 내용에서 확인할 부분과 테스트를 정리해 줘.")),
+                HomeStarterItem("summary", "팀에 공유할 요약", HomeStarterIcon.EDIT,
+                    HomeStarterAction.InsertPrompt("최근 작업 내용을 팀 공지로 요약해 줘.")),
+                next,
+            )
+            "data" -> listOf(
+                HomeStarterItem("summarize-data", "자료 요약하기", HomeStarterIcon.EDIT,
+                    HomeStarterAction.InsertPrompt("자료에서 확인할 수 있는 주요 특징을 정리해 주세요.")),
+                PROJECT_NEUTRAL_FALLBACK_STARTERS[1],
+                next,
+            )
+            else -> PROJECT_NEUTRAL_FALLBACK_STARTERS
         }
-        return listOf(materialStarter, PROJECT_NEUTRAL_FALLBACK_STARTERS[1], PROJECT_NEUTRAL_FALLBACK_STARTERS.last())
     }
+
+    private val EVENT_MARKERS = listOf("행사", "일정", "초대", "모임", "낭독회")
 
     fun resolveTopStatusPill(
         contentState: HomeContentState,
@@ -355,10 +385,10 @@ object HomeBriefingHelpers {
             action = HomeStarterAction.InsertPrompt("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요."),
         ),
         HomeStarterItem(
-            id = "neutral-next-steps",
-            label = "다음 할 일 정리하기",
-            icon = HomeStarterIcon.CHECKLIST,
-            action = HomeStarterAction.InsertPrompt("다음에 할 일을 순서대로 정리해 주세요."),
+            id = "neutral-ideas",
+            label = "아이디어 모으기",
+            icon = HomeStarterIcon.IDEAS,
+            action = HomeStarterAction.InsertPrompt("다양한 관점에서 아이디어를 제안해 주세요."),
         ),
     )
 

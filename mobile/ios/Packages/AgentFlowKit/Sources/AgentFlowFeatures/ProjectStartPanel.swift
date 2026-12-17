@@ -6,6 +6,10 @@ struct ProjectStartContent {
     let material: ProjectMaterialItem?
     let suggestions: [StarterUsagePreset]
 
+    private static let prioritize = StarterUsagePreset(
+        id: "prioritize", title: "순서 정하기", draftText: "우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요."
+    )
+
     init(projectId: String, state: ProjectsState) {
         let project = state.projects.first { $0.id == projectId }
         let available = project != nil && state.serverCapabilities.supportsProjectsMaterials
@@ -14,13 +18,14 @@ struct ProjectStartContent {
         let recent = available ? state.materialsByProjectId[projectId]?.first { $0.projectId == projectId } : nil
         material = recent
         let next = StarterUsagePreset(id: "next-plan", title: "다음 할 일 정리", draftText: "다음에 할 일을 순서대로 정리해 줘.")
-        if recent?.kind == .code || (recent == nil && project?.isGitRepo == true) {
+        if recent?.kind == .code {
             suggestions = [
                 StarterUsagePreset(id: "review", title: "변경 내용 검토", draftText: "최근 변경 내용에서 확인할 부분과 테스트를 정리해 줘."),
                 StarterUsagePreset(id: "summary", title: "팀에 공유할 요약", draftText: "최근 작업 내용을 팀 공지로 요약해 줘."),
                 next
             ]
-        } else if let recent, ["행사", "일정", "초대", "모임"].contains(where: { recent.title.contains($0) }) {
+        } else if let recent, recent.kind == .notes || recent.kind == .document,
+                  ["행사", "일정", "초대", "모임", "낭독회"].contains(where: { recent.title.contains($0) }) {
             suggestions = [
                 StarterUsagePreset(id: "checklist", title: "빠진 준비 확인", draftText: "행사 준비 목록에서 빠진 항목을 찾아 줘."),
                 StarterUsagePreset(id: "invitation", title: "초대 문구 쓰기", draftText: "행사 안내를 짧은 초대 문구로 작성해 줘."),
@@ -32,11 +37,17 @@ struct ProjectStartContent {
                 StarterUsagePreset(id: "headline", title: "제목 제안받기", draftText: "이 글의 분위기에 어울리는 제목을 제안해 줘."),
                 next
             ]
+        } else if recent?.kind == .data {
+            suggestions = [
+                StarterUsagePreset(id: "summary", title: "자료 요약하기", draftText: "자료에서 확인할 수 있는 주요 특징을 정리해 주세요."),
+                Self.prioritize,
+                next
+            ]
         } else {
             suggestions = [
-                StarterUsagePreset(id: "progress", title: "프로젝트 상태 확인", draftText: "현재 진행 상황과 확인할 항목을 정리해 줘."),
-                StarterUsagePreset(id: "plan", title: "작업 계획 세우기", draftText: "작업 범위와 단계별 계획을 제안해 줘."),
-                next
+                StarterUsagePreset(id: "first-line", title: "첫 문장 써 보기", draftText: "어떤 내용부터 시작하면 좋을지 질문해 주세요."),
+                Self.prioritize,
+                StarterUsagePreset(id: "ideas", title: "아이디어 모으기", draftText: "다양한 관점에서 아이디어를 제안해 주세요.")
             ]
         }
     }
@@ -98,12 +109,15 @@ struct ProjectStartPanel: View {
                 }
             }
             if showSuggestions {
-                AgentFlowGroupedBox {
+                VStack(spacing: AgentFlowSpace.u2) {
                     ForEach(content.suggestions) { suggestion in
-                        if suggestion.id != content.suggestions.first?.id {
-                            AgentFlowGroupedRowDivider()
-                        }
-                        row(suggestion.title, icon: icon(suggestion.id)) {
+                        StarterSuggestionCard(
+                            title: suggestion.title,
+                            systemImage: icon(suggestion.id),
+                            trailingSystemImage: "arrow.up.right",
+                            tone: suggestion.id == content.suggestions.first?.id ? .accent :
+                                (suggestion.id == content.suggestions.last?.id ? .neutral : .done)
+                        ) {
                             onSuggest(suggestion.draftText)
                         }
                         .accessibilityHint("입력창에 초안만 채웁니다. 전송하지 않습니다.")
@@ -131,7 +145,8 @@ struct ProjectStartPanel: View {
         case "headline": return "bookmark"
         case "review": return "arrow.triangle.branch"
         case "next-plan", "checklist": return "checklist"
-        case "progress": return "chart.bar"
+        case "prioritize": return "list.number"
+        case "ideas": return "lightbulb"
         default: return "pencil.line"
         }
     }

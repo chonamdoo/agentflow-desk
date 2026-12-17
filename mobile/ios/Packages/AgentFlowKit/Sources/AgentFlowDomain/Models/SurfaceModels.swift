@@ -628,6 +628,7 @@ public struct RoomMemberDetail: Identifiable, Codable, Sendable, Equatable, Hash
 }
 
 public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let heldClientMessageId: String?
     public let messageId: String
     public let roomId: String
     public let senderRole: RoomSenderRole
@@ -667,8 +668,10 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         toolEvents: [BotToolActivity] = [],
         createdAt: Date? = nil,
         contentRevision: Int? = nil,
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        heldClientMessageId: String? = nil
     ) {
+        self.heldClientMessageId = heldClientMessageId
         self.messageId = messageId
         self.roomId = roomId
         self.senderRole = senderRole
@@ -725,7 +728,8 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
             toolEvents: nextToolEvents,
             createdAt: createdAt,
             contentRevision: contentRevision,
-            durationMs: nextDurationMs
+            durationMs: nextDurationMs,
+            heldClientMessageId: heldClientMessageId
         )
     }
 

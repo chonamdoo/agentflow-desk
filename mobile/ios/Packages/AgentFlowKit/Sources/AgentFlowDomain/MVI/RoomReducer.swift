@@ -24,9 +24,27 @@ public struct PendingRoomDelivery: Sendable, Equatable {
     }
 }
 
+public enum HeldExecutionState: Equatable, Sendable {
+    case checking(UUID)
+    case resumable(String)
+    case waiting
+    case unknown
+    case accepted
+
+    public var canResume: Bool {
+        if case .resumable(let token) = self { return !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return false
+    }
+}
+
 public struct RoomDetailState: Sendable, Equatable {
     public var roomId: String?
-    public var delivery: RoomDeliveryContext?
+    public var delivery: RoomDeliveryContext? {
+        didSet {
+            if oldValue != delivery { heldExecutions.removeAll() }
+        }
+    }
+    public fileprivate(set) var heldExecutions: [String: HeldExecutionState] = [:]
     fileprivate var draftOwners: [String: RoomDeliveryContext] = [:]
     public var pending: PendingRoomDelivery?
     public var pendingByRoomId: [String: PendingRoomDelivery] = [:]
@@ -189,6 +207,8 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case deliveryDeferred(RoomDeliveryContext, PendingRoomDelivery, message: String)
     case deliveryInvalidated(RoomDeliveryContext)
     case retryRejected(RoomDeliveryContext, PendingRoomDelivery, RoomComposerDraft, message: String)
+    case checkExecution(RoomDeliveryContext, String, resume: Bool)
+    case executionChecked(RoomDeliveryContext, String, UUID, HeldExecutionState)
     case retryDelivery(PendingRoomDelivery)
     case discardDelivery(PendingRoomDelivery)
     case deliveryDiscarded(RoomDeliveryContext, PendingRoomDelivery)
@@ -250,6 +270,7 @@ public enum RoomDetailEffect: Sendable, Equatable {
         materialRef: MaterialRef,
         delivery: RoomDeliveryContext? = nil
     )
+    case requestExecution(RoomDeliveryContext, String, UUID, String?)
     case retryDelivery(RoomDeliveryContext, PendingRoomDelivery)
     case discardDelivery(RoomDeliveryContext, PendingRoomDelivery)
     case postStop(roomId: String)
@@ -635,6 +656,31 @@ public struct RoomDetailReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
+        case .checkExecution(let context, let id, let resume):
+            guard next.delivery == context, context.roomId == next.roomId, !next.isLoading,
+                  next.canStartDelivery, next.room?.messages.contains(where: {
+                      $0.roomId == context.roomId && $0.heldClientMessageId == id
+                  }) == true else { return ReduceResult(state: next) }
+            let token: String?
+            switch next.heldExecutions[id] {
+            case .checking, .accepted: return ReduceResult(state: next)
+            case .resumable(let value):
+                guard resume, next.heldExecutions[id]?.canResume == true else { return ReduceResult(state: next) }
+                token = value
+            default:
+                guard !resume else { return ReduceResult(state: next) }
+                token = nil
+            }
+            let request = UUID()
+            next.heldExecutions[id] = .checking(request)
+            return ReduceResult(state: next, effects: [.requestExecution(context, id, request, token)])
+        case .executionChecked(let context, let id, let request, let result):
+            guard next.delivery == context, next.heldExecutions[id] == .checking(request) else {
+                return ReduceResult(state: next)
+            }
+            next.heldExecutions[id] = result
+            let effects: [RoomDetailEffect] = result == .accepted ? [.fetchRoom(roomId: context.roomId)] : []
+            return ReduceResult(state: next, effects: effects)
         case .retryDelivery(let record), .discardDelivery(let record):
             guard let context = next.delivery, context.roomId == next.roomId,
                   next.pending == record, !next.isSending else { return ReduceResult(state: next) }

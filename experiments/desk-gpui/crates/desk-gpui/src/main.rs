@@ -4159,6 +4159,7 @@ impl DeskApp {
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
             let backend_for_room_page = backend.clone();
+            let backend_for_hold = backend.clone();
             let backend_for_tool_blob = backend.clone();
             let backend_for_bot_instructions_upgrade = backend.clone();
             let backend_for_room_summarize_chain = backend.clone();
@@ -4230,6 +4231,9 @@ impl DeskApp {
                     req.limit,
                     req.request_generation,
                 );
+            }));
+            pane.on_hold = Some(Arc::new(move |req| {
+                backend_for_hold.check_room_execution(req)
             }));
             pane.on_load_room_messages_page = Some(Arc::new(move |room_id, before_seq, limit| {
                 backend_for_room_page.load_room_messages_page(room_id, before_seq, limit);
@@ -5359,12 +5363,7 @@ impl DeskApp {
             cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
         ];
 
-        cx.observe(&app.task_pane, |this, _, cx| {
-            if this.center_mode == CenterMode::Settings {
-                cx.notify();
-            }
-        })
-        .detach();
+        cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -9989,6 +9988,14 @@ impl DeskApp {
                     cx.notify();
                 }
             }
+            BackendMsg::RoomHoldResult(req, result) => {
+                if let Some(room_id) = self
+                    .bots_pane
+                    .update(cx, |pane, cx| pane.finish_hold(req, result, cx))
+                {
+                    self.backend.load_room(room_id);
+                }
+            }
             BackendMsg::RoomDelivery {
                 generation: issued,
                 room_id,
@@ -12018,6 +12025,7 @@ impl DeskApp {
                         .lock()
                         .expect("provider_accounts") = list.accounts.clone();
                     self.provider_accounts_state.host_kind = list.host_kind;
+                    self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     if let Some(probed_account_id) = self.pending_account_reauth_recheck.take() {
@@ -12043,6 +12051,7 @@ impl DeskApp {
                     cx.notify();
                 }
                 Err(err) => {
+                    self.provider_accounts_state.account_list_loaded = Some(false);
                     self.provider_accounts_state.error_message = Some(err);
                     cx.notify();
                 }
@@ -21252,16 +21261,11 @@ impl Render for DeskApp {
                                 self.settings_navigation_scroll.clone(),
                             )
                         });
-                        let strip = (!subscriptions.is_empty())
-                            .then(|| self.subscription_strip(&subscriptions, visible, palette, cx));
-                        let sidebar = if navigation.is_some() || strip.is_some() {
-                            self.task_pane.update(cx, |pane, cx| {
-                                pane.render_sidebar(window, cx, navigation, strip)
-                                    .into_any_element()
-                            })
-                        } else {
-                            self.task_pane.clone().into_any_element()
-                        };
+                        let strip = self.subscription_strip(&subscriptions, visible, palette, cx);
+                        let sidebar = self.task_pane.update(cx, |pane, cx| {
+                            pane.render_sidebar(window, cx, navigation, Some(strip))
+                                .into_any_element()
+                        });
                         d.child(
                             div()
                                 .w(px(rail_width))

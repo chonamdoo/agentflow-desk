@@ -10,6 +10,12 @@ export const RoomDeliveryQuery = z.strictObject({
   clientMessageId: z.string().regex(/^[a-f0-9]{32}$/),
 });
 
+export const RoomExecutionHold = z.strictObject({
+  reason: z.literal("sender_corrected"),
+  clientMessageId: RoomDeliveryQuery.shape.clientMessageId,
+});
+export type RoomExecutionHold = z.infer<typeof RoomExecutionHold>;
+
 export const RoomDeliveryResume = RoomDeliveryQuery.extend({ resumeToken });
 
 export const RoomDeliveryResult = z.discriminatedUnion("status", [

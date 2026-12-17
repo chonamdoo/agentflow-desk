@@ -10,12 +10,16 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::{Duration, timeout};
 
 const TOKEN: &str = "personal-assist-1082-e2e-token-0123456789abcdef";
 
-const TABLES: [&str; 5] = [
+const TABLES: [&str; 7] = [
+    "personal_reply_drafts",
     "personal_assist_install_owner",
+    "personal_assist_server_receipts",
     "personal_assist_signals",
     "personal_assist_feature_prefs",
     "personal_assist_exposures",
@@ -95,9 +99,34 @@ async fn request(port: u16, method: &Method, path: &str, body: &Value) -> (Statu
         .body(Full::new(bytes::Bytes::from(payload)))
         .expect("request");
     let resp = sender.send_request(req).await.expect("send");
+    if path.starts_with("/api/personal-assist/") {
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
     let status = resp.status();
     let raw = resp.into_body().collect().await.expect("body").to_bytes();
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn assert_unavailable_before_body(port: u16, path: &str) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let headers = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 200\r\nExpect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    let mut status = String::new();
+    timeout(
+        Duration::from_secs(3),
+        BufReader::new(stream).read_line(&mut status),
+    )
+    .await
+    .expect("route waited for the request body")
+    .unwrap();
+    assert!(status.starts_with("HTTP/1.1 503 "), "{path} {status}");
 }
 
 fn journey() -> Vec<(Method, &'static str, Value)> {
@@ -112,6 +141,11 @@ fn journey() -> Vec<(Method, &'static str, Value)> {
             Method::PUT,
             "/api/personal-assist/devices/phone/access",
             json!({"accountId":"acct-a","allowed":true}),
+        ),
+        (
+            Method::POST,
+            "/api/personal-assist/drafts",
+            json!({"clientRequestId":"9af75cb2-27d8-4ad0-aa22-cc3dbc418e72","input":"답장"}),
         ),
         (
             Method::POST,
@@ -178,6 +212,8 @@ async fn assert_disabled_everywhere(port: u16) {
         snapshot["capabilities"]["items"]["personal_assist.reply_style"],
         json!({ "state": "unavailable", "reason": "disabled" })
     );
+    assert_unavailable_before_body(port, "/api/personal-assist/signals").await;
+    assert_unavailable_before_body(port, "/api/personal-assist/drafts").await;
     for (method, path, body) in journey() {
         let (status, resp) = request(port, &method, path, &body).await;
         assert_eq!(
@@ -218,4 +254,72 @@ async fn disabled_reply_style_journey_rejects_every_route_across_restart_with_ze
             .expect("count");
         assert_eq!(count, 0, "{table}");
     }
+}
+
+#[tokio::test]
+async fn failed_receipt_transition_blocks_only_personal_assist_until_reopen() {
+    let root = temp_root();
+    let path = root.0.join("data/agentflow.db");
+    let open = || DeskDb::open(&path, Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let db = open();
+    db.with_conn(|conn| Ok(conn.execute_batch(
+        "DROP TABLE personal_assist_server_receipts;
+         INSERT INTO personal_assist_exposures
+            (suggestion_id,account_id,feature,request_id,device_id,status,evidence_count,claimed_at_ms,lease_expires_at_ms)
+            VALUES ('legacy','account','reply_style','request','device','shown',3,1,2);
+         CREATE TRIGGER block_transition BEFORE UPDATE ON personal_assist_exposures
+            BEGIN SELECT RAISE(ABORT, 'transition blocked'); END;"
+    )?)).unwrap();
+    drop(db);
+    let server = start(&root.0).await;
+    let port = server.local_addr.port();
+    let (status, _) = request(port, &Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_unavailable_before_body(port, "/api/personal-assist/style/examples").await;
+    for (method, path, _) in journey() {
+        let (status, body) = request(port, &method, path, &Value::Null).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+        assert_eq!(
+            body["error"]["reason"], "missing_dependency",
+            "{path}: {body}"
+        );
+    }
+    server.shutdown().await;
+    let failed = open();
+    assert!(!failed.personal_assist_ready());
+    failed
+        .with_conn(|conn| {
+            let open: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM personal_assist_exposures WHERE status = 'shown'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(open, 1);
+            let migrated: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'personal_assist_server_receipts'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(migrated, 0);
+            conn.execute_batch("DROP TRIGGER block_transition")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(failed);
+    let restarted = start(&root.0).await;
+    assert_disabled_everywhere(restarted.local_addr.port()).await;
+    restarted.shutdown().await;
+    let restored = open();
+    assert!(restored.personal_assist_ready());
+    restored
+        .with_conn(|conn| {
+            let invalidated: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM personal_assist_exposures WHERE status = 'invalidated'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(invalidated, 1);
+            Ok(())
+        })
+        .unwrap();
 }

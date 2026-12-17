@@ -463,6 +463,10 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomHoldResult(
+        crate::bots_pane::room_execution_hold::Request,
+        Option<desk_protocol::rooms::RoomExecutionStatus>,
+    ),
     RoomDelivery {
         generation: u64,
         room_id: String,
@@ -938,6 +942,7 @@ impl BackendMsg {
                 | Self::BotMessagesPageLoaded { .. }
                 | Self::RoomsLoaded(_)
                 | Self::RoomDetailLoaded(_)
+                | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
@@ -2781,12 +2786,7 @@ impl BackendController {
         }
         let tx = self.scoped_tx(connection);
         self.runtime.spawn(async move {
-            if tx.current()
-                && client
-                    .interrupt_session(&plan.target_session_id)
-                    .await
-                    .is_err()
-            {
+            if tx.current() && client.stop_subagent(&plan).await.is_err() {
                 let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
             }
         });
@@ -8660,6 +8660,28 @@ impl BackendController {
         });
     }
 
+    pub(crate) fn check_room_execution(&self, req: crate::bots_pane::room_execution_hold::Request) {
+        let generation = req.session.generation;
+        let client = self.client_for_view(generation);
+        let tx = self.scoped_tx(generation);
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) if tx.current() => {
+                    req.session
+                        .check_execution(
+                            &client,
+                            &req.room_id,
+                            &req.client_id,
+                            req.resume.as_deref(),
+                        )
+                        .await
+                }
+                _ => None,
+            };
+            let _ = tx.send(BackendMsg::RoomHoldResult(req, result)).await;
+        });
+    }
+
     pub fn send_room_message(
         &self,
         room_id: String,
@@ -13262,7 +13284,10 @@ mod tests {
             let mut v = json!({"kind":"subagent","id":id,"status":"in_progress","childThreadId":format!("child-{id}"),"description":format!("작업 {id}")});
             if controllable {
                 v["controllable"] = json!(true);
-                v["controlSessionId"] = json!(format!("ctl-{id}"));
+                v["controlId"] = json!(format!("ctl-{id}"));
+            } else {
+                v["controllable"] = json!(true);
+                v["controlSessionId"] = json!("legacy");
             }
             make_record("t1", 1, serde_json::from_value(v).unwrap())
         };
@@ -13306,7 +13331,9 @@ mod tests {
             connected: true,
         };
         let plan = coord.request_stop_child("child-a", &ctx).expect("stop a");
-        assert_eq!(plan.target_session_id, "ctl-a");
+        assert_eq!(plan.control_id, "ctl-a");
+        assert_eq!(plan.item_id, "a");
+        assert_eq!(plan.session_id, "sess-1");
         assert_eq!(
             coord.request_stop_child("child-b", &ctx),
             Err(desk_protocol::SubagentStopDenial::ObservationOnly)
@@ -13319,7 +13346,10 @@ mod tests {
         );
         coord.set_connected(true);
         coord.reconcile_projection(build_subagent_projection(&snap));
-        assert!(coord.is_stopping("child-a"));
+        assert_eq!(
+            coord.request_stop_child("child-a", &ctx),
+            Err(desk_protocol::SubagentStopDenial::ObservationOnly)
+        );
         assert_eq!(coord.projection().running_children_count(), 2);
         assert_eq!(coord.side_effect_count(), 1);
     }

@@ -242,8 +242,10 @@ data class HomeInstructionReceipt(
 
 enum class RecentSessionLogin { REQUIRED, EXPIRED }
 
+class RecentProjectMaterial(val kind: String, val title: String)
+
 interface QuickInstructionRepository {
-    suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): Result<String?> =
+    suspend fun recentProjectMaterial(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> =
         Result.success(null)
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): Result<RecentSessionLogin?> =
         Result.success(null)
@@ -391,6 +393,9 @@ interface DeskRealtimeRepository {
 }
 
 interface RoomRepository {
+    suspend fun checkHeldExecution(context: RoomDeliveryContext, id: String, resumeToken: String?): Result<HeldExecutionState> =
+        Result.failure(UnsupportedOperationException())
+
     suspend fun listRooms(): Result<List<RoomSummary>>
     suspend fun getRoom(roomId: String): Result<RoomSummary>
     suspend fun listRoomMessagesPage(
