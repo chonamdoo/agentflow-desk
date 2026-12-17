@@ -13,7 +13,7 @@ use crate::global_search_modal::{
 };
 use crate::theme::ThemePalette;
 
-const SOURCES: &[&str] = &["global_search_modal.rs"];
+const SOURCES: &[&str] = &["global_search_modal.rs", "global_search_modal/recall.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(GlobalSearchModal, SOURCES;
     "typical", Typical, typical, || sv(&["지우기", "명령", "답변", "워크스페이스 테스트 검증"]), None;
