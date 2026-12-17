@@ -423,7 +423,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
 | `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
-| `factory_loop_model` | `3087e702f` | #1664 병합 대기 전 검증 조건 EVIDENCE 반영 |
+| `factory_loop_model` | `9b1b12025` | #1681 서명, PR, 기준 브랜치와 만료 검사 실패는 기존 EVIDENCE의 불일치 입력에 해당한다. CI 전이와 중단 순서는 유지한다. |
 | `failover_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 실행 중 계정 전환 유지 |
 | `resume_reseed_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 세션 복구 전이 유지 |
 | `stream_fanout_model` | `bfa3a9b51` | 방 종료 이후 진행 이벤트 억제를 기존 T2 및 종료 게이트에 대조 |

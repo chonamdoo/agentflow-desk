@@ -113,6 +113,7 @@ async fn fake_github_is_in_memory_and_records_all_calls() {
     fake.upsert_issue(&other_repo, sample_issue(99, 300, 350));
 
     let pr = PrSnapshot {
+        base: None,
         number: 12,
         url: "https://github.com/offline-owner/offline-repo/pull/12".to_string(),
         state: PrState::Open,
