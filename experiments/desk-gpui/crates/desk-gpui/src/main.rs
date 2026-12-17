@@ -2323,6 +2323,7 @@ pub struct DeskApp {
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
+    usage_window_active: bool,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
@@ -5124,6 +5125,7 @@ impl DeskApp {
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
+            usage_window_active: window.is_window_active(),
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -5303,6 +5305,8 @@ impl DeskApp {
         app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
             app.backend.refresh_bots_summary();
+            app.backend.refresh_provider_accounts();
+            app.backend.refresh_usage_limits();
             app.backend.fetch_host_status();
             app.backend.refresh_factory_settings();
             app.backend.refresh_self_improvement_settings();
@@ -5351,11 +5355,26 @@ impl DeskApp {
         })
         .detach();
 
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.usage_window_active = window.is_window_active();
+            if app.usage_window_active {
+                cx.notify();
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |app, cx| {
                     let now_ms = now_epoch_ms();
+                    if app.surface_state.connection.connected
+                        && app.usage_window_active
+                        && app.provider_accounts_state.take_due_refresh(Instant::now())
+                    {
+                        app.backend.refresh_usage_limits();
+                        cx.notify();
+                    }
                     let before = app.surface_state.abort_entries.clone();
                     app.surface_state.on_tick(now_ms);
                     let mut changed = app.surface_state.abort_entries != before;
@@ -5395,7 +5414,6 @@ impl DeskApp {
                 let alive = this.update(cx, |app, cx| {
                     if app.surface_state.connection.connected {
                         app.sync_bot_usage(cx);
-                        app.backend.refresh_usage_limits();
                         if app.center_mode == CenterMode::Reports {
                             app.backend.load_usage_server_limits();
                         }
@@ -7896,6 +7914,7 @@ impl DeskApp {
                     || self.center_mode == CenterMode::Settings
                 {
                     self.backend.refresh_provider_accounts();
+                    self.backend.refresh_usage_limits();
                 }
             }
             BackendMsg::ScheduleUpdated { bot_id } => {
@@ -11889,8 +11908,9 @@ impl DeskApp {
                 }
             },
             BackendMsg::UsageLimitsLoaded(_, _, res) => {
-                let windows = res.map(|limits| limits.windows).unwrap_or_default();
-                self.provider_accounts_state.windows = windows.clone();
+                self.provider_accounts_state
+                    .apply_limits(res, Instant::now());
+                let windows = self.provider_accounts_state.windows.clone();
                 self.settings_pane.update(cx, |pane, cx| {
                     pane.sync_code_review_rate_limits(windows, cx);
                 });
@@ -19527,6 +19547,7 @@ impl DeskApp {
             dot_color,
             status_copy,
             meters,
+            &self.provider_accounts_state,
             self.refreshing_usage,
             usage_pill,
             has_unread_dot,
@@ -19545,6 +19566,7 @@ fn build_status_bar_element(
     dot_color: gpui::Rgba,
     status_copy: String,
     meters: Vec<StatusBarQuotaMeter>,
+    accounts: &ProviderAccountsViewState,
     refreshing_usage: bool,
     usage_pill: StatusBarUsagePillContent,
     has_unread_dot: bool,
@@ -19585,6 +19607,11 @@ fn build_status_bar_element(
             );
         }
 
+        if width_tier == StatusBarWidthTier::Narrow && accounts.summary_entry(&meter).is_some() {
+            meters_strip =
+                meters_strip.child(subscription_rail::compact_meter(idx, &meter, palette));
+            continue;
+        }
         let mut windows = status_bar_meter_windows(&meter).peekable();
         let mut item = div()
             .id(("status-quota-meter", idx))
@@ -23800,6 +23827,7 @@ mod tests {
                     rgb(palette.done),
                     "연결됨".to_string(),
                     meters.clone(),
+                    &ProviderAccountsViewState::default(),
                     false,
                     proj_pill.clone(),
                     true,

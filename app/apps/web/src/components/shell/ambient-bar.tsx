@@ -1,6 +1,7 @@
 import {
   isAgentEnvelope,
   type ProviderFailoverPayload,
+  type RateLimitsResponse,
   type RateLimitWindow,
   type UiLanguage,
   type UsageCostStatus,
@@ -37,7 +38,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
+import { useRateLimits, useUsageReport } from "@/components/usage/api";
 import {
   currentLimit,
   money,
@@ -415,10 +416,40 @@ interface QuotaSummary {
 }
 
 function summarizeProviderQuotas(
-  windows: readonly RateLimitWindow[],
+  data: RateLimitsResponse | undefined,
   lang: UiLanguage,
   now: number,
 ): QuotaSummary[] {
+  const windows = data?.windows ?? [];
+  if (data?.summary) {
+    return data.summary.entries.flatMap((entry): QuotaSummary[] => {
+      if (
+        entry.state !== "available" ||
+        entry.remainingPercent === null ||
+        (entry.resetsAt !== null && Date.parse(entry.resetsAt) <= now)
+      )
+        return [];
+      const w = windows.find(
+        (w) =>
+          w.provider === entry.provider &&
+          w.accountId === entry.accountId &&
+          w.windowId === entry.windowId,
+      );
+      return [
+        {
+          accountKey: entry.accountId,
+          accountId: entry.accountId,
+          provider: entry.provider,
+          label: entry.accountLabel ?? entry.displayName,
+          remainingPercent: entry.remainingPercent,
+          usedPercent: 100 - entry.remainingPercent,
+          status: w?.status ?? "ok",
+          windowLabel: w ? quotaPeriod(w, lang) : (entry.windowId ?? ""),
+          resetsAt: entry.resetsAt,
+        },
+      ];
+    });
+  }
   const byAccount = new Map<string, RateLimitWindow>();
   for (const w of windows) {
     if (!currentLimit(w, now)) continue;
@@ -518,7 +549,6 @@ export function msUntilNextLocalMidnight(now: Date = new Date()): number {
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
-  const usageApi = useUsageApi();
   const { data: snapshot } = useSnapshot();
   const { t, lang } = useI18n();
   const nowMs = useNow();
@@ -580,7 +610,6 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       }
       if (env.type === "provider.failover") {
         setLastFailover(env.payload);
-        void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
         return;
       }
       if (env.type === "session.updated" || env.type === "automation_run.updated") {
@@ -605,13 +634,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const shouldFetchQuota =
     enableLiveQuota ?? (import.meta.env.MODE !== "test" || client.kind === "mock");
 
-  const rateLimits = useQuery({
-    queryKey: usageKeys.limits,
-    queryFn: () => usageApi.limits(),
-    enabled: shouldFetchQuota,
-    staleTime: 60_000,
-    retry: false,
-  });
+  const rateLimits = useRateLimits(shouldFetchQuota);
 
   const todayUsage = useUsageReport(
     shouldFetchQuota
@@ -642,8 +665,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       : t("ambient.todayUnavailable");
 
   const quotas = useMemo(
-    () => summarizeProviderQuotas(rateLimits.data?.windows ?? [], lang, nowMs),
-    [rateLimits.data?.windows, lang, nowMs],
+    () => (rateLimits.isError ? [] : summarizeProviderQuotas(rateLimits.data, lang, nowMs)),
+    [rateLimits.data, rateLimits.isError, lang, nowMs],
   );
 
   const openInboxCount = snapshot?.inbox.filter((i) => i.status === "open").length ?? 0;

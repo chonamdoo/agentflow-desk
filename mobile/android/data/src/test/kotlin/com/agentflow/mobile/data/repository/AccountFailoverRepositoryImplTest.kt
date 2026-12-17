@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.network.dto.ProvidersSettingsDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -49,7 +50,7 @@ class AccountFailoverRepositoryImplTest {
                     ),
                 )
 
-            override suspend fun getUsageLimits(): Response<RateLimitsDto> =
+            override suspend fun getUsageLimits(binding: HostBinding?): Response<RateLimitsDto> =
                 Response.success(
                     RateLimitsDto(
                         windows = listOf(

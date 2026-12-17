@@ -80,6 +80,30 @@ final class LiveRepositoryContractTests: XCTestCase {
         return (LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: signer), profileStore)
     }
 
+    func testSubscriptionMenuReadsOnlyLimitsAndRejectsChangedHost() async throws {
+        let (_, store) = try await makeRepository()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockDeskURLProtocol.self]
+        let api = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let repository = LiveAccountFailoverRepository(apiClient: api, profileStore: store)
+        let url = try XCTUnwrap(URL(string: "https://desk.tail.ts.net"))
+        let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
+        MockDeskURLProtocol.configure { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+            let response = try self.response(try XCTUnwrap(request.url), 200)
+            return (response, Data(#"{"summary":{"refreshAfterSeconds":60,"entries":[]}}"#.utf8))
+        }
+        let result = try await repository.subscriptions(for: host)
+        XCTAssertEqual(try result.readings(selected: nil, now: Date())?.rows.count, 0)
+        let other = RemoteHostProfile(id: host.id, label: "Desk", baseURL: url.appendingPathComponent("other"))
+        do {
+            _ = try await repository.subscriptions(for: other)
+            XCTFail("A changed endpoint must not use the previous connection")
+        } catch DomainError.noActiveProfile {}
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().compactMap { $0.url?.path }, ["/api/usage/limits"])
+    }
+
     private func readBody(_ request: URLRequest) -> Data {
         if let body = request.httpBody {
             return body

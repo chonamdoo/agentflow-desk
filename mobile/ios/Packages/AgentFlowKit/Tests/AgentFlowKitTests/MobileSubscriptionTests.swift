@@ -1,46 +1,67 @@
 import AgentFlowData
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
 final class MobileSubscriptionTests: XCTestCase {
-    private func accounts() throws -> ProviderAccountsResponseDTO {
-        let json = """
-        {"accounts":[
-          {"account":{"id":"one","providerKind":"claude","label":"개인","authMode":"subscription_cli","enabled":true,"priority":0}},
-          {"account":{"id":"two","providerKind":"claude-code","label":"작업","authMode":"subscription_cli","enabled":true,"priority":1}},
-          {"account":{"id":"three","providerKind":"codex","authMode":"subscription_cli","enabled":true,"priority":2}},
-          {"account":{"id":"disabled","providerKind":"agy","authMode":"subscription_cli","enabled":false}},
-          {"account":{"id":"api","providerKind":"claude","authMode":"direct_api","enabled":true}}
-        ]}
-        """
-        return try JSONDecoder().decode(ProviderAccountsResponseDTO.self, from: Data(json.utf8))
+    private let now = Date(timeIntervalSince1970: 0)
+
+    private func page(_ json: String) throws -> MobileSubscriptionPage {
+        try JSONDecoder().decode(MobileSubscriptionPage.self, from: Data(json.utf8))
     }
 
-    func testGroupsOnlyEnabledSubscriptionsAndKeepsSeparateWindowsForSelectedAccount() throws {
-        let json = """
-        {"windows":[
-          {"provider":"claude","accountId":"one","windowId":"5h","label":"5h","status":"limited","usedPercent":100},
-          {"provider":"claude","accountId":"two","windowId":"weekly","label":"7d","status":"ok","usedPercent":12},
-          {"provider":"claude","accountId":"two","windowId":"5h","label":"5h","status":"ok","usedPercent":44},
-          {"provider":"claude","accountId":"three","windowId":"weekly","label":"7d","status":"ok","usedPercent":99},
-          {"provider":"codex","accountId":"three","windowId":"weekly","label":"7d","status":"expired","usedPercent":5},
-          {"provider":"codex","accountId":"three","windowId":"5h","label":"5h","status":"ok","stale":true,"usedPercent":5}
+    func testServerSummaryKeepsHostAndSelectedAccountSeparateAndIgnoresUnlinkedWindows() throws {
+        let response = try page("""
+        {"summary":{"refreshAfterSeconds":60,"entries":[
+          {"provider":"next","accountId":"default:next","displayName":"Next","source":"host","state":"available","remainingPercent":0},
+          {"provider":"next","accountId":"two","displayName":"Next","source":"account","accountLabel":"작업","state":"available","remainingPercent":56,"windowId":"5h"},
+          {"provider":"other","accountId":"three","displayName":"Other","source":"account","state":"unknown"}
+        ]},"windows":[
+          {"provider":"next","accountId":"default:next","windowId":"5h","label":"5h","status":"limited","usedPercent":100},
+          {"provider":"next","accountId":"two","windowId":"weekly","label":"7d","status":"ok","usedPercent":12},
+          {"provider":"next","accountId":"two","windowId":"5h","label":"5h","status":"ok","usedPercent":44},
+          {"provider":"next","accountId":"three","windowId":"weekly","label":"7d","status":"ok","usedPercent":99},
+          {"provider":"other","accountId":"three","windowId":"weekly","label":"7d","status":"expired","usedPercent":5},
+          {"provider":"other","accountId":"three","windowId":"5h","label":"5h","status":"ok","stale":true,"usedPercent":5}
         ]}
-        """
-        let limits = try JSONDecoder().decode(UsageLimitsDTO.self, from: Data(json.utf8))
-        let services = MobileSubscription.groups(accounts: try accounts(), limits: limits, selected: "two")
-        XCTAssertEqual(services.map(\.id), ["claude", "codex"])
-        let selected = try XCTUnwrap(services.first?.accounts.first)
-        XCTAssertEqual(services.first?.accounts.map(\.id), ["two", "one"])
-        XCTAssertEqual(selected.primary?.remaining, 56)
-        XCTAssertEqual(selected.periods.map(\.remaining), [88, 56])
-        XCTAssertEqual(services.first?.accounts.last?.primary?.remaining, 0)
-        XCTAssertTrue(try XCTUnwrap(services.last?.accounts.first).periods.isEmpty)
+        """)
+        let snapshot = try XCTUnwrap(response.readings(selected: "two", now: now))
+        XCTAssertEqual(snapshot.rows.map(\.label), ["Next · 작업", "Next · 기본", "Other"])
+        XCTAssertEqual(snapshot.rows.map(\.accountId), ["two", "default:next", "three"])
+        XCTAssertEqual(snapshot.rows.map { $0.amount(at: now).label }, ["56% 남음", "0% 남음", "미확인"])
+        XCTAssertEqual(snapshot.refreshAfter, 60)
     }
 
-    func testMissingUsageDoesNotImplyNoQuotaLeft() throws {
-        let services = MobileSubscription.groups(accounts: try accounts(), limits: nil, selected: nil)
-        XCTAssertEqual(services.flatMap(\.accounts).map(\.id), ["one", "two", "three"])
-        XCTAssertTrue(services.flatMap(\.accounts).allSatisfy { $0.primary == nil })
+    func testResetCutsShortServerTTLAndInvalidatesOldValue() throws {
+        let response = try page("""
+        {"summary":{"refreshAfterSeconds":75,"entries":[
+          {"provider":"next","accountId":"one","displayName":"Next","source":"account","state":"available","remainingPercent":89,"resetsAt":"1970-01-01T00:00:15Z"}
+        ]}}
+        """)
+        XCTAssertEqual(try response.readings(selected: nil, now: now)?.refreshAfter, 15)
+        let after = now.addingTimeInterval(15)
+        XCTAssertEqual(try response.readings(selected: nil, now: after)?.rows.first?.amount(at: after), .expired)
+        XCTAssertEqual(try response.readings(selected: nil, now: after)?.refreshAfter, 75)
+    }
+
+    func testUnavailableStatesNeverShowAReportedPercentage() throws {
+        let response = try page("""
+        {"summary":{"refreshAfterSeconds":60,"entries":[
+          {"provider":"next","accountId":"a","displayName":"Next","source":"account","state":"stale","remainingPercent":23},
+          {"provider":"next","accountId":"b","displayName":"Next","source":"account","state":"expired","remainingPercent":0},
+          {"provider":"next","accountId":"c","displayName":"Next","source":"account","state":"unmetered"},
+          {"provider":"next","accountId":"d","displayName":"Next","source":"account","state":"available","remainingPercent":101},
+          {"provider":"next","accountId":"e","displayName":"Next","source":"account","state":"available"}
+        ]}}
+        """)
+        let values = try response.readings(selected: nil, now: now)?.rows.map { $0.amount(at: now) }
+        XCTAssertEqual(values, [.stale, .expired, .unmetered, .unknown, .unknown])
+    }
+
+    func testMissingSummaryIsDifferentFromEmptyAndZero() throws {
+        XCTAssertNil(try page(#"{"windows":[]}"#).readings(selected: nil, now: now))
+        let empty = try page(#"{"summary":{"refreshAfterSeconds":20,"entries":[]}}"#)
+        XCTAssertEqual(try empty.readings(selected: nil, now: now)?.rows.count, 0)
+        XCTAssertEqual(try empty.readings(selected: nil, now: now)?.refreshAfter, 20)
     }
 }

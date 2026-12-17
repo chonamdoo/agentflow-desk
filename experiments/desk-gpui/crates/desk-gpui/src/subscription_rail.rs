@@ -60,17 +60,24 @@ pub(super) fn groups(
     let defaults = state.active_account_ids_by_provider();
     let mut result: Vec<Service> = Vec::new();
     meters.retain(|m| {
-        if !state.accounts.iter().any(|a| {
-            a.account.id == m.account_key
-                && a.account.provider_kind == m.provider_kind
-                && a.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
-        }) {
+        let summary = state.summary_entry(m);
+        if summary.is_none()
+            && !state.accounts.iter().any(|a| {
+                a.account.id == m.account_key
+                    && a.account.provider_kind == m.provider_kind
+                    && a.account.auth_mode == ProviderAccountAuthMode::SubscriptionCli
+            })
+        {
             return true;
         }
         let id = state.registry.normalize_or_raw(&m.provider_kind);
         let at = result.iter().position(|g| g.id == id).unwrap_or_else(|| {
             result.push(Service {
-                title: format_provider_display_name(&state.registry, &id),
+                title: summary
+                    .map(|entry| entry.display_name.trim())
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_provider_display_name(&state.registry, &id)),
                 default: defaults.get(&id).cloned(),
                 active: active
                     .filter(|(provider, _)| state.registry.normalize_or_raw(provider) == id)
@@ -80,7 +87,11 @@ pub(super) fn groups(
             });
             result.len() - 1
         });
-        result[at].accounts.push(m.clone());
+        let mut detail = m.clone();
+        if summary.is_some() {
+            state.append_subscription_windows(&mut detail);
+        }
+        result[at].accounts.push(detail);
         false
     });
     for group in &mut result {
@@ -100,6 +111,7 @@ pub(super) fn groups(
 }
 
 const HIT: f32 = space::legacy::PX36;
+const SERVICE_HEIGHT: f32 = HIT + space::S4U;
 const GAP: f32 = space::S1U;
 const INSET: f32 = space::S4U;
 
@@ -141,6 +153,42 @@ fn mark(id: &str) -> gpui::AnyElement {
             .child(id.chars().take(1).collect::<String>().to_uppercase())
             .into_any_element(),
     }
+}
+
+fn percentage(value: Option<u8>) -> String {
+    value.map_or_else(|| "—".to_owned(), |p| format!("{p}%"))
+}
+
+pub(super) fn compact_meter(
+    index: usize,
+    meter: &StatusBarQuotaMeter,
+    palette: &'static ThemePalette,
+) -> impl IntoElement {
+    let amount = percentage(meter.remaining_percent);
+    let note = meter
+        .primary_window
+        .as_ref()
+        .map(|w| format!("{} {amount}", w.window_label_ko))
+        .or_else(|| meter.status_label_ko.clone())
+        .unwrap_or_default();
+    div()
+        .id(("status-quota-meter", index))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(space::S1U))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(if meter.is_limited {
+            palette.failed
+        } else {
+            palette.fg
+        }))
+        .child(mark(&meter.provider_kind))
+        .child(amount)
+        .tooltip(build_room_hint_tooltip(
+            format!("{} · {note}", meter.label),
+            palette,
+        ))
 }
 
 fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &ThemePalette) -> Div {
@@ -265,8 +313,10 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(HIT))
-                .rounded_full()
+                .w(px(HIT))
+                .h(px(SERVICE_HEIGHT))
+                .flex_col()
+                .rounded(px(radius::MD))
                 .relative()
                 .cursor_pointer()
                 .when(selected, |d| d.bg(rgb(palette.s3)))
@@ -288,10 +338,14 @@ impl DeskApp {
         };
         for group in &groups[..visible] {
             let meter = &group.accounts[0];
-            let current = primary(meter);
+            let current = if self.provider_accounts_state.summary_entry(meter).is_some() {
+                meter.primary_window.as_ref()
+            } else {
+                primary(meter)
+            };
             let percent = current.and_then(|w| w.remaining_percent);
             let rest = current
-                .filter(|w| w.is_limited)
+                .filter(|w| w.is_limited && percent.is_none())
                 .map(|w| format!("{} 한도 도달", quota_period_name(&w.window_id).1))
                 .or_else(|| {
                     current
@@ -321,19 +375,33 @@ impl DeskApp {
             } else {
                 palette.ring
             };
-            row =
-                row.child(
-                    button(Selection::Provider(group.id.clone()), label)
-                        .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
-                            usage_ring(
-                                percent.map(f32::from),
-                                color,
-                                component_size::CONTROL_SM,
-                                palette,
-                            ),
-                        ))
-                        .child(mark(&group.id)),
-                );
+            row = row.child(
+                button(Selection::Provider(group.id.clone()), label)
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(HIT))
+                            .child(div().absolute().size(px(component_size::CONTROL_SM)).child(
+                                usage_ring(
+                                    percent.map(f32::from),
+                                    color,
+                                    component_size::CONTROL_SM,
+                                    palette,
+                                ),
+                            ))
+                            .child(mark(&group.id)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(space::S4U))
+                            .text_color(rgb(palette.fg))
+                            .child(percentage(percent)),
+                    ),
+            );
         }
         if groups.len() > visible {
             let n = groups.len() - visible;
@@ -353,7 +421,7 @@ impl DeskApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let bottom = STATUS_BAR_HEIGHT_PX + HIT + space::both_sides(space::S2U);
+        let bottom = STATUS_BAR_HEIGHT_PX + SERVICE_HEIGHT + space::both_sides(space::S2U);
         let height = (f32::from(window.viewport_size().height) - bottom - space::S5U).max(0.);
         let width = (f32::from(window.viewport_size().width) - space::both_sides(INSET))
             .min(dim::legacy::D320 + space::both_sides(INSET))

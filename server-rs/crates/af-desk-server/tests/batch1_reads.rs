@@ -933,6 +933,19 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
         "limits={limits}"
     );
     assert_eq!(limits["billing"]["codex"], "api", "limits={limits}");
+    let summary = &limits["summary"];
+    assert_eq!(summary["refreshAfterSeconds"], 60);
+    let entries = summary["entries"].as_array().expect("summary entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["accountId"], "acc-work");
+    assert_eq!(entries[0]["windowId"], "weekly");
+    assert_eq!(entries[0]["remainingPercent"], 0);
+    assert_eq!(entries[1]["source"], "host");
+    assert_eq!(entries[1]["accountId"], "default:codex");
+    assert_eq!(entries[1]["state"], "expired");
+    assert!(entries[1]["remainingPercent"].is_null());
+    assert!(!summary.to_string().contains("profiles/work"));
+    assert!(!summary.to_string().contains("vault:"));
     let windows = limits["windows"].as_array().expect("windows array");
     assert_eq!(windows.len(), 4);
 
@@ -1078,6 +1091,50 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert!(invalid_filter_report["query"].get("role").is_none());
     assert!(invalid_filter_report["query"].get("source").is_none());
     assert_eq!(invalid_filter_report["totals"]["turns"], 3);
+
+    let db = state.db.as_ref().expect("usage db");
+    db.create_provider_account(&serde_json::json!({
+        "id": "local-demo", "providerKind": "local-demo", "authMode": "local_none"
+    }))
+    .expect("local account");
+    for (account, provider, window, percent) in [
+        ("default:future", "future", "weekly", 63.0),
+        ("default:future", "future", "5h", 25.0),
+        ("default:unknown", "other", "daily", 30.0),
+        ("acc-work", "other", "foreign", 85.0),
+    ] {
+        db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+            account_id: account.into(),
+            provider: provider.into(),
+            window_id: window.into(),
+            status: "ok".into(),
+            used_percent: Some(percent),
+            resets_at: Some(future_reset.clone()),
+            observed_at: Some(obs_ts.clone()),
+            session_id: None,
+        })
+        .expect("observation");
+    }
+    db.update_provider_account("acc-work", &serde_json::json!({"enabled": false}))
+        .expect("disable");
+    let (status, _, refreshed) = send_get(port, "/api/usage/limits", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed: Value = serde_json::from_slice(&refreshed).expect("updated summary");
+    let rows = refreshed["summary"]["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|e| e["accountId"] != "acc-work"));
+    let future = rows
+        .iter()
+        .find(|e| e["provider"] == "future")
+        .expect("new provider");
+    assert_eq!(future["remainingPercent"], 37);
+    assert_eq!(future["windowId"], "weekly");
+    let local = rows
+        .iter()
+        .find(|e| e["provider"] == "local-demo")
+        .expect("local");
+    assert_eq!(local["state"], "unmetered");
+    assert!(local["remainingPercent"].is_null());
 
     srv_task.abort();
     state.release_lock();
