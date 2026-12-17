@@ -3552,7 +3552,7 @@ impl SettingsPane {
             (
                 "pm",
                 "프로젝트 매니저",
-                "프로젝트별 계획과 작업을 잇습니다.",
+                "프로젝트별 계획과 작업을 맡습니다.",
             ),
         ];
         self.render_role_rows(palette, "역할별 기본 모델", roles, spacious, cx)

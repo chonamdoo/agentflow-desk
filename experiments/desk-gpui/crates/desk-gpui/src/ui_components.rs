@@ -1868,7 +1868,7 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
 }
 
 pub(crate) fn render_settings_detail_row(
-    title: &'static str,
+    title: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     palette: &ThemePalette,
 ) -> Div {
@@ -1889,7 +1889,8 @@ pub(crate) fn render_settings_detail_row(
                         .line_height(px(metrics.label_height()))
                         .font_weight(FontWeight(metrics.label_weight))
                         .text_color(rgb(palette.text_primary))
-                        .child(title),
+                        .truncate()
+                        .child(title.into()),
                 )
                 .child(
                     div()

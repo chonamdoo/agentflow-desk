@@ -56,7 +56,7 @@ impl SettingsMetrics {
     }
 
     pub fn section_height(&self) -> f32 {
-        (type_scale::BODY * self.text_leading).ceil()
+        type_scale::BODY * self.text_leading
     }
 
     pub fn section_inset(&self) -> f32 {
@@ -2188,6 +2188,10 @@ mod tests {
         );
         let room = metrics.navigation_fill() - component_size::ICON_LG;
         assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
+        assert_eq!(
+            metrics.section_height(),
+            type_scale::BODY * metrics.text_leading
+        );
         assert!(metrics.label_height() > metrics.hint_height());
         let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
         assert!(line >= component_size::CONTROL_LG);
