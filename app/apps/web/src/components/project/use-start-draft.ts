@@ -334,12 +334,9 @@ export function useStartDraft(
   const [sentRecall] = useState(() => new WeakMap<NewSessionSubmission, SentRecall>());
   const recallSent = (
     submitted: NewSessionSubmission,
-    request: { quoteRefs?: unknown[]; excludeMemoryIds?: unknown[] },
+    { projectId, quoteRefs, excludeMemoryIds }: SentRecall,
   ) => {
-    sentRecall.set(submitted, {
-      quotes: Boolean(request.quoteRefs?.length),
-      excludes: Boolean(request.excludeMemoryIds?.length),
-    });
+    sentRecall.set(submitted, { projectId, quoteRefs, excludeMemoryIds });
   };
   const isCurrentDraft = (attempt: Attempt) =>
     stillAllowed(attempt) &&
@@ -347,7 +344,7 @@ export function useStartDraft(
   const recallRefused = (error: unknown, attempt: Attempt) => {
     const sent = sentRecall.get(attempt.submitted);
     if (!sent || !isRecallSendError(error, sent)) return false;
-    invalidateRecallQueries(queryClient);
+    invalidateRecallQueries(queryClient, sent);
     if (!isCurrentDraft(attempt)) return "stale";
     setRecallBlocked({ reason: recallErrorReason(error), options: attempt.submitted.options });
     return "shown";

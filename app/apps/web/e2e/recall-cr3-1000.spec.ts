@@ -239,6 +239,45 @@ test("persistent memory routes fail closed on this server and the screens say wh
   await page.close();
 });
 
+test("a server refusal after preflight rechecks the submitted source and leaves the draft intact", async ({
+  browser,
+}) => {
+  const page = await browser.newPage();
+  try {
+    await openOwnerSearch(page, "CR3-원문");
+    const hit = page.locator('[data-testid^="recall-owner-hit-"]').first();
+    await hit.getByRole("button", { name: /^(Check original|원문 확인)$/ }).click();
+    await page.getByRole("button", { name: /^(Quote this time only|이번만 인용)$/ }).click();
+    await expect(page.getByTestId("recall-quote-text")).toHaveText(INSTRUCTION);
+    const box = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    const draft = "인용 전송 직전 기능 해제";
+    await box.fill(draft);
+    const requests: string[] = [];
+    await page.route("**/api/sessions", async (route) => {
+      if (route.request().method() === "POST") setFlags(server, false);
+      await route.continue();
+    });
+    page.on("response", (response) => {
+      const path = new URL(response.url()).pathname;
+      if (path.startsWith(`/api/sessions/${sourceSessionId}/items/`) && path.endsWith("/source"))
+        requests.push(`source ${response.status()}`);
+      if (path === "/api/sessions" && response.request().method() === "POST")
+        requests.push(`send ${response.status()}`);
+    });
+    await box.press("Enter");
+    await expect(page.getByTestId("recall-send-blocked")).toContainText(
+      /Turned off on the server|서버에서 이 기능이 꺼져 있습니다/,
+    );
+    await expect.poll(() => requests).toEqual(["source 200", "send 503", "source 503"]);
+    await expect(box).toHaveValue(draft);
+    await expect(page.getByTestId("recall-quote-text")).toHaveCount(0);
+    await capture(page, "wide-server-refusal");
+  } finally {
+    setFlags(server, true);
+    await page.close();
+  }
+});
+
 test("after a restart the same original is found byte for byte, and turning quoting off while a new chat is open blocks its send", async ({
   browser,
 }) => {
