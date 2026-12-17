@@ -457,8 +457,20 @@ fun AgentFlowAppShell(
         rememberSaveable { mutableStateOf<String?>(null) }
     }
     ShellScreen(
-        state = shellUiState(currentKey, pendingConfirmCount, projectDetail = workspaceSnapshot != null && projectTabSelection.value != null),
-        onAction = dispatch,
+        state = shellUiState(
+            currentKey,
+            pendingConfirmCount,
+            projectDetail = workspaceSnapshot != null && projectTabSelection.value != null,
+            projectTarget = briefingState.selectedProjectId != null,
+        ),
+        onAction = { action ->
+            if (action == ShellAction.SelectTab(TopLevelTab.HOME) &&
+                briefingState.selectedProjectId != null && !briefingState.isSending
+            ) {
+                briefingViewModel.selectProjectTarget(null)
+            }
+            dispatch(action)
+        },
         snackbarHostState = snackbarHostState,
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {

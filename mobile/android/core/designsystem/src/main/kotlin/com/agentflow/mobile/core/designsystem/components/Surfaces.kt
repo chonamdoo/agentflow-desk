@@ -672,23 +672,34 @@ fun AgentFlowStartCard(
     actionLabel: String,
     stacked: Boolean,
     modifier: Modifier = Modifier,
+    supportingText: String? = null,
     onClick: () -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
-    val title: @Composable (Modifier) -> Unit = {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, lineHeight = AgentFlowLegacyTypeScale.lh22),
-            color = colors.fg,
-            modifier = it,
-        )
+    val title: @Composable (Modifier) -> Unit = { placement ->
+        Column(placement) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold, lineHeight = AgentFlowLegacyTypeScale.lh22),
+                color = colors.fg,
+            )
+            if (!supportingText.isNullOrBlank()) {
+                Text(
+                    text = supportingText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fg3,
+                    maxLines = 2,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
     Column(
         modifier = modifier.fillMaxWidth()
-            .heightIn(min = AgentFlowStartMetrics.cardMinHeight(stacked))
+            .heightIn(min = if (supportingText.isNullOrBlank()) AgentFlowStartMetrics.cardMinHeight(stacked) else maxOf(AgentFlowSpacing.s9u, AgentFlowComponentSize.controlLg))
             .clip(shape)
-            .background(colors.mobileSurface, shape)
+            .background(if (supportingText.isNullOrBlank()) colors.mobileSurface else colors.s2, shape)
             .border(AgentFlowBorder.hairline, colors.line, shape)
             .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowStartMetrics.cardPadding),

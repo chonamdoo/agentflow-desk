@@ -3,6 +3,58 @@ import XCTest
 
 final class StateJourneyRealServerUITests: XCTestCase {
     @MainActor
+    func testProjectStartEvidence() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let uri = try mintPairUri(baseURLString: XCTUnwrap(env["AFDESK_SERVER_URL"]), ownerToken: XCTUnwrap(env["AFDESK_OWNER_TOKEN"]), scope: "mobile:standard")
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]
+        app.launch()
+        app.open(try XCTUnwrap(URL(string: uri)))
+        _ = completePairingFlow(app)
+        func save(_ name: String) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let home = app.buttons["main-tab-home"].firstMatch
+        XCTAssertTrue(home.waitForExistence(timeout: 12))
+        home.tap()
+        let target = app.buttons["home-project-target"].firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 12))
+        for (tag, expected) in [("event", "checklist"), ("writing", "paragraph")] {
+            target.tap()
+            let project = app.buttons["project-choice-" + (try XCTUnwrap(env["AFDESK_PROJECT_" + tag.uppercased()]))].firstMatch
+            XCTAssertTrue(project.waitForExistence(timeout: 10))
+            project.tap()
+            let card = app.buttons["project-start-suggestion-" + expected].firstMatch
+            let visible = card.waitForExistence(timeout: 12)
+            XCTAssertTrue(app.buttons["main-tab-projects"].isSelected)
+            XCTAssertTrue(app.buttons["project-start-material"].exists)
+            XCTAssertTrue(app.staticTexts["project-start-title"].exists)
+            save("project-" + tag)
+            XCTAssertTrue(visible)
+            XCTAssertGreaterThanOrEqual(card.frame.height, 44)
+            XCTAssertEqual(card.frame.minX, app.windows.firstMatch.frame.maxX - card.frame.maxX, accuracy: 1.5)
+            if tag == "event" {
+                home.tap()
+                XCTAssertTrue(home.isSelected)
+                XCTAssertFalse(app.buttons["project-start-material"].exists)
+            }
+            if tag == "writing" {
+                app.swipeUp()
+                save("project-scrolled")
+                XCTAssertTrue(card.isHittable)
+                card.tap()
+                let editor = app.descendants(matching: .any)["home-composer-field"].firstMatch
+                XCTAssertEqual(editor.value as? String, "원고 첫 문단을 내 말투를 살려 다듬어 줘.")
+                save("project-draft")
+            }
+        }
+    }
+
+    @MainActor
     func testPausedBotHeaderAndComposerBounds() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment

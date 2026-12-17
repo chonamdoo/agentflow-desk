@@ -367,8 +367,12 @@ impl SettingsLink {
         }
     }
 
-    fn shares_workspace_header(&self, viewport: f32, rail: f32) -> bool {
+    fn replaces_workspace_toolbar(&self) -> bool {
         self.page == SettingsPage::Native(SettingsTab::Models)
+    }
+
+    fn uses_wide_content(&self, viewport: f32, rail: f32) -> bool {
+        self.replaces_workspace_toolbar()
             && rail > 0.
             && available_workspace_width(viewport, rail)
                 >= theme::workspace_content::WIDE_HEADER_MIN
@@ -15202,14 +15206,75 @@ impl DeskApp {
         let width = available_workspace_width(viewport_width, rail_width);
         let compact = width < dim::legacy::D800;
         let narrow = width < theme::workspace_content::WIDE_HEADER_MIN;
-        let context_label = if self.center_mode == CenterMode::Settings
-            && SettingsLink::current(self.settings_page)
-                .shares_workspace_header(viewport_width, rail_width)
-        {
-            SettingsLink::current(self.settings_page).heading()
+        let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
+            space::S4U
         } else {
-            context_label
+            crate::theme::TRAFFIC_LIGHT_INSET_PX + space::S1U
         };
+        let header = div()
+            .id("workspace-top-header")
+            .h(px(
+                crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
+            ))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S3U))
+            .pl(px(header_pad_left))
+            .pr(px(space::S4U))
+            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle));
+        let settings = SettingsLink::current(self.settings_page);
+        if self.center_mode == CenterMode::Settings && settings.replaces_workspace_toolbar() {
+            let close = ui_components::render_toolbar_icon_button(
+                "settings-header-close",
+                IconName::Close,
+                "설정 닫기",
+                palette,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.back_from_settings(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.back_from_settings(window, cx);
+                    cx.stop_propagation();
+                }
+            }));
+            return header
+                .when(sidebar_open, |row| {
+                    row.h(px(
+                        theme::SHELL_METRICS.top_bar_height(viewport_width) - space::S0_5U
+                    ))
+                    .mb(px(space::S0_5U))
+                    .pl(px(space::S6U))
+                    .pr(px(space::S7U - space::S0_5U))
+                })
+                .when(!sidebar_open, |row| {
+                    row.child(self.settings_back_button(palette, cx))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2_5U))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(type_scale::UI))
+                        .text_color(rgb(palette.fg3))
+                        .child("설정")
+                        .child("/")
+                        .child(div().flex_1().min_w_0().truncate().child(settings.group)),
+                )
+                .when(!sidebar_open, |row| {
+                    row.child(self.settings_find_button(palette, cx))
+                })
+                .when(sidebar_open, |row| row.child(close));
+        }
         let is_cloud_target = self.is_cloud_target_selected();
         let switcher_open = self.show_target_switcher_menu;
         let target_label = self.current_target_pill_label();
@@ -15748,29 +15813,7 @@ impl DeskApp {
                     }),
             );
 
-        let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
-            16.0
-        } else {
-            crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
-        };
-        div()
-            .id("workspace-top-header")
-            .h(px(
-                crate::theme::SHELL_METRICS.top_bar_height(viewport_width)
-            ))
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S3U))
-            .pl(px(header_pad_left))
-            .pr(px(space::S4U))
-            .bg(palette.workspace_header_bg(self.center_mode == CenterMode::Settings))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle))
-            .child(left)
-            .child(right)
+        header.child(left).child(right)
     }
 
     fn render_server_error_banner(
@@ -18578,6 +18621,27 @@ impl DeskApp {
             }))
     }
 
+    fn settings_find_button(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui_components::render_settings_button("settings-find", "설정 검색", palette)
+            .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
+    }
+
+    fn settings_back_button(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui_components::render_settings_button("settings-back", "돌아가기", palette).on_click(
+            cx.listener(|this, _, window, cx| {
+                this.back_from_settings(window, cx);
+            }),
+        )
+    }
+
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
@@ -18595,8 +18659,8 @@ impl DeskApp {
         let body = self.settings_keyboard_scope(body, cx);
         let page = self.settings_page;
         let current = SettingsLink::current(page);
-        let shared_header = current
-            .shares_workspace_header(viewport_width, self.workspace_rail_width(viewport_width));
+        let wide_content =
+            current.uses_wide_content(viewport_width, self.workspace_rail_width(viewport_width));
         let heading = div()
             .w_full()
             .flex_shrink_0()
@@ -18608,12 +18672,7 @@ impl DeskApp {
             .border_b_1()
             .border_color(rgba(palette.line))
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
-                row.child(
-                    ui_components::render_settings_button("settings-back", "돌아가기", palette)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.back_from_settings(window, cx);
-                        })),
-                )
+                row.child(self.settings_back_button(palette, cx))
             })
             .child(
                 div()
@@ -18625,10 +18684,7 @@ impl DeskApp {
                     .child(current.heading()),
             )
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
-                row.child(
-                    ui_components::render_settings_button("settings-find", "설정 검색", palette)
-                        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
-                )
+                row.child(self.settings_find_button(palette, cx))
             });
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let theme_label = match self.theme_mode {
@@ -18716,7 +18772,7 @@ impl DeskApp {
                     .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(if shared_header {
+                            .text_size(px(if wide_content {
                                 type_scale::DISPLAY
                             } else {
                                 type_scale::H2
@@ -18731,7 +18787,7 @@ impl DeskApp {
                             .line_height(px(
                                 type_scale::BODY * theme::SHELL_METRICS.settings.caption_leading
                             ))
-                            .pb(px(if shared_header {
+                            .pb(px(if wide_content {
                                 theme::SHELL_METRICS.settings.section_inset()
                             } else {
                                 space::S4U
@@ -18739,7 +18795,7 @@ impl DeskApp {
                             .child("기본 모델, 프로바이더와 계정 전환"),
                     )
                     .child(self.settings_pane.update(cx, |pane, cx| {
-                        pane.render_primary_roles(palette, shared_header, cx)
+                        pane.render_primary_roles(palette, wide_content, cx)
                     }))
                     .child(
                         div()
@@ -18748,7 +18804,7 @@ impl DeskApp {
                             .w_full()
                             .child(
                                 ui_components::render_settings_section("계정", palette).pt(px(
-                                    if shared_header {
+                                    if wide_content {
                                         theme::SHELL_METRICS.settings.section_inset()
                                     } else {
                                         space::S3U
@@ -19470,15 +19526,17 @@ impl DeskApp {
         }
 
         let body_col = ui_components::render_workspace_content(
-            theme::workspace_content::settings(shared_header),
+            theme::workspace_content::settings(wide_content),
             settings_column,
         );
 
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
-        body.when(!shared_header, |body| body.child(heading))
-            .child(render_fill_column().child(scroll))
+        body.when(!current.replaces_workspace_toolbar(), |body| {
+            body.child(heading)
+        })
+        .child(render_fill_column().child(scroll))
     }
 
     fn is_workflow_chat(&self) -> bool {
@@ -25609,11 +25667,13 @@ mod tests {
         let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
         let rail = theme::SHELL_METRICS.sidebar.max_width;
         let split = theme::workspace_content::WIDE_HEADER_MIN + rail;
-        assert!(models.shares_workspace_header(split, rail));
-        assert!(!models.shares_workspace_header(split - space::S1U, rail));
-        assert!(!models.shares_workspace_header(split, 0.));
-        assert!(!SettingsLink::current(SettingsPage::Usage).shares_workspace_header(split, rail));
-        assert!(models.heading().contains(models.group));
+        assert!(models.replaces_workspace_toolbar());
+        assert!(!SettingsLink::current(SettingsPage::Usage).replaces_workspace_toolbar());
+        assert!(models.uses_wide_content(split, rail));
+        assert!(!models.uses_wide_content(split - space::S1U, rail));
+        assert!(!models.uses_wide_content(split, 0.));
+        assert!(!SettingsLink::current(SettingsPage::Usage).uses_wide_content(split, rail));
+        assert_eq!(models.heading(), "설정 / 작업 공간");
     }
 
     #[test]
@@ -25622,7 +25682,7 @@ mod tests {
         let width =
             theme::workspace_content::WIDE_HEADER_MIN + theme::SHELL_METRICS.sidebar.max_width;
         let frame = |page: &SettingsLink, rail| {
-            theme::workspace_content::settings(page.shares_workspace_header(width, rail))
+            theme::workspace_content::settings(page.uses_wide_content(width, rail))
         };
         assert_eq!(
             frame(models, 0.).width,

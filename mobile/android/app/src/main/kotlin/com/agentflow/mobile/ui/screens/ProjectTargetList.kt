@@ -163,7 +163,10 @@ internal fun ProjectTargetList(
             color = tokens.fg2,
         )
         LazyColumn(Modifier.weight(1f).testTag("project-target-list"), state = listState) {
-            if (term.isEmpty()) item(key = "home") { TargetRow("홈 전체", selectedId == null) { onSelect(null) } }
+            if (term.isEmpty()) item(key = "home") {
+                val reset = if (selectedId == null) Modifier else Modifier.testTag("home-project-target-clear")
+                TargetRow("홈 전체", selectedId == null, reset) { onSelect(null) }
+            }
             items(matches, key = { "project:${it.projectId}" }) { project ->
                 val name = if (duplicates[project.name] == 1) project.name else "${project.name} · ${project.projectId}"
                 TargetRow(name, project.projectId == selectedId) { onSelect(project.projectId) }
@@ -173,10 +176,10 @@ internal fun ProjectTargetList(
 }
 
 @Composable
-private fun TargetRow(name: String, selected: Boolean, onClick: () -> Unit) {
+private fun TargetRow(name: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
+        modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {

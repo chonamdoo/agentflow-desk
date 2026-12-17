@@ -93,10 +93,10 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Selecting read-only agentflow-desk must show 읽기 전용 and clear button inside composer",
+                "Selecting read-only agentflow-desk must show 읽기 전용 and a project picker without a duplicate clear button",
                 waitForCondition(10_000L) {
                     composeRule.onAllNodesWithContentDescription("읽기 전용").fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodesWithTag("home-project-target-clear").fetchSemanticsNodes().isNotEmpty()
+                        hasTag("home-project-target-picker") && !hasTag("home-project-target-clear")
                 },
             )
             Thread.sleep(600L)
@@ -112,6 +112,8 @@ class ShellAndApprovalsRealServerE2eTest {
                 waitForCondition(10_000L) { !hasAnyNodeWithText("파일 변경 권한") },
             )
 
+            composeRule.onNodeWithTag("home-project-target-picker").performClick()
+            assertTrue("The picker must offer Home", waitForNode("홈 전체", 10_000L))
             composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             assertTrue("Clearing the target must restore project selection without a policy badge", waitForCondition(10_000L) {

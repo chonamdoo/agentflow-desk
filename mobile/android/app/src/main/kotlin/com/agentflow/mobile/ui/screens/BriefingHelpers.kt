@@ -212,13 +212,16 @@ object HomeBriefingHelpers {
         return trimmed
     }
 
+    fun isEventMaterial(material: RecentProjectMaterial): Boolean =
+        (material.kind == "document" || material.kind == "notes") && EVENT_MARKERS.any { material.title.contains(it) }
+
     fun homeStartItems(selectedProject: RegisteredProject?, material: RecentProjectMaterial? = null): List<HomeStarterItem> {
         if (selectedProject == null) return HOME_NEUTRAL_STARTERS
         if (material == null) return PROJECT_NEUTRAL_FALLBACK_STARTERS
         val next = HomeStarterItem("next-steps", "다음 할 일 정리", HomeStarterIcon.CHECKLIST,
             HomeStarterAction.InsertPrompt("다음에 할 일을 순서대로 정리해 주세요."))
         return when (material.kind) {
-            "document", "notes" -> if (EVENT_MARKERS.any { material.title.contains(it) }) {
+            "document", "notes" -> if (isEventMaterial(material)) {
                 listOf(
                     HomeStarterItem("check-preparations", "빠진 준비 확인", HomeStarterIcon.CHECKLIST,
                         HomeStarterAction.InsertPrompt("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요.")),

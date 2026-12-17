@@ -264,6 +264,8 @@ struct UnifiedChatComposer: View {
     let roomUsageID: String?
     let modelConfig: UnifiedComposerModelConfig?
     let replyTargetConfig: UnifiedComposerReplyTargetConfig?
+    let projectModel: String?
+    let footerDevice: String?
     let footerLabel: String?
     let footerStyle: ComposerFooterStyle
     let cursorEndRequestToken: Int
@@ -295,6 +297,8 @@ struct UnifiedChatComposer: View {
         roomUsageID: String? = nil,
         modelConfig: UnifiedComposerModelConfig? = nil,
         replyTargetConfig: UnifiedComposerReplyTargetConfig? = nil,
+        projectModel: String? = nil,
+        footerDevice: String? = nil,
         footerLabel: String? = nil,
         footerStyle: ComposerFooterStyle = .workspace,
         cursorEndRequestToken: Int = 0,
@@ -325,6 +329,8 @@ struct UnifiedChatComposer: View {
         self.roomUsageID = roomUsageID
         self.modelConfig = modelConfig
         self.replyTargetConfig = replyTargetConfig
+        self.projectModel = projectModel
+        self.footerDevice = footerDevice
         self.footerLabel = footerLabel
         self.footerStyle = footerStyle
         self.cursorEndRequestToken = cursorEndRequestToken
@@ -512,6 +518,15 @@ struct UnifiedChatComposer: View {
                 ) {
                     if inRoom, let replyTargetConfig {
                         replyTargetMenu(replyTargetConfig, palette: palette)
+                    } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                        Text(model)
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityLabel("프로젝트 기본 모델")
+                            .accessibilityValue(model)
+                            .accessibilityIdentifier("project-default-model")
                     }
                 } primary: {
                     primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
@@ -534,7 +549,17 @@ struct UnifiedChatComposer: View {
             .accessibilityIdentifier("composer-container")
 
             if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
+                let device = footerDevice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 HStack(spacing: AgentFlowSpace.u1) {
+                    if !device.isEmpty {
+                        Image(systemName: "laptopcomputer")
+                            .accessibilityHidden(true)
+                        Text(device)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
                     Image(systemName: footerStyle.systemImage)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg4)
@@ -548,9 +573,11 @@ struct UnifiedChatComposer: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg3)
                 .padding(.horizontal, AgentFlowSpace.u2)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel(footerStyle.accessibilityLabel(for: cleanFooter))
+                .accessibilityLabel(footerStyle.accessibilityLabel(for: device.isEmpty ? cleanFooter : "\(device) · \(cleanFooter)"))
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }

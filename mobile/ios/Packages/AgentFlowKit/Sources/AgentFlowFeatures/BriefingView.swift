@@ -178,7 +178,8 @@ public struct BriefingView: View {
                     choosingTarget = true
                 } : nil,
                 projectFocus: $targetButtonFocused,
-                targetDisabled: state.isSending
+                targetDisabled: state.isSending,
+                scoped: state.selectedProjectId != nil
             )
             .background(palette.homeCanvas)
         }
@@ -297,6 +298,8 @@ public struct BriefingView: View {
                             isDisabled: !isConnected || state.isSending
                         )
                     } : nil,
+                    projectModel: isConnected ? projects?.state.projects.first { $0.id == state.selectedProjectId }?.defaultModel : nil,
+                    footerDevice: footerStyle == .workspace && !pickedBotUnavailable ? connection.state.activeProfile?.label : nil,
                     footerLabel: isConnected ? footer : nil,
                     footerStyle: footerStyle,
                     cursorEndRequestToken: state.cursorEndRequestToken,
@@ -490,6 +493,8 @@ public struct BriefingView: View {
                     },
                     onSuggest: applyStarterDraft
                 )
+                .id(id)
+                .padding(.top, AgentFlowSpace.u3)
             } else {
                 Spacer(minLength: compact ? AgentFlowSpace.u1 : AgentFlowSpace.u7)
                 HomeStartSection(
@@ -546,7 +551,7 @@ public struct BriefingView: View {
         }
         .padding(.horizontal, AgentFlowSpace.u3)
         .padding(.bottom, AgentFlowSpace.u2)
-        .frame(maxWidth: .infinity, minHeight: minHeight)
+        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: orchestratorState.selectedProjectId == nil ? .center : .topLeading)
     }
 
     private func conversationCanvas(
@@ -629,9 +634,6 @@ public struct BriefingView: View {
             return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."
         }
         if let name = orchestrator.state.selectedProjectName ?? parseHomeProjectDirective(orchestrator.state.composerText)?.projectName {
-            if let device = connection.state.activeProfile?.label, !device.isEmpty {
-                return "\(device) · \(name)"
-            }
             return name
         }
         return nil

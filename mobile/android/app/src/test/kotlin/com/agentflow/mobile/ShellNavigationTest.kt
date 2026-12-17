@@ -67,6 +67,14 @@ class ShellNavigationTest {
     val compose = createComposeRule()
 
     @Test
+    fun scopedHomeSelectsProjectsWithoutOverridingOtherTabsAndOverlays() {
+        assertEquals(TopLevelTab.HOME, shellUiState(AppDestination.Home, 0).selectedTab)
+        assertEquals(TopLevelTab.PROJECTS, shellUiState(AppDestination.Home, 0, projectTarget = true).selectedTab)
+        assertEquals(TopLevelTab.APPROVALS, shellUiState(AppDestination.Approvals, 0, projectTarget = true).selectedTab)
+        assertEquals(null, shellUiState(AppDestination.Settings(), 0, projectTarget = true).selectedTab)
+    }
+
+    @Test
     fun coveredSettingsEntryKeepsItsHeaderWithoutClosingAnUnrelatedRoute() {
         val child = AppDestination.Scope
         val stack = mutableStateListOf<NavKey>(AppDestination.Approvals, AppDestination.Settings(), child)

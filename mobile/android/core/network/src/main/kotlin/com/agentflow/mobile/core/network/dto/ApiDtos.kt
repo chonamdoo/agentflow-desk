@@ -495,7 +495,12 @@ data class CapabilityEntryDto(
 data class ProjectMaterialKindsDto(val projectId: String, val items: List<ProjectMaterialKindDto>)
 
 @Serializable
-data class ProjectMaterialKindDto(val projectId: String, val kind: String, val title: String = "")
+data class ProjectMaterialKindDto(
+    val projectId: String,
+    val kind: String,
+    val title: String = "",
+    val excerpt: String = "",
+)
 
 @Serializable
 data class CapabilitiesSnapshotDto(
