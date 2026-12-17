@@ -163,6 +163,7 @@ struct FireAndForgetAck {
 }
 
 pub(super) struct LiveCdpClient {
+    video_sampling: Arc<Mutex<()>>,
     commands: mpsc::Sender<CdpCommand>,
     shared: Arc<Mutex<SharedCdpState>>,
     events: broadcast::Sender<CdpEvent>,
@@ -206,6 +207,7 @@ impl LiveCdpClient {
             .run(receiver, ack_rx),
         );
         let client = Self {
+            video_sampling: Arc::new(Mutex::new(())),
             commands,
             shared,
             events,

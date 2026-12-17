@@ -49,6 +49,10 @@ struct GateState {
 pub struct SessionGate(Arc<GateState>);
 
 impl SessionGate {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Creates an open gate that permits outgoing requests.
     pub fn open() -> Self {
         Self(Arc::default())

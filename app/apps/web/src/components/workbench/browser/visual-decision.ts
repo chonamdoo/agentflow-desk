@@ -134,10 +134,12 @@ export async function runBoxing(
   subscription: Selection | undefined,
   cancel: AbortSignal,
   progress: (step: number, sent: number, move: Applied["choice"]) => void,
+  live = false,
 ) {
   cancel.throwIfAborted();
-  if (subscription && subscription.model.provider !== "agy") throw new Error("invalid_model");
-  const channel = api.openChannel(target.sessionId, { native: true });
+  if (subscription && (live || subscription.model.provider !== "agy"))
+    throw new Error("invalid_model");
+  const channel = api.openChannel(target.sessionId, { native: !live });
   const stop = new AbortController();
   const signal = AbortSignal.any([cancel, stop.signal, AbortSignal.timeout(60000)]);
   const off = channel.onConnection((s) => {
@@ -173,12 +175,26 @@ export async function runBoxing(
     }
     let sent = 0;
     for (let i = 0; i < (plan?.moves.length ?? 8); i++) {
-      if (i) await new Promise((resolve) => setTimeout(resolve, 650));
+      if (i && !live) await new Promise((resolve) => setTimeout(resolve, 650));
       signal.throwIfAborted();
-      if (!channel.decision({ type: "decision.observe", game: subscription ? "plan" : "local" }))
+      if (
+        !channel.decision({
+          type: "decision.observe",
+          game: subscription ? "plan" : live ? "live" : "local",
+        })
+      )
         throw new Error("connection_closed");
       const frame = await waitFor(channel, "decision.observed", signal);
       if (frame.tabId !== target.tabId) throw new Error("stale_observation");
+      if (
+        live &&
+        (!frame.video ||
+          frame.mediaType !== "image/jpeg" ||
+          frame.video.to - frame.video.from < 0.049 ||
+          frame.video.to - frame.video.from > 1.5 ||
+          frame.video.ageMs >= 2200)
+      )
+        throw new Error("video_unavailable");
       const valid = AbortSignal.any([signal, AbortSignal.timeout(frame.validForMs)]);
       const choice = subscription ? plan?.moves[i] : frame.prediction;
       if (!choice) throw new Error("invalid_move");

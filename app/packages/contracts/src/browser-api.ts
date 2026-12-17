@@ -152,7 +152,7 @@ export const BoxingPlan = z.object({ moves: z.array(BoxingMove).min(1).max(8) })
 export const BrowserDecisionCommand = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("decision.observe"),
-    game: z.enum(["plan", "local", "prepare"]).optional(),
+    game: z.enum(["plan", "local", "prepare", "live"]).optional(),
   }),
   z.object({ type: z.literal("decision.apply"), observationId: z.uuid(), answer: z.string() }),
 ]);
@@ -230,15 +230,31 @@ export type BrowserClientMessage = z.infer<typeof BrowserClientMessage>;
 
 /** Server -> client messages on `/ws/browser` (JSON text frames). */
 export const BrowserServerMessage = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("decision.observed"),
-    prediction: BoxingMove.optional(),
-    observationId: z.uuid(),
-    tabId: BrowserTabId,
-    mediaType: z.literal("image/png"),
-    data: z.string().min(1),
-    validForMs: z.int().positive(),
-  }),
+  z
+    .object({
+      type: z.literal("decision.observed"),
+      prediction: BoxingMove.optional(),
+      observationId: z.uuid(),
+      tabId: BrowserTabId,
+      mediaType: z.enum(["image/png", "image/jpeg"]),
+      video: z
+        .object({ from: z.number(), to: z.number(), ageMs: z.int().nonnegative() })
+        .optional(),
+      data: z.string().min(1),
+      validForMs: z.int().positive(),
+    })
+    .refine((message) => {
+      if (message.mediaType === "image/png") return !message.video;
+      const video = message.video;
+      return (
+        !!video &&
+        !!message.prediction &&
+        video.from > 0 &&
+        video.to - video.from >= 0.049 &&
+        video.to - video.from <= 1.5 &&
+        video.ageMs < 2200
+      );
+    }),
   z.object({
     type: z.literal("decision.applied"),
     observationId: z.uuid(),
