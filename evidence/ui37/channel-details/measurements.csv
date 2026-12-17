@@ -1,0 +1,23 @@
+theme,screen,label,left,top,right,bottom,widthDp,heightDp
+light,ticketMade,채널 ActionTicket,60,336,286,380,113.0,22.0
+light,ticketMade,예시 티켓 폐기,452,374,630,418,89.0,22.0
+light,ticketMade,예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.,64,540,656,576,296.0,18.0
+light,ticketMade,표시할 티켓이 없습니다.,32,696,328,740,148.0,22.0
+light,webhook,"채널, Telegram",60,594,660,674,300.0,40.0
+light,webhook,발신자 ID,60,754,660,868,300.0,57.0
+light,webhook,채널 ID,60,940,660,1054,300.0,57.0
+light,webhook,수신 메시지,60,1126,660,1340,300.0,107.0
+light,webhook,operator,60,754,660,868,300.0,57.0
+light,webhook,chat-1,60,940,660,1054,300.0,57.0
+light,webhook,/board,60,1126,660,1340,300.0,107.0
+dark,ticketMade,채널 ActionTicket,60,336,286,380,113.0,22.0
+dark,ticketMade,예시 티켓 폐기,452,374,630,418,89.0,22.0
+dark,ticketMade,예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.,64,540,656,576,296.0,18.0
+dark,ticketMade,표시할 티켓이 없습니다.,32,696,328,740,148.0,22.0
+dark,webhook,"채널, Telegram",60,594,660,674,300.0,40.0
+dark,webhook,발신자 ID,60,754,660,868,300.0,57.0
+dark,webhook,채널 ID,60,940,660,1054,300.0,57.0
+dark,webhook,수신 메시지,60,1126,660,1340,300.0,107.0
+dark,webhook,operator,60,754,660,868,300.0,57.0
+dark,webhook,chat-1,60,940,660,1054,300.0,57.0
+dark,webhook,/board,60,1126,660,1340,300.0,107.0
