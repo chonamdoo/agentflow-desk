@@ -107,6 +107,7 @@ fn build_view(
             ),
             palette,
             disabled,
+            None,
             |_, _| {},
         );
         let footer = div()
