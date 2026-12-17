@@ -10,7 +10,7 @@ export function providerBindingRequestBody(
     harness: body.harness,
     model: body.model,
     authMode: body.authMode,
-    ...(body.accountId != null ? { accountId: body.accountId } : {}),
+    ...(body.accountId !== undefined ? { accountId: body.accountId } : {}),
   };
   if (isDirectApiHarness(body.harness)) {
     return common;
