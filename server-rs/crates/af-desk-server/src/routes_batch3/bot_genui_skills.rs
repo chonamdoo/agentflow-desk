@@ -467,6 +467,18 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
         target: &TextOnlyProviderTarget,
         request: &ModelOneShotRequest,
     ) -> Result<ModelOneShotResponse, &'static str> {
+        self.invoke_guarded(target, request, None, None)
+    }
+}
+
+impl HostTextOnlyModelExecutor {
+    pub(crate) fn invoke_guarded(
+        &self,
+        target: &TextOnlyProviderTarget,
+        request: &ModelOneShotRequest,
+        launch_gate: Option<&crate::providers::drivers::LaunchGate<'_>>,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<ModelOneShotResponse, &'static str> {
         let provider = SupportedProvider::from_id(&target.provider_id)
             .map_err(|_| "capability_unavailable")?;
         if !provider.descriptor().capabilities.text_only_one_shot {
@@ -619,18 +631,36 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 .map_err(|_| "capability_unavailable")?;
 
             let (acp_cancel_tx, acp_cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let scoped_launch = launch_gate.map(|launch| {
+                move |command| -> crate::providers::drivers::LaunchGateFuture<'_> {
+                    Box::pin(async move { launch(command).await })
+                }
+            });
             let handles = TurnHandles {
                 provider_label: &pid,
                 heartbeat_interval,
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
-                launch_gate: None,
+                launch_gate: scoped_launch
+                    .as_ref()
+                    .map(|gate| gate as &crate::providers::drivers::LaunchGate<'_>),
                 cancel_rx: Some(acp_cancel_rx),
             };
             let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
             let out = tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(cancel)=cancel {
+                        let _=cancel.await;
+                    }else{
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let _ = acp_cancel_tx.send(());
+                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;
+                    return Err("draft_cancelled");
+                }
                 _ = estop_rx.changed() => {
                     let _ = acp_cancel_tx.send(());
                     let _ = tokio::time::timeout(Duration::from_millis(600), &mut turn_fut).await;

@@ -72,6 +72,7 @@ impl DbError {
 
 #[derive(Clone)]
 pub struct DeskDb {
+    pub(crate) personal_assist_ready: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
@@ -87,13 +88,14 @@ impl DeskDb {
         }
         let (conn, seeded) = template::open(db_path, migrations_dir)?;
         let data_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
-        if seeded {
+        let personal_assist_ready = if seeded {
             configure_connection(&conn)?;
-            finish_connection(&conn, data_dir)?;
+            finish_connection(&conn, data_dir)?
         } else {
-            init_connection(&conn, migrations_dir, data_dir)?;
-        }
+            init_connection(&conn, migrations_dir, data_dir)?
+        };
         Ok(Self {
+            personal_assist_ready,
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
@@ -103,8 +105,9 @@ impl DeskDb {
 
     pub fn open_in_memory(migrations_dir: Option<&Path>) -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
-        init_connection(&conn, migrations_dir, None)?;
+        let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
         Ok(Self {
+            personal_assist_ready,
             conn: Arc::new(Mutex::new(conn)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),
@@ -215,7 +218,7 @@ pub(crate) fn init_connection(
     conn: &Connection,
     migrations_dir: Option<&Path>,
     data_dir: Option<&Path>,
-) -> Result<(), DbError> {
+) -> Result<bool, DbError> {
     configure_connection(conn)?;
     migrate_directory(conn, migrations_dir)?;
     finish_connection(conn, data_dir)
@@ -256,18 +259,19 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
-    crate::personal_assist::ensure_personal_assist_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
-    if let Some(first) = fk_rows.next()? {
-        let table: String = first.get(0).unwrap_or_default();
-        return Err(DbError::ForeignKeyCheck(format!("table={table}")));
+    while let Some(first) = fk_rows.next()? {
+        let table: String = first.get(0)?;
+        if table != "personal_assist_server_receipts" {
+            return Err(DbError::ForeignKeyCheck(format!("table={table}")));
+        }
     }
     Ok(())
 }
 
-fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<(), DbError> {
+fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool, DbError> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
@@ -278,7 +282,22 @@ fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<(), D
     crate::write_bots::backfill_subscription_bot_channel_bindings_on_conn(conn, data_dir)?;
     crate::factory::migrate_legacy_project_autonomy_mode_on_conn(conn)?;
     crate::write::migrate_legacy_filesystem_mcp_risk_tier_on_conn(conn)?;
-    Ok(())
+    match crate::personal_assist::ensure_personal_assist_schema(conn) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            match err {
+                DbError::Sqlite(err) => eprintln!(
+                    "personal assist schema unavailable: sqlite code {:?}",
+                    err.sqlite_error_code()
+                ),
+                DbError::ForeignKeyCheck(_) => {
+                    eprintln!("personal assist schema unavailable: receipt integrity check failed")
+                }
+                _ => eprintln!("personal assist schema unavailable: initialization failed"),
+            }
+            Ok(false)
+        }
+    }
 }
 
 fn has_table(conn: &Connection, name: &str) -> Result<bool, DbError> {
