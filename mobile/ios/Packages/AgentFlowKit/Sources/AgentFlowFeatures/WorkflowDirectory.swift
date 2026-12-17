@@ -22,7 +22,9 @@ struct PlanningDraft: Equatable {
 
     var outline: String {
         func quote(_ value: String) -> String {
-            guard let data = try? JSONEncoder().encode(value) else { return "\"\"" }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .withoutEscapingSlashes
+            guard let data = try? encoder.encode(value) else { return "\"\"" }
             return String(decoding: data, as: UTF8.self)
         }
         return (["name: " + quote(name), "steps:"] + steps.map { "  - " + quote($0) }).joined(separator: "\n")
@@ -182,7 +184,7 @@ private struct PlanBrowser: View {
                                     ForEach(flow.definition.steps.indices, id: \.self) { index in
                                         Text("\(index + 1). \(flow.definition.steps[index].stepName)")
                                     }
-                                }.padding(AgentFlowSpace.u4).agentFlowCard()
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding(AgentFlowSpace.u4).agentFlowCard()
                             }
                         } else {
                             if runs.isEmpty { Text("아직 실행 기록이 없습니다.") }
@@ -199,6 +201,7 @@ private struct PlanBrowser: View {
     }
 
     private func load(_ request: Load) async {
+        guard !Task.isCancelled else { return }
         loaded = nil
         error = nil
         guard let bot = request.bot, request.tab != .coding else { return }
@@ -207,16 +210,17 @@ private struct PlanBrowser: View {
             guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
             if request.tab == .bots {
                 let result = try await client.workflowList(for: bot)
-                guard session.accepts(connection) else { return }
+                guard !Task.isCancelled, session.accepts(connection) else { return }
                 workflows = result.workflows
             } else {
                 let result = try await client.runHistory(for: bot)
-                guard session.accepts(connection) else { return }
+                guard !Task.isCancelled, session.accepts(connection) else { return }
                 runs = result.filter { $0.botId == bot }
             }
+            error = nil
             loaded = request
         } catch {
-            guard session.accepts(connection, error: error) else { return }
+            guard !Task.isCancelled, session.accepts(connection, error: error) else { return }
             self.error = (error as? DomainError)?.userFacingMessageKo ?? "연결 상태와 권한을 확인하세요."
             loaded = request
         }
@@ -234,7 +238,7 @@ private struct PlanBrowser: View {
                     Spacer()
                     move(i, -1)
                     move(i, 1)
-                }.padding(.horizontal, AgentFlowSpace.u4).agentFlowCard()
+                }.padding(.horizontal, AgentFlowSpace.u4).padding(.vertical, AgentFlowSpace.u2).agentFlowCard()
             }
             DisclosureGroup("YAML 보기") { Text(verbatim: draft.outline).font(.body.monospaced()).textSelection(.enabled) }
         }
@@ -261,7 +265,7 @@ private struct PlanEditor: View {
         NavigationStack {
             Form {
                 TextField("작업 흐름 이름", text: $name)
-                Section("단계마다 한 줄씩 입력하세요.") { TextEditor(text: $text).frame(minHeight: AgentFlowComponentSize.composerMinHeight) }
+                Section("단계마다 한 줄씩 입력하세요.") { TextEditor(text: $text).accessibilityLabel("작업 단계").frame(minHeight: AgentFlowComponentSize.composerMinHeight) }
                 Text("설정 화면에서만 사용하는 초안입니다.")
             }
             .navigationTitle("작업 흐름 편집")
