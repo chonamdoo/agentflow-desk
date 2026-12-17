@@ -1909,6 +1909,7 @@ pub struct ThreadPane {
     list_state: ListState,
     pub(crate) approvals_scroll_handle: ScrollHandle,
     unread_message_id: Option<String>,
+    composer_tools_open: bool,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
     composer_lines: Rc<Vec<WrappedLine>>,
@@ -2096,6 +2097,7 @@ impl ThreadPane {
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             unread_message_id: None,
+            composer_tools_open: false,
             composer_bounds: None,
             composer_caret_pos: None,
             composer_lines: Rc::new(Vec::new()),
@@ -3408,6 +3410,7 @@ impl ThreadPane {
     }
 
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         self.context_panel_expanded = false;
         self.model_picker.toggle();
         cx.notify();
@@ -3506,6 +3509,10 @@ impl ThreadPane {
     }
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
+        if self.composer_tools_open {
+            self.composer_tools_open = false;
+            cx.notify();
+        }
         if self.draft_scope_locked {
             return;
         }
@@ -3636,6 +3643,7 @@ impl ThreadPane {
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_context_usage = None;
+        self.composer_tools_open = false;
         self.context_panel_expanded = false;
         self.compaction_policy_pending = false;
         self.compaction_threshold_draft_percent = None;
@@ -4076,6 +4084,7 @@ impl ThreadPane {
     }
 
     pub fn begin_session_load(&mut self, sid: &str) {
+        self.composer_tools_open = false;
         self.new_task_draft = false;
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
@@ -4766,6 +4775,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        self.composer_tools_open = false;
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
             return;
         }
@@ -4993,6 +5003,16 @@ impl ThreadPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape"
+            && self.composer_tools_open
+            && !self.context_panel_expanded
+        {
+            self.composer_tools_open = false;
+            self.focus_handle.focus(window);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape" && self.context_panel_expanded {
             self.context_panel_expanded = false;
             cx.stop_propagation();
@@ -5213,11 +5233,12 @@ impl ThreadPane {
                 if !ks.modifiers.control
                     && !ks.modifiers.alt
                     && !ks.modifiers.platform
-                    && self.items.iter().any(|item| {
-                        item.file_evidence
-                            .as_ref()
-                            .is_some_and(|e| !e.files().is_empty())
-                    }) =>
+                    && (self.composer_bounds.is_some()
+                        || self.items.iter().any(|item| {
+                            item.file_evidence
+                                .as_ref()
+                                .is_some_and(|e| !e.files().is_empty())
+                        })) =>
             {
                 if ks.modifiers.shift {
                     window.focus_prev();
@@ -5698,8 +5719,11 @@ impl gpui::Element for ComposerInputHook {
 
         self.pane.update(cx, |pane, cx| {
             let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            if old != crate::composer::ComposerLayout::from_input(Some(bounds))
-                || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
+            let next = crate::composer::ComposerLayout::from_input(Some(bounds));
+            if old.full != next.full || old.inline_tools != next.inline_tools {
+                pane.composer_tools_open = false;
+            }
+            if old != next || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
             {
                 cx.notify();
             }
@@ -7520,6 +7544,78 @@ impl Render for ThreadPane {
             composer_card = composer_card.child(chips);
         }
 
+        let mut usage = self
+            .session_context_usage
+            .as_ref()
+            .filter(|_| !self.new_task_draft && self.session_id.is_some())
+            .map(|usage| {
+                let display =
+                    build_session_context_display(usage).with_freshness(self.session_usage_stale);
+                layout
+                    .context(
+                        &display,
+                        self.context_panel_expanded,
+                        palette,
+                        self.context_toggle_bounds.clone(),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_model_picker(cx);
+                        this.context_panel_expanded = !this.context_panel_expanded;
+                        cx.notify();
+                    }))
+            });
+        let folded = !layout.full && usage.is_some();
+        let extras = layout
+            .extras(folded)
+            .when(folded, |d| d.children(usage.take()));
+        let (left, tray) = layout.tools(
+            render_attach_button("thread-attach-btn", layout, palette, false, move |_, cx| {
+                pane_for_attach.update(cx, |this, cx| {
+                    if folded {
+                        this.close_model_picker(cx);
+                        this.context_panel_expanded = false;
+                        this.composer_tools_open = !this.composer_tools_open;
+                        cx.notify();
+                    } else {
+                        this.open_attachment_picker(cx);
+                    }
+                });
+            }),
+            extras,
+            folded,
+            self.composer_tools_open,
+            palette,
+            Some(cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
+        );
+        let unavailable = !self.model_picker.selection_available();
+        let unsupported = self.model_picker.show_read_only_unsupported_badge();
+        if unavailable || unsupported {
+            let notices = layout
+                .extras(true)
+                .px(px(crate::theme::composer_layout::INSET))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2))
+                .when(unavailable, |d| {
+                    d.child(crate::model_picker::RESELECT_MODEL_KO)
+                })
+                .when(unsupported, |d| {
+                    d.child(
+                        div()
+                            .id("thread-read-only-unsupported-badge")
+                            .flex_shrink_0()
+                            .child(status_badge(
+                                palette,
+                                StatusBadgeSpec {
+                                    glyph: "!",
+                                    label: crate::model_picker::READ_ONLY_UNSUPPORTED_BADGE_KO,
+                                    tone: StatusTone::Needs,
+                                },
+                            )),
+                    )
+                });
+            composer_card = composer_card.child(notices);
+        }
         let composer_card = composer_card
             .when(turn_active && has_draft, |card| {
                 card.child(
@@ -7532,7 +7628,8 @@ impl Render for ThreadPane {
                 )
             })
             .child(
-                layout.field()
+                layout
+                    .field()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()
@@ -7570,8 +7667,10 @@ impl Render for ThreadPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
+            .children(tray)
             .child(
-                layout.toolbar()
+                layout
+                    .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -7584,28 +7683,11 @@ impl Render for ThreadPane {
                             }
                         })
                     })
+                    .child(left)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(layout.button()))
-                            .max_w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S1_5U))
-                            .child(render_attach_button(
-                                "thread-attach-btn", layout,
-                                palette,
-                                false,
-                                move |_, cx| {
-                                    pane_for_attach.update(cx, |this, cx| {
-                                        this.open_attachment_picker(cx);
-                                    });
-                                },
-                            )),
-                    )
-                    .child(
-                        layout.actions().when_some(self.layout_probe.clone(), |el, probe| {
+                        layout
+                            .actions()
+                            .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
                                         && let Some(b) = children.last().copied()
@@ -7614,27 +7696,6 @@ impl Render for ThreadPane {
                                     }
                                 })
                             })
-                            .when(!self.model_picker.selection_available(), |d| {
-                                d.child(crate::model_picker::RESELECT_MODEL_KO)
-                            })
-                            .when(
-                                self.model_picker.show_read_only_unsupported_badge(),
-                                |d| {
-                                    d.child(
-                                        div()
-                                            .id("thread-read-only-unsupported-badge")
-                                            .flex_shrink_0()
-                                            .child(status_badge(
-                                                palette,
-                                                StatusBadgeSpec {
-                                                    glyph: "!",
-                                                    label: crate::model_picker::READ_ONLY_UNSUPPORTED_BADGE_KO,
-                                                    tone: StatusTone::Needs,
-                                                },
-                                            )),
-                                    )
-                                },
-                            )
                             .when(
                                 !self.model_picker.picker_providers.is_empty()
                                     || self.model_picker.model_selection.is_some(),
@@ -7656,10 +7717,11 @@ impl Render for ThreadPane {
                                                 false,
                                                 palette,
                                                 trigger_bounds,
-                                                (Some(layout),move |_, _, cx| {
+                                                (Some(layout), move |_, _, cx| {
                                                     pane_for_picker.update(cx, |this, cx| {
                                                         this.toggle_model_picker(cx);
-                                                    });}),
+                                                    });
+                                                }),
                                             ))
                                             .when(
                                                 self.model_picker.model_picker_open
@@ -7687,20 +7749,7 @@ impl Render for ThreadPane {
                                     )
                                 },
                             )
-                            .when(!self.new_task_draft && self.session_id.is_some(), |d| {
-                                d.when_some(self.session_context_usage.as_ref(), |d, usage| {
-                                    let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
-                                    let toggle = self.context_toggle_bounds.clone();
-                                    d.child(
-                                        layout.context(&display, self.context_panel_expanded, palette, toggle, true)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.close_model_picker(cx);
-                                                this.context_panel_expanded = !this.context_panel_expanded;
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                            })
+                            .children(usage)
                             .child(
                                 if should_render_thread_composer_stop(
                                     lookup,
@@ -7729,7 +7778,12 @@ impl Render for ThreadPane {
                                             this.trigger_send(cx);
                                         }))
                                         .child(icon_svg(
-                                            if lookup { IconName::Search } else {IconName::ArrowUp},crate::theme::component_size::ICON_LG,
+                                            if lookup {
+                                                IconName::Search
+                                            } else {
+                                                IconName::ArrowUp
+                                            },
+                                            crate::theme::component_size::ICON_LG,
                                             Hsla::from(send_fg),
                                         ))
                                 },
