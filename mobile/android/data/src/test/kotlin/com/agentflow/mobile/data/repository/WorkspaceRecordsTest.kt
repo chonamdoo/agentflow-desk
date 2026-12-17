@@ -1,0 +1,88 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.domain.repository.CommandEvent
+import com.agentflow.mobile.domain.repository.ProjectQuery
+import com.agentflow.mobile.domain.repository.ProjectRecord
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class WorkspaceRecordsTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val hosts = FakeHostRepository()
+    private val host = requireNotNull(hosts.activeProfile.value).copy(pairedAtEpochMs = 10L)
+    private val notes by lazy { WorkspaceNotes(folder.root, { it.reversed() }, { it.reversed() }) }
+
+    @Test
+    fun noteIdentityIncludesPairingScopeServerEnvironmentAndProject() = runBlocking {
+        val key = noteSlot(host, "atlas")
+        notes.access(key, "draft", "") {}
+        listOf(
+            host.copy(pairedAtEpochMs = 11L), host.copy(id = "other"), host.copy(baseUrl = "https://other"),
+            host.copy(environmentId = "dev"), host.copy(scope = "mobile:readonly"),
+        ).forEach { assertEquals("", notes.access(noteSlot(it, "atlas"), null, null) {}) }
+        assertEquals("", notes.access(noteSlot(host, "other"), null, null) {})
+        assertEquals("draft", notes.access(noteSlot(host.copy(displayName = "renamed"), "atlas"), null, null) {})
+    }
+
+    @Test
+    fun staleEditorAndDisconnectDuringSaveLeaveOriginalIntact() = runBlocking {
+        val slot = noteSlot(host, "atlas")
+        notes.access(slot, "first", "") {}
+        assertTrue(runCatching { notes.access(slot, "lost", "") {} }.exceptionOrNull() is IOException)
+        var checks = 0
+        val result = runCatching { notes.access(slot, "late", "first") { if (++checks == 2) throw IOException() } }
+        assertTrue(result.isFailure)
+        assertEquals("first", notes.access(slot, null, null) {})
+        assertEquals(1, folder.root.listFiles()?.size)
+    }
+
+    @Test
+    fun onlyTheSelectedSessionCanSupplyGitAndCommandEvents() = runBlocking {
+        MockWebServer().use { server ->
+            val current = host.copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = current
+            val registry = ActiveHostRegistry().apply { update(current.baseUrl, null, current.id, current.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { notes }
+            val git = ProjectQuery.Session("s", true)
+            server.enqueue(MockResponse().setBody("""{"session":{"id":"s","projectId":"other"}}"""))
+            assertTrue(workspace.record(current, "p", git).isFailure)
+            assertEquals(1, server.requestCount)
+            assertEquals("/api/sessions/s", server.takeRequest().path)
+            val session = """{"id":"s","projectId":"p"}"""
+            server.enqueue(MockResponse().setBody("""{"session":$session}"""))
+            server.enqueue(MockResponse().setBody("""{"branch":"main","ahead":1,"behind":2,"files":[{"status":"??","path":"demo.txt"}],"truncated":true}"""))
+            val result = workspace.record(current, "p", git).getOrThrow()
+            assertEquals(ProjectRecord.Git("main", 1, 2, listOf("??  demo.txt"), true), result)
+            assertEquals("/api/sessions/s", server.takeRequest().path)
+            assertEquals("/api/sessions/s/git/status", server.takeRequest().path)
+            server.enqueue(MockResponse().setBody("""{"session":$session,"items":[
+              {"sessionId":"s","item":{"kind":"tool_call","toolKind":"command","command":"private","exitCode":0}},
+              {"sessionId":"other","item":{"type":"command_execution","exit_code":42}},
+              {"sessionId":"s","item":{"kind":"tool_call","toolKind":"read","exitCode":1}},
+              {"sessionId":"s","item":{"type":"command_execution","exit_code":2}}]}"""))
+            val commands = workspace.record(current, "p", git.copy(git = false)).getOrThrow()
+            assertEquals(ProjectRecord.Commands(listOf(CommandEvent(null, 2), CommandEvent(null, 0))), commands)
+            assertFalse(commands.toString().contains("private"))
+            val viewer = current.copy(scope = "mobile:readonly")
+            hosts.activeProfile.value = viewer
+            assertTrue(workspace.record(viewer, "p", ProjectQuery.Note("x", "")).isFailure)
+            registry.update(current.baseUrl, null, current.id, current.pairedAtEpochMs + 1)
+            assertTrue(workspace.record(viewer, "p", git).isFailure)
+            assertEquals(4, server.requestCount)
+        }
+    }
+}

@@ -2,6 +2,7 @@ package com.agentflow.mobile.viewmodel
 
 import androidx.lifecycle.ViewModel
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.prefs.DevicePrefs
@@ -23,6 +24,8 @@ class WorkspaceViewModel @Inject constructor(
         prefs.setPinnedSessions(host.id, updated)
         return updated
     }
+
+    suspend fun record(host: HostProfile, project: String, query: ProjectQuery) = repository.record(host, project, query)
 
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?) =
         repository.search(host, query, project, cursor)

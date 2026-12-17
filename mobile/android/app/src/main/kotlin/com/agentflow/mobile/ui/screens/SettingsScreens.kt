@@ -82,6 +82,8 @@ import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.ui.components.LocalMobileMenu
+import com.agentflow.mobile.ui.components.SubscriptionLinks
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.viewmodel.ConnectorsUiState
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
@@ -351,9 +353,16 @@ fun SettingsScreen(
         }
         if (host != null && current == SettingsPage.MODELS) {
             item {
-                SettingsRow("프로젝트별 새 세션 기본값", onClick = onProjects)
-                SettingsRow("역할별 기본 모델", locked = true)
+                SectionLabel("역할별 기본 모델")
+                SettingsRow("총괄", subtitle = "홈에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
+                SettingsRow("프로젝트 매니저", subtitle = "프로젝트별 새 세션 기본값", onClick = onProjects)
                 SettingsRow("이미지와 보조 모델", onClick = { images = true })
+            }
+            item {
+                SectionLabel("계정")
+                val actions = LocalMobileMenu.current
+                if (reachable && actions?.host == host) SubscriptionLinks(actions) {}
+                else SettingsRow("연결을 확인하세요", onClick = onOpenPairing)
                 if (writable) SettingsRow("계정 추가", onClick = { account = true })
                 if (accountCreated) Text("비활성 프로필을 추가했습니다. 데스크톱에서 로그인을 완료하세요.")
             }

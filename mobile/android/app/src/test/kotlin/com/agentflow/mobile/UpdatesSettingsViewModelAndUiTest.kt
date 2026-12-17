@@ -218,6 +218,8 @@ class UpdatesSettingsViewModelAndUiTest {
 
     private class FakeWorkspace : Workspace {
         var edits = 0
+        override suspend fun record(host: HostProfile, project: String, query: com.agentflow.mobile.domain.repository.ProjectQuery) =
+            Result.success(com.agentflow.mobile.domain.repository.ProjectRecord.Note(""))
         override suspend fun catalog(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.CatalogTool>())
         override suspend fun installs(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.domain.repository.InstalledTool>())
         override suspend fun connectors(host: HostProfile) = Result.success(emptyList<com.agentflow.mobile.core.model.ConnectorHealthSummary>())

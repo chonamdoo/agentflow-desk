@@ -7,6 +7,9 @@ import android.util.Log
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -17,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
@@ -111,7 +115,24 @@ class FourTabShellRealServerE2eTest {
             waitForText("agentflow-desk", 15_000L)
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
-            composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
+            val tabs = composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
+            fun openProjectTab(label: String) {
+                tabs.performScrollToNode(hasText(label))
+                composeRule.onNode(hasAnyAncestor(hasTestTag("project-detail-chip-row")) and hasText(label)).performClick()
+                composeRule.waitForIdle()
+            }
+            openProjectTab("생각 정리")
+            waitForText("프로젝트 메모", 10_000L)
+            composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
+            openProjectTab("Git · 터미널")
+            composeRule.onNodeWithText("터미널 기록").performScrollTo().performClick()
+            composeRule.waitUntil(10_000L) {
+                hasAnyText("활성 대화가 없습니다") || hasAnyText("명령 원문과 출력은 표시하지 않습니다.")
+            }
+            composeRule.onNodeWithText("Git 상태").performClick()
+            composeRule.waitUntil(10_000L) {
+                hasAnyText("활성 대화가 없습니다") || hasAnyText("새로 고침")
+            }
 
             composeRule.onNodeWithText("프로젝트 목록").performClick()
             composeRule.openBotsFromHeader()
