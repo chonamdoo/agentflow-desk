@@ -174,7 +174,7 @@ function tool(args, folder) {
 
 export function scope(plan, from, paths, previous) {
   const allowed = new Set(plan.paths)
-  if (from !== plan.base_sha) for (const p of previous.paths) allowed.add(p)
+  if (from !== plan.base_sha) for (const p of previous?.paths ?? []) allowed.add(p)
   const delta = paths.filter(p=>allowed.has(p))
   check(delta.length > 0,'no_reviewable_delta')
   const prior = new Set((previous?.findings ?? []).flat().map(f=>f.path))
@@ -218,6 +218,7 @@ async function execute(cfg, number, task, checkOnly) {
     rmSync(lock,{recursive:true,force:true})
     process.exit(130)
   }
+  process.once('SIGHUP',interrupt)
   process.once('SIGINT',interrupt)
   process.once('SIGTERM',interrupt)
   try {
@@ -256,7 +257,7 @@ async function execute(cfg, number, task, checkOnly) {
     } else {
       item = {round:next.round,head,mergeBase,paths:plan.paths,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
       phase('Review round '+round+' of 3')
-      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed),()=>{
+      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed || a.approvals),()=>{
         record.attempts.push(item)
         persist()
       })
@@ -302,6 +303,7 @@ async function execute(cfg, number, task, checkOnly) {
     }
     throw error
   } finally {
+    process.off('SIGHUP',interrupt)
     process.off('SIGINT',interrupt)
     process.off('SIGTERM',interrupt)
     if (folder) rmSync(folder,{recursive:true,force:true})
