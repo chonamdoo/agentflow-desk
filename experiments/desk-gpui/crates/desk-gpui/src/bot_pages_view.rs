@@ -2,6 +2,17 @@ use super::*;
 use crate::ui_components::render_secondary_button;
 use desk_protocol::bot_pages::{PageCard, PageView};
 
+pub(super) fn page_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    p: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    render_secondary_button(id, label, p)
+        .focusable()
+        .tab_stop(true)
+        .focus(|s| s.border_color(rgb(p.running)))
+}
+
 pub(super) type PageHandler = Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>;
 
 pub(super) struct Viewer {
@@ -121,18 +132,18 @@ impl BotsPane {
         let mut heading = "저장 자료";
         let mut badge = None;
         let mut badge_color = p.running;
-        let close = render_secondary_button("pages-close", "미리보기 닫기", p).on_click(
-            cx.listener(|this, _, _, cx| {
+        let close = page_button("pages-close", "미리보기 닫기", p).on_click(cx.listener(
+            |this, _, _, cx| {
                 this.page_viewer = None;
                 cx.notify();
-            }),
-        );
+            },
+        ));
         let mut actions = render_wrap_row().w_auto().max_w_full();
         if view.page_id.is_some() {
-            actions = actions.child(
-                render_secondary_button("pages-back", "자료 목록", p)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_pages(None, window, cx))),
-            );
+            actions = actions
+                .child(page_button("pages-back", "자료 목록", p).on_click(
+                    cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
+                ));
         }
         actions = actions.child(close);
         match &view.result {
@@ -149,10 +160,7 @@ impl BotsPane {
                 for (i, (id, label)) in items.iter().enumerate() {
                     let id = id.to_owned();
                     body = body.child(
-                        render_secondary_button(("pages-item", i), label.clone(), p)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus(|s| s.border_color(rgb(p.running)))
+                        page_button(("pages-item", i), label.clone(), p)
                             .whitespace_normal()
                             .justify_start()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -186,8 +194,8 @@ impl BotsPane {
                 } else {
                     "error".to_owned()
                 });
-                body = body
-                    .child(
+                body =
+                    body.child(
                         div()
                             .bg(p.tint_bg(color))
                             .rounded(px(radius::LG))
@@ -196,11 +204,9 @@ impl BotsPane {
                             .child(text),
                     )
                     .child(actions.child(
-                        render_secondary_button("pages-retry", "다시 시도", p).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_pages(id.clone(), window, cx)
-                            }),
-                        ),
+                        page_button("pages-retry", "다시 시도", p).on_click(cx.listener(
+                            move |this, _, window, cx| this.open_pages(id.clone(), window, cx),
+                        )),
                     ));
             }
             Some(PageView::Preview(preview)) => {
@@ -220,7 +226,7 @@ impl BotsPane {
                     render_wrap_row_between()
                         .child(
                             render_fill_column_sm()
-                                .min_w(px(crate::theme::genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                                .min_w(px(stored_page_layout::TITLE_MIN_WIDTH))
                                 .max_w_full()
                                 .child(
                                     div()
@@ -364,7 +370,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                                 .rounded(px(radius::XS))
                                 .bg(rgb(color))
                                 .w(px(space::S7U + space::S1U))
-                                .h(px(relative * space::both_sides(space::S8U))),
+                                .h(px(relative * stored_page_layout::CHART_MAX_HEIGHT)),
                         )
                         .child(
                             div()
@@ -383,7 +389,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                         .flex()
                         .flex_col()
                         .flex_1()
-                        .min_w(px(space::both_sides(space::S8U)))
+                        .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
                         .gap(px(space::S1U))
                         .p(px(space::S3U))
                         .rounded(px(radius::LG))
@@ -430,7 +436,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                         .when(n == 0, |d| d.bg(rgb(p.s2)).font_weight(FontWeight::BOLD))
                         .children(row.iter().map(|cell| {
                             div()
-                                .min_w(px(space::both_sides(space::S8U)))
+                                .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
                                 .max_w_full()
                                 .flex_1()
                                 .child(cell.clone())

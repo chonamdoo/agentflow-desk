@@ -96,7 +96,7 @@ use crate::selectable_text::{
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, space, spacing, status_badge,
-    status_pill, type_scale,
+    status_pill, stored_page_layout, type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -9355,8 +9355,17 @@ impl Render for BotsPane {
                 .size_full()
                 .bg(rgb(ThemePalette::for_mode(self.theme_mode).bg))
                 .track_focus(&self.focus_handle)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" && !(mods.control || mods.alt || mods.platform)
+                    {
+                        if mods.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
                         this.page_viewer = None;
                         cx.notify();
                         cx.stop_propagation();
@@ -9365,7 +9374,7 @@ impl Render for BotsPane {
                 .child(self.render_pages(
                     viewer,
                     ThemePalette::for_mode(self.theme_mode),
-                    width > crate::theme::project_home_layout::STARTER_GRID_MIN,
+                    width > stored_page_layout::GRID_MIN,
                     cx,
                 ));
         }
@@ -10247,12 +10256,9 @@ impl BotsPane {
                 self.on_pages.is_some() && self.connected && !self.scope_is_unverified(),
                 |bar| {
                     bar.child(
-                        crate::ui_components::render_secondary_button("bot-pages", "자료", palette)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_pages(None, window, cx)
-                                }),
-                            ),
+                        bot_pages_view::page_button("bot-pages", "자료", palette).on_click(
+                            cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
+                        ),
                     )
                 },
             )

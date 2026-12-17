@@ -200,6 +200,8 @@ fn plain_text(html: &str) -> String {
     let fragment = Html::parse_fragment(html);
     let mut output = String::new();
     let mut skip_until = None;
+    let mut pre_depth = 0usize;
+    let mut pending = None;
     for edge in fragment.tree.root().traverse() {
         let (node, opening) = match edge {
             Edge::Open(node) => (node, true),
@@ -212,15 +214,35 @@ fn plain_text(html: &str) -> String {
             continue;
         }
         match node.value() {
-            Node::Text(text) if opening => output.push_str(text),
+            Node::Text(text) if opening => {
+                for ch in text.chars() {
+                    if pre_depth == 0 && ch.is_ascii_whitespace() {
+                        if !output.is_empty() && !output.ends_with('\n') {
+                            pending.get_or_insert(' ');
+                        }
+                        continue;
+                    }
+                    if let Some(separator) = pending.take() {
+                        output.push(separator);
+                    }
+                    output.push(ch);
+                }
+            }
             Node::Element(element) => match element.name() {
                 "html" | "span" | "strong" | "em" | "b" | "i" | "small" | "code" | "a" => {}
                 "article" | "section" | "header" | "footer" | "main" | "aside" | "div" | "p"
                 | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol"
                 | "li" | "dl" | "dt" | "dd" | "table" | "caption" | "thead" | "tbody" | "tfoot"
                 | "tr" | "th" | "td" | "hr" | "br" => {
-                    if !output.ends_with('\n') {
-                        output.push('\n');
+                    if element.name() == "pre" {
+                        if opening {
+                            pre_depth += 1;
+                        } else {
+                            pre_depth = pre_depth.saturating_sub(1);
+                        }
+                    }
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        pending = Some('\n');
                     }
                 }
                 _ if opening => skip_until = Some(node.id()),
@@ -229,7 +251,7 @@ fn plain_text(html: &str) -> String {
             _ => {}
         }
     }
-    output.trim().to_owned()
+    output
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -395,6 +417,22 @@ mod tests {
                 "{pointer}"
             );
         }
+    }
+
+    #[test]
+    fn html_collapses_formatting_whitespace_but_preserves_pre_and_nonbreaking_spaces() {
+        assert_eq!(
+            plain_text(
+                "<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>\n <p>  가  <strong>나</strong>  다  </p>"
+            ),
+            "a\nb\n가 나 다"
+        );
+        assert_eq!(
+            plain_text("<div>\n  <p>A</p>\n  <p>B</p>\n</div><pre>  x\n  y  </pre>"),
+            "A\nB\n  x\n  y  "
+        );
+        assert_eq!(plain_text("&nbsp;A&nbsp;"), "\u{a0}A\u{a0}");
+        assert!(plain_text("<div> \n </div>").is_empty());
     }
 
     #[test]
