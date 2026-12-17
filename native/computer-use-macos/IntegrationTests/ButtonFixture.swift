@@ -5,9 +5,10 @@ final class Probe: NSObject {
     @objc func clicked(_ sender: NSButton) {
         count += 1
         print("pressed", count, sender.title, app.isActive ? "active" : "background")
-        fflush(stdout)
         if sender.title == "새로고침" { sender.title = "완료" }
         else if sender.title == "완료" { sender.title = "새로고침" }
+        print("state", count, sender.title)
+        fflush(stdout)
     }
 }
 
@@ -16,6 +17,7 @@ app.setActivationPolicy(.accessory)
 let probe = Probe()
 let window = NSWindow(contentRect: NSRect(x: 50, y: 50, width: 340, height: 182),
                       styleMask: [.titled], backing: .buffered, defer: false)
+window.ignoresMouseEvents = true
 window.title = "AgentFlow Button Test"
 for (index, title) in ["새로고침","중복","중복","비활성","유지"].enumerated() {
     let button = NSButton(title: title, target: probe, action: #selector(Probe.clicked(_:)))
@@ -33,6 +35,7 @@ let clock = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
         app.terminate(nil)
         return
     }
+    if app.isActive { print("fixtureActive") }
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != foreground { print("foregroundChanged") }
     let position = NSEvent.mouseLocation
     if previousPosition != position { print("pointerChanged") }

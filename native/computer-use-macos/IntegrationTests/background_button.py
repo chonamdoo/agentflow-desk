@@ -53,7 +53,7 @@ def build_fixture(home):
     return contents.parent
 
 
-def journey(home, fixture, port):
+def journey(home, fixture, port, replay=None):
     token = secrets.token_urlsafe(32)
     helper = HERE.parent / ".build/debug/AgentFlowComputerUse"
     server = ROOT / "server-rs/target/debug/af-desk-server"
@@ -140,6 +140,19 @@ def journey(home, fixture, port):
                 assert reply["isError"] == (output["status"] != "executed")
                 return output
 
+            if replay is not None:
+                def observe(capture):
+                    response = api(url, {"method": "get_app_state", "params": {
+                        "bundleId": BUNDLE, "windowId": wid, "includeScreenshot": capture,
+                    }})
+                    assert response["status"] == "executed", response.get("reason")
+                    return response["result"]
+
+                def takeover(mode):
+                    return api(base + "/computer/takeover", {"mode": mode})["takeoverState"]
+
+                return replay(click, observe, takeover, wid, log)
+
             timings = []
             for mcp in [False, True]:
                 for title, window in [("중복", wid), ("비활성", wid), ("없음", wid), ("새로고침", wid + 1000000)]:
@@ -158,6 +171,7 @@ def journey(home, fixture, port):
             presses = [s.split()[2:] for s in lines if s.startswith("pressed ")]
             expected = (["새로고침", "완료"] * 5 + ["유지"]) * 2
             assert presses == [[title, "background"] for title in expected], presses
+            assert "fixtureActive" not in lines, "Fixture became active"
             assert "foregroundChanged" not in lines, "Active application changed during measurement"
             assert "pointerChanged" not in lines, "Pointer moved during measurement"
             print("HTTP + MCP: 20 verified, 2 unverified, 8 denied, 5 invalid. Exactly 22 presses.")
@@ -165,7 +179,7 @@ def journey(home, fixture, port):
             print("Median ms:", {key: round(statistics.median(r[key] for r in timings), 2) for key in timings[0]})
 
 
-if __name__ == "__main__":
+def run(replay=None):
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
     with tempfile.TemporaryDirectory(prefix="af-button-") as temp:
@@ -174,4 +188,8 @@ if __name__ == "__main__":
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-        journey(home, fixture, port)
+        return journey(home, fixture, port, replay)
+
+
+if __name__ == "__main__":
+    run()
