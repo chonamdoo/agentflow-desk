@@ -157,3 +157,80 @@ final class WorkspaceRealServerUITests: XCTestCase {
         XCTAssertFalse(images.exists)
     }
 }
+
+extension WorkspaceRealServerUITests {
+    @MainActor
+    func testReadOnlyChannelPreviews() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+
+        func tap(_ element: XCUIElement, towardTop: Bool = false) {
+            XCTAssertTrue(element.waitForExistence(timeout: 10))
+            for _ in 0..<3 {
+                if element.isHittable { break }
+                if towardTop { app.swipeDown() } else { app.swipeUp() }
+            }
+            XCTAssertTrue(element.isHittable)
+            element.tap()
+        }
+
+        func open(_ name: String) {
+            tap(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch)
+        }
+
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        tap(app.buttons["home-drawer-button"])
+        open("설정")
+        open("MCP와 소셜 연결")
+        open("연결 탐색")
+        tap(app.buttons["승인 티켓"])
+        tap(app.buttons["발급 미리보기"])
+        let ticket = app.staticTexts["예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다."]
+        XCTAssertTrue(ticket.waitForExistence(timeout: 4))
+        capture("ticketMade")
+        tap(app.buttons["예시 티켓 폐기"])
+        XCTAssertTrue(ticket.waitForNonExistence(timeout: 3))
+
+        tap(app.buttons["외부 수신"])
+        let check = app.buttons["허용 여부 확인"]
+        XCTAssertTrue(check.waitForExistence(timeout: 8))
+        XCTAssertFalse(check.isEnabled)
+        let fields = app.descendants(matching: .any)
+        let sender = fields["channel-sender"].firstMatch
+        tap(sender)
+        sender.typeText("operator\n")
+        fields["channel-id"].firstMatch.typeText("chat-1\n")
+        fields["channel-message"].firstMatch.typeText("/board")
+        if app.keyboards.firstMatch.exists { tap(app.buttons["입력 완료"]) }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(check.isEnabled)
+        tap(check)
+        XCTAssertTrue(app.staticTexts["확인 불가 · 신뢰하는 발신자 정보는 데스크톱에서 확인하세요."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        capture("webhook")
+        tap(app.buttons["연결 찾기"], towardTop: true)
+        open("Gmail")
+        XCTAssertTrue(app.staticTexts["Gmail · 미연결"].waitForExistence(timeout: 5))
+        tap(app.buttons["연결 관리 미리보기"])
+        let example = app.staticTexts["예시 연결입니다. 실제 계정에는 영향이 없습니다."]
+        XCTAssertTrue(example.waitForExistence(timeout: 4))
+        capture("connManage")
+        tap(app.buttons["연결 해제"])
+        XCTAssertTrue(app.staticTexts["연결을 해제할까요?"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["예시 연결 해제"].exists)
+        capture("connOff")
+        tap(app.buttons["취소"])
+        XCTAssertTrue(example.waitForExistence(timeout: 4))
+        tap(app.buttons["연결 해제"])
+        tap(app.buttons["관리로 돌아가기"])
+        tap(app.buttons["취소"])
+        XCTAssertTrue(app.staticTexts["Gmail · 미연결"].waitForExistence(timeout: 4))
+    }
+}

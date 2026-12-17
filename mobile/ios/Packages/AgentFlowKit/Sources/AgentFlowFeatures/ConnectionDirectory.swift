@@ -312,14 +312,21 @@ private struct ChannelBrowser: View {
                 case "기기 상태":
                     DirectoryLink(title: "기기와 업데이트", detail: "현재 연결과 등록 기기 확인") { directory.showDevice(pairing: false) }
                 case "승인 티켓":
-                    ChannelGuide.tickets
+                    TicketPreview().id(scope)
                 case "외부 수신":
-                    ChannelGuide.inbound
+                    InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) {
+                        filters = .management
+                        tab = "탐색"
+                    }.id(scope)
                 default: search
                 }
             }.padding(AgentFlowSpace.u4)
         }
+        .scrollDismissesKeyboard(.interactively)
         .screenBackground(AgentFlowPalette.resolved(for: scheme))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .navigationTitle("연결 · 채널")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
@@ -358,7 +365,7 @@ private struct ChannelBrowser: View {
         }
         ForEach(entries) { item in
             NavigationLink {
-                ChannelDetails(entry: item, projects: directory.projects, bots: directory.bots)
+                ChannelDetails(scope: scope, entry: item, projects: directory.projects, bots: directory.bots)
             } label: {
                 NavRowLabel(title: item.name, subtitle: "\(item.category.rawValue) · \(item.detail)").agentFlowCard()
             }.buttonStyle(TactileCardButtonStyle())
@@ -413,12 +420,14 @@ private struct ChannelBrowser: View {
 }
 
 private struct ChannelDetails: View {
+    let scope: DirectoryScope
     let entry: ChannelIndex.Entry
     let projects: [ProjectSummary]
     let bots: [BotSummary]
     @State private var project = ""
     @State private var bot = ""
     @State private var showReview = false
+    @State private var showManagement = false
 
     var body: some View {
         Form {
@@ -457,6 +466,11 @@ private struct ChannelDetails: View {
             case .channel(let item):
                 LabeledContent("연결 방식", value: item.transportLabelKo)
                 LabeledContent("연결된 봇", value: String(item.boundBotCount))
+                Button("연결 관리 미리보기") { showManagement = true }
+                    .mobileDrawer(isPresented: $showManagement, onDismiss: {}) {
+                        ChannelManagementPreview(account: item, projects: projects, bots: bots)
+                            .id(ChannelPreviewScope(directory: scope, channel: entry.id))
+                    }
                 if entry.status == .issue || item.lastError != nil {
                     Section("연결 복구") {
                         Text("데스크톱의 연결 관리에서 인증 만료 여부를 확인하고 다시 연결하세요.")
@@ -496,25 +510,5 @@ private enum ChannelGuide {
             }
         }
         .navigationTitle("MCP 직접 추가")
-    }
-
-    static var tickets: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("승인 티켓").font(.headline)
-            Text("지정한 발신자가 한 번 사용할 수 있습니다.")
-            DisclosureGroup("발급 미리보기 안내") {
-                Text("데스크톱에서 발신자, 대상 채널과 허용할 작업을 확인한 뒤 발급하세요. 이 화면에서는 티켓을 발급하거나 폐기할 수 없습니다.")
-            }
-        }.padding(AgentFlowSpace.u4).agentFlowCard()
-    }
-
-    static var inbound: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            Text("외부 수신").font(.headline)
-            Text("수신할 채널과 허용할 발신자는 데스크톱에서 설정하세요.")
-            DisclosureGroup("웹훅과 수신 확인") {
-                Text("웹훅 주소와 서명은 모바일에 표시하지 않습니다. 데스크톱에서 발신자 ID, 채널 ID와 메시지 미리보기를 확인하고 테스트하세요.")
-            }
-        }.padding(AgentFlowSpace.u4).agentFlowCard()
     }
 }
