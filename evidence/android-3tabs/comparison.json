@@ -1,0 +1,26 @@
+[
+  {
+    "screen": "drawer",
+    "theme": "light",
+    "changed": 266400,
+    "total": 266400
+  },
+  {
+    "screen": "home",
+    "theme": "light",
+    "changed": 190391,
+    "total": 266400
+  },
+  {
+    "screen": "drawer",
+    "theme": "dark",
+    "changed": 266399,
+    "total": 266400
+  },
+  {
+    "screen": "home",
+    "theme": "dark",
+    "changed": 266390,
+    "total": 266400
+  }
+]

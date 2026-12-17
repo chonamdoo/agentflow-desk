@@ -1,0 +1,19 @@
+scene,statusBottom,navTop,keyboardOrNavTop,topControlGap,"bottomGap (home capsule, keyboard send, drawer usage)",tabs
+gestural-dark-drawer,24.0,716.0,716.0,23.5,0.0,0
+gestural-dark-home,24.0,716.0,716.0,8.0,12.0,3
+gestural-dark-ime,24.0,716.0,429.0,8.0,16.0,0
+gestural-dark-restored,24.0,716.0,716.0,8.0,12.0,3
+gestural-light-drawer,24.0,716.0,716.0,23.5,0.0,0
+gestural-light-home,24.0,716.0,716.0,8.0,12.0,3
+gestural-light-ime,24.0,716.0,429.0,8.0,16.0,0
+gestural-light-restored,24.0,716.0,716.0,8.0,12.0,3
+threebutton-dark-drawer,24.0,692.0,692.0,23.5,0.0,0
+threebutton-dark-home,24.0,692.0,692.0,8.0,12.0,3
+threebutton-dark-ime,24.0,692.0,429.0,8.0,16.0,0
+threebutton-dark-restored,24.0,692.0,692.0,8.0,12.0,3
+threebutton-dark-scroll,24.0,692.0,692.0,23.5,0.0,0
+threebutton-light-drawer,24.0,692.0,692.0,23.5,0.0,0
+threebutton-light-home,24.0,692.0,692.0,8.0,12.0,3
+threebutton-light-ime,24.0,692.0,429.0,8.0,16.0,0
+threebutton-light-restored,24.0,692.0,692.0,8.0,12.0,3
+threebutton-light-scroll,24.0,692.0,692.0,23.5,0.0,0
