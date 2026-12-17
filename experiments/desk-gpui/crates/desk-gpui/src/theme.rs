@@ -483,6 +483,8 @@ pub mod composer_layout {
 }
 
 pub mod spacing {
+    pub const SUBAGENT_LIST_FRACTION: f32 = 0.6;
+    pub const THREAD_ACTIONS_FRACTION: f32 = 0.45;
     pub const CHAT_TAIL_BREATHING_PX: f32 = 28.0;
     pub const COMPOSER_TOP_GAP_PX: f32 = 16.0;
     pub const COMPOSER_BOTTOM_PAD_PX: f32 = 24.0;

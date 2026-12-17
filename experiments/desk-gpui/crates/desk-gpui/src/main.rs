@@ -2375,6 +2375,7 @@ pub struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     provider_registry: desk_protocol::ProviderRegistry,
+    live_subagent_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>>,
     refreshing_usage: bool,
     quota_connection_generation: Arc<AtomicU64>,
@@ -3491,6 +3492,7 @@ impl DeskApp {
         let backend_for_side_chat = backend.clone();
         let backend_for_compact = backend.clone();
         let backend_for_export = backend.clone();
+        let backend_for_subagent_stop = backend.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -3715,6 +3717,9 @@ impl DeskApp {
             }));
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
+            }));
+            pane.set_on_stop_subagent(Arc::new(move |target_session_id| {
+                backend_for_subagent_stop.interrupt_session(target_session_id);
             }));
             pane.set_on_transition_work_item(Arc::new(
                 move |sid, item_id, status, evidence_ref| {
@@ -5219,6 +5224,7 @@ impl DeskApp {
             picker_catalog_loaded: false,
             settings_providers: serde_json::Value::Null,
             provider_registry: Default::default(),
+            live_subagent_support: HashMap::new(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
             side_chat_sessions: HashSet::new(),
@@ -9091,7 +9097,12 @@ impl DeskApp {
                             &self.archived_project_ids,
                         );
                         let payload_provider = payload.provider;
+                        let subagent_support = self.live_subagent_support_for(&payload_provider);
+                        let subagents = payload.subagents;
                         self.thread_pane.update(cx, |pane, cx| {
+                            if let Some(projection) = subagents {
+                                pane.set_subagents(&session_id, projection, subagent_support);
+                            }
                             pane.session_id = Some(session_id.clone());
                             pane.session_title = clean_title;
                             pane.session_status = payload.status;
@@ -13210,6 +13221,16 @@ impl DeskApp {
         }
     }
 
+    fn live_subagent_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
+        let key = provider.trim();
+        let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
+        self.live_subagent_support
+            .get(&canonical.to_ascii_lowercase())
+            .or_else(|| self.live_subagent_support.get(&key.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(desk_protocol::LiveStreamSupport::Unknown)
+    }
+
     fn apply_desk_state(
         &mut self,
         state: DeskState,
@@ -13225,6 +13246,9 @@ impl DeskApp {
         .to_string();
         let resync_count = state.resync_count;
         let last_error = state.last_error.clone();
+        let ws_open = matches!(state.connection, ConnectionState::Open);
+        self.thread_pane
+            .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
 
         let mut runs = Vec::new();
         let mut sessions = Vec::new();
@@ -13242,6 +13266,12 @@ impl DeskApp {
         if let Some(snap) = &state.snapshot {
             let registry = snap.provider_registry();
             self.provider_registry = registry.clone();
+            self.live_subagent_support = snap
+                .runner
+                .providers
+                .iter()
+                .map(|p| (p.id.to_ascii_lowercase(), p.live_subagent_support()))
+                .collect();
             *self
                 .provider_registry_slot
                 .lock()

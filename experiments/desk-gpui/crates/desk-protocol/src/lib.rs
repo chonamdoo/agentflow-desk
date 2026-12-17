@@ -56,6 +56,7 @@ pub mod settings_ext;
 pub mod setup;
 pub mod starter_issues;
 pub mod state;
+pub mod subagents;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
@@ -362,6 +363,12 @@ pub use starter_issues::{
     normalize_starter_issues_list, sanitize_starter_field, sanitize_starter_plain_text,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
+pub use subagents::{
+    SubagentAutonomyLevel, SubagentChildProjection, SubagentChildToolSummary,
+    SubagentControlCapability, SubagentControlCoordinator, SubagentParentProjection,
+    SubagentReturnBreadcrumb, SubagentStopContext, SubagentStopDenial, SubagentStopPlan,
+    clamp_child_autonomy,
+};
 pub use tool_search::{
     MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
@@ -369,8 +376,9 @@ pub use tool_search::{
 pub use transcript::{
     AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields,
     ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
-    SessionWorkItemsResponse, TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput,
-    TranscriptUserInput, Turn, TurnStatus, UserMessageFields, WhenBusy,
+    SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
+    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
+    UserMessageFields, WhenBusy,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
@@ -386,12 +394,12 @@ pub use types::{
     CapabilityUnavailableError, CapabilityUnavailableErrorBody, CapabilityUnavailableReason,
     DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn, ForkOrigin, GitHubRepo,
     HealthResponse, HostMode, HostModeChangedPayload, HostResumeResponse, HostStatusResponse,
-    IngressKind, ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto,
-    ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus,
-    RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand,
-    SlashCommandKind, Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse,
-    WsClientMessage, WsServerMessage, filter_af_efforts, is_capability_available,
-    resolve_capability_state,
+    IngressKind, LiveStreamSupport, ModelRefreshDto, Project, ProviderCapabilitiesDto,
+    ProviderDescriptorDto, ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason,
+    RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
+    SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
+    StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
+    filter_af_efforts, is_capability_available, resolve_capability_state,
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
