@@ -472,6 +472,7 @@ pub mod composer_layout {
     pub const ACTION_GAP: f32 = space::S1_5U;
     pub const INSET: f32 = space::S3_5U;
     pub const FULL: f32 = 557.0;
+    pub const INLINE_TOOLS: f32 = FULL + COMPACT_SEND * 4.0;
     pub const PERCENT: f32 = 337.0;
     pub const MODEL: f32 = 284.0;
     pub const PANEL: f32 = component_size::COMPOSER_PANEL;
