@@ -36,6 +36,39 @@ const tab = async (name: RegExp) => fireEvent.click(await screen.findByRole("but
 const dismissButton = () => screen.queryByRole("button", { name: /^Dismiss \d+$/ });
 
 describe("dismiss the inbox view (#407)", () => {
+  it("keeps recently resolved items and the inspector inside the active filter", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const review = snapshot.inbox.find((entry) => entry.id === "ib-pr");
+    const failure = snapshot.inbox.find((entry) => entry.id === "ib-failed");
+    if (!review || !failure) throw new Error("Missing inbox fixtures");
+    const inbox: InboxItem[] = [
+      ...Array.from({ length: 5 }, (_, index) => ({
+        ...failure,
+        id: `failed-${index}`,
+        status: "dismissed" as const,
+      })),
+      { ...review, status: "resolved" },
+      failure,
+    ];
+    vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...snapshot, inbox });
+    vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    await tab(/^Reviews/);
+    expect(document.getElementById("inbox-item-ib-pr")).toBeTruthy();
+    expect(document.getElementById("inbox-item-failed-0")).toBeNull();
+    expect(within(screen.getByTestId("inbox-inspector")).getByText(review.body ?? "")).toBeTruthy();
+    await tab(/^Problems/);
+    expect(document.getElementById("inbox-item-ib-pr")).toBeNull();
+    const previous = document.getElementById("inbox-item-failed-0");
+    if (!previous) throw new Error("No resolved failure");
+    fireEvent.mouseDown(previous);
+    expect(previous.getAttribute("data-selected")).toBe("true");
+    await tab(/^Needs an answer/);
+    await screen.findByText("No questions waiting");
+    expect(screen.queryByTestId("inbox-inspector")).toBeNull();
+  });
+
   it("counts what the active tab lists, and nothing that waits on the user", async () => {
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
     expect(await screen.findByRole("button", { name: "Dismiss 6" })).toBeTruthy();

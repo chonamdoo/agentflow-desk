@@ -45,6 +45,16 @@ export function groupInbox(items: InboxItem[], filter: InboxFilter = "all"): Inb
     .filter((g) => g.items.length > 0);
 }
 
+export function recentInboxItems(items: InboxItem[], filter: InboxFilter): InboxItem[] {
+  return items
+    .filter(
+      (item) =>
+        item.status !== "open" &&
+        (filter === "all" || GROUPS.some((g) => g.id === item.kind && g.filter === filter)),
+    )
+    .slice(0, 5);
+}
+
 export function isAfInboxItem(item: Pick<InboxItem, "id"> & { resolution?: unknown }): boolean {
   return (
     (typeof item.id === "string" && item.id.startsWith("af:")) ||

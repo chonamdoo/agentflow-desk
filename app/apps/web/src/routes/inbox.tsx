@@ -6,18 +6,9 @@ import type {
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import {
-  AlertCircle,
-  AlertTriangle,
-  ArrowDown,
-  ArrowLeft,
-  CheckCheck,
-  CheckCircle2,
-  Inbox,
-  User,
-} from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowLeft, Inbox } from "lucide-react";
 import type * as React from "react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import {
   ApprovalReviewDetail,
@@ -25,6 +16,7 @@ import {
   resolveSafeApprovalTarget,
 } from "@/components/inbox/approval-review-detail";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
+import { InboxEmptyState } from "@/components/inbox/inbox-empty-state";
 import {
   FOCUSED_ENTRY,
   INBOX_KIND_SPEC,
@@ -55,11 +47,13 @@ import {
   type InboxFilter,
   inboxCounts,
   isAfInboxItem,
+  recentInboxItems,
   splitForDismiss,
 } from "@/lib/inbox";
 import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
 import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
+import { useViewport } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
 import { PageHeader } from "./page-header";
 
@@ -67,11 +61,11 @@ const NO_ITEMS: InboxItem[] = [];
 
 const conflictFilters: ReadonlySet<InboxFilter> = new Set(["all", "asks"]);
 
-const FILTERS: { id: InboxFilter; labelKey: MessageKey; icon?: ReactNode }[] = [
+const FILTERS: { id: InboxFilter; labelKey: MessageKey }[] = [
   { id: "all", labelKey: "inbox.filterAll" },
-  { id: "asks", labelKey: "inbox.filterAsks", icon: <User className="size-3.5" /> },
-  { id: "reviews", labelKey: "inbox.filterReviews", icon: <CheckCircle2 className="size-3.5" /> },
-  { id: "problems", labelKey: "inbox.filterProblems", icon: <AlertCircle className="size-3.5" /> },
+  { id: "asks", labelKey: "inbox.filterAsks" },
+  { id: "reviews", labelKey: "inbox.filterReviews" },
+  { id: "problems", labelKey: "inbox.filterProblems" },
 ];
 
 const CANONICAL_INBOX_KINDS: readonly InboxItemKind[] = [
@@ -346,7 +340,7 @@ function InboxInspector({
 
       {item && spec ? (
         <div key={item.id} className="ds-card-enter space-y-3">
-          {item.kind === "approval" && (
+          {item.kind === "approval" && item.status === "open" && (
             <InboxApprovalInspectorDetail
               item={item}
               sessions={sessions}
@@ -464,7 +458,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const conflictList = conflicts.data ?? [];
   const groups = groupInbox(items, filter);
   const counts = inboxCounts(items, conflictList.length);
-  const resolved = items.filter((i) => i.status !== "open").slice(0, 5);
+  const resolved = recentInboxItems(items, filter);
   const countKnown = (f: InboxFilter) => loaded && !(conflictFilters.has(f) && conflicts.isPending);
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
@@ -486,10 +480,17 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   }, [focusItemId]);
 
   const viewItems = body === "list" ? groups.flatMap((g) => g.items) : NO_ITEMS;
-  const openItems = items.filter((i) => i.status === "open");
-  const inspectableItems = viewItems.length > 0 ? viewItems : resolved;
   const selectedItem =
-    inspectableItems.find((i) => i.id === selectedId) ?? inspectableItems[0] ?? undefined;
+    viewItems.find((i) => i.id === selectedId) ??
+    resolved.find((i) => i.id === selectedId) ??
+    viewItems[0] ??
+    resolved[0];
+  const showMobileDetail = mobileDetailOpen && selectedItem?.id === selectedId;
+  const { drawerNav } = useViewport();
+  const empty = body === "empty" && !selectedItem && !drawerNav;
+  const meta = countKnown("all")
+    ? t("inbox.waitingMeta", { count: counts.all })
+    : t("inbox.loading");
 
   const focusRendered =
     focusItemId !== undefined &&
@@ -552,20 +553,25 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
 
   return (
     <>
-      <PageHeader
-        icon={<Inbox />}
-        title={t("inbox.title")}
-        meta={
-          countKnown("all") ? t("inbox.waitingMeta", { count: counts.all }) : t("inbox.loading")
-        }
-        actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
-      />
+      {!empty && (
+        <PageHeader
+          icon={<Inbox />}
+          title={t("inbox.title")}
+          meta={meta}
+          actions={<DismissView items={viewItems} alsoStaying={viewConflicts} />}
+        />
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
-        <div className="mx-auto w-full max-w-6xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
-          <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start">
-            <div className={cn("min-w-0", mobileDetailOpen && "hidden xl:block")}>
+        <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-5 pb-8 sm:px-[calc(var(--s6u)+2*var(--border-hairline))] sm:pt-[calc(var(--s5u)-var(--border-hairline))]">
+          <div
+            className={cn(
+              "grid flex-1 gap-6",
+              selectedItem && "xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start",
+            )}
+          >
+            <div className={cn("flex min-w-0 flex-col", showMobileDetail && "hidden xl:flex")}>
               <div
-                className="mb-4 flex flex-wrap items-center gap-2"
+                className="mb-5 flex flex-wrap items-center gap-x-3 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)] border-b border-line sm:gap-x-[calc(var(--s6u)-var(--border-hairline))]"
                 data-testid="inbox-filter-bar"
               >
                 {FILTERS.map((f) => {
@@ -575,27 +581,39 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                       key={f.id}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setFilter(f.id)}
+                      onClick={() => {
+                        setFilter(f.id);
+                        setMobileDetailOpen(false);
+                      }}
                       className={cn(
-                        "chip ds-press h-8 px-3 text-2xs font-semibold whitespace-nowrap pointer-coarse:h-10",
+                        "ds-press min-h-[calc(var(--sz-control-lg)-2*var(--border-hairline))] min-w-[var(--sz-control-md)] px-[calc(var(--s1u)-var(--border-hairline))] text-[length:var(--t-body)] whitespace-nowrap pointer-coarse:min-h-11 pointer-coarse:min-w-11",
+                        active
+                          ? "font-[number:var(--interface-active-weight)] text-[var(--tile-fg)] shadow-[inset_0_-2px_0_var(--action)]"
+                          : "font-[number:var(--interface-action-weight)] text-fg3 hover:text-fg",
                       )}
                     >
-                      {f.icon}
                       <span>{t(f.labelKey)}</span>
-                      {countKnown(f.id) && (
-                        <span
-                          className={cn(
-                            "font-mono text-3xs tabular-nums",
-                            active ? "opacity-80" : "opacity-70",
-                          )}
-                        >
-                          {counts[f.id]}
-                        </span>
-                      )}
+                      {countKnown(f.id) && <span className="sr-only">{counts[f.id]}</span>}
                     </button>
                   );
                 })}
               </div>
+              {empty && (
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2",
+                    filter !== "all" && "sr-only",
+                  )}
+                >
+                  <h1 className="text-[length:var(--lh-title)] tracking-[var(--interface-heading-tracking)] leading-[var(--interface-leading)] font-bold text-fg">
+                    {t("inbox.title")}
+                  </h1>
+                  <span className="sr-only">{meta}</span>
+                  <span className="text-[length:var(--set-small-size)] tracking-[var(--set-tracking)] text-fg3">
+                    {t("inbox.summary")}
+                  </span>
+                </div>
+              )}
               {body === "list" && (
                 <p className="mb-5 text-2xs text-muted-foreground">
                   {t("inbox.ruleBefore")} {t("inbox.ruleMid")} {t("inbox.ruleAfter")}
@@ -623,13 +641,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   {conflicts.error?.message}
                 </EmptyState>
               ) : body === "empty" ? (
-                <EmptyState
-                  icon={<CheckCheck />}
-                  title={t("inbox.caughtUpTitle")}
-                  className="py-24"
-                >
-                  {t("inbox.caughtUpBody")}
-                </EmptyState>
+                <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
                 <div className="space-y-9">
                   {showConflicts && (
@@ -696,12 +708,12 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               )}
             </div>
 
-            {loaded && (
+            {loaded && selectedItem && (
               <InboxInspector
                 item={selectedItem}
-                openItems={openItems}
+                openItems={viewItems}
                 sessions={sessions}
-                mobileDetailOpen={mobileDetailOpen}
+                mobileDetailOpen={showMobileDetail}
                 onCloseMobileDetail={handleCloseMobileDetail}
                 onFallbackToList={handleFallbackToList}
                 onSelectNext={handleSelectNext}
