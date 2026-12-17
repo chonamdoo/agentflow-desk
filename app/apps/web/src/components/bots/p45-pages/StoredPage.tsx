@@ -1,6 +1,10 @@
 import type { PageBlock } from "@codeden/contracts/bots";
 import { createElement, type ReactNode, useMemo } from "react";
+import { AF_SURFACE_WELL, toneSurfaceStyle } from "../bot-design-tokens";
+import type { ProjectedSnapshotRow } from "./BotPagesViewer";
 import type { PagePreview } from "./page-preview";
+import { SnapshotTable } from "./SnapshotTable";
+import { StoredChart } from "./StoredChart";
 
 const ALLOWED_TAGS: Record<string, true> = {
   article: true,
@@ -73,74 +77,78 @@ function siblingKeys() {
   };
 }
 
-function Block({ block }: { block: PageBlock }) {
+function BlockContent({ block, rows }: { block: PageBlock; rows: ProjectedSnapshotRow[] }) {
   switch (block.kind) {
     case "Callout":
       return (
-        <section>
-          <h3>{block.title}</h3>
-          <p>{block.body}</p>
-        </section>
+        <p
+          className="whitespace-pre-wrap rounded-[var(--r-lg)] p-3"
+          style={toneSurfaceStyle(
+            ({ info: "running", warn: "needs", danger: "failed", success: "done" } as const)[
+              block.tone
+            ],
+          )}
+        >
+          {block.body}
+        </p>
       );
     case "KpiGrid":
       return (
-        <section>
-          {block.title ? <h3>{block.title}</h3> : null}
-          <ul>
-            {block.items.map((item) => (
-              <li key={item.id}>
-                {item.label}: {item.value} {item.unit}
-              </li>
-            ))}
-          </ul>
-        </section>
+        <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,7rem),1fr))] gap-2">
+          {block.items.map((item) => (
+            <div
+              className="min-w-0 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-3"
+              key={item.id}
+            >
+              <dt className="text-xs text-muted-foreground">{item.label}: </dt>
+              <dd className="mt-1 text-lg font-bold tabular-nums">
+                {item.value}
+                {item.unit}
+              </dd>
+            </div>
+          ))}
+        </dl>
       );
-    case "SvgChart": {
-      const pointKey = siblingKeys();
-      return (
-        <section>
-          <h3>{block.title}</h3>
-          <ul>
-            {block.points.map((point) => (
-              <li key={pointKey(point.label)}>
-                {point.label}: {point.value}
-              </li>
-            ))}
-          </ul>
-        </section>
-      );
-    }
+    case "SvgChart":
+      return <StoredChart chart={block} />;
     case "TabsCssOnly":
       return block.tabs.map((tab) => (
         <details key={tab.id}>
-          <summary>{tab.label}</summary>
-          {tab.body}
+          <summary className="cursor-pointer py-2 font-semibold">{tab.label}</summary>
+          <p className="whitespace-pre-wrap">{tab.body}</p>
         </details>
       ));
     case "SlideDeck":
-      return (
-        <section>
-          {block.title ? <h3>{block.title}</h3> : null}
-          {block.slides.map((slide) => (
-            <article key={slide.id}>
-              <h4>{slide.heading}</h4>
-              <p>{slide.body}</p>
-              {slide.caption ? <small>{slide.caption}</small> : null}
-            </article>
-          ))}
-        </section>
-      );
+      return block.slides.map((slide, i) => (
+        <article
+          className="space-y-2 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-3"
+          key={slide.id}
+        >
+          <h4 className="font-semibold">
+            {i + 1} / {block.slides.length} · {slide.heading}
+          </h4>
+          <p className="whitespace-pre-wrap">{slide.body}</p>
+          {slide.caption ? <small className="text-muted-foreground">{slide.caption}</small> : null}
+        </article>
+      ));
     case "DataTable":
       return (
-        <section>
-          {block.title ? <h3>{block.title}</h3> : null}
-          <p>{block.columns.map((column) => column.label).join(" · ")}</p>
-        </section>
+        <SnapshotTable
+          title={block.title ?? "저장 자료"}
+          columns={block.columns}
+          rows={rows.slice(0, block.maxPreviewRows)}
+        />
       );
   }
 }
 
-export function StoredPage({ page }: { page: Extract<PagePreview, { blocks: PageBlock[] }> }) {
+export function StoredPage({
+  page,
+  rows,
+}: {
+  page: Extract<PagePreview, { blocks: PageBlock[] }>;
+  rows: ProjectedSnapshotRow[];
+}) {
   const blockKey = siblingKeys();
   const content = useMemo(
     () =>
@@ -150,11 +158,31 @@ export function StoredPage({ page }: { page: Extract<PagePreview, { blocks: Page
     [page.content, page.sourceKind],
   );
   return (
-    <div className="flex flex-col gap-3 break-words text-sm" data-testid="stored-page-content">
+    <div
+      className="@container min-w-0 space-y-3 text-sm [overflow-wrap:anywhere]"
+      data-testid="stored-page-content"
+    >
       {content}
-      {page.blocks.map((block) => (
-        <Block key={blockKey(block.kind)} block={block} />
-      ))}
+      {page.blocks.length > 0 && (
+        <div className="grid min-w-0 grid-cols-1 gap-3 @2xl:grid-cols-2">
+          {page.blocks.map((block) => (
+            <section
+              key={blockKey(block.kind)}
+              className={`${AF_SURFACE_WELL} min-w-0 space-y-2 p-3 ${block.kind === "DataTable" || page.blocks.length === 1 ? "col-span-full" : ""}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {"title" in block && block.title ? (
+                  <h3 className="min-w-0 font-semibold">{block.title}</h3>
+                ) : null}
+                <span className="ml-auto rounded-full bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground">
+                  {block.kind}
+                </span>
+              </div>
+              <BlockContent block={block} rows={rows} />
+            </section>
+          ))}
+        </div>
+      )}
       {!content && !page.blocks.length && !page.dataSnapshot.columns.length && (
         <p>아직 표시할 내용이 없습니다.</p>
       )}

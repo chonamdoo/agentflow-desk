@@ -238,6 +238,36 @@ async function countOutboxEntries(page: Page): Promise<number> {
   );
 }
 
+async function disconnectDuringOutboxSave(page: Page) {
+  const release = await page.evaluateHandle(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("room-outbox", 2);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const transaction = db.transaction("entries", "readonly");
+    const store = transaction.objectStore("entries");
+    let holding = true;
+    const keepOpen = () => {
+      if (holding) store.count().onsuccess = keepOpen;
+    };
+    transaction.oncomplete = () => db.close();
+    keepOpen();
+    return () => {
+      holding = false;
+    };
+  });
+  try {
+    const input = page.getByTestId("room-composer-input");
+    await input.press("Enter");
+    await expect(input).toBeDisabled();
+    await page.context().setOffline(true);
+  } finally {
+    await release.evaluate((unlock) => unlock());
+    await release.dispose();
+  }
+}
+
 function controlTabKeys(browserName: string) {
   const modifier = browserName === "webkit" && process.platform === "darwin" ? "Alt+" : "";
   return { next: `${modifier}Tab`, previous: `${modifier}Shift+Tab` };
@@ -495,6 +525,7 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         });
         await page.setViewportSize({ width, height: 900 });
         if (mode === "reconnect-draft") {
+          await api("settings", { appearance: { theme: "system" } }, "PATCH");
           await page.goto(server.launchUrl);
           await page.goto(`${server.url}/bots?room=check-send`);
           const input = page.getByTestId("room-composer-input");
@@ -521,6 +552,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (width === 1440) {
             await expect(page.getByTestId("ambient-connection-menu")).toContainText("오프라인");
           }
+          await expect(page.getByTestId("room-composer-submit-btn")).toBeDisabled();
+          await input.press("Enter");
+          expect(posts).toEqual([]);
+          expect(await countOutboxEntries(page)).toBe(0);
+          await expect(input).toBeEditable();
           await reconnect.click();
           await expect(reconnect).toBeEnabled();
           await expect(input).toHaveValue("재연결 테스트 결과를 정리해 줘.");
@@ -530,7 +566,22 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           if (!box || !action) throw new Error("Missing reconnect or draft");
           expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width + 1);
           expect(action.height).toBeGreaterThanOrEqual(44);
-          await page.screenshot({ path: info.outputPath("offline-draft.png") });
+          for (const screenWidth of width === 390 ? [320, width] : [width]) {
+            await page.setViewportSize({ width: screenWidth, height: 900 });
+            for (const theme of ["light", "dark"] as const) {
+              await page.emulateMedia({ colorScheme: theme });
+              await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
+              await expect(reconnect).toBeInViewport({ ratio: 1 });
+              await expect(file).toBeInViewport({ ratio: 1 });
+              await expect(page.getByTestId("room-composer-submit-btn")).toBeInViewport({
+                ratio: 1,
+              });
+              await page.screenshot({
+                path: info.outputPath(`offline-draft-${screenWidth}-${theme}.png`),
+                animations: "disabled",
+              });
+            }
+          }
           await page.context().setOffline(false);
           await expect(reconnect).toHaveCount(0);
           await expect(file).toBeVisible();
@@ -555,10 +606,9 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           const input = page.getByTestId("room-composer-input");
           await expect(input).toBeEnabled();
           await input.fill("취소할 요청");
-          await page.context().setOffline(true);
-          await input.press("Enter");
+          await disconnectDuringOutboxSave(page);
           const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
-          await expect(retry).toBeEnabled();
+          await expect(retry).toBeDisabled();
           await expect.poll(() => countOutboxEntries(page)).toBe(1);
           await page.context().setOffline(false);
           await page.getByRole("button", { name: "새 요청으로 편집" }).click();
@@ -673,10 +723,9 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               if (matches(req.url()) && req.method() === "POST")
                 requests.push(req.postData() ?? "");
             });
-            await page.context().setOffline(true);
-            await input.press("Enter");
+            await disconnectDuringOutboxSave(page);
             const retry = page.getByRole("button", { name: "같은 요청 다시 보내기" });
-            await expect(retry).toBeEnabled();
+            await expect(retry).toBeDisabled();
             expect(requests).toEqual([]);
             expect(existsSync(marker)).toBe(false);
             await page.context().setOffline(false);
@@ -790,7 +839,17 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               ]);
               await expect.poll(() => countOutboxEntries(page)).toBe(0);
               await page.reload();
-              await expect(page.getByTestId("bot-workspace")).toBeVisible();
+              await expect(page).toHaveURL(`${appOrigin}/bots`);
+              if (width === 390) {
+                const list = page.getByTestId("mobile-bots-list");
+                await expect(list).toBeVisible();
+                await expect(list.getByTestId("mobile-bot-row-beta-bot")).toBeVisible();
+                await expect(list.getByTestId("mobile-room-row-check-send")).toHaveCount(0);
+              } else {
+                await expect(page.getByTestId("bot-workspace")).toBeVisible();
+              }
+              await expect(page.getByTestId("room-composer-input")).toHaveCount(0);
+              expect(await countOutboxEntries(page)).toBe(0);
               await expect(resume).toHaveCount(0);
               expect(posts).toHaveLength(1);
               return;
