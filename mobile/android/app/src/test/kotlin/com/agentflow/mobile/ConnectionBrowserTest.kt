@@ -45,7 +45,7 @@ class ConnectionBrowserTest {
     fun managementKeepsDisconnectedAccountsAndDisabledToolsButExcludesUnregisteredEntries() {
         val gmail = ConnectorHealthSummary("g", ExternalConnectorKind.GMAIL, "Inbox", "oauth_polling", ExternalConnectorState.DISCONNECTED, false)
         val entries = serviceEntries(listOf(tool.copy(id = "extra")), listOf(installed), listOf(gmail))
-        assertEquals(listOf("account:g", "install:1"), DirectoryFilter(source = "등록됨").apply(entries).map { it.key })
+        assertEquals(listOf("account:g", "install:1"), managementFilter.apply(entries).map { it.key })
         assertTrue(DirectoryFilter(state = "사용 중").apply(entries).isEmpty())
     }
 }

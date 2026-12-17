@@ -105,6 +105,8 @@ internal fun serviceEntries(
     }
 }
 
+internal val managementFilter = DirectoryFilter(state = "등록됨")
+
 internal data class DirectoryFilter(
     val query: String = "",
     val group: ServiceGroup = ServiceGroup.ALL,
@@ -117,13 +119,13 @@ internal data class DirectoryFilter(
             (group == ServiceGroup.ALL || group == entry.group) &&
                 listOfNotNull(entry.title, entry.tool?.publisher, entry.tool?.id, entry.account?.accountLabel).any { it.contains(query.trim(), true) } &&
                 when (state) {
+                    "등록됨" -> entry.install != null || entry.account != null
                     "사용 중" -> entry.active
                     "조치 필요" -> entry.attention
                     "미연결" -> entry.install == null && (entry.account == null || entry.account.state == ExternalConnectorState.DISCONNECTED)
                     "설치됨" -> entry.install != null
                     else -> true
                 } && when (source) {
-                    "등록됨" -> entry.install != null || entry.account != null
                     "직접 추가" -> entry.install != null && entry.install.catalogId.isBlank()
                     "카탈로그" -> entry.tool != null
                     else -> true
@@ -240,7 +242,7 @@ internal fun ConnectionBrowser(
                         modifier = Modifier.padding(top = AgentFlowSpacing.s2_5u),
                         subtitle = "설치한 도구, 채널과 연결 권한",
                     )
-                    SettingsActionRow("사용 중인 연결", "설치한 MCP 도구와 연결한 계정", "관리", { explore(DirectoryFilter(state = "사용 중")) })
+                    SettingsActionRow("사용 중인 연결", "설치한 MCP 도구와 연결한 계정", "관리", { explore(managementFilter) })
                     SettingsActionRow("MCP 도구", "서버 설치와 봇별 권한", "도구 찾기", { explore(DirectoryFilter(group = ServiceGroup.MCP)) })
                     SettingsActionRow("메일 · 메신저", "수신과 답장 승인", "채널 찾기", { explore(DirectoryFilter(group = ServiceGroup.MAIL)) })
                     SettingsActionRow("소셜", "게시할 계정과 승인 범위", "계정 찾기", { explore(DirectoryFilter(group = ServiceGroup.SOCIAL)) })
@@ -308,7 +310,7 @@ internal fun ConnectionBrowser(
                 item { ScreenTitle("연결 탐색") }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        SecondaryActionButton("연결 관리", { filter = DirectoryFilter(source = "등록됨") }, Modifier.weight(1f))
+                        SecondaryActionButton("연결 관리", { filter = managementFilter }, Modifier.weight(1f))
                         SecondaryActionButton("＋ MCP 추가", { manual = true }, Modifier.weight(1f))
                     }
                 }
@@ -317,8 +319,8 @@ internal fun ConnectionBrowser(
                 item {
                     FlowRow {
                         ChoiceMenu(listOf("추천순", "이름순", "상태순"), filter.order, { it }, "정렬") { filter = filter.copy(order = it) }
-                        ChoiceMenu(listOf("모든 상태", "사용 중", "설치됨", "조치 필요", "미연결"), filter.state, { it }, "상태") { filter = filter.copy(state = it) }
-                        ChoiceMenu(listOf("모든 출처", "등록됨", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
+                        ChoiceMenu(listOf("모든 상태", "등록됨", "사용 중", "설치됨", "조치 필요", "미연결"), filter.state, { it }, "상태") { filter = filter.copy(state = it) }
+                        ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
                     }
                 }
                 sources.forEach { (name, result) ->
