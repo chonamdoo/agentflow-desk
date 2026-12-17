@@ -743,6 +743,75 @@ async fn assert_empty_project_layout(
     .expect("remove layout probe");
 }
 
+async fn assert_settings_layout(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+) {
+    let key = |cx: &mut gpui::AsyncApp, shortcut: &str| {
+        window
+            .update(cx, |_, w, cx| {
+                w.dispatch_keystroke(gpui::Keystroke::parse(shortcut).expect("settings key"), cx);
+            })
+            .expect("dispatch settings key");
+    };
+    app.read_with(cx, |app, _| {
+        app.backend
+            .ui_tx
+            .try_send(BackendMsg::NavigateSettings)
+            .expect("navigate from sidebar settings button");
+    })
+    .expect("send settings navigation");
+    wait_for_ui(cx, app, "sidebar settings opened", |cx| {
+        app.read_with(cx, |app, _| app.center_mode == CenterMode::Settings)
+            .expect("check settings navigation")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    for (width, height, rail) in [
+        (900., 640., 240.),
+        (721., 640., 240.),
+        (720., 640., 0.),
+        (900., 540., 0.),
+        (640., 640., 0.),
+    ] {
+        let target = size(px(width), px(height));
+        window
+            .update(cx, |_, w, _| w.resize(target))
+            .expect("resize settings");
+        wait_for_ui(cx, app, "settings viewport resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == target)
+                .expect("settings viewport")
+        })
+        .await;
+        settle_and_draw(cx, window).await;
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.center_mode, CenterMode::Settings, "{width}x{height}");
+            assert_eq!(app.workspace_rail_width(width), rail, "{width}x{height}");
+            assert_eq!(app.show_settings_index(), rail == 0.);
+        })
+        .expect("check settings layout");
+    }
+    for (shortcut, index) in [("secondary-f", true), ("enter", false), ("escape", true)] {
+        key(cx, shortcut);
+        settle_and_draw(cx, window).await;
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.center_mode, CenterMode::Settings, "{shortcut}");
+            assert_eq!(app.show_settings_index(), index, "{shortcut}");
+        })
+        .expect("check settings search and back");
+    }
+    key(cx, "escape");
+    settle_and_draw(cx, window).await;
+    app.read_with(cx, |app, _| {
+        assert!(app.center_mode == CenterMode::Project);
+        assert_eq!(app.workspace_rail_width(640.), 0.);
+    })
+    .expect("return to compact project");
+    println!("SETTINGS_SPLIT_AND_INDEX search=true back=true");
+}
+
 fn read_thread_draft(
     cx: &mut gpui::AsyncApp,
     app_entity: &Entity<DeskApp>,
@@ -1323,6 +1392,7 @@ pub fn run() {
                         "stale Home warning leaked into the selected project");
                 }).expect("inspect selected project notices");
                 assert_empty_project_layout(cx, &app_entity, any_win, &session_a_flow).await;
+                assert_settings_layout(cx, &app_entity, any_win).await;
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
