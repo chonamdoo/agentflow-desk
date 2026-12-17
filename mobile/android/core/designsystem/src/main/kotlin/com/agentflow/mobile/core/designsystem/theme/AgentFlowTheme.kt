@@ -137,9 +137,9 @@ object AgentFlowComponentSize {
 }
 
 object AgentFlowDockMetrics {
-    val horizontalInset = 14.dp
-    val bottomInsetMin = 14.dp
-    val capsulePadding = 6.dp
+    val horizontalInset = AgentFlowSpacing.s3_5u
+    val bottomGap = AgentFlowSpacing.s3u
+    val capsulePadding = AgentFlowSpacing.s1_5u
     val tabMinHeight = 54.dp
 }
 

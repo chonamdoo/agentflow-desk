@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.ui.agentFlowWindow
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -59,6 +62,46 @@ class E810AndroidTokensAndShellMeasurementTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    @Config(sdk = [28, 34, 35], qualifiers = "w360dp-h740dp-xhdpi")
+    fun edgeToEdgeReservesSystemBarsOnceAndKeepsTheDockGap() {
+        var bottom by mutableStateOf(48.dp)
+        var side by mutableStateOf(0.dp)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                val safe = WindowInsets(top = 24.dp, right = side, bottom = bottom)
+                Scaffold(
+                    modifier = Modifier.agentFlowWindow(safe),
+                    bottomBar = {
+                        AgentFlowTabBar(
+                            tabs = listOf(TabSpec("홈", DsIcons.TabHome)),
+                            selectedIndex = 0,
+                            onSelect = {},
+                            modifier = Modifier.testTag("system-dock"),
+                        )
+                    },
+                ) { padding ->
+                    Box(Modifier.fillMaxSize().padding(padding).windowInsetsPadding(safe).testTag("safe-content"))
+                }
+            }
+        }
+        for ((nav, right) in listOf(48 to 0, 24 to 0, 0 to 48, 0 to 0)) {
+            composeRule.runOnIdle {
+                bottom = nav.dp
+                side = right.dp
+            }
+            val content = composeRule.onNodeWithTag("safe-content").getUnclippedBoundsInRoot()
+            val dock = composeRule.onNodeWithTag("system-dock").getUnclippedBoundsInRoot()
+            val tab = composeRule.onNodeWithText("홈").getUnclippedBoundsInRoot()
+            assertEquals(24f, content.top.value, 0.5f)
+            assertEquals(360f - right, content.right.value, 0.5f)
+            assertEquals(content.right.value, dock.right.value, 0.5f)
+            assertEquals(content.bottom.value, dock.top.value, 0.5f)
+            assertEquals(740f - nav, dock.bottom.value, 0.5f)
+            assertEquals(18f, dock.bottom.value - tab.bottom.value, 0.5f)
+        }
+    }
 
     @Test
     fun shellHeaderCardsButtonsAndDockMatchE810GeometryAt360x740InDarkAndLight() {
@@ -184,7 +227,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(0f, dock.left.value, 0.5f)
             assertEquals(360f, dock.right.value, 0.5f)
             assertEquals(740f, dock.bottom.value, 0.5f)
-            assertEquals(80f, dockH, 0.5f)
+            assertEquals(78f, dockH, 0.5f)
             assertEquals(80f, (tabHome.right - tabHome.left).value, 0.5f)
             assertTrue("dock tab height >= 54dp (actual=$tabHomeH)", tabHomeH >= 53.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
@@ -301,7 +344,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(74f, (header.bottom - header.top).value, 0.5f)
             assertEquals(390f, dock.right.value, 0.5f)
             assertEquals(844f, dock.bottom.value, 0.5f)
-            assertEquals(80f, (dock.bottom - dock.top).value, 0.5f)
+            assertEquals(78f, (dock.bottom - dock.top).value, 0.5f)
             assertEquals(87.5f, (tabHome.right - tabHome.left).value, 0.5f)
             assertEquals(54f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }

@@ -20,17 +20,13 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
@@ -129,9 +125,6 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
 
 internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
     if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
-
-internal fun dockBottomPadding(navBarBottom: Dp): Dp =
-    navBarBottom.coerceAtLeast(AgentFlowDockMetrics.bottomInsetMin)
 
 @Composable
 fun BackHeader(
@@ -644,8 +637,6 @@ fun AgentFlowTabBar(
     val tokens = AgentFlowTokens.colors
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    val navBarBottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
-    val bottomGap = dockBottomPadding(navBarBottom)
     val showDock = visible && !imeVisible
 
     AnimatedVisibility(
@@ -661,12 +652,11 @@ fun AgentFlowTabBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
                 .padding(
                     start = AgentFlowDockMetrics.horizontalInset,
                     end = AgentFlowDockMetrics.horizontalInset,
                     top = 0.dp,
-                    bottom = bottomGap,
+                    bottom = AgentFlowDockMetrics.bottomGap,
                 ),
             contentAlignment = Alignment.Center,
         ) {

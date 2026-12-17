@@ -24,7 +24,9 @@ import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -152,6 +154,10 @@ internal fun HomeUiState.actionScope(reported: String): String = when {
     MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
     else -> reported
 }
+
+@Composable
+internal fun Modifier.agentFlowWindow(insets: WindowInsets = WindowInsets.safeDrawing): Modifier =
+    fillMaxSize().background(AgentFlowTokens.colors.bg).windowInsetsPadding(insets)
 
 @Composable
 fun AgentFlowAppShell(
@@ -521,7 +527,7 @@ fun AgentFlowAppShell(
         }
 
     Scaffold(
-        modifier = Modifier.fillMaxSize().background(tokens.bg).onPreviewKeyEvent { event ->
+        modifier = Modifier.agentFlowWindow().onPreviewKeyEvent { event ->
             if ((!event.isCtrlPressed && !event.isMetaPressed) || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             val destination = when (event.key) {
                 Key.K -> AppDestination.Search
@@ -551,8 +557,7 @@ fun AgentFlowAppShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .consumeWindowInsets(innerPadding)
-                .imePadding(),
+                .consumeWindowInsets(innerPadding),
         ) {
             if (rail) {
                 NavigationRail(containerColor = tokens.bg) {
