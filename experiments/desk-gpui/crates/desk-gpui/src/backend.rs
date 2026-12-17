@@ -9106,6 +9106,11 @@ impl BackendController {
         });
     }
 
+    #[cfg(all(unix, feature = "test-support"))]
+    pub(crate) fn take_realtime(&self) -> Option<RealtimeHandle> {
+        self.realtime_slot.lock().expect("realtime slot").take()
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.stop_managed_server_supervisor();

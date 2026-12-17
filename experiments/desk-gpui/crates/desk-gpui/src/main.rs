@@ -7477,6 +7477,8 @@ impl DeskApp {
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
                 match conn_state {
                     ConnectionState::Open => {
+                        #[cfg(all(unix, feature = "test-support"))]
+                        crate::scenarios::state_journey_real_server::live_approval::opened(&self.backend);
                         let was_disconnected = !self.surface_state.connection.connected;
                         self.surface_state.on_heartbeat_ok(current_hms());
                         self.sync_factory_stop(cx);
@@ -7981,6 +7983,15 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::BotApprovalsChanged { bot_id } => {
+                #[cfg(all(unix, feature = "test-support"))]
+                if crate::scenarios::state_journey_real_server::live_approval::blocked(
+                    &self.backend,
+                    bot_id.as_deref(),
+                ) {
+                    return;
+                }
+                #[cfg(all(unix, feature = "test-support"))]
+                crate::scenarios::state_journey_real_server::live_approval::delivered(&self.backend);
                 if self.center_mode == CenterMode::Bots {
                     self.backend.refresh_bots();
                     if let Some(bid) = bot_id
