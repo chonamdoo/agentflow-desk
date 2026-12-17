@@ -777,4 +777,93 @@ describe("CodeIntelPanel", () => {
     expect(screen.queryByText("문제 없음")).toBeNull();
     expect(screen.queryByTestId("virtual-diff")).toBeNull();
   });
+
+  it("moves between analysis tabs with arrow keys and labels the shared tab panel", async () => {
+    stubFetch(() => json(status([server()])));
+    renderPanel();
+    await openPanel();
+    const first = await screen.findByRole("tab", { name: "진단" });
+    expect(first.getAttribute("tabindex")).toBe("0");
+    expect(screen.getByRole("tab", { name: "이동" }).getAttribute("tabindex")).toBe("-1");
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowRight" });
+    const second = screen.getByRole("tab", { name: "이동" });
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(second);
+    fireEvent.keyDown(second, { key: "End" });
+    const last = screen.getByRole("tab", { name: "변경 미리보기" });
+    expect(document.activeElement).toBe(last);
+    fireEvent.keyDown(last, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "진단" }));
+    fireEvent.keyDown(document.activeElement as Element, { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(last);
+    const panel = screen.getByRole("tabpanel");
+    expect(last.getAttribute("aria-controls")).toBe(panel.id);
+    expect(panel.getAttribute("aria-labelledby")).toBe(last.id);
+    expect(within(panel).getByLabelText("미리보기 내용")).toBeTruthy();
+  });
+
+  it("tells the owner to approve a pending install in the desktop app, not the browser", async () => {
+    let state = "pending_approval";
+    stubFetch(() =>
+      json(
+        status([
+          server({
+            installed: false,
+            binaryPath: null,
+            compatibility: "not_installed",
+            detectedVersion: null,
+            installState: state,
+          }),
+        ]),
+      ),
+    );
+    renderPanel();
+    await openPanel();
+    const card = await screen.findByRole("group", { name: "rust-analyzer 설치 안내" });
+    expect(within(card).getByText("데스크톱 앱 승인 대기")).toBeTruthy();
+    expect(within(card).getByRole("status").textContent).toContain(
+      "브라우저에서는 승인할 수 없습니다",
+    );
+    expect(within(card).queryByRole("button", { name: /승인/ })).toBeNull();
+    state = "cancelled";
+    fireEvent.click(within(card).getByRole("button", { name: "다시 확인" }));
+    expect(await within(card).findByText("설치를 취소함")).toBeTruthy();
+    expect(within(card).queryByRole("status")).toBeNull();
+    expect(calls.some((c) => c.url.includes("/api/lsp/install"))).toBe(false);
+  });
+
+  it("names the file that location results came from after switching files", async () => {
+    stubFetch((url) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      return json(
+        readReply({
+          operation: "references",
+          locations: [{ path: "src/main.rs", range: RANGE(2, 4, 10) }],
+        }),
+      );
+    });
+    renderWithClient(<SwitchFileHarness />, LSP_AVAILABLE());
+    await openPanel();
+    fireEvent.click(await screen.findByRole("tab", { name: "이동" }));
+    fireEvent.click(screen.getByRole("button", { name: "참조 찾기" }));
+    const list = await screen.findByRole("list", { name: "참조 결과" });
+    expect(within(list).getByRole("button", { name: "src/main.rs:3행 5열" })).toBeTruthy();
+    expect(screen.queryByText(/에서 찾은 결과/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "switch to src/lib.rs" }));
+    expect(await screen.findByText("src/main.rs에서 찾은 결과")).toBeTruthy();
+  });
+
+  it("announces a cancelled request as status, not as an alert", async () => {
+    stubFetch((url) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      return new Promise<Response>(() => {});
+    });
+    renderPanel();
+    await openPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "진단 실행" }));
+    fireEvent.click(await screen.findByRole("button", { name: "취소" }));
+    expect(screen.getByText("요청을 취소했습니다.").getAttribute("role")).toBe("status");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

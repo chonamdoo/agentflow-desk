@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/design-system";
 function stateLabel(server: LspServerDiscovery): string {
   if (server.installState === "installing") return "설치 진행 중";
   if (server.installState === "pending_approval") return "데스크톱 앱 승인 대기";
+  if (server.installState === "cancelled") return "설치를 취소함";
   if (server.compatibility === "incompatible") return "호환되지 않는 버전";
   if (server.compatibility === "unsupported_platform") return "이 기기에서 지원하지 않음";
   if (!server.runtimeAvailable && server.requiredRuntime) {
@@ -22,6 +23,16 @@ export function needsInstallCard(server: LspServerDiscovery): boolean {
     server.installState === "installing" ||
     server.installState === "pending_approval"
   );
+}
+
+function approvalNote(server: LspServerDiscovery): string | null {
+  if (server.installState === "pending_approval") {
+    return "데스크톱 앱에서 설치를 승인하거나 취소하세요. 브라우저에서는 승인할 수 없습니다.";
+  }
+  if (server.installState === "installing") {
+    return "데스크톱 앱이 설치하고 있습니다. 끝나면 다시 확인하세요.";
+  }
+  return null;
 }
 
 function safeHttpsUrl(raw: string): string | null {
@@ -52,6 +63,7 @@ export function LspInstallCard({
   const guide = server.manualGuide;
   const officialUrl = safeHttpsUrl(guide.officialUrl);
   const reason = server.lastInstallError ?? server.compatibilityReason ?? guide.reason;
+  const note = approvalNote(server);
   const copyCommand = async () => {
     try {
       await navigator.clipboard.writeText(guide.recommendedCommand);
@@ -94,6 +106,11 @@ export function LspInstallCard({
         <dt className="text-[var(--fg3,var(--muted-foreground))]">이유</dt>
         <dd className="break-words">{reason}</dd>
       </dl>
+      {note && (
+        <p role="status" className="font-medium text-[var(--fg,var(--foreground))]">
+          {note}
+        </p>
+      )}
       <p className="text-[var(--fg3,var(--muted-foreground))]">
         브라우저는 도구를 내려받거나 설치하지 않습니다. 아래 명령을 이 컴퓨터에서 직접 실행한 뒤
         다시 확인하세요.
@@ -109,7 +126,7 @@ export function LspInstallCard({
           onClick={copyCommand}
           aria-label="설치 명령 복사"
         >
-          <Copy />
+          <Copy aria-hidden="true" />
         </Button>
       </div>
       {officialUrl && (
