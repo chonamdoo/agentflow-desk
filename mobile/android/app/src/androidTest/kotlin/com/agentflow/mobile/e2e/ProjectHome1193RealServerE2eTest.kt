@@ -28,6 +28,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -38,11 +39,11 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextRange
-import androidx.test.core.app.ApplicationProvider
-import androidx.test.platform.app.InstrumentationRegistry
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
@@ -123,21 +124,35 @@ class ProjectHome1193RealServerE2eTest {
         assertZeroSends()
     }
 
-    private fun fourTabsReturnToHomeWithReachableQuickMenu() {
+    private fun threeTabsReturnToHomeWithReachableQuickMenu() {
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-        composeRule.onAllNodes(tab).assertCountEquals(4)
-        for (label in listOf("확인", "프로젝트", "봇", "홈")) {
+        composeRule.onAllNodes(tab).assertCountEquals(3)
+        for (label in listOf("확인", "프로젝트", "홈")) {
             val target = composeRule.onNode(tab and hasText(label))
             target.assertIsDisplayed().performClick()
             target.assertIsSelected()
+            if (label != "홈") {
+                composeRule.openBotsFromHeader()
+                composeRule.onAllNodes(tab).assertCountEquals(0)
+                composeRule.closeBotList()
+                target.assertIsSelected()
+            }
         }
         waitForTag("home-drawer-button", timeoutMs = 10_000L)
         val drawer = composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed()
         val bounds = drawer.getUnclippedBoundsInRoot()
         assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
         drawer.performTouchInput { click() }
-        waitForText("빠른 이동", timeoutMs = 10_000L)
-        composeRule.onNodeWithText("전체 대화 검색").assertIsDisplayed()
+        waitForTag("home-drawer-heading", timeoutMs = 10_000L)
+        val rootBounds = composeRule.onRoot().getUnclippedBoundsInRoot()
+        val panelBounds = composeRule.onNodeWithTag("mobile-menu-sheet", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals(rootBounds.top, panelBounds.top)
+        assertEquals(rootBounds.bottom, panelBounds.bottom)
+        assertTrue(panelBounds.right < rootBounds.right)
+        composeRule.onNodeWithContentDescription("전체 검색").assertIsDisplayed()
+        composeRule.onNodeWithText("새 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("최근 대화").assertIsDisplayed()
+        composeRule.onNodeWithText("연결 · 채널").assertExists()
     }
 
     @Test
@@ -223,7 +238,7 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
             resetComposer(activity)
-            fourTabsReturnToHomeWithReachableQuickMenu()
+            threeTabsReturnToHomeWithReachableQuickMenu()
             assertZeroSends()
         }
     }

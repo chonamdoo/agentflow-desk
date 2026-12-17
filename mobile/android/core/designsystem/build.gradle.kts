@@ -11,11 +11,14 @@ fun shellTokens(name: String): Map<*, *> {
     return JsonSlurper().parseText(providers.fileContents(file).asText.get()) as Map<*, *>
 }
 
-val drawer = shellTokens("web-shell")["mobileDrawer"] as Map<*, *>
+val shell = shellTokens("web-shell")
+val drawer = shell["mobileDrawer"] as Map<*, *>
+val dimensions = shellTokens("mobile-shell")
 val palette = shellTokens("preview")
+val shellColors = (shellTokens("colors")["tokens"] as List<*>).filterIsInstance<Map<*, *>>().associateBy { it["id"] }
 val drawerWidth = drawer["maxWidth"] as Int
-val drawerShare = (drawer["viewportShare"] as Number).toFloat()
-require(drawerWidth > 0 && drawerShare > 0f && drawerShare < 1f)
+val drawerBackdrop = drawer["backdropWidth"] as Int
+require(drawerWidth > 0 && drawerBackdrop in 1 until drawerWidth)
 
 android {
     namespace = "com.agentflow.mobile.core.designsystem"
@@ -23,9 +26,28 @@ android {
 
     defaultConfig {
         minSdk = 26
+        buildConfigField("int", "START_LOGO", (shell["compactHomeLogo"] as Int).toString())
+        for ((key, value) in dimensions) {
+            require(key is String && key.matches(Regex("[a-z][A-Za-z]+")) && value is Int)
+            when (key) {
+                "drawerShadowRed", "drawerShadowGreen", "drawerShadowBlue", "drawerShadowAlphaByte" -> require(value in 0..255)
+                "drawerShadowOffsetX" -> Unit
+                else -> require(value > 0)
+            }
+            val field = key.replace(Regex("[A-Z]")) { "_" + it.value }.uppercase()
+            buildConfigField("int", "MOBILE_$field", value.toString())
+        }
         buildConfigField("int", "DRAWER_MAX_WIDTH", drawerWidth.toString())
-        buildConfigField("float", "DRAWER_VIEWPORT_SHARE", "${drawerShare}f")
+        buildConfigField("int", "DRAWER_BACKDROP_WIDTH", drawerBackdrop.toString())
         for (theme in listOf("light", "dark")) {
+            for (name in listOf("s2", "fg", "fg2", "fg3", "fg4", "line", "line2", "action", "tile_bg", "tile_fg", "done")) {
+                val color = (shellColors.getValue(name)[theme] as Map<*, *>)["web"] as String
+                require(color.matches(Regex("#[0-9a-fA-F]{6}")))
+                buildConfigField("int", "SHELL_${name.uppercase()}_${theme.uppercase()}", "0xff${color.drop(1)}")
+            }
+            val canvas = (palette[theme] as Map<*, *>)["canvas"] as String
+            require(canvas.matches(Regex("#[0-9a-fA-F]{6}")))
+            buildConfigField("int", "SHELL_CANVAS_${theme.uppercase()}", "0xff${canvas.drop(1)}")
             val sidebar = (palette[theme] as Map<*, *>)["sidebar"] as String
             require(sidebar.matches(Regex("#[0-9a-fA-F]{6}")))
             buildConfigField("int", "DRAWER_${theme.uppercase()}", "0xff${sidebar.drop(1)}")

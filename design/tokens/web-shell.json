@@ -7,8 +7,8 @@
     "logo": 30
   },
   "mobileDrawer": {
-    "maxWidth": 300,
-    "viewportShare": 0.86
+    "maxWidth": 336,
+    "backdropWidth": 40
   },
   "subscriptions": {
     "panelWidth": 352,

@@ -7,7 +7,10 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -22,6 +25,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+
+@Composable
+internal fun OpenBotsButton(modifier: Modifier = Modifier) {
+    val menu = LocalMobileMenu.current ?: return
+    IconButton(onClick = menu.onBots, modifier = modifier) {
+        Icon(DsIcons.TabBots, contentDescription = "내 봇과 그룹", tint = AgentFlowTokens.colors.fg2)
+    }
+}
 
 internal fun tabTopBarMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
     if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
