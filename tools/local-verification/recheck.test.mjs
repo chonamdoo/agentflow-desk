@@ -27,7 +27,14 @@ function setup(t) {
   const base='b'.repeat(40)
   const remote={full_name:repo}
   options.env.SNAPSHOT=JSON.stringify({number:7,state:'open',head:{repo:remote,sha:head},base:{repo:remote,ref:branch,sha:base}})
-  writeFileSync(join(home,'gh'),'#!/bin/sh\n[ "$*" = "api repos/example/project/pulls/7" ] || exit 2\nprintf "%s" "$SNAPSHOT"\n',{mode:0o700})
+  options.env.BRANCH=JSON.stringify({commit:{sha:base}})
+  writeFileSync(join(home,'gh'),`#!/bin/sh
+case "$*" in
+  "api repos/example/project/pulls/7") printf "%s" "$SNAPSHOT" ;;
+  "api repos/example/project/branches/main") printf "%s" "$BRANCH" ;;
+  *) exit 2 ;;
+esac
+`,{mode:0o700})
   const dir=join(home,'.agentflow-desk','verified-projects',digest(project))
   mkdirSync(dir,{recursive:true})
   copyFileSync(new URL('verify.mjs',import.meta.url),join(home,'verify.mjs'))
@@ -44,7 +51,7 @@ function setup(t) {
   const record=extra=>save(history,seal({number:7,attempts:[{...attempt,...extra}]},privateKey))
   record({})
   const check=()=>spawnSync(process.execPath,[join(home,'verify.mjs'),'check','7'],options)
-  return {check,record,history,proof,source,git}
+  return {check,record,history,proof,source,git,env:options.env}
 }
 
 test('check requires the same clean checkout and never renews a receipt',t=>{
@@ -63,6 +70,14 @@ test('check requires the same clean checkout and never renews a receipt',t=>{
   rmSync(source+'.tmp')
   assert.equal(JSON.parse(check().stdout).ready,true)
   assert.deepEqual(snapshot(),before)
+})
+
+test('PR base can still name a previous tip after the target branch advances',t=>{
+  const {check,env}=setup(t)
+  env.BRANCH=JSON.stringify({commit:{sha:'c'.repeat(40)}})
+  const result=check()
+  assert.equal(result.status,1,result.stdout)
+  assert.match(result.stderr,/base_changed/)
 })
 
 test('check rejects superseded success and unauthenticated history',t=>{

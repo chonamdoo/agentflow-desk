@@ -152,7 +152,10 @@ export function nextReview(attempts, head, manifestBase) {
 }
 
 function status(cfg, number, head) {
-  return pin(api('repos/'+cfg.repo+'/pulls/'+number), cfg, head, number)
+  const base = pin(api('repos/'+cfg.repo+'/pulls/'+number), cfg, head, number)
+  const branch = api('repos/'+cfg.repo+'/branches/'+encodeURIComponent(cfg.branch))
+  check(branch.commit?.sha===base,'base_changed')
+  return base
 }
 
 function targetFile(dir, project, task, head) {
