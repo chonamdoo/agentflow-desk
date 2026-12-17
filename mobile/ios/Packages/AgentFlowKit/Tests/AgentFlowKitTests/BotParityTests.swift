@@ -78,9 +78,13 @@ final class BotParityTests: XCTestCase {
         let legacy = try mapped(payload)
         XCTAssertNil(legacy.calendarOccurrences)
         XCTAssertEqual(legacy.upcomingRows.map(\.routineId), ["scheduled", "running"])
+        XCTAssertEqual(legacy.upcomingHeading, "예정 및 실행 중")
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.first)]).upcomingHeading, "예정된 실행")
+        XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: [try XCTUnwrap(legacy.upcoming.last)]).upcomingHeading, "실행 중")
         let empty = try mapped(payload.replacingOccurrences(of: "{\"upcoming\":", with: "{\"occurrences\":[],\"upcoming\":"))
         XCTAssertEqual(empty.calendarOccurrences, [])
         XCTAssertEqual(empty.upcomingRows.map(\.routineId), ["running"])
+        XCTAssertEqual(empty.upcomingHeading, "실행 중")
         XCTAssertEqual(ScheduleCalendarSnapshot(upcoming: legacy.upcoming).upcomingRows, legacy.upcoming)
     }
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -272,6 +273,11 @@ def judge(entry, ctx):
             "evidence": pick(ignored, path, EVIDENCE_GLOBS), "ignored_secrets": pick(ignored, path, SECRET_GLOBS)}
 
 
+def file_identity(path):
+    info = os.lstat(path)
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
 def judge_tmp(child, ctx):
     match = re.match(r"^af-(\d+)(?:[-._].*)?$", child.name)
     if not match:
@@ -282,7 +288,9 @@ def judge_tmp(child, ctx):
         return None
     row = {"kind": "tmp", "path": str(child), "pr": owner["number"], "state": owner["state"],
            "merge_sha": (owner.get("mergeCommit") or {}).get("oid"), "pr_head": owner["headRefOid"]}
-    if not os.path.lexists(child):
+    try:
+        row["identity"] = file_identity(child)
+    except OSError:
         return {**row, "decision": "keep", "reason": "missing"}
     rchild = real(child)
     if child.name.endswith(".lock"):
@@ -357,7 +365,7 @@ def recheck(row, args, repo, fetch_prs, probe, issue_state):
         fresh = judge_tmp(Path(row["path"]), ctx)
     if not fresh or fresh["decision"] != "reclaim":
         return f"changed-before-move:{fresh['reason'] if fresh else 'unowned'}"
-    if any(fresh.get(k) != row.get(k) for k in ("pr", "pr_head", "state", "branch", "merge_sha")):
+    if any(fresh.get(k) != row.get(k) for k in ("pr", "pr_head", "state", "branch", "merge_sha", "identity")):
         return "changed-before-move"
     row.update(fresh)
     return None
@@ -475,16 +483,22 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
                 blocked = preserve(r, idx, record_dir)
             except OSError:
                 blocked = "evidence-copy-failed"
-            if not blocked:
-                if r["kind"] == "worktree" and not unchanged_worktree(r, repo):
-                    blocked = "changed-before-move"
-                elif not os.path.lexists(r["path"]):
-                    blocked = "changed-before-move:missing"
             if blocked:
                 r.update({"decision": "keep", "reason": blocked})
                 append(journal, "skipped", r)
                 continue
             append(journal, "before-move", r)
+            try:
+                unchanged = (
+                    unchanged_worktree(r, repo) if r["kind"] == "worktree"
+                    else file_identity(r["path"]) == r["identity"]
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                unchanged = False
+            if not unchanged:
+                r.update({"decision": "keep", "reason": "changed-before-move"})
+                append(journal, "skipped", r)
+                continue
             try:
                 r["trash_path"] = mover(r["path"], bucket)
             except FileNotFoundError:

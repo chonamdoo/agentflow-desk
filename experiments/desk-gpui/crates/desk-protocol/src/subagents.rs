@@ -469,9 +469,6 @@ impl SubagentControlCoordinator {
 
     pub fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
-        if !connected {
-            self.pending_stop_children.clear();
-        }
     }
 
     pub fn projection(&self) -> &SubagentParentProjection {
@@ -552,6 +549,7 @@ impl SubagentControlCoordinator {
 
     pub fn on_disconnected(&mut self) {
         self.set_connected(false);
+        self.pending_stop_children.clear();
     }
 
     pub fn reconcile_snapshot(
@@ -578,7 +576,8 @@ impl SubagentControlCoordinator {
                 next.child(cid).is_some_and(|c| {
                     c.status == ItemStatus::InProgress
                         && c.parent_thread_id == plan.parent_thread_id
-                        && c.control.control_session_id() == Some(plan.target_session_id.as_str())
+                        && c.control.control_session_id().map(str::trim)
+                            == Some(plan.target_session_id.trim())
                         && self
                             .projection
                             .child(cid)
@@ -830,6 +829,23 @@ mod tests {
         assert!(coord.stop_failed(&retry));
         assert!(coord.stop_failed(&e));
         let old = coord.request_stop_child("e", &ctx).unwrap();
+        let mut refreshed = coord.projection().clone();
+        let child = refreshed
+            .children
+            .iter_mut()
+            .find(|c| c.child_thread_id == "e")
+            .unwrap();
+        child.control = SubagentControlCapability::IndividuallyControllable {
+            control_session_id: " child-e ".to_string(),
+        };
+        coord.reconcile_projection(refreshed);
+        assert!(coord.is_stopping("e"));
+        coord.set_connected(false);
+        coord.set_connected(true);
+        assert_eq!(
+            coord.request_stop_child("e", &ctx),
+            Err(SubagentStopDenial::AlreadyStopping)
+        );
         coord.on_disconnected();
         assert!(!coord.is_stopping("e"));
         coord.on_reconnected(

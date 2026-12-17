@@ -399,6 +399,47 @@ class Probes(unittest.TestCase):
 
 
 class TmpEntries(Base):
+    def test_replacement_at_same_tmp_path_is_not_moved(self):
+        self.tree("owner-switch", "MERGED", 70)
+        entry = self.tmp / "af-70-evidence.log"
+        entry.write_text("old")
+        copy = API["shutil"].copy2
+
+        def replace(src, dest, **kwargs):
+            result = copy(src, dest, **kwargs)
+            if src == entry:
+                src.rename(self.base / "previous")
+                src.write_text("new")
+            return result
+
+        with patch.object(API["shutil"], "copy2", side_effect=replace):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(entry)]["decision"], "keep")
+        self.assertEqual(entry.read_text(), "new")
+
+    def test_new_directory_at_planned_path_is_kept(self):
+        self.tree("tmp-swap", "MERGED", 71)
+        path = self.tmp / "af-71-tools"
+        path.mkdir()
+
+        def swap():
+            self.after_first_fetch = None
+            path.rename(self.base / "previous")
+            path.mkdir()
+
+        self.after_first_fetch = swap
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertTrue(path.is_dir())
+
+    def test_late_worktree_inspection_failure_preserves_records(self):
+        path = self.tree("locked-late", "MERGED", 72)
+        with patch.dict(RUN.__globals__, {"unchanged_worktree": unittest.mock.Mock(side_effect=OSError("busy"))}):
+            rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertTrue(path.exists())
+        self.assertTrue(list(self.ledger.glob("*/record.json")))
+
     def test_vanished_temporary_file_is_skipped(self):
         self.tree("disappearing", "MERGED", 63)
         tmp = self.tmp / "af-63-run.log"

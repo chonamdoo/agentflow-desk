@@ -1003,6 +1003,7 @@ public struct ScheduleUpcomingItem: Identifiable, Codable, Sendable, Equatable, 
     public let scheduleSummary: String
 
     public var id: String { "\(botId):\(routineId):\(scheduledAtMs)" }
+    public var isRunning: Bool { status.lowercased() == "running" }
 
     public init(
         routineId: String,
@@ -1038,7 +1039,13 @@ public struct ScheduleCalendarSnapshot: Codable, Sendable, Equatable {
 
     public var upcomingRows: [ScheduleUpcomingItem] {
         guard calendarOccurrences != nil else { return upcoming }
-        return upcoming.filter { $0.status.lowercased() == "running" }
+        return upcoming.filter(\.isRunning)
+    }
+
+    public var upcomingHeading: String {
+        guard calendarOccurrences == nil else { return "실행 중" }
+        guard upcoming.contains(where: \.isRunning) else { return "예정된 실행" }
+        return upcoming.allSatisfy(\.isRunning) ? "실행 중" : "예정 및 실행 중"
     }
 
     public init(

@@ -137,7 +137,7 @@ public struct SchedulesView: View {
 
                 let rows = snapshot.upcomingRows
                 if !rows.isEmpty {
-                    SectionHeading(text: snapshot.calendarOccurrences == nil ? "예정된 실행" : "실행 중")
+                    SectionHeading(text: snapshot.upcomingHeading)
                     ForEach(rows) { item in
                         upcomingRow(item, palette: palette)
                     }
@@ -238,7 +238,7 @@ public struct SchedulesView: View {
     }
 
     private func upcomingRow(_ item: ScheduleUpcomingItem, palette: AgentFlowPalette) -> some View {
-        let isRunning = item.status.lowercased() == "running"
+        let isRunning = item.isRunning
         let formattedDate = Date(timeIntervalSince1970: Double(item.scheduledAtMs) / 1000.0)
             .formatted(date: .abbreviated, time: .shortened)
         let timeStr = isRunning ? "\(item.botName) · 실행 중" : "\(item.botName) · \(formattedDate)"
