@@ -1,0 +1,74 @@
+[
+  {
+    "theme": "light",
+    "screen": "pref1",
+    "note": "설정 기본 뒤로가기·왼쪽 가장자리 스와이프가 목록으로 복귀합니다. 세 계정은 격리 서버의 비활성 합성 계정입니다. 역할별 모델 변경은 데스크톱에서만 가능합니다.",
+    "referencePage": "base-pref1",
+    "before": "pref1-light.png",
+    "beforeSHA": "3ecbdc8007bcc91887b49720b7881a0057041cf362d6ff17d68b300a2be79edf",
+    "app": "pref1-light.png",
+    "appSHA": "576df722c13fab85316de7fd6cb45c262780e88fd480574c2a9bf457f6a6127f",
+    "reference": "pref1-light.png",
+    "referenceSHA": "c1add99e2b4bb54f430b208e0aab26f02ae6fb0f5156dd9a89a17576f714e0f8"
+  },
+  {
+    "theme": "light",
+    "screen": "diff3",
+    "note": "실서버의 대화, 브랜치, Git 상태, 터미널 명령 수입니다. 시안의 변경 반영이나 PR 생성은 실행하지 않습니다. 1,001개 변경 중 1,000개만 받은 실제 응답입니다.",
+    "referencePage": "base-diff3",
+    "before": "diff3-light.png",
+    "beforeSHA": "17d5ad92a13d28b9a777d33c21ce9ee4f90fe695c887a0168dd5c87bb57eae99",
+    "app": "diff3-light.png",
+    "appSHA": "cc156bab90ddbaac979648377a4e062575ed25af20272886b20f8ead5cc28bae",
+    "reference": "diff3-light.png",
+    "referenceSHA": "c209e163dede511683c066f30c68500954f38fa99ef96448602ebf6897b21037"
+  },
+  {
+    "theme": "light",
+    "screen": "think",
+    "note": "메모는 부모 화면을 벗어나면 지워집니다. 서버 업로드나 에이전트 호출을 하지 않습니다.",
+    "referencePage": "base-think",
+    "before": "think-light.png",
+    "beforeSHA": "e4c4b1d564bf4631eba1f3ee9946fc5769d5055c90c460d7ad3c87036ad6bd3e",
+    "app": "think-light.png",
+    "appSHA": "6dffc8bfb0710c104f5b103bf1191ec08695d28459061165a01f43c6f09d8eee",
+    "reference": "think-light.png",
+    "referenceSHA": "fd5dc349fd07218a9f227ce4ab613aa2937858ad4887dd979b0fe67322bc1809"
+  },
+  {
+    "theme": "dark",
+    "screen": "pref1",
+    "note": "설정 기본 뒤로가기·왼쪽 가장자리 스와이프가 목록으로 복귀합니다. 세 계정은 격리 서버의 비활성 합성 계정입니다. 역할별 모델 변경은 데스크톱에서만 가능합니다.",
+    "referencePage": "base-pref1",
+    "before": "pref1-dark.png",
+    "beforeSHA": "cd849d2e0e1887f20d9e79597f2128093557c03e3f0263a8391274a648dc527c",
+    "app": "pref1-dark.png",
+    "appSHA": "b1f17f58c12195d46abe64ab07ba1081a274b4cf01ddb79f321b8678c33b8d38",
+    "reference": "pref1-dark.png",
+    "referenceSHA": "e8a7748899016a31226dba5273f0f687ab346cce4d1121932d82d1bcd0707214"
+  },
+  {
+    "theme": "dark",
+    "screen": "diff3",
+    "note": "실서버의 대화, 브랜치, Git 상태, 터미널 명령 수입니다. 시안의 변경 반영이나 PR 생성은 실행하지 않습니다. 1,001개 변경 중 1,000개만 받은 실제 응답입니다.",
+    "referencePage": "base-diff3",
+    "before": "diff3-dark.png",
+    "beforeSHA": "5f6c89ef8395110bd504c88f6bef2ae0139ad96e1f64ecae434fd9840329476c",
+    "app": "diff3-dark.png",
+    "appSHA": "e037a8d03a35923221af58b862d8f658f83d92e0d1e6ce88b1e30fae6ed46108",
+    "reference": "diff3-dark.png",
+    "referenceSHA": "b603fbdd02e65d8bff35b3c7389d9359229afdfc3554ed8cacc2b428178a9cb7"
+  },
+  {
+    "theme": "dark",
+    "screen": "think",
+    "note": "메모는 부모 화면을 벗어나면 지워집니다. 서버 업로드나 에이전트 호출을 하지 않습니다.",
+    "referencePage": "base-think",
+    "before": "think-dark.png",
+    "beforeSHA": "4eecca0f188125a9be36570df00d7de90bbdef6afa3cff4bc5feb8be9c44422e",
+    "app": "think-dark.png",
+    "appSHA": "a9bac2a51a03c7ca114412925c5a7c7198bc0ec6650476a24c093329a98f72b7",
+    "reference": "think-dark.png",
+    "referenceSHA": "48074638662930e26136ba687edad4870229f27bee1a679e14baad117917c2c9"
+  }
+]
