@@ -18387,7 +18387,8 @@ impl DeskApp {
                     false,
                     palette,
                 )
-                .border_color(rgba(palette.line2))
+                .bg(rgb(palette.s1))
+                .shadow(palette.settings_outline(rgba(palette.line2).into()))
                 .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx)))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -18428,7 +18429,6 @@ impl DeskApp {
                     page == link.page,
                     palette,
                 )
-                .gap(px(space::S4U))
                 .on_click(
                     cx.listener(move |this, _, _, cx| this.choose_settings_page(link.page, cx)),
                 )
@@ -18584,8 +18584,11 @@ impl DeskApp {
                         div()
                             .text_size(px(type_scale::BODY))
                             .text_color(rgb(palette.fg2))
+                            .line_height(px(
+                                type_scale::BODY * theme::SHELL_METRICS.settings.caption_leading
+                            ))
                             .pb(px(if shared_header {
-                                theme::workspace_content::SECTION_SPACE
+                                theme::SHELL_METRICS.settings.section_inset()
                             } else {
                                 space::S4U
                             }))
@@ -18595,23 +18598,18 @@ impl DeskApp {
                         pane.render_primary_roles(palette, shared_header, cx)
                     }))
                     .child(
-                        div()
-                            .pt(px(if shared_header {
-                                theme::workspace_content::SECTION_TOP
+                        ui_components::render_settings_section("계정", palette).pt(px(
+                            if shared_header {
+                                theme::SHELL_METRICS.settings.section_inset()
                             } else {
                                 space::S3U
-                            }))
-                            .text_size(px(type_scale::BODY))
-                            .text_color(palette.selected_ink())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("계정"),
+                            },
+                        )),
                     )
                     .children(self.settings_subscriptions(palette, cx))
                     .child(
                         self.render_account_controls(view_generation, palette, cx)
-                            .when(shared_header, |controls| {
-                                controls.pt(px(space::S4U)).gap(px(space::S3U))
-                            }),
+                            .when(shared_header, |controls| controls.pt(px(space::S3U))),
                     )
                     .when(self.provider_accounts_state.show_accounts(), |d| {
                         d.child(self.provider_account_search_input.clone())
