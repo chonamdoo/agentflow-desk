@@ -580,7 +580,13 @@ function TodayUsageLink({
   );
 }
 
-export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
+export function AmbientStatusFooter({
+  enableLiveQuota,
+  sessionActive = false,
+}: {
+  enableLiveQuota?: boolean;
+  sessionActive?: boolean;
+} = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
   const usageApi = useUsageApi();
@@ -712,12 +718,13 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     activeRuns > 0 ||
     Boolean(snapshot?.af?.hold);
 
+  const visible = sessionActive || hasActionableStatus;
   return (
     <footer
       data-testid="ambient-footer"
       data-idle={hasActionableStatus ? undefined : "true"}
-      className={cn("statusbar hidden shrink-0 tabular-nums", hasActionableStatus && "md:flex")}
-      hidden={!hasActionableStatus}
+      className={cn("statusbar hidden shrink-0 tabular-nums", visible && "md:flex")}
+      hidden={!visible}
     >
       {socket !== "open" && (
         <span className="sb" data-testid="statusbar-connection">

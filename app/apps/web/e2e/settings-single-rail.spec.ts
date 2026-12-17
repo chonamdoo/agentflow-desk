@@ -126,6 +126,10 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     const defaults = page.getByTestId("settings-default-roles");
     const picker = 'button[data-composer-picker="model"]';
     await expect(defaults.locator(picker)).toHaveCount(2);
+    await expect(defaults.locator(".set-label").first()).toHaveCSS("font-size", "15px");
+    await expect(defaults.locator(".set-help").first()).toHaveCSS("font-size", "13px");
+    await expect(defaults.locator(".set-help").first()).toHaveCSS("font-weight", "400");
+    await expect(page.getByTestId("settings-section-heading")).toHaveCSS("line-height", "37.8px");
     await expect(page.getByTestId("settings-agent-default").locator(picker)).toHaveCount(1);
     await expect(defaults.locator(".card")).toHaveCount(0);
     await expect(defaults.locator(picker).first()).toHaveCSS("height", "40px");
