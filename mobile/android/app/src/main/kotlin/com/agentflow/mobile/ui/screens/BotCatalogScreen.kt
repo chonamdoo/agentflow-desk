@@ -21,7 +21,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
@@ -45,7 +44,6 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.ui.components.BotAvatar
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.BotCatalogUiState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
@@ -65,6 +63,7 @@ fun BotCatalogScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDeleteBot: (String) -> Unit = {},
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var pendingDeleteBot by remember { mutableStateOf<BotSummary?>(null) }
@@ -77,10 +76,7 @@ fun BotCatalogScreen(
     }
     val filtered = state.filteredTemplates
 
-    ScreenList(modifier = modifier) {
-        item(key = "back", contentType = "back") {
-            BackHeader(onBack = onBack, label = "봇")
-        }
+    SettingsLayerList(onCloseSettings, modifier, onBack, standaloneLabel = "봇") {
         item(key = "title", contentType = "title") {
             ScreenTitle(
                 text = "봇 템플릿 카탈로그",

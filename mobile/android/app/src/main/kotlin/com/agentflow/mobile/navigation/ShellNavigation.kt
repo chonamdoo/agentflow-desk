@@ -41,6 +41,17 @@ internal fun MutableList<NavKey>.ensureShellRoot() {
     if (isEmpty() || first() == AppDestination.Bots) add(0, AppDestination.Home)
 }
 
+internal fun MutableList<NavKey>.settingsCloseFor(child: AppDestination): (() -> Unit)? {
+    val parent = getOrNull(lastIndex - 1) as? AppDestination.Settings ?: return null
+    if (lastOrNull() != child || size < 3) return null
+    return {
+        if (lastOrNull() == child && getOrNull(lastIndex - 1) == parent && size >= 3) {
+            dispatchShell(ShellAction.Back)
+            dispatchShell(ShellAction.Back)
+        }
+    }
+}
+
 internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
     ensureShellRoot()
     when (action) {

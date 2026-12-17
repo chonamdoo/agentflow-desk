@@ -41,7 +41,6 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agentflow.mobile.BuildConfig
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.DsSwitch
@@ -81,7 +80,6 @@ import com.agentflow.mobile.prefs.DevicePrefsState
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.SubscriptionLinks
 import com.agentflow.mobile.core.model.BotSummary
@@ -187,7 +185,7 @@ fun SettingsScreen(
     BackHandler { page = null }
     if (current == SettingsPage.CHANNELS && host != null) {
         androidx.compose.runtime.key(host) {
-            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier)
+            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier, onCloseSettings = onBack)
         }
         return
     }
@@ -195,15 +193,15 @@ fun SettingsScreen(
         BackHandler { workspacePage = null }
         androidx.compose.runtime.key(host) {
             if (workspacePage == "구성") {
-                AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier)
+                AgentConfiguration(host, workspace, projects, { workspacePage = null }, { page = SettingsPage.CHANNELS }, onOpenHealthStudio, modifier, onCloseSettings = onBack)
             } else {
-                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier)
+                FlowBrowser(host, workspace, projects, bots, { workspacePage = null }, onBots, onSchedules, onProjects, modifier, onCloseSettings = onBack)
             }
         }
         return
     }
     if (current == SettingsPage.REVIEW) {
-        CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier)
+        CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier, onCloseSettings = onBack)
         return
     }
     if (current == SettingsPage.APPROVED_MEMORY) {
@@ -212,13 +210,13 @@ fun SettingsScreen(
             projects = projects,
             writable = writable,
             onBack = { page = null },
+            onCloseSettings = onBack,
             onOpenPairing = onOpenPairing,
             modifier = modifier,
         )
         return
     }
-    ScreenList(modifier = modifier, spacing = AgentFlowSpacing.s3u) {
-        item { BackHeader(onBack = { page = null }, label = "설정") }
+    SettingsLayerList(onClose = onBack, modifier = modifier, onBack = { page = null }) {
         item { ScreenTitle(current.title, subtitle = current.detail) }
         if (current == SettingsPage.GENERAL) {
             item { SectionLabel("화면 테마") }
@@ -533,9 +531,8 @@ private fun rememberHiltUpdatesBinding(
 }
 
 @Composable
-fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+fun ScopeScreen(host: HostProfile?, onBack: () -> Unit, modifier: Modifier = Modifier, onCloseSettings: (() -> Unit)? = null) {
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("권한 범위") }
         item { PermissionSummaryCard(host?.scope) }
         item { ScopeBlockedList() }
@@ -550,14 +547,14 @@ fun UsageScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onBudget: (suspend (Double) -> Result<String>)? = null,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     var editing by rememberSaveable { mutableStateOf(false) }
     if (editing && onBudget != null) {
         BudgetDialog({ editing = false }) { amount -> onBudget(amount).onSuccess { onRetry() } }
     }
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("사용량") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }
@@ -746,10 +743,10 @@ fun IncidentsScreen(
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    ScreenList(modifier = modifier) {
-        item { BackHeader(onBack = onBack, label = "설정") }
+    SettingsLayerList(onCloseSettings, modifier, onBack) {
         item { ScreenTitle("장애 접수") }
         when (state) {
             Loadable.Idle, Loadable.Loading -> item { Text("불러오는 중", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3) }

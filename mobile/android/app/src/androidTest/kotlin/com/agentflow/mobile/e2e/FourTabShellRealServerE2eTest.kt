@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
@@ -102,6 +104,7 @@ class FourTabShellRealServerE2eTest {
             Log.i("FourTabShellE2E", "CONFIRM_TOPBAR h=${(confirmTopBar.bottom - confirmTopBar.top).value}")
             assertTrue("Confirm top bar height >= 62dp", (confirmTopBar.bottom - confirmTopBar.top).value >= 61.5f)
 
+            verifySettingsLayer()
             composeRule.onAllNodesWithText("프로젝트").onFirst().performClick()
             composeRule.waitForIdle()
             val projectsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
@@ -147,6 +150,38 @@ class FourTabShellRealServerE2eTest {
             composeRule.closeBotList()
             composeRule.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
         }
+    }
+
+    private fun verifySettingsLayer() {
+        fun assertLayer() {
+            composeRule.onNodeWithContentDescription("설정 닫기").assertIsDisplayed().assertHasClickAction()
+            composeRule.onAllNodesWithText("프로젝트").assertCountEquals(0)
+        }
+        fun verifyIndex() {
+            assertLayer()
+            composeRule.onNodeWithText("설정").assertIsDisplayed().assertHasNoClickAction()
+            composeRule.onAllNodesWithText("작업으로 돌아가기").assertCountEquals(0)
+        }
+        fun openDetails() {
+            composeRule.onNodeWithText("모델 · 계정").performScrollTo().performClick()
+            assertLayer()
+            composeRule.onNodeWithText("설정").assertIsDisplayed().assertHasClickAction()
+        }
+        fun close() {
+            composeRule.onNodeWithContentDescription("설정 닫기").performClick()
+            composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("설정 닫기").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("설정").assertIsDisplayed()
+        }
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        verifyIndex()
+        openDetails()
+        composeRule.onNodeWithText("설정").performClick()
+        verifyIndex()
+        close()
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        openDetails()
+        close()
     }
 
     private fun hasAnyText(text: String): Boolean =

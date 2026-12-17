@@ -38,6 +38,7 @@ import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
 import com.agentflow.mobile.navigation.shellShortcut
+import com.agentflow.mobile.navigation.settingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.ShellScreen
 import com.agentflow.mobile.ui.screens.recentDrawerSessions
@@ -56,6 +57,37 @@ import org.robolectric.annotation.Config
 class ShellNavigationTest {
     @get:Rule
     val compose = createComposeRule()
+
+    @Test
+    fun settingsCloseOnlyUnwindsDirectChildrenAndLeavesThePreviousTabIntact() {
+        val children = listOf(
+            AppDestination.BotCatalog,
+            AppDestination.HealthStudio,
+            AppDestination.Reference("tabs"),
+            AppDestination.Scope,
+            AppDestination.Usage,
+            AppDestination.Incidents,
+        )
+        for (tab in TopLevelTab.entries) for (child in children) {
+            val stack = mutableListOf<NavKey>(tab.destination)
+            stack.dispatchShell(ShellAction.Open(child))
+            assertNull(stack.settingsCloseFor(child))
+            stack.dispatchShell(ShellAction.Back)
+            stack.dispatchShell(ShellAction.Open(AppDestination.Settings()))
+            stack.dispatchShell(ShellAction.Open(child))
+            val close = checkNotNull(stack.settingsCloseFor(child))
+            stack.dispatchShell(ShellAction.Open(AppDestination.Pairing))
+            close()
+            assertEquals(AppDestination.Pairing, stack.last())
+            stack.dispatchShell(ShellAction.Back)
+            stack.dispatchShell(ShellAction.Back)
+            assertEquals(AppDestination.Settings(), stack.last())
+            stack.dispatchShell(ShellAction.Open(child))
+            val current = checkNotNull(stack.settingsCloseFor(child))
+            repeat(2) { current() }
+            assertEquals(listOf(tab.destination), stack)
+        }
+    }
 
     @Test
     fun drawerKeepsOnlyCurrentProjectSessionsInRecencyOrder() {
