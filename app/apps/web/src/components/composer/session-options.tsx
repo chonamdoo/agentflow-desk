@@ -127,37 +127,38 @@ export function SessionOptions({
   return (
     <>
       {session.role === "agent" && (
-        <AutonomyPicker
-          value={session.autonomy}
-          readOnlySupported={supportsReadOnly(providerInfo)}
-          onChange={(autonomy) => {
-            if (autonomy !== session.autonomy) save({ autonomy });
-          }}
-        />
-      )}
-      {session.role === "agent" && providerInfo && (
-        <PlanToggle
-          value={session.planMode ?? false}
-          unavailable={
-            providerInfo.capabilities.planMode
-              ? undefined
-              : { provider: providerInfo.displayName, wasOn: session.planMode ?? false }
-          }
-          onChange={(planMode) => save({ planMode })}
-        />
-      )}
-      {session.role === "agent" &&
-        session.checks &&
-        session.checks.commands.length > 0 &&
-        session.autonomy !== "read_only" && (
-          <ChecksToggle
-            checks={session.checks.commands}
-            value={session.checks}
-            onChange={(next) =>
-              save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-            }
+        <div className="message-settings">
+          <AutonomyPicker
+            value={session.autonomy}
+            readOnlySupported={supportsReadOnly(providerInfo)}
+            onChange={(autonomy) => {
+              if (autonomy !== session.autonomy) save({ autonomy });
+            }}
           />
-        )}
+          {providerInfo && (
+            <PlanToggle
+              value={session.planMode ?? false}
+              unavailable={
+                providerInfo.capabilities.planMode
+                  ? undefined
+                  : { provider: providerInfo.displayName, wasOn: session.planMode ?? false }
+              }
+              onChange={(planMode) => save({ planMode })}
+            />
+          )}
+          {session.checks &&
+            session.checks.commands.length > 0 &&
+            session.autonomy !== "read_only" && (
+              <ChecksToggle
+                checks={session.checks.commands}
+                value={session.checks}
+                onChange={(next) =>
+                  save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+                }
+              />
+            )}
+        </div>
+      )}
       <ModelPicker
         providers={providers}
         lockedProvider={session.provider}
