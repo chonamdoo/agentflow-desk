@@ -441,18 +441,19 @@ private struct ChannelBrowser: View {
             WorkspaceSearchField(text: $filters.query, prompt: "이름 또는 설명 검색") {}
             picker("정렬", $filters.order)
         }
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: AgentFlowComponentSize.controlMd * 2.5))], alignment: .leading) {
+        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
             picker("종류", $filters.group)
             picker("상태", $filters.status)
             picker("출처", $filters.source)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         if loading { ProgressView("연결 목록 확인 중") }
         ForEach(errors, id: \.self) { message in
             RefusalNoticeBanner(title: message, detail: "연결과 권한을 확인한 뒤 새로 고침을 누르세요.")
         }
         if !loading, let title = filters.resultTitle(count: entries.count, isComplete: errors.isEmpty) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.body.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if entries.isEmpty {
                 EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
