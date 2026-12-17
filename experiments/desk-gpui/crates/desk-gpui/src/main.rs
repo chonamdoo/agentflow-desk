@@ -21632,6 +21632,28 @@ pub fn run() -> Result<()> {
         }
     };
     args.apply_worktree_decision(&worktree_decision);
+    if args.live_boxing {
+        let url = args
+            .url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--url required"))?;
+        let token = args
+            .resolve_explicit_token()?
+            .ok_or_else(|| anyhow::anyhow!("local token required"))?;
+        let session = args
+            .session_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--session-id required"))?;
+        let client = desk_protocol::DeskClient::new(desk_protocol::DeskConfig::new(url, token)?)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sent = runtime
+            .block_on(client.play_live_game(session, |event| println!("{event}")))
+            .map_err(|e| anyhow::anyhow!("live game stopped: {e}"))?;
+        println!("sent={sent}");
+        return Ok(());
+    }
     if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
         let startup_reg = load_registry(&reg_path);
         if apply_saved_startup_target(&mut args, &startup_reg) {

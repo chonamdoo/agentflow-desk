@@ -235,6 +235,11 @@ pub struct DiffPane {
     pub browser: Entity<QaBrowserPanel>,
     pub workbench_git: Entity<WorkbenchGitPane>,
     workbench_git_dirty: bool,
+    live_enabled: bool,
+    live_runtime: Option<Arc<tokio::runtime::Runtime>>,
+    live_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    live_serial: u64,
+    live_status: String,
     workbench_client: Option<desk_protocol::DeskClient>,
     inspector_visible: bool,
     browser_project: Option<String>,
@@ -316,6 +321,11 @@ impl DiffPane {
             browser,
             workbench_git,
             workbench_git_dirty: false,
+            live_enabled: std::env::var_os("AFDESK_BOXING_URL").is_some(),
+            live_runtime: None,
+            live_stop: None,
+            live_serial: 0,
+            live_status: String::new(),
             workbench_client: None,
             inspector_visible: false,
             browser_project: None,
@@ -335,6 +345,7 @@ impl DiffPane {
         let changed = self.session_id.as_deref() != Some(sid);
         self.session_id = Some(sid.to_string());
         if changed {
+            self.cancel_live();
             self.displayed_session_id = None;
             self.files.clear();
             self.rows.clear();
@@ -374,6 +385,7 @@ impl DiffPane {
         runtime: Arc<tokio::runtime::Runtime>,
         cx: &mut Context<Self>,
     ) {
+        self.live_runtime = Some(runtime.clone());
         self.browser.update(cx, |browser, _| {
             browser.set_backend_context(client_slot, runtime);
         });
@@ -390,6 +402,7 @@ impl DiffPane {
     }
 
     pub fn clear_session(&mut self) {
+        self.cancel_live();
         self.session_id = None;
         self.displayed_session_id = None;
         self.repo_label = None;
@@ -630,6 +643,9 @@ impl DiffPane {
     }
 
     pub fn set_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
+        if tab != InspectorTab::Browser {
+            self.cancel_live();
+        }
         self.active_tab = tab;
         self.filter_focused = false;
         self.sync_browser(cx);
@@ -668,6 +684,14 @@ impl DiffPane {
         client: Option<desk_protocol::DeskClient>,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .workbench_client
+            .as_ref()
+            .zip(client.as_ref())
+            .is_some_and(|(old, new)| old.gate().same_connection(new.gate()))
+        {
+            self.cancel_live();
+        }
         self.workbench_client = client;
         self.sync_workbench_git(cx);
     }
@@ -678,6 +702,9 @@ impl DiffPane {
         project: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if !visible || self.browser_project.as_deref() != project {
+            self.cancel_live();
+        }
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
             self.browser_project = project.map(str::to_owned);
@@ -694,6 +721,94 @@ impl DiffPane {
     ) {
         self.browser
             .update(cx, |browser, cx| browser.apply_update(id, result, cx));
+    }
+
+    fn cancel_live(&mut self) {
+        self.live_stop.take();
+        self.live_serial = self.live_serial.wrapping_add(1);
+        self.live_status.clear();
+    }
+
+    fn toggle_live(&mut self, cx: &mut Context<Self>) {
+        let running = self.live_stop.is_some();
+        self.cancel_live();
+        cx.notify();
+        if running {
+            return;
+        }
+        let (Some(runtime), Some(client), Some(session)) = (
+            self.live_runtime.clone(),
+            self.workbench_client.clone(),
+            self.session_id.clone(),
+        ) else {
+            return;
+        };
+        let serial = self.live_serial;
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let (done, result) = tokio::sync::oneshot::channel();
+        let (progress, mut steps) = tokio::sync::mpsc::channel(8);
+        self.live_stop = Some(stop);
+        runtime.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancelled => (),
+                count = client.play_live_game(&session, |event| { let _ = progress.try_send(event); }) => { let _ = done.send(count); }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            while let Some(step) = steps.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.live_serial == serial {
+                        this.live_status =
+                            format!(" · {}/8 · 입력 {}회", step["step"], step["sent"]);
+                        cx.notify();
+                    }
+                });
+            }
+            let status = result.await.unwrap_or(Err("disconnected"));
+            let _ = this.update(cx, |this, cx| {
+                if this.live_serial == serial {
+                    this.live_stop.take();
+                    this.live_status = match status {
+                        Ok(n) => format!(" · 입력 {n}회"),
+                        Err(e) => format!("{} · 중단 {e}", this.live_status),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn live_strip(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        self.session_id.as_ref()?;
+        self.live_runtime.as_ref()?;
+        if self.workbench_client.as_ref()?.config().is_remote_attach() || !self.live_enabled {
+            return None;
+        }
+        let label = if self.live_stop.is_some() {
+            format!("세션 복싱 입력 취소{}", self.live_status)
+        } else {
+            format!("세션 복싱 영상 제어 · 최대 8회{}", self.live_status)
+        };
+        Some(
+            div()
+                .id("live-boxing")
+                .w_full()
+                .min_w_0()
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .bg(rgb(palette.s2))
+                .text_color(rgb(palette.fg))
+                .text_size(px(type_scale::UI))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_live(cx)))
+                .child(label),
+        )
     }
 
     fn sync_browser(&self, cx: &mut Context<Self>) {
@@ -1863,6 +1978,7 @@ impl Render for DiffPane {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .children(self.live_strip(palette, cx))
                     .child(self.browser.clone()),
                 InspectorBody::Workbench => div()
                     .flex_1()
@@ -2029,6 +2145,7 @@ impl Render for DiffPane {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .children(self.live_strip(palette, cx))
                     .child(self.browser.clone()),
             ),
             InspectorTab::Workbench => workspace_body.child(self.workbench_git.clone()),

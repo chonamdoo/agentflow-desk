@@ -1,4 +1,4 @@
-import type { BrowserServerMessage } from "@codeden/contracts";
+import { BrowserServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { runBoxing, runVisualDecision } from "@/components/workbench/browser/visual-decision";
 import type { BrowserChannel } from "@/lib/api/feature-apis";
@@ -21,7 +21,10 @@ const reply = {
   isFinal: true,
   content: '{"choice":"left"}',
 };
-function fixture(mode?: "local" | "plan") {
+function fixture(
+  mode?: "local" | "plan" | "live",
+  video?: { from: number; to: number; ageMs: number },
+) {
   const listeners = new Set<(msg: BrowserServerMessage) => void>();
   const emit = (msg: BrowserServerMessage) => {
     for (const listener of listeners) listener(msg);
@@ -54,6 +57,7 @@ function fixture(mode?: "local" | "plan") {
           : undefined,
         cancel.signal,
         applied,
+        mode === "live",
       )
     : runVisualDecision({ openChannel: () => channel }, selection, cancel.signal, applied);
   const observe = async () => {
@@ -70,10 +74,11 @@ function fixture(mode?: "local" | "plan") {
       type: "decision.observed",
       observationId,
       tabId: "t1",
-      mediaType: "image/png",
+      mediaType: mode === "live" ? "image/jpeg" : "image/png",
+      video,
       data: "AA==",
       validForMs: 15000,
-      ...(mode === "local" ? { prediction: "jab" as const } : {}),
+      ...(mode === "local" || mode === "live" ? { prediction: "jab" as const } : {}),
     });
   };
   return { emit, observe, decision, applied, cancel, close, result };
@@ -222,4 +227,50 @@ it("stops before sending any remaining moves", async () => {
   f.emit({ type: "decision.applied", observationId: fresh, choice: "stop", sent: false });
   expect(await f.result).toBe(0);
   expect(f.decision).toHaveBeenCalledTimes(3);
+});
+
+it.each([
+  undefined,
+  { from: 1, to: 1, ageMs: 0 },
+  { from: 1, to: 4, ageMs: 1 },
+  { from: 1, to: 1.2, ageMs: 2200 },
+])("drops invalid live frames %o before applying input", async (video) => {
+  const f = fixture("live", video);
+  await f.observe();
+  await expect(f.result).rejects.toThrow("video_unavailable");
+  expect(f.decision.mock.calls).toEqual([[{ type: "decision.observe", game: "live" }]]);
+  expect(f.close).toHaveBeenCalledOnce();
+});
+it("requires a new live observation after each receipt and honours cancellation", async () => {
+  const f = fixture("live", { from: 1, to: 1.2, ageMs: 421 });
+  await f.observe();
+  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(2));
+  f.emit({ type: "decision.applied", observationId, choice: "jab", sent: true });
+  await vi.waitFor(() => expect(f.decision).toHaveBeenCalledTimes(3));
+  expect(f.decision.mock.calls[2]?.[0]).toEqual({ type: "decision.observe", game: "live" });
+  f.cancel.abort();
+  await expect(f.result).rejects.toMatchObject({ name: "AbortError" });
+  expect(f.close).toHaveBeenCalledOnce();
+});
+
+it("requires a prediction and ordered video only for JPEG observations", () => {
+  const image = {
+    type: "decision.observed",
+    observationId,
+    tabId: "t1",
+    mediaType: "image/jpeg",
+    prediction: "jab",
+    data: "AA==",
+    validForMs: 1000,
+  };
+  const video = { from: 1, to: 1.3, ageMs: 700 };
+  expect(BrowserServerMessage.safeParse({ ...image, video }).success).toBe(true);
+  for (const invalid of [
+    image,
+    { ...image, video, prediction: undefined },
+    { ...image, video, mediaType: "image/png" },
+    { ...image, video: { ...video, to: 0.9 } },
+  ]) {
+    expect(BrowserServerMessage.safeParse(invalid).success).toBe(false);
+  }
 });

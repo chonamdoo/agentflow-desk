@@ -33,6 +33,7 @@ pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
+mod personal_access;
 pub mod personal_assist;
 pub mod pm_swarm;
 pub mod project_brief_read;
