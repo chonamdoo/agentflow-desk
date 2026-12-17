@@ -159,25 +159,6 @@ fn choice_texts(id: &str, option: &Map<String, Value>, title: &str) -> Vec<(Stri
     texts
 }
 
-fn choice_label_bytes(block: &Value) -> u64 {
-    let Some((container, key)) = options_container(block) else {
-        return 0;
-    };
-    container[key]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_object)
-        .map(|option| {
-            let label = non_empty_str_field(option, "title")
-                .or_else(|| non_empty_str_field(option, "label"));
-            let detail = non_empty_str_field(option, "subtitle")
-                .or_else(|| non_empty_str_field(option, "detail"));
-            (label.unwrap_or_default().len() + detail.unwrap_or_default().len()) as u64
-        })
-        .sum()
-}
-
 pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
     let (container, options_key) = options_container(block)?;
     let title = non_empty_str_field(block.as_object()?, "title")
@@ -296,7 +277,10 @@ confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("ch
         .max_string_len
         .max(unverified_text.len());
     const FORMAT_AND_DISPLAY_PASSES: usize = 4;
-    config.work_limits.max_evaluated_bytes += FORMAT_AND_DISPLAY_PASSES * unverified_text.len();
+    config.work_limits.max_evaluated_bytes = config
+        .work_limits
+        .max_evaluated_bytes
+        .saturating_add(FORMAT_AND_DISPLAY_PASSES.saturating_mul(unverified_text.len()));
     payload.data_model.as_mut()?["unverifiedText"] = Value::String(unverified_text);
     let checked = validate_wire_messages(
         &compiled.to_wire_json_messages(),
@@ -615,12 +599,7 @@ pub fn build_session_genui_blocks(
         entry.insert("block".to_string(), block);
         let entry = Value::Object(entry);
         let entry_bytes = serde_json::to_vec(&entry).map_or(u64::MAX, |b| b.len() as u64);
-        let projected_bytes = if kind == DecisionKind::ChoiceList && entry.get("a2ui").is_none() {
-            entry_bytes.saturating_add(choice_label_bytes(&entry["block"]))
-        } else {
-            entry_bytes
-        };
-        if !admit_genui_block(blocks.entries.len() as u64, bytes_kept, projected_bytes) {
+        if !admit_genui_block(blocks.entries.len() as u64, bytes_kept, entry_bytes) {
             break;
         }
         bytes_kept += entry_bytes;
@@ -914,16 +893,49 @@ mod tests {
         assert_eq!(blocks[7]["fenceIndex"], 7);
     }
 
-    #[test]
-    fn oversized_blocks_are_dropped_from_the_back() {
-        let big = "x".repeat(150 * 1024);
-        let text = [
-            choice_fence("title", "A", json!({})),
-            choice_fence("title", &big, json!({})),
+    fn fallback_at_storage_limit(extra: usize) -> String {
+        use crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES;
+        let first = |padding| {
+            format!(
+                "~~~a2ui\n{}\n~~~",
+                json!({
+                    "kind": "form", "title": format!("A{}", "x".repeat(padding)), "fields": []
+                })
+            )
+        };
+        let second = choice_fence("title", &"x".repeat(150 * 1024), json!({}));
+        let initial = build(&[first(0), second.clone()].join("\n"));
+        assert_eq!(initial.len(), 2);
+        assert!(initial[1].get("a2ui").is_none());
+        let used: usize = initial.iter().map(|entry| entry.to_string().len()).sum();
+        let padding = MAX_GENUI_BLOCKS_BYTES as usize - used + extra;
+        [
+            first(padding),
+            second,
             choice_fence("title", "C", json!({})),
         ]
-        .join("\n");
-        let blocks = build(&text);
+        .join("\n")
+    }
+
+    #[test]
+    fn fallback_fits_the_exact_remaining_storage_without_duplicate_labels() {
+        use crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES;
+        let blocks = build(&fallback_at_storage_limit(0));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["fenceIndex"], 1);
+        assert!(blocks[1].get("a2ui").is_none());
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|entry| entry.to_string().len() as u64)
+                .sum::<u64>(),
+            MAX_GENUI_BLOCKS_BYTES
+        );
+    }
+
+    #[test]
+    fn oversized_blocks_are_dropped_from_the_back() {
+        let blocks = build(&fallback_at_storage_limit(1));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["fenceIndex"], 0);
     }
@@ -1000,6 +1012,24 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
         assert_eq!(blocks[0]["fenceIndex"], 0);
+    }
+
+    #[test]
+    fn choice_template_rejects_reserved_and_generated_id_collisions() {
+        for id in ["root", "confirm", "c_a", "pick_a", "t_a"] {
+            let blocks = build(&choice_fence(
+                "title",
+                "A",
+                json!({
+                    "options": [{"id":"a","title":"A"},{"id":id,"title":"B"}]
+                }),
+            ));
+            assert_eq!(blocks[0]["block"]["content"]["options"][1]["id"], id);
+            assert!(blocks[0].get("a2ui").is_none(), "{id}");
+        }
+        let duplicates =
+            json!({"kind":"choice_list","options":[{"id":"a","title":"A"},{"id":"a","title":"B"}]});
+        assert!(choice_list_a2ui_surface(&duplicates).is_none());
     }
 
     #[test]
