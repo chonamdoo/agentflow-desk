@@ -7,7 +7,7 @@
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
-- `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, 변이 36개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
+- `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE, 변이 37개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F8`, 4개 교차 단계 전이, 변이 16개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668).
 - `failover_output.txt`: `failover_model`의 출력이다.
@@ -118,7 +118,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 192개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 17 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 36 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 193개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 17 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 37 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -184,8 +184,9 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`, 시작 전 `VISION.md` 보호 경로 해석 실패 시 `af start` 차단 `VISION_START`, 주석 금지 `held(comment_policy)` 게이트 `COMMENT_POLICY`, 일일 예산 정지 `BUDGET`, 연속 실패 3회 정지 `FAILURES`) | 292,672 | 1,110,880 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION VISION_START SCOPE ADMIT COMMENT_POLICY BUDGET FAILURES (반례 0) | 36 / 36 |
+| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`, 시작 전 `VISION.md` 보호 경로 해석 실패 시 `af start` 차단 `VISION_START`, 주석 금지 `held(comment_policy)` 게이트 `COMMENT_POLICY`, 일일 예산 정지 `BUDGET`, 연속 실패 3회 정지 `FAILURES`) | 292,672 | 1,113,328 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION VISION_START SCOPE ADMIT COMMENT_POLICY BUDGET FAILURES EVIDENCE (반례 0) | 37 / 37 |
 
+- #1664에서 CI 통과와 검사 없는 유예 만료를 같은 통과 입력으로 취급한다. 검증을 끄거나 현재 프로젝트·실행·커밋에 맞는 결과가 있을 때 병합 대기로 진행한다. 필수 결과가 없거나 맞지 않으면 같은 단계에서 기다린다. `mut_missing_receipt`는 이 대기를 생략해 `EVIDENCE` 반례를 만든다. 파일 판독과 실제 검토자 신원은 모델 범위 밖이다.
 - #836(`c7eadf317`): 공장 루프는 `af start` 직전에 `resolve_start_protected_paths`로 `VISION.md` 보호 경로를 해석해 시작 요청에 싣는다. 해석이 실패하면 `last_error`만 남기고 이번 패스의 시작을 멈춘다. 항목 상태는 바뀌지 않는다. 이 가드는 `queued`의 첫 시작과 `building(run 없음)`의 부팅 복구 재호출에 모두 걸린다. board에서 같은 `request_id` run을 채택하는 경로에는 걸리지 않는다. 모델은 두 시작 전이에 `vision_ok`를 조건으로 넣었다. `VISION_START`는 `vision_ok = 0`에서 `AfStart`가 나가면 반례를 낸다. 가드를 끈 변이는 `mut_start_ignores_vision`(VISION_START)이다. `RECOVERY` 끝 상태 검사는 `vision_ok = 1`일 때만 본다. 일일 예산 정지와 같이, `VISION.md`가 고쳐질 때까지 복구 재호출을 기다리는 것은 정상이다.
 
 ## 복수 계정 페일오버 모델 (`src/bin/failover_model.rs`, `s26-7`, #322)
@@ -204,14 +205,14 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 
 ### 커버리지 기록 (`failover_model`, `coverage.tsv`)
 
-- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `a497676cb`).
+- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `bfa3a9b51`).
 - 커버 대상 파일:
   - `server-rs/crates/af-desk-db/src/settings.rs`
   - `server-rs/crates/af-desk-server/src/account_failover.rs`
   - `server-rs/crates/af-desk-server/src/bot_chat_runner.rs`
   - `server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs`
 
-| 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`a497676cb`) |
+| 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`bfa3a9b51`) |
 |---|---|
 | `F1` 교차 단계 1 (`proactive` → `single`/`pass1`·`single:reseed`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `SubagentPoolResolution::begin_failover`, `claim_candidate`, `resolve_subagent_pool_on_db`, `run_bot_passes` (`pool.primary_limited` (`bot_chat_runner.rs:6951`) → `run_pass_with_failover_and_evidence` / `single:reseed`) |
 | `F1` 교차 단계 2 (`pass1` → `pass2`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_bot_passes` (`pass1` `&mut pool` → `pass2` `&mut pool`), `SubagentPoolResolution::begin_failover` |
@@ -419,18 +420,18 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 |---|---|---|
 | `abort_model` | `ec4316cf0` | 동기화됨 |
 | `gates_model` | `ec4316cf0` | 동기화됨 |
-| `qa_lease_model` | `3914b1852` | #1435 만료 경계 원자 판정·#1508 4xx 상한 반영. 이 변경이 `qa_nodes_leases.rs`를 고치므로 병합 뒤 병합 커밋으로 `sync_commit`을 올려야 `--strict`가 통과 |
+| `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
-| `review_gate_model` | `ec4316cf0` | 동기화됨 |
-| `factory_loop_model` | `a497676cb` | 동기화됨(#836 `c7eadf317` 시작 전 `VISION.md` 가드 `VISION_START` 반영) |
-| `failover_model` | `a497676cb` | 동기화됨 |
-| `resume_reseed_model` | `11cfa78b0` | 동기화됨(#1612 `a70bb7bc8` 시험 전용 변경 확인) |
-| `stream_fanout_model` | `a497676cb` | 동기화됨(#801 역할 필터 재전송 `F3`·`F5` 반영, 인지된 드리프트 해제) |
+| `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
+| `factory_loop_model` | `3087e702f` | #1664 병합 대기 전 검증 조건 EVIDENCE 반영 |
+| `failover_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 실행 중 계정 전환 유지 |
+| `resume_reseed_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 세션 복구 전이 유지 |
+| `stream_fanout_model` | `bfa3a9b51` | 방 종료 이후 진행 이벤트 억제를 기존 T2 및 종료 게이트에 대조 |
 | `session_failover_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 같은 계정 `acceptEdits` 재시도 확인, 전이 변경 없음) |
-| `delegation_model` | `a497676cb` | 동기화됨 |
-| `swarm_board_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 확인, 전이 변경 없음) |
-| `policy_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 확인, 전이 변경 없음) |
-| `project_materials_model` | `a497676cb` | 동기화됨 |
+| `delegation_model` | `bfa3a9b51` | 바인딩 검사와 오류 변환 추가. 위임 경계 유지 |
+| `swarm_board_model` | `bfa3a9b51` | 오류 응답 변환 추가. 작업 할당 전이 유지 |
+| `policy_model` | `bfa3a9b51` | 실행 전 선택 거부와 오류 응답 추가. 정책 판정 유지 |
+| `project_materials_model` | `bfa3a9b51` | 바인딩 사전 검사 추가. 자료 처리 경로 유지 |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
