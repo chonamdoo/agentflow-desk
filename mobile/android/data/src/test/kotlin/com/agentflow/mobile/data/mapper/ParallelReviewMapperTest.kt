@@ -61,6 +61,7 @@ class ParallelReviewMapperTest {
 
         val reviewDto = AfBoardRunReviewDto(
             floor = "cross_provider",
+            independence = "cross_provider",
             required = 2,
             maxParallel = 2,
             slots = listOf(
@@ -78,6 +79,42 @@ class ParallelReviewMapperTest {
         val visibleCards = DeskMappers.mapBoard(af, emptyList(), nowMs = 1_000L, parallelReviewAvailable = true)
         assertNotNull(visibleCards.single().parallelReview)
         assertTrue(visibleCards.single().parallelReview!!.isQuorumSatisfied)
+    }
+
+    @Test
+    fun boardAndEvidenceRequireAcceptedReviewEvenWhenEverySlotApproves() {
+        val review = AfBoardRunReviewDto(
+            floor = "cross_provider",
+            required = 2,
+            slots = listOf(
+                AfBoardRunReviewSlotDto(reviewer = "claude", verdict = "approve"),
+                AfBoardRunReviewSlotDto(reviewer = "codex", verdict = "approve"),
+            ),
+        )
+        for (decision in listOf(null, "unknown", "single", "cross_provider")) {
+            val af = sampleAfState(review.copy(independence = decision))
+            val board = DeskMappers.mapBoard(af, emptyList(), 1_000L, parallelReviewAvailable = true)
+            val detail = DeskMappers.mapEvidenceTargets(af, emptyList(), parallelReviewAvailable = true)
+            val progress = requireNotNull(board.single().parallelReview)
+            assertEquals(progress, detail.single().parallelReview)
+            assertEquals(2, progress.distinctApprovedProviders)
+            assertEquals("independence=$decision", decision == "cross_provider", progress.isQuorumSatisfied)
+            val expected = if (decision == "cross_provider") "정족수 충족" else "승인 미확정"
+            assertTrue(progress.quorumSummaryLabel().startsWith(expected))
+        }
+    }
+
+    @Test
+    fun singleReviewerRequiresAnAcceptedSingleReview() {
+        val dto = AfBoardRunReviewDto(
+            floor = "single",
+            required = 1,
+            slots = listOf(AfBoardRunReviewSlotDto(reviewer = "agy", verdict = "approve")),
+        )
+        val progress = requireNotNull(ParallelReviewMapper.mapRunReview("r", "p", "head", dto, true))
+        assertFalse(progress.isQuorumSatisfied)
+        assertTrue(progress.copy(independence = "single").isQuorumSatisfied)
+        assertFalse(progress.copy(independence = "cross_provider").isQuorumSatisfied)
     }
 
     @Test
