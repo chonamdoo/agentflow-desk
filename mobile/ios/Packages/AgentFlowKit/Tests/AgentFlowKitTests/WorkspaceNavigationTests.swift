@@ -5,6 +5,28 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class WorkspaceNavigationTests: XCTestCase {
+    @MainActor
+    func testNotesSurviveTabChangesButRejectPreviousConnectionWrites() throws {
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "local", label: "Desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317")))
+        let disconnected = DirectoryScope(connection.state)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+        let current = DirectoryScope(connection.state)
+        let notes = ProjectNotes()
+        notes.select(current)
+        notes.save("Plan", for: "atlas", in: current)
+        notes.select(current)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "Plan")
+        XCTAssertEqual(notes.value(for: "other", in: current), "")
+        notes.select(disconnected)
+        notes.save("late", for: "atlas", in: current)
+        notes.select(current)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "")
+        notes.save("Plan", for: "atlas", in: current)
+        notes.save("", for: "atlas", in: current)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "")
+    }
+
     private func project(_ index: Int, name: String? = nil) -> ProjectSummary {
         ProjectSummary(id: "p\(index)", name: name ?? "workspace-\(index)", path: "/project/\(index)", activeSessions: 0, needsYouCount: 0, cardState: .idle)
     }

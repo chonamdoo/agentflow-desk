@@ -3,10 +3,32 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+@MainActor @Observable
+final class ProjectNotes {
+    private var scope: DirectoryScope?
+    private var saved: [String: String] = [:]
+
+    func select(_ next: DirectoryScope) {
+        guard next != scope else { return }
+        saved.removeAll()
+        scope = next
+    }
+
+    func value(for project: String, in source: DirectoryScope) -> String {
+        guard source == scope, source.profile != nil else { return "" }
+        return saved[project] ?? ""
+    }
+
+    func save(_ text: String, for project: String, in source: DirectoryScope) {
+        guard source == scope, source.profile != nil else { return }
+        saved[project] = text.isEmpty ? nil : text
+    }
+}
+
 struct ProjectWorkspaceTools: View {
     let project: ProjectSummary
     let connection: ConnectionStore
-    @State private var note = ""
+    @Environment(ProjectNotes.self) private var notes
     @State private var panel: Panel?
 
     private enum Panel: String, Identifiable {
@@ -15,6 +37,8 @@ struct ProjectWorkspaceTools: View {
     }
 
     var body: some View {
+        let scope = DirectoryScope(connection.state)
+        let note = notes.value(for: project.id, in: scope)
         VStack(spacing: AgentFlowSpace.u2) {
             Button { panel = .note } label: {
                 NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
@@ -31,7 +55,10 @@ struct ProjectWorkspaceTools: View {
         .sheet(item: $panel) { panel in
             switch panel {
             case .note:
-                ProjectScratchpad(note: $note, draft: note)
+                ProjectScratchpad(note: note, draft: note) { text in
+                    guard scope == DirectoryScope(connection.state) else { return }
+                    notes.save(text, for: project.id, in: scope)
+                }
             case .inspection:
                 ProjectSessionInspector(project: project, connection: connection)
             }
@@ -40,14 +67,15 @@ struct ProjectWorkspaceTools: View {
 }
 
 private struct ProjectScratchpad: View {
-    @Binding var note: String
+    let note: String
     @State var draft: String
+    let save: (String) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("프로젝트 개요를 벗어나면 메모가 사라집니다. 서버에는 저장하지 않습니다.")
+                Text("화면을 이동해도 메모가 유지됩니다. 연결을 바꾸거나 앱을 종료하면 지워집니다.")
                     .font(.footnote)
                 TextEditor(text: $draft)
                     .accessibilityLabel("다음에 살펴볼 내용")
@@ -58,7 +86,7 @@ private struct ProjectScratchpad: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") { note = draft; dismiss() }.disabled(draft == note)
+                    Button("저장") { save(draft); dismiss() }.disabled(draft == note)
                 }
             }
         }
