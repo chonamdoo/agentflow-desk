@@ -53,7 +53,7 @@ pub async fn try_handle_batch1(
     method: &Method,
     decoded_path: &str,
     ctx: &Batch1Context<'_>,
-    setup: &crate::setup_status::SetupStatusCache,
+    setup: &std::sync::Arc<crate::setup_status::SetupStatusCache>,
 ) -> Option<Response<Full<Bytes>>> {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return None;

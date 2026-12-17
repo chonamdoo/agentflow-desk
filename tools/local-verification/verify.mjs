@@ -152,7 +152,10 @@ export function nextReview(attempts, head, manifestBase) {
 }
 
 function status(cfg, number, head) {
-  return pin(api('repos/'+cfg.repo+'/pulls/'+number), cfg, head, number)
+  const base = pin(api('repos/'+cfg.repo+'/pulls/'+number), cfg, head, number)
+  const branch = api('repos/'+cfg.repo+'/branches/'+encodeURIComponent(cfg.branch))
+  check(branch.commit?.sha===base,'base_changed')
+  return base
 }
 
 function targetFile(dir, project, task, head) {
@@ -199,6 +202,21 @@ async function collect(plan, from, folder, previous, reserve) {
   return results.map(r=>r.value)
 }
 
+function readHistory(stateFile,key,number) {
+  if (!existsSync(stateFile)) return {number,attempts:[]}
+  const history = read(stateFile)
+  check(typeof history?.payload==='string' && typeof history.signature==='string' &&
+    authentic(history,key),'invalid_history_signature')
+  const record = JSON.parse(history.payload)
+  check(record.number===number && Array.isArray(record.attempts),'invalid_history')
+  return record
+}
+
+function checkCheckout(head) {
+  check(!git('status','--porcelain=v1','--untracked-files=all','--ignore-submodules=none'),'dirty_checkout')
+  check(git('rev-parse','HEAD')===head,'target_changed')
+}
+
 async function execute(cfg, number, task, checkOnly) {
   const dir = evidence(cfg.project)
   const policy = read(join(dir,'policy.json'))
@@ -225,6 +243,8 @@ async function execute(cfg, number, task, checkOnly) {
     if (!checkOnly) rmSync(file,{force:true})
     const base = status(cfg,number,head)
     if (checkOnly) {
+      const last = readHistory(stateFile,policy.key,number).attempts.at(-1)
+      check(last?.outcome==='passed' && last.head===head && existsSync(file),'not_current')
       const envelope = read(file)
       check(authentic(envelope,policy.key),'invalid_signature')
       const proof = JSON.parse(envelope.payload)
@@ -232,17 +252,16 @@ async function execute(cfg, number, task, checkOnly) {
       const age = epoch()-proof.issued
       check(proof.repo===cfg.repo && proof.branch===cfg.branch && proof.base===base && proof.pr===number &&
         target.head===head && target.project===cfg.project && target.run===task && age>=0 && age<=86400,'not_current')
+      check(last.round===proof.round && last.receiptDigest===digest(envelope.payload),'not_current')
+      checkCheckout(head)
       return {number,head,ready:true,round:proof.round}
     }
     const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
     report('pending','Independent reviews and regression checks')
     pending=true
-    check(!git('status','--porcelain=v1','--untracked-files=all'),'dirty_checkout')
-    const history = existsSync(stateFile) ? read(stateFile) : null
-    check(!history || authentic(history,policy.key),'invalid_history_signature')
-    const record = history ? JSON.parse(history.payload) : { number, attempts:[] }
+    checkCheckout(head)
+    const record = readHistory(stateFile,policy.key,number)
     const persist = () => save(stateFile,seal(record,readFileSync(join(binDir,'signing.pem'))))
-    check(record.number===number && Array.isArray(record.attempts),'invalid_history')
     git('fetch','--quiet','--no-tags','--no-recurse-submodules','origin',base)
     const mergeBase = git('merge-base',base,head)
     const next = nextReview(record.attempts,head,mergeBase)
@@ -283,10 +302,12 @@ async function execute(cfg, number, task, checkOnly) {
     check(execution.head_sha===head && execution.base_sha===mergeBase && execution.regressions>0,'wrong_execution')
     const receipt = readFileSync(targetFile(folder,cfg.project,task,head),'utf8')
     check(JSON.parse(receipt).report===execution.report_sha256,'wrong_report')
-    check(git('rev-parse','HEAD')===head && status(cfg,number,head)===base,'target_changed')
+    check(status(cfg,number,head)===base,'target_changed')
+    checkCheckout(head)
     const envelope = seal({repo:cfg.repo,branch:cfg.branch,base,pr:number,issued:epoch(),round:item.round,receipt},
       readFileSync(join(binDir,'signing.pem')))
     check(authentic(envelope,policy.key),'key_mismatch')
+    item.receiptDigest=digest(envelope.payload)
     item.outcome='passed'
     item.regressions=execution.regressions
     item.finished=epoch()
