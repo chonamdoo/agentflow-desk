@@ -97,7 +97,7 @@ function BlockContent({ block, rows }: { block: PageBlock; rows: ProjectedSnapsh
         <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5rem),1fr))] gap-2">
           {block.items.map((item) => (
             <div
-              className="min-w-0 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] p-3"
+              className="min-w-0 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s1)] px-2 py-3 @sm:px-3"
               key={item.id}
             >
               <dt className="text-xs text-muted-foreground">{item.label}: </dt>

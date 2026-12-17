@@ -288,6 +288,14 @@ for (const width of [320, 390, 1440]) {
                     el.scrollIntoView({ block: "start", behavior: "instant" }),
                   );
                   await captureLayout(viewer, testInfo, `viewer-${screenWidth}-${theme}`);
+                  const responseTime = stored.getByText("142ms", { exact: true });
+                  expect(
+                    await responseTime.evaluate((el) => {
+                      const range = document.createRange();
+                      range.selectNodeContents(el);
+                      return new Set(Array.from(range.getClientRects(), (rect) => rect.top)).size;
+                    }),
+                  ).toBe(1);
                   const [firstCard, nextCard] = await stored
                     .locator("section")
                     .evaluateAll((nodes) =>
