@@ -271,11 +271,11 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       expect(block).not.toMatch(/\.message-(dock|box|body)\b/);
     }
 
-    const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
-    const lastLayerComponents = css.lastIndexOf("@layer components");
-    const lastLayerUtilities = css.lastIndexOf("@layer utilities");
-    expect(mobileComposerStart).toBeGreaterThan(lastLayerComponents);
-    expect(lastLayerUtilities).toBeLessThan(lastLayerComponents);
+    const components = extractLayerBlocks(css, "components").join("\n");
+    const mobileComposer = components.lastIndexOf("@variant max-md");
+    expect(mobileComposer).toBeGreaterThan(components.indexOf(".message-dock {"));
+    expect(components.slice(mobileComposer)).toMatch(/@variant max-md\s*\{\s*\.message-dock\s*\{/);
+    expect(components.slice(mobileComposer)).toContain("--composer-gutter: var(--s3_5u);");
 
     expect(threadViewSource).toContain(
       'data-composer-surface={session.role === "orchestrator" ? "home" : "session"}',

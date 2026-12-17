@@ -237,6 +237,11 @@ export function AmbientTopBar({
                   </span>
                 </div>
                 <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
+                <TodayUsageLink
+                  enabled
+                  testId="connection-today"
+                  onSelect={() => setConnectionOpen(false)}
+                />
                 <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
                   <Link
                     to="/settings/$section"
@@ -546,7 +551,73 @@ export function msUntilNextLocalMidnight(now: Date = new Date()): number {
   return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
 }
 
-export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
+function TodayUsageLink({
+  enabled,
+  date,
+  testId,
+  onSelect,
+}: {
+  enabled: boolean;
+  date?: { day: string; tzOffsetMinutes: number };
+  testId: string;
+  onSelect?: () => void;
+}) {
+  const { t } = useI18n();
+  const now = new Date();
+  const todayWindow = date ?? {
+    day: localIsoDate(now),
+    tzOffsetMinutes: localTzOffsetMinutes(now),
+  };
+  const todayUsage = useUsageReport(
+    enabled
+      ? {
+          from: todayWindow.day,
+          to: todayWindow.day,
+          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
+        }
+      : null,
+  );
+  const todayState = !enabled
+    ? "idle"
+    : todayUsage.isError
+      ? "error"
+      : todayUsage.data
+        ? "ready"
+        : "loading";
+  const todayFormatted =
+    todayState === "ready" && todayUsage.data
+      ? formatTodayUsageCost(todayUsage.data.totals, t)
+      : null;
+  const todayLabel =
+    todayFormatted && todayUsage.data
+      ? t("ambient.todayCompact", {
+          count: todayUsage.data.totals.turns,
+          cost: todayFormatted.costText,
+        })
+      : t("ambient.todayUnavailable");
+
+  return (
+    <Link
+      to="/reports"
+      data-testid={testId}
+      onClick={onSelect}
+      data-state={todayState}
+      data-cost-status={todayFormatted?.costStatus}
+      title={todayState === "error" ? t("ambient.todayError") : undefined}
+      className="sb text-fg4 transition-colors hover:text-fg2"
+    >
+      <span className="tabular-nums">{todayLabel}</span>
+    </Link>
+  );
+}
+
+export function AmbientStatusFooter({
+  enableLiveQuota,
+  sessionActive = false,
+}: {
+  enableLiveQuota?: boolean;
+  sessionActive?: boolean;
+} = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
   const { data: snapshot } = useSnapshot();
@@ -636,34 +707,6 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
 
   const rateLimits = useRateLimits(shouldFetchQuota);
 
-  const todayUsage = useUsageReport(
-    shouldFetchQuota
-      ? {
-          from: todayWindow.day,
-          to: todayWindow.day,
-          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
-        }
-      : null,
-  );
-  const todayState = !shouldFetchQuota
-    ? "idle"
-    : todayUsage.isError
-      ? "error"
-      : todayUsage.data
-        ? "ready"
-        : "loading";
-  const todayFormatted =
-    todayState === "ready" && todayUsage.data
-      ? formatTodayUsageCost(todayUsage.data.totals, t)
-      : null;
-  const todayLabel =
-    todayFormatted && todayUsage.data
-      ? t("ambient.todayCompact", {
-          count: todayUsage.data.totals.turns,
-          cost: todayFormatted.costText,
-        })
-      : t("ambient.todayUnavailable");
-
   const quotas = useMemo(
     () => (rateLimits.isError ? [] : summarizeProviderQuotas(rateLimits.data, lang, nowMs)),
     [rateLimits.data, rateLimits.isError, lang, nowMs],
@@ -686,14 +729,8 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const limitedGrade =
     scopeGrades.find((g) => g === "C" || g === "D") ?? snapshot?.af?.scope?.grade ?? null;
 
-  const dotColor =
-    socket === "open" ? "var(--done)" : socket === "connecting" ? "var(--needs)" : "var(--failed)";
-  const connectionLabel =
-    socket === "open"
-      ? t("ambient.ready")
-      : socket === "connecting"
-        ? t("ambient.connecting")
-        : t("ambient.offline");
+  const dotColor = socket === "connecting" ? "var(--needs)" : "var(--failed)";
+  const connectionLabel = socket === "connecting" ? t("ambient.connecting") : t("ambient.offline");
 
   const hasActionableStatus =
     socket !== "open" ||
@@ -704,16 +741,20 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     activeRuns > 0 ||
     Boolean(snapshot?.af?.hold);
 
+  const visible = sessionActive || hasActionableStatus;
   return (
     <footer
       data-testid="ambient-footer"
       data-idle={hasActionableStatus ? undefined : "true"}
-      className="statusbar hidden h-[30px] shrink-0 tabular-nums md:flex"
+      className={cn("statusbar hidden shrink-0 tabular-nums", visible && "md:flex")}
+      hidden={!visible}
     >
-      <span className="sb" data-testid="statusbar-connection">
-        <span className="dot" style={{ background: dotColor }} />
-        <span>{connectionLabel}</span>
-      </span>
+      {socket !== "open" && (
+        <span className="sb" data-testid="statusbar-connection">
+          <span className="dot" style={{ background: dotColor }} />
+          <span>{connectionLabel}</span>
+        </span>
+      )}
 
       {limitedGrade && (
         <span className="sb" data-testid="statusbar-grade" title={t("ambient.gradeTitle")}>
@@ -833,16 +874,7 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
 
       <span className="flex-1" />
 
-      <Link
-        to="/reports"
-        data-testid="statusbar-today"
-        data-state={todayState}
-        data-cost-status={todayFormatted?.costStatus}
-        title={todayState === "error" ? t("ambient.todayError") : undefined}
-        className="sb text-fg4 transition-colors hover:text-fg2"
-      >
-        <span className="tabular-nums">{todayLabel}</span>
-      </Link>
+      <TodayUsageLink enabled={shouldFetchQuota} date={todayWindow} testId="statusbar-today" />
 
       <Link
         to="/inbox"
