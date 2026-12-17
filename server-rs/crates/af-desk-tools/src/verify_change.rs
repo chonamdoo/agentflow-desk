@@ -15,9 +15,9 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
-const USAGE: &str = "verify-change --plan <base-ref> | verify-change <base-ref> <project> <run> <left.json> <right.json>";
+const USAGE: &str = "verify-change [--round N] --plan <base-ref> | verify-change [--round N] <base-ref> <project> <run> <left.json> <right.json>";
 
-fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, String> {
+fn manifest(root: &Path, base_ref: &str, head: &str, round: u8) -> Result<ReviewManifest, String> {
     ensure_clean_working_tree(root)?;
     let base_tip = resolve_commit_sha(root, base_ref)?;
     let base = run_git_trimmed(root, &["merge-base", &base_tip, head])?;
@@ -30,7 +30,7 @@ fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, S
         base_sha: &base,
         head_sha: head,
         range_base_sha: &base,
-        round: 1,
+        round,
         diff_text: &diff.diff_text,
         expected_paths: Some(&diff.expected_paths),
         diff_truncated: diff.truncated,
@@ -39,6 +39,9 @@ fn manifest(root: &Path, base_ref: &str, head: &str) -> Result<ReviewManifest, S
     });
     if m.integrity != DiffIntegrity::Complete || m.reviewable_paths().is_empty() {
         return Err("incomplete_or_empty_diff".into());
+    }
+    if !m.secret_excluded_paths().is_empty() || !m.policy_paths_touched.is_empty() {
+        return Err("human_review_required".into());
     }
     Ok(m)
 }
@@ -121,6 +124,7 @@ fn verify(
     root: &Path,
     dir: &Path,
     args: [&str; 5],
+    round: u8,
     target_dir: Option<PathBuf>,
     runner: &mut dyn CommandRunner,
 ) -> Result<Value, String> {
@@ -142,7 +146,7 @@ fn verify(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return Err("cannot_revoke_receipt".into()),
     }
-    let m = manifest(root, base, &head)?;
+    let m = manifest(root, base, &head, round)?;
     let pair = review_pair(&m, [&submission(root, left)?, &submission(root, right)?])?;
     let suites = regressions(root, &head)?;
     let count = suites.len();
@@ -194,7 +198,7 @@ fn verify(
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "receipt_write_failed")?;
     if resolve_commit_sha(root, "HEAD")? != head
-        || manifest(root, base, &head)?.canonical_sha256() != m.canonical_sha256()
+        || manifest(root, base, &head, round)?.canonical_sha256() != m.canonical_sha256()
     {
         return Err("checkout_changed".into());
     }
@@ -219,10 +223,20 @@ fn execute(args: &[String]) -> Result<Value, String> {
         .and_then(|p| p.canonicalize())
         .map_err(|_| "invalid_working_directory")?;
     ensure_root(&root)?;
+    let (round, args) = match args {
+        [flag, value, rest @ ..] if flag == "--round" => {
+            let n = value.parse::<u8>().map_err(|_| "invalid_round")?;
+            if !(1..=af_review_gate::rounds::MAX_REVIEW_ROUNDS).contains(&n) {
+                return Err("invalid_round".into());
+            }
+            (n, rest)
+        }
+        _ => (1, args),
+    };
     match args {
         [flag, base] if flag == "--plan" => {
             let head = resolve_commit_sha(&root, "HEAD")?;
-            let m = manifest(&root, base, &head)?;
+            let m = manifest(&root, base, &head, round)?;
             Ok(
                 json!({"base_sha":m.base_sha,"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":m.round,"paths":m.reviewable_paths()}),
             )
@@ -231,6 +245,7 @@ fn execute(args: &[String]) -> Result<Value, String> {
             &root,
             &PathBuf::from(env::var_os(DIRECTORY_ENV).ok_or("missing_evidence_directory")?),
             [base, project, run, a, b],
+            round,
             env::var_os("CARGO_TARGET_DIR").map(PathBuf::from),
             &mut ProcessCommandRunner,
         ),
@@ -313,7 +328,11 @@ mod tests {
         let base = commit();
         fs::write(root.join("feature.rs"), "fn example() {}\n").unwrap();
         let head = commit();
-        let m = manifest(&root, &base, &head).unwrap();
+        let m = manifest(&root, &base, &head, 1).unwrap();
+        assert_ne!(
+            m.canonical_sha256(),
+            manifest(&root, &base, &head, 2).unwrap().canonical_sha256()
+        );
         let review = |id: &str| {
             let p = dir.join(id);
             fs::write(&p,json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":head,"manifest_sha256":m.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"feature.rs","state":{"status":"reviewed"}}]}).to_string()).unwrap();
@@ -334,6 +353,7 @@ mod tests {
                 &root,
                 &dir,
                 [&base, "desk", "r", &a, &b],
+                1,
                 Some(dir.join("target")),
                 &mut Fixture(mode),
             )

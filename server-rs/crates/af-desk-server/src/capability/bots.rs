@@ -1,6 +1,29 @@
 use super::{
-    Capability, Row, Verb, available, computer_control, disabled, live_browser_available, route,
+    Capability, ProbeCtx, Reason, Row, State, Verb, available, computer_control, disabled,
+    live_browser_available, route,
 };
+
+pub(crate) fn memory_restore_review_enabled_for_settings(
+    settings: Option<&serde_json::Value>,
+) -> bool {
+    settings
+        .and_then(|s| s.pointer("/bots/memoryRestoreReview"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn memory_restore_review_state(probe: &ProbeCtx<'_>) -> State {
+    let persisted = match probe.settings_value() {
+        Some(_) => None,
+        None => probe.data_dir_path().map(af_desk_db::read_settings_json),
+    };
+    let settings = probe.settings_value().or(persisted.as_ref());
+    if memory_restore_review_enabled_for_settings(settings) {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
+}
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -85,5 +108,13 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::BotsResultChecklists,
         routes: &[route(Verb::GetPatch, "/api/bots/*/result-checklists/**")],
         state: available,
+    },
+    Row {
+        capability: Capability::BotsMemoryRestoreReview,
+        routes: &[
+            route(Verb::Post, "/api/bots/backups/memory-restore/preview"),
+            route(Verb::Post, "/api/bots/backups/memory-restore/unforget"),
+        ],
+        state: memory_restore_review_state,
     },
 ];

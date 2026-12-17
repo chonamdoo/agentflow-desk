@@ -2261,6 +2261,7 @@ fn green_ci() -> CiSnapshot {
 
 fn open_pr_snapshot(num: u64, sha: &str, checks: CiSnapshot) -> PrSnapshot {
     PrSnapshot {
+        base: None,
         number: num,
         url: format!("https://github.com/acme/demo/pull/{num}"),
         state: PrState::Open,
@@ -2904,6 +2905,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
     env.gh.upsert_pr(
         &env.repo,
         PrSnapshot {
+            base: None,
             number: 931,
             url: "https://github.com/acme/demo/pull/931".to_string(),
             state: PrState::Merged,
@@ -2946,6 +2948,7 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
     env.gh.upsert_pr(
         &env.repo,
         PrSnapshot {
+            base: None,
             number: 932,
             url: "https://github.com/acme/demo/pull/932".to_string(),
             state: PrState::Merged,
