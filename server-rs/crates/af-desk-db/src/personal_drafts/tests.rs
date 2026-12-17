@@ -237,6 +237,101 @@ fn terminal_error_precedes_input_and_lost_key() {
 }
 
 #[test]
+fn retry_at_timeout_records_one_cancellation_before_late_success() {
+    let (db, scope) = fixture();
+    let job = begin(&db, &scope);
+    let end = NOW + DRAFT_LIFETIME_MS;
+    assert!(matches!(
+        retry(&db, &scope, Some("hash"), end - 1),
+        DraftResult::Pending
+    ));
+    assert_eq!(counts(&db), (0, 1, 0, 0));
+    assert!(matches!(
+        retry(&db, &scope, None, end),
+        DraftResult::Cancelled
+    ));
+    assert_eq!(counts(&db), (0, 0, 1, 1));
+    let late = db
+        .finish_personal_draft(
+            &job,
+            DraftCompletion::Success("late".into()),
+            end + 1,
+            || true,
+        )
+        .unwrap();
+    assert!(matches!(late, DraftResult::Cancelled));
+    assert!(matches!(
+        retry(&db, &scope, Some("changed"), end + 2),
+        DraftResult::Cancelled
+    ));
+    let row: (String, i64, i64) = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT outcome,completed_at_ms,received_at_ms FROM personal_assist_signals
+                 JOIN personal_assist_server_receipts USING(account_id,request_id)
+                 WHERE account_id=?1 AND request_id=?2",
+                params![scope.account_id, job.request_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(row, ("cancelled".into(), end, end));
+    assert_eq!(counts(&db), (0, 0, 1, 1));
+}
+
+#[test]
+fn retry_at_timeout_does_not_record_after_revocation_or_worker_loss() {
+    let end = NOW + DRAFT_LIFETIME_MS;
+    let (db, mut scope) = fixture();
+    begin(&db, &scope);
+    scope.account_generation = "reconnected".into();
+    assert!(matches!(
+        retry(&db, &scope, None, end),
+        DraftResult::Cancelled
+    ));
+    assert_eq!(counts(&db), (0, 0, 0, 0));
+    let (db, scope) = fixture();
+    begin(&db, &scope);
+    assert!(matches!(
+        db.reserve_personal_draft(&scope, "key", None, end, |_| false)
+            .unwrap(),
+        DraftResult::StoreFailed
+    ));
+    assert_eq!(counts(&db), (0, 0, 0, 0));
+}
+
+#[test]
+fn timeout_receipt_failure_keeps_cancellation_without_partial_signal_or_backfill() {
+    let (db, scope) = fixture();
+    let job = begin(&db, &scope);
+    let end = NOW + DRAFT_LIFETIME_MS;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER stop_receipt BEFORE INSERT ON personal_assist_server_receipts
+             BEGIN SELECT RAISE(ABORT,'busy'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        retry(&db, &scope, None, end),
+        DraftResult::Cancelled
+    ));
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER stop_receipt")?))
+        .unwrap();
+    assert!(matches!(
+        db.finish_personal_draft(&job, DraftCompletion::Cancelled, end + 1, || true)
+            .unwrap(),
+        DraftResult::Cancelled
+    ));
+    assert!(matches!(
+        retry(&db, &scope, None, end + 2),
+        DraftResult::Cancelled
+    ));
+    assert_eq!(counts(&db), (0, 0, 0, 0));
+}
+
+#[test]
 fn failed_cancellation_is_store_failed_even_after_key_loss() {
     let (db, scope) = fixture();
     let job = begin(&db, &scope);
