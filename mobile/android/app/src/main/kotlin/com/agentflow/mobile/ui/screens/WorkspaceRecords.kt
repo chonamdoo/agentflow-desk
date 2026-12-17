@@ -89,9 +89,12 @@ internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
 
 private enum class RecordPage(val label: String) { GIT("Git 상태"), HISTORY("터미널 기록") }
 
+internal fun RegisteredProject.activeProjectSessions() =
+    sessions.filter { it.projectId == projectId && !it.isArchived && it.sessionId.isNotBlank() }.distinctBy { it.sessionId }
+
 @Composable
 internal fun SessionRecords(host: HostProfile, project: RegisteredProject, workspace: WorkspaceViewModel) {
-    val sessions = project.sessions.filter { it.projectId == project.projectId && !it.isArchived && it.sessionId.isNotBlank() }
+    val sessions = project.activeProjectSessions()
     var sessionId by remember { mutableStateOf(sessions.firstOrNull()?.sessionId) }
     var page by remember { mutableStateOf(RecordPage.GIT) }
     val session = sessions.firstOrNull { it.sessionId == sessionId }

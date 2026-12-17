@@ -15,6 +15,7 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -251,7 +252,12 @@ class UpdatesSettingsViewModelAndUiTest {
             bots = emptyList(), approvals = emptyList(), rooms = emptyList(), boardCards = emptyList(),
             notifications = emptyList(), evidence = emptyList(), orchestratorSessionId = null,
             projects = listOf(
-                RegisteredProject("one", "책방", pinned = true),
+                RegisteredProject("one", "책방", pinned = true, sessions = persistentListOf(
+                    ProjectSessionSummary("pm", "one", "담당자와 대화", "idle", role = "pm"),
+                    ProjectSessionSummary("other", "two", "다른 프로젝트 담당자", "idle", role = "pm"),
+                    ProjectSessionSummary("closed", "one", "보관된 대화", "archived", role = "pm"),
+                    ProjectSessionSummary("work", "one", "문서 초안", "idle"),
+                )),
                 RegisteredProject("two", "책방 소식"),
                 RegisteredProject("three", "여행", pinned = true),
             ),
@@ -297,6 +303,23 @@ class UpdatesSettingsViewModelAndUiTest {
             composeRule.onNodeWithTag("project-one").performClick()
             tab.assertDoesNotExist()
             composeRule.onNodeWithContentDescription("프로젝트 도구").assertIsDisplayed()
+            composeRule.onNodeWithText("개요").assertIsSelected()
+            composeRule.onNodeWithText("열린 이슈").assertExists()
+            composeRule.onNodeWithText("열린 PR").assertExists()
+            composeRule.onNodeWithText("Git · 터미널").assertDoesNotExist()
+            composeRule.onNodeWithText("담당 봇").performClick().assertIsSelected()
+            composeRule.onNodeWithText("담당 봇 목록").assertExists()
+            composeRule.onNodeWithText("담당자와 대화").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("문서 초안").assertDoesNotExist()
+            composeRule.onNodeWithText("다른 프로젝트 담당자").assertDoesNotExist()
+            composeRule.onNodeWithText("보관된 대화").assertDoesNotExist()
+            composeRule.onNodeWithText("이슈 · PR").performScrollTo().performClick().assertIsSelected()
+            composeRule.onNodeWithText("문서 초안").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("개요").performScrollTo().performClick()
+            composeRule.onNodeWithTag("project-manage-toggle").performClick()
+            composeRule.onNodeWithText("Git · 터미널").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("project-manage-toggle").performScrollTo().performClick()
+            composeRule.onNodeWithText("Git · 터미널").assertDoesNotExist()
             if (start == ProjectStart.MANAGE) composeRule.onNodeWithContentDescription("프로젝트 목록").assertDoesNotExist()
             if (systemBack) composeRule.runOnIdle { back.onBackPressed() }
             else if (start == ProjectStart.LIST) composeRule.onNodeWithContentDescription("프로젝트 목록").performClick()
