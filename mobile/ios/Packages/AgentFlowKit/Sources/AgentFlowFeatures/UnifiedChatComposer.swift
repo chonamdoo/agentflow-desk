@@ -810,7 +810,11 @@ struct UnifiedChatComposer: View {
                     if canUseVoice {
                         if candidateTitle != nil {
                             Button { selectTool(.mention) } label: {
-                                Label("봇 멘션", systemImage: "at")
+                                HStack {
+                                    Label("봇 멘션", systemImage: "at")
+                                    Spacer()
+                                    Text("@").font(AgentFlowFont.mono).foregroundStyle(palette.fg3)
+                                }
                             }
                         }
                         Button { selectTool(.voice) } label: {
@@ -861,18 +865,24 @@ struct UnifiedChatComposer: View {
                 }
             }
             .tint(palette.fg)
+            .listStyle(.plain)
             .navigationTitle("입력 도구")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("닫기") { showingTools = false }
-                        .accessibilityIdentifier("composer-tools-close")
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { showingTools = false } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("닫기")
+                    .accessibilityIdentifier("composer-tools-close")
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.fraction(0.75), .large])
         .presentationDragIndicator(.visible)
     }
 

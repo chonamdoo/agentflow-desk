@@ -655,7 +655,7 @@ public struct NewProjectSessionView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
         ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                     if projectsStore == nil || !isConnected {
                         Text(NewProjectSessionCopy.title)

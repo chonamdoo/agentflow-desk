@@ -231,7 +231,7 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertEqual(HomeComposerStateHelper.trimmedPrompt("  안녕  \n"), "안녕")
 
         let connectedActions = HomeComposerStateHelper.quickActions(isConnected: true)
-        XCTAssertEqual(connectedActions.count, 4)
+        XCTAssertEqual(connectedActions.prefix(2).map(\.destination), [.openBots, .chooseProject])
         XCTAssertTrue(connectedActions.contains { $0.destination == .openConfirmations })
         XCTAssertTrue(connectedActions.contains { $0.destination == .openProjects })
 

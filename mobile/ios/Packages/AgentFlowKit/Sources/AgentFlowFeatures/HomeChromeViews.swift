@@ -43,11 +43,18 @@ struct HomeTopChrome: View {
 
             if let onChooseProject, let projectFocus {
                 Button(action: onChooseProject) {
-                    Text("AgentFlow")
-                        .font(AgentFlowFont.title.weight(.bold))
-                        .foregroundStyle(palette.fg)
-                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
-                        .contentShape(Rectangle())
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        Text(title)
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.down")
+                            .font(AgentFlowFont.xxs)
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(palette.fg)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(targetDisabled)
@@ -59,7 +66,7 @@ struct HomeTopChrome: View {
                     .font(AgentFlowFont.title.weight(.bold))
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home-header-title")
             }
@@ -105,6 +112,7 @@ struct HomeStartSection: View {
     let onTapPill: (HomeConnectionPillAction) -> Void
     let onSelectStarter: (HomeStarterItem) -> Void
     var compactHeight = false
+    var onOpenBots: (() -> Void)?
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -114,17 +122,7 @@ struct HomeStartSection: View {
         let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
         VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
             VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
-                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                    .fill(palette.s2)
-                    .frame(width: emblem, height: emblem)
-                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
-                    )
-                    .overlay {
-                        BrandLogoView(size: compactHeight ? AgentFlowComponentSize.iconLg : 28, showTile: false)
-                    }
+                BrandLogoView(size: emblem)
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
@@ -134,12 +132,20 @@ struct HomeStartSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home-start-title")
-                Text(HomeStartCopy.subtitle)
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("home-start-subtitle")
+                if let onOpenBots {
+                    Button(action: onOpenBots) {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
+                            Label("내 봇과 그룹", systemImage: "bubble.left.and.bubble.right")
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }
+                        .font(AgentFlowFont.ui)
+                        .foregroundStyle(palette.accentTintInk)
+                        .frame(minHeight: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("home-bots-directory")
+                }
             }
             .frame(maxWidth: .infinity)
 
@@ -186,59 +192,43 @@ struct HomeStartSection: View {
             }
 
             if showStarters {
-                VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u3) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            let iconTint = starterTintColor(for: item.iconTone, palette: palette)
-                            Button {
-                                onSelectStarter(item)
-                            } label: {
-                                HStack(spacing: AgentFlowSpace.u3) {
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.sm + 2, style: .continuous)
-                                        .fill(iconTint.opacity(isDark ? 0.14 : 0.12))
-                                        .frame(width: 36, height: 36)
-                                        .overlay {
-                                            Image(systemName: item.systemImage)
-                                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                                                .foregroundStyle(iconTint)
-                                        }
-                                        .accessibilityHidden(true)
-                                    Text(item.title)
-                                        .font(AgentFlowFont.ui.weight(.semibold))
-                                        .foregroundStyle(palette.fg)
-                                        .multilineTextAlignment(.leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Spacer(minLength: AgentFlowSpace.u2)
-                                    Image(systemName: item.trailingSystemImage)
-                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
-                                        .foregroundStyle(palette.fg3)
-                                        .accessibilityHidden(true)
-                                }
-                                .padding(.horizontal, AgentFlowSpace.u4)
-                                .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-                                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-                                .contentShape(Rectangle())
+                VStack(spacing: AgentFlowSpace.u2) {
+                    ForEach(items) { item in
+                        let iconTint = starterTintColor(for: item.iconTone, palette: palette)
+                        Button {
+                            onSelectStarter(item)
+                        } label: {
+                            HStack(spacing: AgentFlowSpace.u3) {
+                                RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    .fill(iconTint.opacity(isDark ? 0.14 : 0.12))
+                                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
+                                    .overlay {
+                                        Image(systemName: item.systemImage)
+                                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
+                                            .foregroundStyle(iconTint)
+                                    }
+                                    .accessibilityHidden(true)
+                                Text(item.title)
+                                    .font(AgentFlowFont.ui.weight(.semibold))
+                                    .foregroundStyle(palette.fg)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: AgentFlowSpace.u2)
+                                Image(systemName: item.trailingSystemImage)
+                                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                                    .foregroundStyle(palette.fg3)
+                                    .accessibilityHidden(true)
                             }
-                            .buttonStyle(TactileCardButtonStyle())
-                            .accessibilityIdentifier("home-starter-\(item.id)")
-
-                            if index < items.count - 1 {
-                                Rectangle()
-                                    .fill(palette.line)
-                                    .frame(height: 1)
-                            }
+                            .padding(.horizontal, AgentFlowSpace.u4)
+                            .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.controlLg, alignment: .leading)
+                            .background(containerShape.fill(palette.s1))
+                            .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .contentShape(containerShape)
                         }
+                        .buttonStyle(TactileCardButtonStyle())
+                        .accessibilityIdentifier("home-starter-\(item.id)")
                     }
-                    .background(containerShape.fill(palette.s1))
-                    .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                    .clipShape(containerShape)
-
-                    Text(HomeStartCopy.editBeforeSendHint)
-                        .font(AgentFlowFont.xxs)
-                        .foregroundStyle(palette.fg3)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("home-starter-hint")
                 }
                 .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .contain)

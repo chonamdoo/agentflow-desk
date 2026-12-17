@@ -41,7 +41,7 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
         XCTAssertEqual(scale, [2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 72])
         XCTAssertEqual(GenUiFrameView.minimumTouchTargetHeight, 44)
         XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
-        XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 14)
+        XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 12)
     }
 
     #if os(macOS)
@@ -205,8 +205,8 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
     func testMigratedViewsMatchPreMigrationSizeThatFitsAcrossWidthsAndColorSchemes() {
         let schemes: [ColorScheme] = [.light, .dark]
         let expectedByWidth: [CGFloat: (form: CGFloat, choice: CGFloat, workingCard: CGFloat, workingRoom: CGFloat, badges: CGFloat, features: CGFloat)] = [
-            320: (form: 192.0, choice: 226.0, workingCard: 464.0, workingRoom: 360.0, badges: 309.5, features: 450.0),
-            390: (form: 192.0, choice: 226.0, workingCard: 438.0, workingRoom: 360.0, badges: 297.0, features: 450.0)
+            320: (form: 192.0, choice: 226.0, workingCard: 464.0, workingRoom: 360.0, badges: 307.5, features: 450.0),
+            390: (form: 192.0, choice: 226.0, workingCard: 438.0, workingRoom: 360.0, badges: 295.0, features: 450.0)
         ]
 
         for scheme in schemes {

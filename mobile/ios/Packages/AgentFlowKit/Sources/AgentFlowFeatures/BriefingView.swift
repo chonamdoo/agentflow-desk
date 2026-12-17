@@ -300,6 +300,7 @@ public struct BriefingView: View {
                     candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
+                        if $0.destination == .chooseProject { return projects != nil && !state.isSending }
                         if case .fillPrompt = $0.destination { return suggestions }
                         return true
                     } + (isConnected && state.selectedProjectId != nil && !state.isSending
@@ -451,7 +452,7 @@ public struct BriefingView: View {
                 onTarget: state.isSending ? nil : { project in
                     target(project)
                     quickAccessPresented = false
-                    composerFocused = true
+                    composerFocused = false
                 },
                 installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
                 availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
@@ -529,19 +530,9 @@ public struct BriefingView: View {
                     idlePill: idlePill,
                     onTapPill: handlePillAction,
                     onSelectStarter: handleStarterItem,
-                    compactHeight: compact
+                    compactHeight: compact,
+                    onOpenBots: composerFocused ? nil : onOpenBots
                 )
-                Button(action: onOpenBots) {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Label("내 봇과 그룹", systemImage: "bubble.left.and.bubble.right")
-                        Spacer()
-                        Image(systemName: "chevron.right").accessibilityHidden(true)
-                    }
-                    .font(AgentFlowFont.ui.weight(.medium))
-                    .frame(minHeight: AgentFlowComponentSize.composerButton)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
             }
 
             if let appUpdates,
@@ -772,6 +763,14 @@ public struct BriefingView: View {
 
     private func handleComposerQuickAction(_ destination: HomeComposerQuickAction.Destination) {
         switch destination {
+        case .openBots:
+            composerFocused = false
+            onOpenBots()
+        case .chooseProject:
+            guard projects != nil, connection.state.activeProfile != nil, !orchestrator.state.isSending else { return }
+            composerFocused = false
+            focusComposerAfterTargetDismiss = false
+            choosingTarget = true
         case .openMaterials:
             guard connection.state.activeProfile != nil, !orchestrator.state.isSending,
                   orchestrator.state.selectedProjectId != nil,

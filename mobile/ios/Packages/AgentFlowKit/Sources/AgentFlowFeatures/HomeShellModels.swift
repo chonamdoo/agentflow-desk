@@ -88,6 +88,8 @@ public struct HomeConnectionPillState: Sendable, Equatable {
 public struct HomeComposerQuickAction: Identifiable, Sendable, Equatable {
     public enum Destination: Sendable, Equatable {
         case openMaterials
+        case openBots
+        case chooseProject
         case fillPrompt(String)
         case openConfirmations
         case openProjects
@@ -378,6 +380,18 @@ public enum HomeComposerStateHelper {
             ]
         }
         return [
+            HomeComposerQuickAction(
+                id: "home-tool-bots",
+                title: "내 봇과 그룹",
+                systemImage: "bubble.left.and.bubble.right",
+                destination: .openBots
+            ),
+            HomeComposerQuickAction(
+                id: "home-tool-choose-project",
+                title: "프로젝트에서 시작",
+                systemImage: "folder",
+                destination: .chooseProject
+            ),
             HomeComposerQuickAction(
                 id: "today-summary",
                 title: "오늘 상황 요약",

@@ -57,7 +57,7 @@ struct ProjectStartPanel: View {
         let state = projects.state
         let content = ProjectStartContent(projectId: projectId, state: state)
         let canBrowse = state.serverCapabilities.supportsProjectsMaterials && state.projects.contains { $0.id == projectId }
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+        VStack(alignment: .leading, spacing: isProjectPM ? AgentFlowSpace.u4 : AgentFlowSpace.u3) {
             Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의 AgentFlow PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
                 .font(AgentFlowFont.title.weight(.bold))
                 .foregroundStyle(palette.fg)

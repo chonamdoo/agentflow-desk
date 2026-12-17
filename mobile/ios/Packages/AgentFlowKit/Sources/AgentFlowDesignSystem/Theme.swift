@@ -340,8 +340,8 @@ public enum AgentFlowLayout {
     /// Additive bottom clearance inside modal sheet ScrollViews above the home indicator or sticky sheet footer.
     public static let sheetBottomClearance: CGFloat = 36
     public static let tabBarTopPadding: CGFloat = AgentFlowSpace.u2
-    public static let tabBarBottomPadding: CGFloat = 14
-    public static let tabBarHorizontalMargin: CGFloat = 14
+    public static let tabBarBottomPadding: CGFloat = AgentFlowSpace.u3
+    public static let tabBarHorizontalMargin: CGFloat = AgentFlowSpace.u3
     public static let screenHorizontalPadding: CGFloat = AgentFlowSpace.u5
     public static let headerMinHeight: CGFloat = 74
     public static let headerHorizontalPadding: CGFloat = 18
