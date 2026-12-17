@@ -5380,7 +5380,7 @@ html body #root .workStrip button{white-space:nowrap}
  html body #root .af-entry .af-bar:has(.af-fold-tools)>.af-access span{display:inline!important}
 }
 `
-function mountMobileConversation(kind,platform,screenId){
+function mountMobileConversation(kind,platform,screenId,navigation){
  const doc=document, root=doc.documentElement
  root.classList.add('af-handheld')
  root.style.setProperty('--mh-hit',platform==='Android'?'48px':'44px')
@@ -5408,6 +5408,7 @@ function mountMobileConversation(kind,platform,screenId){
  }
  function sheet(title,origin,content){
   const dialog=create('dialog','mh-sheet')
+  dialog.dataset.afDepth='sheet'
   dialog.setAttribute('aria-label',title)
   const cap=create('div','mh-cap')
   const close=button('닫기',glyph('m6 6 12 12M6 18 18 6'),()=>dialog.close())
@@ -5532,10 +5533,41 @@ function mountMobileConversation(kind,platform,screenId){
   task:'M5 4h14v16H5zM9 12h6m-3-3v6'
  }
  const drawerIcon=k=>glyph(drawerIcons[k]||icons[k])
+ function surfaceDepth(){
+  const route=root.dataset.afRoute
+  if(kind==='usage')return 'task'
+  if(!route)return 'root'
+  if(kind==='base'){
+   if(['확인','프로젝트 목록'].includes(route))return 'root'
+   if(route==='내 봇')return 'botDirectory'
+   if(route==='프로젝트')return 'projectDetail'
+  }
+  if(kind==='mob'){
+   if(['home','projects','review'].includes(route))return 'root'
+   if(route==='bots')return 'botDirectory'
+   if(['project','team','pulls'].includes(route))return 'projectDetail'
+  }
+  return 'task'
+ }
+ function leaveTask(){
+  if(!window.afReturnToParent?.())parent.postMessage({mobileBack:true},'*')
+ }
  function prepareMenu(box){
+  const depth=surfaceDepth()
+  root.dataset.afDepth=depth
+  const covered=navigation[depth]!=='always'
+  root.toggleAttribute('data-af-covered',covered)
   const menuHeads=kind==='mob'?[find('.phone>.head')].filter(Boolean):doc.querySelectorAll('.surface>header,.workspace>header.bar,.app main>header.bar,.phone-head')
   for(const head of menuHeads){
-   const old=find(':scope>[data-k=rail],:scope>[data-do=menu],:scope>[data-act=menu],:scope>[data-id=go-projects],:scope>.icon-circle[aria-label="프로젝트 목록"]',head)
+   if(covered){
+    const back=find(':scope>[data-id=back]',head)
+    if(!back&&!find('.mh-back',head)){
+     head.prepend(button('뒤로',glyph('m15 18-6-6 6-6'),leaveTask,'mh-back'))
+    }
+    continue
+   }
+   find(':scope>.mh-back',head)?.remove()
+   const old=find(':scope>[data-id=back],:scope>[data-k=rail],:scope>[data-do=menu],:scope>[data-act=menu],:scope>[data-id=go-projects],:scope>.icon-circle[aria-label="프로젝트 목록"]',head)
    let trigger=find('.mh-hamburger',head)
    if(!trigger){
     if(!old&&kind!=='mob')continue
@@ -5717,6 +5749,8 @@ function mountMobileConversation(kind,platform,screenId){
   .mh-head{gap:4px!important;padding-inline:8px!important}
  }
  .af-handheld .mh-old-menu{display:none!important}
+ .af-handheld[data-af-covered] :is(.mh-tabs,.workspace>.appTabs,.phone>footer:has(.bottom),.mh-hamburger,.workspace>header.bar>[data-do=menu],.phone>.head>[data-id=go-projects],.phone>.head>[data-id=go-bots]){display:none!important}
+ .af-handheld[data-af-covered] .workspace>.page[aria-label="Diff · PR"] [data-x=home]{display:none!important}
  .af-handheld .mh-menu-head:not(.mh-head){display:flex!important;align-items:center!important;gap:4px!important;padding-inline:8px!important;height:auto!important;min-height:calc(var(--mh-hit) + 8px)!important}
  .mh-menu-head>.name{min-width:0!important;flex:1!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  .af-handheld body:has(.mh-drawer[open]){overflow:hidden!important}
@@ -5744,14 +5778,14 @@ function mountMobileConversation(kind,platform,screenId){
  .mh-drawer-actions{margin:0 0 12px}
  .mh-drawer-label{border-top:1px solid var(--af-stroke,var(--af-line,#8994a433));margin:12px 10px 4px;padding:18px 2px 4px;font-size:12px;line-height:18px;color:var(--mh-muted);font-weight:600}
  .mh-drawer-foot{flex:none;border-top:1px solid var(--af-stroke,var(--af-line,#8994a433));padding:5px 12px 9px}
- .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service){
+ .af-handheld button:is(.mh-hamburger,.mh-back,.mh-close,.mh-shortcut,.mh-service){
   cursor:pointer!important;appearance:none!important;position:static!important;display:flex!important;align-items:center!important;justify-content:center!important;
   flex:0 0 auto!important;box-sizing:border-box!important;border:0!important;border-radius:12px!important;
   margin:0!important;padding:0!important;width:var(--mh-hit)!important;min-width:0!important;height:auto!important;min-height:var(--mh-hit)!important;
   font-family:inherit!important;font-size:15px!important;line-height:1.4!important;font-weight:500!important;letter-spacing:-.02em!important;
   color:var(--mh-text)!important;background:transparent!important;box-shadow:none!important;transition:background-color .14s ease!important
  }
- .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut)>svg{width:21px!important;height:21px!important;flex:none!important;fill:none!important;stroke:currentColor!important;stroke-width:1.8!important;transform:none!important}
+ .af-handheld button:is(.mh-hamburger,.mh-back,.mh-close,.mh-shortcut)>svg{width:21px!important;height:21px!important;flex:none!important;fill:none!important;stroke:currentColor!important;stroke-width:1.8!important;transform:none!important}
  .af-handheld button.mh-shortcut:not(.mh-search){width:100%!important;padding:8px 12px!important;gap:13px!important;justify-content:flex-start!important;text-align:start!important}
  .mh-shortcut span{min-width:0;overflow-wrap:anywhere}
  .af-handheld .mh-drawer-actions button.mh-compose{flex:1 1 auto!important;width:auto!important;font-weight:600!important}
@@ -5767,8 +5801,8 @@ function mountMobileConversation(kind,platform,screenId){
  .mh-service .aq-dial svg{display:block!important;width:100%!important;height:100%!important;max-width:none!important;transform:none!important}
  .mh-service .aq-dial img{width:17px!important;height:17px!important;object-fit:contain}
  .mh-service .aq-dial[data-alert=true]{color:var(--af-warning,var(--mh-text))!important}
- .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service):is(:hover,:active){background:var(--af-hover,var(--mh-tint))!important}
- .af-handheld button:is(.mh-hamburger,.mh-close,.mh-shortcut,.mh-service):focus-visible{outline:2px solid var(--af-ring,var(--mh-accent))!important;outline-offset:-2px!important}
+ .af-handheld button:is(.mh-hamburger,.mh-back,.mh-close,.mh-shortcut,.mh-service):is(:hover,:active){background:var(--af-hover,var(--mh-tint))!important}
+ .af-handheld button:is(.mh-hamburger,.mh-back,.mh-close,.mh-shortcut,.mh-service):focus-visible{outline:2px solid var(--af-ring,var(--mh-accent))!important;outline-offset:-2px!important}
  .mh-sheet .mh-provider{display:flex!important;align-items:center!important;gap:8px!important;font-size:15px!important;background:var(--mh-tint)!important;color:var(--mh-text)!important;padding:8px!important;border-radius:10px!important}
  .mh-sheet .mh-provider small{font-size:12px!important;margin-inline-start:auto!important;color:var(--mh-muted)!important}
  .mh-sheet .mh-provider+.mh-account{border-top:none!important}
@@ -6115,6 +6149,39 @@ function mountMobileConversation(kind,platform,screenId){
 }
 
 function preparePhoneDocument(doc,kind){
+ if(kind==='base')return doc.replace('function desk(){',`function desk(){
+  document.documentElement.dataset.afRoute=page||''
+  window.afReturnToParent=()=>{
+   if(!mobileTrail.length)return false
+   const prev=mobileTrail.pop()
+   go(prev,false,true)
+   return true
+  }
+`).replace("function go(p='',focus=false){",`const mobileTrail=[]
+ function go(p='',focus=false,restoring=false){
+  if(p!==page){
+   if(!p||p==='확인'||p==='프로젝트 목록')mobileTrail.length=0
+   else if(!restoring&&document.documentElement.classList.contains('af-handheld'))mobileTrail.push(page)
+  }`)
+ .replace('function exitHub(){',`function exitHub(){
+  if(document.documentElement.classList.contains('af-handheld')){
+   if(!mobileTrail.length)return parent.postMessage({mobileBack:true},'*')
+   if(fromHub==='봇'&&members[fromRoom])room=fromRoom
+   if(fromHub==='봇'&&!members.length)return go('')
+   return window.afReturnToParent()
+  }
+ `)
+ if(kind==='mob')return doc.replace('function draw(){',`function draw(){
+  if(initial===labels[0][2]){
+   document.documentElement.dataset.afRoute=page
+   window.afReturnToParent=()=>{
+    if(!history.length)return false
+    back()
+    return true
+   }
+  }
+ `).replace("if(id==='back'){if(!history.length)", "if(id==='back'){if(!history.length&&initial===labels[0][2]&&document.documentElement.classList.contains('af-handheld'))return parent.postMessage({mobileBack:true},'*');if(!history.length)")
+ .replace("page=v==='project'&&project!==0?'projects':v", "page=v==='project'?'projects':v")
  if(kind!=='new')return doc
  return doc.replace("(mobile&&k!=='pickModel')","(mobile&&!/^(attach|dropFile[0-9]+|pickModel)$/.test(k))")
  .replace("(x.file?btn('file',ic('Paperclip')+'note.txt'+ic('X'),'file','첨부 제거'):'')",
@@ -6190,7 +6257,7 @@ function openScreen(id,remember=true,railTarget=null){
  const startScript=setup?'<script>('+mountFirstRun.toString()+')(...'+JSON.stringify([setup,logoImage(),glyphs,firstStyles]).replaceAll('<','\\u003c')+')<\/script>':''
  if(mobile)doc=preparePhoneDocument(doc,kind)
  if(kind==='mob')doc=doc.replace('<div id="wrap">', opening=>'<body>'+picker+opening)
- const mobileUI=mobile?'<script>('+mountMobileConversation.toString()+')('+JSON.stringify(kind)+','+JSON.stringify(d)+','+JSON.stringify(id)+')<\/script>':''
+ const mobileUI=mobile?'<script>('+mountMobileConversation.toString()+')(...'+JSON.stringify([kind,d,id,window.afMobileNavigation])+')<\/script>':''
  const endStyle=afBotProfiles.paint+'<style id="af-screen-skin">'+screenSkin(glass,kind)+afFluidCSS+'</style>'+railScript+picker+'<script>('+mountDeskUI.toString()+')('+JSON.stringify(kind)+')<\/script>'+startScript+mobileUI
  doc=doc.includes('</body>')?doc.replace('</body>',()=>endStyle+'</body>'):doc+endStyle
  holder=$('#viewport .mount');frame=document.createElement('iframe')
@@ -6314,6 +6381,7 @@ window.addEventListener('message',e=>{
   reviewProjects.set(id,name)
   rvSwitch(id,rvMode);change(3);return
  }
+ if(m?.mobileBack&&names.indexOf(dev.value)>1)return previous.length?back():openScreen('d-start',false)
  if(m?.back)return back()
  if(m?.go||m?.jump){if(m.jump)saved={item};openScreen(m.go||m.jump,true,typeof m.railTarget==="string"?m.railTarget:null)}
  if(modes.includes(m?.frameTheme)&&theme.value!==m.frameTheme){theme.value=m.frameTheme;config()}
