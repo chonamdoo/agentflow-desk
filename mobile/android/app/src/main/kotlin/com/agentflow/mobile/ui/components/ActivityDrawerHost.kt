@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.currentCompositionLocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -51,12 +52,12 @@ internal fun ActivityDrawerHost(
     content: @Composable () -> Unit,
 ) {
     val host = remember { MenuHost() }
-    val entry = host.entry
+    val entry = host.entry.takeUnless { blocked }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val background = remember { FocusRequester() }
-    LaunchedEffect(entry, blocked) {
-        if (blocked) entry?.dismiss()
+    LaunchedEffect(host.entry, blocked) {
+        if (blocked) host.entry?.dismiss()
     }
     Box(modifier.fillMaxSize()) {
         val guard = if (entry != null) {
@@ -64,12 +65,12 @@ internal fun ActivityDrawerHost(
         } else Modifier
         Box(
             Modifier.fillMaxSize().focusRequester(background)
-                .focusProperties { onEnter = { if (host.entry != null) cancelFocusChange() } }
+                .focusProperties { onEnter = { if (entry != null) cancelFocusChange() } }
                 .focusGroup().then(guard),
         ) {
             CompositionLocalProvider(LocalMenuHost provides host, content = content)
         }
-        if (!blocked && entry != null) key(entry) {
+        if (entry != null) key(entry) {
             val drawer = rememberDrawerState(DrawerValue.Open)
             val colors = AgentFlowTokens.colors
             DisposableEffect(entry) {
@@ -103,9 +104,14 @@ internal fun ActivityDrawer(onDismiss: () -> Unit, sheet: @Composable () -> Unit
     val host = LocalMenuHost.current
     val dismiss by rememberUpdatedState(onDismiss)
     val currentSheet by rememberUpdatedState(sheet)
+    val locals by rememberUpdatedState(currentCompositionLocalContext)
     DisposableEffect(host) {
-        val entry = MenuEntry({ dismiss() }) { currentSheet() }
+        val entry = MenuEntry({ dismiss() }) {
+            CompositionLocalProvider(locals) { currentSheet() }
+        }
+        val previous = host.entry
         host.entry = entry
+        previous?.dismiss()
         onDispose { if (host.entry === entry) host.entry = null }
     }
 }

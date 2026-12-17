@@ -14,7 +14,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [26, 27, 29, 34, 35])
+@Config(sdk = [26, 27, 28, 29, 34, 35])
 class ActivitySystemBarsTest {
     @Test
     fun startupBarsAreTransparentAndUseThemeIconsBeforeComposition() {
@@ -33,6 +33,7 @@ class ActivitySystemBarsTest {
                     android.R.attr.windowLightNavigationBar,
                     android.R.attr.enforceNavigationBarContrast,
                     android.R.attr.enforceStatusBarContrast,
+                    android.R.attr.navigationBarDividerColor,
                 ),
             )
             try {
@@ -40,6 +41,7 @@ class ActivitySystemBarsTest {
                 assertEquals(Color.TRANSPARENT, attrs.getColor(1, Color.RED))
                 assertEquals(!dark, attrs.getBoolean(2, dark))
                 if (Build.VERSION.SDK_INT >= 27) assertEquals(!dark, attrs.getBoolean(3, dark))
+                if (Build.VERSION.SDK_INT >= 28) assertEquals(Color.TRANSPARENT, attrs.getColor(6, Color.RED))
                 if (Build.VERSION.SDK_INT >= 29) {
                     assertFalse(attrs.getBoolean(4, true))
                     assertFalse(attrs.getBoolean(5, true))

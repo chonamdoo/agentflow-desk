@@ -68,6 +68,16 @@ class AgentFlowDesignTokensTest {
     }
 
     @Test
+    fun menuScrimKeepsSystemIconsVisibleOverTheExposedActivity() {
+        for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
+            val scrim = palette.menuScrim
+            val backdrop = blendOver(scrim, palette.bg, scrim.alpha)
+            val navigationIcon = if (palette.isDark) Color.White else Color(0xFF666666)
+            assertTrue(wcagContrast(navigationIcon, backdrop) >= 3.0)
+        }
+    }
+
+    @Test
     fun composerDimensionsAndTypographyUseTheGeneratedScale() {
         assertEquals(GeneratedAgentFlowComponentSize.composerMaxWidth, AgentFlowComponentSize.composerMaxWidth)
         assertEquals(GeneratedAgentFlowComponentSize.composerMinHeight, AgentFlowComponentSize.composerMinHeight)

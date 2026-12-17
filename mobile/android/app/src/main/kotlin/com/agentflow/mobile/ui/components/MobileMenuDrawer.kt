@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,9 +63,11 @@ internal fun MobileMenuDrawer(
     val colors = AgentFlowTokens.colors
     val actions = LocalMobileMenu.current
     ActivityDrawer(onDismiss) {
+        val panel = remember { FocusRequester() }
         ModalDrawerSheet(
             modifier = Modifier.padding(end = AgentFlowSpacing.s7u + AgentFlowSpacing.s2u)
-                .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight(),
+                .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight()
+                .focusRequester(panel).focusable(),
             drawerShape = RectangleShape,
             drawerContainerColor = colors.bg,
             windowInsets = WindowInsets(0),
@@ -75,7 +78,7 @@ internal fun MobileMenuDrawer(
             ) {
                 val compact = maxHeight < AgentFlowComponentSize.controlMd * 5
                 val close = remember { FocusRequester() }
-                LaunchedEffect(Unit) { close.requestFocus() }
+                LaunchedEffect(Unit) { if (!close.requestFocus()) panel.requestFocus() }
                 val footer: @Composable () -> Unit = {
                     HorizontalDivider(color = colors.line)
                     MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)

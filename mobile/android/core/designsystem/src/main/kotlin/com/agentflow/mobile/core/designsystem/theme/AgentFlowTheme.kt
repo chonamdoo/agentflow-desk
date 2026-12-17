@@ -220,7 +220,7 @@ data class AgentFlowColors(
     val userBubbleInk: Color = fg,
 ) {
     val menuScrim: Color
-        get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.MUTED)
+        get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.TINT_BG)
 
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2
