@@ -16,6 +16,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,6 +28,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
@@ -448,11 +450,15 @@ fun AgentFlowAppShell(
             )
         }
 
+    val workspaceSnapshot = snapshot?.takeIf { realtimeConnected }
+    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull() == AppDestination.Projects()) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    }
     ShellScreen(
-        state = shellUiState(currentKey, pendingConfirmCount),
+        state = shellUiState(currentKey, pendingConfirmCount, projectDetail = workspaceSnapshot != null && projectTabSelection.value != null),
         onAction = dispatch,
         snackbarHostState = snackbarHostState,
-    ) {
+    ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
@@ -632,6 +638,7 @@ fun AgentFlowAppShell(
                     }
                     val evidence: @Composable () -> Unit = {
                     EvidenceListScreen(
+                        title = route.start.title,
                         targets = snapshot?.evidence.orEmpty(),
                         connected = connected,
                         authExpired = homeState.authExpired,
@@ -654,12 +661,22 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                     }
-                    if (activeHost == null || snapshot == null || !realtimeConnected) evidence()
-                    else key(activeHost.id) {
+                    if (route.start == ProjectStart.CHANGES || activeHost == null || workspaceSnapshot == null) {
+                        if (route.start == ProjectStart.LIST) evidence()
+                        else Column(Modifier.fillMaxSize()) {
+                            BackHeader(onBack = ::pop)
+                            Box(Modifier.weight(1f)) { evidence() }
+                        }
+                    } else key(activeHost.id) {
+                        val selection = if (route.start == ProjectStart.LIST) projectTabSelection
+                            else rememberSaveable { mutableStateOf<String?>(null) }
                         WorkspaceScreen(
                             start = route.start,
+                            splitProjects = splitProjects,
+                            selected = selection.value,
+                            onSelectProject = { selection.value = it },
                             host = activeHost,
-                            snapshot = snapshot,
+                            snapshot = workspaceSnapshot,
                             online = homeState.errorMessage == null,
                             scope = actionScope,
                             workspace = workspace,
@@ -672,7 +689,8 @@ fun AgentFlowAppShell(
                             onSession = openSession,
                             onEvidence = { push(AppDestination.EvidenceDetail(it)) },
                             onModels = projectSessionViewModel::loadModels,
-                            allWork = evidence,
+                            onBack = ::pop,
+                            onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                         )
                     }
                 }
@@ -1171,7 +1189,7 @@ fun AgentFlowAppShell(
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,
                         onFollowUps = settingsViewModel::setFollowUps,
-                        onProjects = { push(AppDestination.Projects()) },
+                        onProjects = { push(AppDestination.Projects(ProjectStart.MANAGE)) },
                         onSchedules = { push(AppDestination.Schedules) },
                         onBots = { push(AppDestination.BotCatalog) },
                         writable = allowEdit,
