@@ -768,12 +768,20 @@ async fn assert_settings_layout(
     })
     .await;
     settle_and_draw(cx, window).await;
-    for (width, height, rail) in [
-        (900., 640., 240.),
-        (721., 640., 240.),
-        (720., 640., 0.),
-        (900., 540., 0.),
-        (640., 640., 0.),
+    let sidebar: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(sidebar.clone());
+            cx.notify();
+        });
+    })
+    .expect("install settings rail probe");
+    for (width, height, index) in [
+        (900., 640., false),
+        (721., 640., false),
+        (720., 640., true),
+        (900., 540., true),
+        (640., 640., true),
     ] {
         let target = size(px(width), px(height));
         window
@@ -785,11 +793,17 @@ async fn assert_settings_layout(
                 .expect("settings viewport")
         })
         .await;
+        sidebar.lock().expect("clear settings geometry").clear();
         settle_and_draw(cx, window).await;
+        let footer = sidebar.lock().expect("settings geometry")["sidebar-footer"];
+        assert_eq!(
+            footer.size.width + px(crate::theme::border::HAIRLINE),
+            px(240.)
+        );
         app.read_with(cx, |app, _| {
             assert_eq!(app.center_mode, CenterMode::Settings, "{width}x{height}");
-            assert_eq!(app.workspace_rail_width(width), rail, "{width}x{height}");
-            assert_eq!(app.show_settings_index(), rail == 0.);
+            assert_eq!(app.workspace_rail_width(width), 240., "{width}x{height}");
+            assert_eq!(app.show_settings_index(), index);
         })
         .expect("check settings layout");
     }
@@ -799,9 +813,22 @@ async fn assert_settings_layout(
         app.read_with(cx, |app, _| {
             assert_eq!(app.center_mode, CenterMode::Settings, "{shortcut}");
             assert_eq!(app.show_settings_index(), index, "{shortcut}");
+            assert_eq!(
+                app.workspace_rail_width(640.),
+                if index { 240. } else { 0. }
+            );
         })
         .expect("check settings search and back");
     }
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, _| pane.layout_probe = None);
+        app.settings_pane.update(cx, |pane, cx| {
+            pane.app_update.guide_open = true;
+            cx.notify();
+        });
+    })
+    .expect("simulate a hidden installation guide");
+    settle_and_draw(cx, window).await;
     key(cx, "escape");
     settle_and_draw(cx, window).await;
     app.read_with(cx, |app, _| {

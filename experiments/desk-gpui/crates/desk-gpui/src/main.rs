@@ -6888,7 +6888,9 @@ impl DeskApp {
     }
 
     fn show_settings_index(&self) -> bool {
-        self.settings_single_column && !self.settings_detail_open
+        self.center_mode == CenterMode::Settings
+            && self.settings_single_column
+            && !self.settings_detail_open
     }
 
     fn back_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -15051,7 +15053,7 @@ impl DeskApp {
     fn workspace_rail_width(&self, viewport: f32) -> f32 {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
         if self.center_mode == CenterMode::Settings {
-            if self.show_sidebar && !self.settings_single_column {
+            if self.show_settings_index() || (self.show_sidebar && !self.settings_single_column) {
                 rail_width(viewport)
             } else {
                 0.
@@ -18484,21 +18486,9 @@ impl DeskApp {
         nav
     }
 
-    fn render_settings_body(
-        &self,
-        palette: &'static ThemePalette,
-        viewport_width: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn settings_keyboard_scope(&self, panel: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         let show_index = self.show_settings_index();
-        let body = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        panel
             .track_focus(&self.settings_focus)
             .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
                 if this.show_global_search_modal
@@ -18509,7 +18499,7 @@ impl DeskApp {
                 if e.keystroke.key == "escape" {
                     if this.dismiss_subscription(window) {
                         cx.notify();
-                    } else if this.settings_pane.read(cx).app_update.guide_open {
+                    } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
                     } else {
@@ -18522,16 +18512,24 @@ impl DeskApp {
                     this.find_settings(cx);
                     cx.stop_propagation();
                 }
-            }));
-        if show_index {
-            return body
-                .bg(palette.sidebar_bg())
-                .child(render_block_scroll_viewport(
-                    "settings-index",
-                    &self.settings_navigation_scroll,
-                    self.render_settings_navigation(palette, cx),
-                ));
-        }
+            }))
+    }
+
+    fn render_settings_body(
+        &self,
+        palette: &'static ThemePalette,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        let body = self.settings_keyboard_scope(body, cx);
         let page = self.settings_page;
         let current = SettingsLink::current(page);
         let shared_header = current
@@ -19524,6 +19522,7 @@ impl DeskApp {
             }
             CenterMode::StudiosThink => render_fill_clip().child(self.studios_think_pane.clone()),
             CenterMode::AgentConfig => render_fill_clip().child(self.agent_config_pane.clone()),
+            CenterMode::Settings if self.show_settings_index() => render_fill_clip(),
             CenterMode::Settings => {
                 if self.settings_page == SettingsPage::ReviewOutcomes {
                     self.sync_review_outcomes(cx);
@@ -20743,7 +20742,9 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
+            .when(!self.show_settings_index(), |column| {
+                column.child(self.render_top_header(viewport_width, palette, confirm_count, cx))
+            });
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
             let backend = self.backend.clone();
@@ -21200,6 +21201,9 @@ impl Render for DeskApp {
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
+                                .when(self.show_settings_index(), |panel| {
+                                    self.settings_keyboard_scope(panel, cx)
+                                })
                                 .child(sidebar),
                         )
                     })
@@ -21368,7 +21372,7 @@ impl Render for DeskApp {
             root = root.child(modal);
         }
 
-        if self.center_mode == CenterMode::Settings {
+        if self.center_mode == CenterMode::Settings && !self.show_settings_index() {
             let guide_state = self.settings_pane.read(cx);
             if guide_state.app_update.guide_open
                 && let Some(target_version) = guide_state.app_update.available_version()
