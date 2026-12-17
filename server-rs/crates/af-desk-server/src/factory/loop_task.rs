@@ -2788,10 +2788,10 @@ impl FactorySupervisor {
             .data_dir
             .join("verified-projects")
             .join(af_review_gate::sha256_hex(ctx.project_id.as_bytes()));
-        let enabled = match scoped.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            _ => true,
-        };
+        let enabled = !matches!(
+            scoped.symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace)
             && let Some(root) = if enabled {
                 Some(&scoped)
