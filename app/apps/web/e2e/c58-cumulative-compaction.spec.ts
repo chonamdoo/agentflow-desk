@@ -848,15 +848,32 @@ test("surfaces visible cumulative tokens on 390px and 1280px, hides unsupported 
     expect(afterAuto.contextUsage?.compaction?.autoCompactCount).toBe(1);
     expect(afterAuto.contextUsage?.compaction?.totalCompactCount).toBe(1);
 
-    await fetchJson(
+    const targetSession = `/sessions/${encodeURIComponent(claudeSid)}`;
+    const baseModel = targets.find((target) => target.id === "claude")?.model;
+    expect(baseModel).toBeDefined();
+    const current = { provider: "claude", account: "default", model: baseModel };
+    const expandedModel = `${baseModel}[1m]`;
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      providers: { allowlist: [current] },
+    });
+    const denied = await fetch(`${server.url}/api${targetSession}`, {
+      method: "PATCH",
+      headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: expandedModel }),
+    });
+    expect(denied.status).toBe(409);
+    expect(await denied.json()).toMatchObject({ error: { code: "model_not_allowed" } });
+    const unchanged = await fetchJson<{ sessions: Array<{ id: string; model: string }> }>(
       server.url,
-      "PATCH",
-      `/sessions/${encodeURIComponent(claudeSid)}`,
+      "GET",
+      "/snapshot",
       server.token,
-      {
-        model: "claude-sonnet-4-6[1m]",
-      },
     );
+    expect(unchanged.sessions.find((session) => session.id === claudeSid)?.model).toBe(baseModel);
+    await fetchJson(server.url, "PATCH", "/settings", server.token, {
+      providers: { allowlist: [current, { ...current, model: expandedModel }] },
+    });
+    await fetchJson(server.url, "PATCH", targetSession, server.token, { model: expandedModel });
     const afterSwitch = await fetchJson<{
       contextUsage?: {
         contextWindowTokens?: number;
