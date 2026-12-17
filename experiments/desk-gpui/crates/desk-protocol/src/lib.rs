@@ -47,6 +47,7 @@ pub mod pty;
 pub mod qa;
 pub mod qa_browser;
 pub mod realtime;
+pub mod recall;
 pub mod resilience;
 pub mod rooms;
 pub mod routine_framing;

@@ -1,3 +1,4 @@
+pub(crate) mod recall;
 use crate::theme::{component_size, dim};
 use crate::ui_components::{render_fill_row, render_wrap_row_tight_clamped};
 use std::cell::RefCell;
@@ -118,13 +119,19 @@ pub fn provider_display_name(registry: &ProviderRegistry, provider: &str) -> Str
 /// Formats a search hit timestamp into a short readable date/time string.
 pub fn format_hit_timestamp(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 16 && trimmed.as_bytes()[10] == b'T' {
-        return format!("{} {}", &trimmed[..10], &trimmed[11..16]);
+    if let Ok(value) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return value
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
     }
-    if trimmed.len() >= 10 {
-        return trimmed[..10].to_string();
+    if let Some((date, time)) = trimmed.split_once('T')
+        && date.len() == 10
+        && let Some(minute) = time.get(..5)
+    {
+        return format!("{date} {minute}");
     }
-    trimmed.to_string()
+    trimmed.chars().take(10).collect()
 }
 
 /// Builds bounded UTF-8 text and GPUI highlight ranges for a search hit snippet.
@@ -564,6 +571,8 @@ impl Directory {
 
 /// Modal dialog for searching across all session transcripts with project, provider, and kind filters.
 pub struct GlobalSearchModal {
+    recall: recall::Recall,
+    memory_change_pending: bool,
     pub focus_handle: FocusHandle,
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
@@ -627,6 +636,8 @@ impl GlobalSearchModal {
             debounce_task: None,
             directory: None,
             callbacks,
+            recall: Default::default(),
+            memory_change_pending: false,
             click_probe: None,
         }
     }
@@ -813,6 +824,7 @@ impl GlobalSearchModal {
     }
 
     fn clear_search_state(&mut self) {
+        self.recall.cancel();
         self.debounce_task = None;
         self.gen_state.cancel_active_query();
         self.hits.clear();
@@ -871,6 +883,7 @@ impl GlobalSearchModal {
     }
 
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.recall = Default::default();
         self.leave_directory();
         self.gen_state.reset_connection();
         self.clear_search_state();
@@ -885,6 +898,7 @@ impl GlobalSearchModal {
     }
 
     pub fn close_search(&mut self) {
+        self.recall = Default::default();
         self.leave_directory();
         self.clear_search_state();
     }
@@ -1107,6 +1121,7 @@ impl GlobalSearchModal {
     }
 
     fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
+        self.recall.cancel();
         if self.directory.is_some() {
             self.refilter_directory();
             cx.notify();
@@ -1271,6 +1286,15 @@ impl GlobalSearchModal {
             self.cancel_directory(cx);
             cx.stop_propagation();
             return;
+        }
+        if self.directory.is_none() {
+            if self.handle_recall_key(event, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if self.recall.open() {
+                return;
+            }
         }
         if let Some(directory) = &self.directory {
             match key {
@@ -2702,6 +2726,8 @@ impl Render for GlobalSearchModal {
 
         let card = if let Some(directory) = &self.directory {
             self.render_directory(directory, input_hook, palette, cx)
+        } else if self.recall.open() {
+            self.render_recall(palette, cx)
         } else {
             render_global_search_surface(
                 &snap,
@@ -2709,6 +2735,9 @@ impl Render for GlobalSearchModal {
                 Some((cx.entity().clone(), input_hook.into_any_element())),
                 palette,
             )
+            .when_some(self.recall_actions(palette, cx), |d, actions| {
+                d.child(actions)
+            })
         };
         card.id("global-search-modal")
             .key_context("GlobalSearchModal")

@@ -1096,3 +1096,93 @@ fn bot_reads_drop_inflight_responses_after_connection_switch() {
         }
     });
 }
+
+#[test]
+fn recall_exclusions_are_bound_to_the_message_and_retries_cannot_cross_connections() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        let mut composer = crate::composer::ComposerBuffer::default();
+        composer.replace_text_in_range(None, "reply");
+        h.outbox
+            .sync_recall(Some(x.client.gate().connection_cycle()), true, true);
+        h.outbox.recall = Some(
+            desk_protocol::recall::RecallSelection::new(
+                "unique-request".into(),
+                vec![],
+                vec!["skip-me".into()],
+            )
+            .unwrap(),
+        );
+        let first = h
+            .outbox
+            .capture_composer(&mut composer, &mut vec![], || panic!("existing"))
+            .unwrap();
+        assert!(h.outbox.recall.is_none());
+        h.backend.send_chat(first.clone());
+        let (socket, body) = x.post("/api/sessions/A/messages").await;
+        assert_eq!(body["excludeMemoryIds"], json!(["skip-me"]));
+        assert_eq!(body["clientMessageId"], "unique-request");
+        assert!(body.get("quoteRefs").is_none());
+        respond(
+            socket,
+            "409 Conflict",
+            r#"{"error":{"code":"approval_revoked"}}"#,
+        )
+        .await;
+        let failure = h.receipt(first.id).await.unwrap_err();
+        assert!(failure.reason().contains("철회"));
+        h.outbox.finish(first.id, Some(failure));
+        let again = h.outbox.retry(first.id, None).unwrap();
+        assert_eq!(again.recall, first.recall);
+        h.outbox
+            .finish(again.id, Some(SendFailure::ConnectionChanged));
+        h.outbox.generation += 1;
+        assert!(h.outbox.retry(again.id, None).is_none());
+        let other = h.outbox.capture(h.input("plain", false, None)).unwrap();
+        assert!(other.recall.is_none());
+        x.no_more();
+    });
+}
+
+#[test]
+fn recall_reconnect_or_capability_change_cancels_selection_dispatch_and_retry() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        let selection = desk_protocol::recall::RecallSelection::new(
+            "selected".into(),
+            vec![],
+            vec!["skip-me".into()],
+        )
+        .unwrap();
+        for disconnect in [true, false] {
+            let cycle = x.client.gate().connection_cycle();
+            h.outbox.sync_recall(Some(cycle), true, true);
+            h.outbox.recall = Some(selection.clone());
+            let mut composer = crate::composer::ComposerBuffer::default();
+            composer.replace_text_in_range(None, "reply");
+            let first = h
+                .outbox
+                .capture_composer(&mut composer, &mut vec![], || panic!("existing"))
+                .unwrap();
+            assert!(first.recall_allowed(cycle));
+            h.outbox.recall = Some(selection.clone());
+            if disconnect {
+                x.client.gate().advance_connection_cycle();
+            } else {
+                assert!(h.outbox.sync_recall(Some(cycle), true, false));
+                h.outbox.sync_recall(Some(cycle), true, true);
+            }
+            h.backend.send_chat(first.clone());
+            let failure = h.receipt(first.id).await.unwrap_err();
+            assert_eq!(failure, SendFailure::ConnectionChanged);
+            h.outbox
+                .sync_recall(Some(x.client.gate().connection_cycle()), true, true);
+            assert!(h.outbox.recall.is_none());
+            h.outbox.finish(first.id, Some(failure));
+            assert!(h.outbox.retry(first.id, None).is_none());
+        }
+        x.no_more();
+    });
+}
