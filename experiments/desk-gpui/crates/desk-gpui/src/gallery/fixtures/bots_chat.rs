@@ -21,7 +21,6 @@ use crate::theme::{ThemeMode, ThemePalette, space};
 
 const SOURCES: &[&str] = &[
     "bots_pane.rs",
-    "room_execution_hold.rs",
     "bot_workflows_view.rs",
     "bot_genui_skills_view.rs",
 ];

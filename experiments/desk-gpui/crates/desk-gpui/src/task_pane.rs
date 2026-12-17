@@ -1649,17 +1649,19 @@ impl TaskListPane {
             .items_center()
             .gap(px(space::S1U))
             .when(usage.is_some(), |row| {
-                row.pr(px(space::S1U))
-                    .gap(px(space::S0_5U))
-                    .on_children_prepainted(move |bounds, _, _| {
-                        if let Some(probe) = &footer_probe
-                            && let Ok(mut map) = probe.lock()
-                            && let [settings, usage, ..] = bounds.as_slice()
-                        {
-                            map.insert("sidebar-footer-settings", *settings);
-                            map.insert("subscription-empty-usage", *usage);
-                        }
-                    })
+                row.pr(px(space::S1U)).gap(px(space::S0_5U)).when_some(
+                    footer_probe,
+                    |row, probe| {
+                        row.on_children_prepainted(move |bounds, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let [settings, usage, ..] = bounds.as_slice()
+                            {
+                                map.insert("sidebar-footer-settings", *settings);
+                                map.insert("subscription-empty-usage", *usage);
+                            }
+                        })
+                    },
+                )
             })
             .child(
                 crate::ui_components::render_navigation_item(
