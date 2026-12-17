@@ -12,7 +12,7 @@ import {
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Braces, ChevronDown, ChevronRight } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { MultiFileDiff } from "@/components/on-demand";
 import { Button } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -46,6 +46,13 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "navigate", label: "이동" },
   { id: "preview", label: "변경 미리보기" },
 ];
+
+const TAB_KEYS: Readonly<Record<string, (index: number) => number>> = {
+  ArrowRight: (index) => (index + 1) % TABS.length,
+  ArrowLeft: (index) => (index - 1 + TABS.length) % TABS.length,
+  Home: () => 0,
+  End: () => TABS.length - 1,
+};
 
 const SEVERITY: Record<number, string> = { 1: "오류", 2: "경고", 3: "정보", 4: "힌트" };
 
@@ -225,6 +232,9 @@ export function CodeIntelPanel({
   const contentNote = contentState === "ready" ? null : CONTENT_NOTE[contentState];
   const language = lspLanguageForPath(path);
   const regionId = useId();
+  const tabsId = useId();
+  const tabId = (id: Tab) => `${tabsId}-tab-${id}`;
+  const panelId = `${tabsId}-panel`;
   const lineId = useId();
   const columnId = useId();
   const theme = useResolvedTheme();
@@ -358,6 +368,15 @@ export function CodeIntelPanel({
   };
 
   const busy = pending !== null;
+  const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const move = TAB_KEYS[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const next = TABS[move(TABS.findIndex((t) => t.id === tab))];
+    if (!next) return;
+    setTab(next.id);
+    document.getElementById(tabId(next.id))?.focus();
+  };
   const previewRequest: LspReadRequest = {
     language,
     worktreeRoot,
@@ -384,7 +403,11 @@ export function CodeIntelPanel({
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center gap-[var(--s1u)] px-3 py-1.5 text-left font-medium text-[var(--fg2,var(--foreground))] hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
       >
-        {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        {open ? (
+          <ChevronDown className="size-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="size-3.5" aria-hidden="true" />
+        )}
         <Braces className="size-3.5" aria-hidden="true" />
         코드 분석
       </button>
@@ -433,10 +456,14 @@ export function CodeIntelPanel({
                 {TABS.map((t) => (
                   <button
                     key={t.id}
+                    id={tabId(t.id)}
                     type="button"
                     role="tab"
                     aria-selected={tab === t.id}
+                    aria-controls={panelId}
+                    tabIndex={tab === t.id ? 0 : -1}
                     onClick={() => setTab(t.id)}
+                    onKeyDown={onTabKey}
                     className={cn(
                       "rounded-[var(--r-sm)] px-2 py-0.5 text-3xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ring)]",
                       tab === t.id
@@ -449,305 +476,326 @@ export function CodeIntelPanel({
                 ))}
               </div>
 
-              {busy && (
-                <div role="status" className="flex items-center gap-[var(--s2u)]">
-                  <span className="text-[var(--fg3,var(--muted-foreground))]">
-                    {pending.label} 중…
-                  </span>
-                  <Button type="button" size="xs" variant="outline" onClick={cancel}>
-                    취소
-                  </Button>
-                </div>
-              )}
-              {failure && (
-                <p role="alert" className="break-words text-[var(--fg2,var(--foreground))]">
-                  {failureText(failure)}
-                  {failure.kind === "error" && failure.fallback
-                    ? " 파일 보기와 검색으로 계속할 수 있습니다."
-                    : ""}
-                </p>
-              )}
-
-              {tab === "diagnostics" && (
-                <div className="space-y-[var(--s2u)]">
-                  <Button
-                    type="button"
-                    size="xs"
-                    disabled={busy}
-                    onClick={() =>
-                      run("diagnostics", "진단", {}, (data) =>
-                        patchDoc({
-                          diagnostics: { supported: data.supported, items: data.diagnostics },
-                        }),
-                      )
-                    }
+              <div
+                id={panelId}
+                role="tabpanel"
+                aria-labelledby={tabId(tab)}
+                className="space-y-[var(--s2u)]"
+              >
+                {busy && (
+                  <div role="status" className="flex items-center gap-[var(--s2u)]">
+                    <span className="text-[var(--fg3,var(--muted-foreground))]">
+                      {pending.label} 중…
+                    </span>
+                    <Button type="button" size="xs" variant="outline" onClick={cancel}>
+                      취소
+                    </Button>
+                  </div>
+                )}
+                {failure && (
+                  <p
+                    role={failure.kind === "cancelled" ? "status" : "alert"}
+                    className="break-words text-[var(--fg2,var(--foreground))]"
                   >
-                    진단 실행
-                  </Button>
-                  {diagnostics &&
-                    (diagnostics.supported ? (
-                      <DiagnosticList
-                        items={diagnostics.items}
-                        content={sourceText}
-                        onSelect={(line) => onNavigate(path, line)}
-                      />
-                    ) : (
-                      <p>이 언어 서버는 진단을 지원하지 않아 결과가 불완전합니다.</p>
-                    ))}
-                </div>
-              )}
+                    {failureText(failure)}
+                    {failure.kind === "error" && failure.fallback
+                      ? " 파일 보기와 검색으로 계속할 수 있습니다."
+                      : ""}
+                  </p>
+                )}
 
-              {tab === "navigate" && (
-                <div className="space-y-[var(--s2u)]">
-                  {contentNote && (
-                    <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
-                      {contentNote}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap items-end gap-[var(--s2u)]">
-                    <div className="flex flex-col gap-[var(--s0_5u,2px)]">
-                      <label htmlFor={lineId} className="text-[var(--fg3,var(--muted-foreground))]">
-                        행
-                      </label>
-                      <Input
-                        id={lineId}
-                        type="number"
-                        min={1}
-                        inputMode="numeric"
-                        value={lineInput}
-                        disabled={!hasContent}
-                        onChange={(e) => setLineInput(e.target.value)}
-                        className="h-7 w-20"
-                      />
-                    </div>
-                    <div className="flex flex-col gap-[var(--s0_5u,2px)]">
-                      <label
-                        htmlFor={columnId}
-                        className="text-[var(--fg3,var(--muted-foreground))]"
-                      >
-                        열
-                      </label>
-                      <Input
-                        id={columnId}
-                        type="number"
-                        min={1}
-                        inputMode="numeric"
-                        value={columnInput}
-                        disabled={!hasContent}
-                        onChange={(e) => setColumnInput(e.target.value)}
-                        className="h-7 w-20"
-                      />
-                    </div>
+                {tab === "diagnostics" && (
+                  <div className="space-y-[var(--s2u)]">
                     <Button
                       type="button"
                       size="xs"
-                      disabled={busy || !hasContent}
+                      disabled={busy}
                       onClick={() =>
-                        run("definition", "정의 찾기", position(), (data) =>
-                          setLocations({
-                            title: "정의",
-                            items: data.locations,
-                            supported: data.supported,
-                            sourcePath: path,
-                            sourceText,
+                        run("diagnostics", "진단", {}, (data) =>
+                          patchDoc({
+                            diagnostics: { supported: data.supported, items: data.diagnostics },
                           }),
                         )
                       }
                     >
-                      정의로 이동
+                      진단 실행
                     </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={busy || !hasContent}
-                      onClick={() =>
-                        run(
-                          "references",
-                          "참조 찾기",
-                          { ...position(), includeDeclaration: true },
-                          (data) =>
+                    {diagnostics &&
+                      (diagnostics.supported ? (
+                        <DiagnosticList
+                          items={diagnostics.items}
+                          content={sourceText}
+                          onSelect={(line) => onNavigate(path, line)}
+                        />
+                      ) : (
+                        <p>이 언어 서버는 진단을 지원하지 않아 결과가 불완전합니다.</p>
+                      ))}
+                  </div>
+                )}
+
+                {tab === "navigate" && (
+                  <div className="space-y-[var(--s2u)]">
+                    {contentNote && (
+                      <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
+                        {contentNote}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-end gap-[var(--s2u)]">
+                      <div className="flex flex-col gap-[var(--s0_5u,2px)]">
+                        <label
+                          htmlFor={lineId}
+                          className="text-[var(--fg3,var(--muted-foreground))]"
+                        >
+                          행
+                        </label>
+                        <Input
+                          id={lineId}
+                          type="number"
+                          min={1}
+                          inputMode="numeric"
+                          value={lineInput}
+                          disabled={!hasContent}
+                          onChange={(e) => setLineInput(e.target.value)}
+                          className="h-7 w-20"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-[var(--s0_5u,2px)]">
+                        <label
+                          htmlFor={columnId}
+                          className="text-[var(--fg3,var(--muted-foreground))]"
+                        >
+                          열
+                        </label>
+                        <Input
+                          id={columnId}
+                          type="number"
+                          min={1}
+                          inputMode="numeric"
+                          value={columnInput}
+                          disabled={!hasContent}
+                          onChange={(e) => setColumnInput(e.target.value)}
+                          className="h-7 w-20"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={busy || !hasContent}
+                        onClick={() =>
+                          run("definition", "정의 찾기", position(), (data) =>
                             setLocations({
-                              title: "참조",
+                              title: "정의",
                               items: data.locations,
                               supported: data.supported,
                               sourcePath: path,
                               sourceText,
                             }),
-                        )
-                      }
-                    >
-                      참조 찾기
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() =>
-                        run("document_symbols", "기호 읽기", {}, (data) =>
-                          patchDoc({ symbols: data.symbols }),
-                        )
-                      }
-                    >
-                      기호 목록
-                    </Button>
-                  </div>
-                  {locations && (
-                    <div className="space-y-[var(--s1u)]">
-                      <div className="font-medium">
-                        {locations.title} {locations.supported ? `${locations.items.length}곳` : ""}
+                          )
+                        }
+                      >
+                        정의로 이동
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={busy || !hasContent}
+                        onClick={() =>
+                          run(
+                            "references",
+                            "참조 찾기",
+                            { ...position(), includeDeclaration: true },
+                            (data) =>
+                              setLocations({
+                                title: "참조",
+                                items: data.locations,
+                                supported: data.supported,
+                                sourcePath: path,
+                                sourceText,
+                              }),
+                          )
+                        }
+                      >
+                        참조 찾기
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          run("document_symbols", "기호 읽기", {}, (data) =>
+                            patchDoc({ symbols: data.symbols }),
+                          )
+                        }
+                      >
+                        기호 목록
+                      </Button>
+                    </div>
+                    {locations && (
+                      <div className="space-y-[var(--s1u)]">
+                        <div className="font-medium">
+                          {locations.title}{" "}
+                          {locations.supported ? `${locations.items.length}곳` : ""}
+                          {locations.sourcePath !== path && (
+                            <span className="ml-[var(--s2u)] break-all font-normal text-[var(--fg3,var(--muted-foreground))]">
+                              {`${locations.sourcePath}에서 찾은 결과`}
+                            </span>
+                          )}
+                        </div>
+                        {!locations.supported ? (
+                          <p>이 언어 서버는 이 기능을 지원하지 않아 결과가 불완전합니다.</p>
+                        ) : locations.items.length === 0 ? (
+                          <p className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</p>
+                        ) : (
+                          <ul aria-label={`${locations.title} 결과`}>
+                            {keyed(locations.items, (loc) => rangeKey(loc.path, loc.range)).map(
+                              ({ key, item: loc }) => (
+                                <li key={key}>
+                                  <button
+                                    type="button"
+                                    onClick={() => onNavigate(loc.path, loc.range.startLine + 1)}
+                                    className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left font-mono hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
+                                  >
+                                    {locationLabel(locations, loc)}
+                                  </button>
+                                </li>
+                              ),
+                            )}
+                          </ul>
+                        )}
                       </div>
-                      {!locations.supported ? (
-                        <p>이 언어 서버는 이 기능을 지원하지 않아 결과가 불완전합니다.</p>
-                      ) : locations.items.length === 0 ? (
-                        <p className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</p>
-                      ) : (
-                        <ul>
-                          {keyed(locations.items, (loc) => rangeKey(loc.path, loc.range)).map(
-                            ({ key, item: loc }) => (
+                    )}
+                    {symbols && (
+                      <ul aria-label="기호 목록">
+                        {symbols.length === 0 && (
+                          <li className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</li>
+                        )}
+                        {keyed(symbols, (s) => `${s.name}:${rangeKey(s.path, s.range)}`).map(
+                          ({ key, item: s }) => {
+                            const line = s.range.startLine + 1;
+                            const column = displayColumn(
+                              sourceText,
+                              s.range.startLine,
+                              s.range.startCharacter,
+                            );
+                            return (
                               <li key={key}>
                                 <button
                                   type="button"
-                                  onClick={() => onNavigate(loc.path, loc.range.startLine + 1)}
-                                  className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left font-mono hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
+                                  onClick={() => {
+                                    setLineInput(String(line));
+                                    if (column !== null) setColumnInput(String(column));
+                                    onNavigate(path, line);
+                                  }}
+                                  className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
                                 >
-                                  {locationLabel(locations, loc)}
+                                  {s.name}
+                                  <span className="ml-[var(--s2u)] font-mono text-[var(--fg3,var(--muted-foreground))]">
+                                    {lineColumnText(line, column)}
+                                  </span>
                                 </button>
                               </li>
-                            ),
-                          )}
-                        </ul>
-                      )}
-                    </div>
-                  )}
-                  {symbols && (
-                    <ul aria-label="기호 목록">
-                      {symbols.length === 0 && (
-                        <li className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</li>
-                      )}
-                      {keyed(symbols, (s) => `${s.name}:${rangeKey(s.path, s.range)}`).map(
-                        ({ key, item: s }) => {
-                          const line = s.range.startLine + 1;
-                          const column = displayColumn(
-                            sourceText,
-                            s.range.startLine,
-                            s.range.startCharacter,
-                          );
-                          return (
-                            <li key={key}>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setLineInput(String(line));
-                                  if (column !== null) setColumnInput(String(column));
-                                  onNavigate(path, line);
-                                }}
-                                className="w-full break-all rounded-[var(--r-sm)] px-[var(--s1u)] text-left hover:bg-[var(--s2,var(--muted))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
-                              >
-                                {s.name}
-                                <span className="ml-[var(--s2u)] font-mono text-[var(--fg3,var(--muted-foreground))]">
-                                  {lineColumnText(line, column)}
-                                </span>
-                              </button>
-                            </li>
-                          );
-                        },
-                      )}
-                    </ul>
-                  )}
-                </div>
-              )}
-
-              {tab === "preview" && !hasContent && contentNote && (
-                <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
-                  {contentNote}
-                </p>
-              )}
-              {tab === "preview" && hasContent && (
-                <div className="space-y-[var(--s2u)]">
-                  <p className="text-[var(--fg3,var(--muted-foreground))]">
-                    고친 내용을 서버에서 분석만 합니다. 파일에 쓰지 않습니다.
-                  </p>
-                  <textarea
-                    aria-label="미리보기 내용"
-                    value={draft}
-                    onChange={(e) => patchDoc({ draft: e.target.value })}
-                    spellCheck={false}
-                    className="block h-40 w-full resize-y rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--background))] p-[var(--s2u)] font-mono text-2xs"
-                  />
-                  {previewTooLarge && (
-                    <p role="alert" className="text-[var(--fg2,var(--foreground))]">
-                      {ERROR_TEXT.lsp_request_too_large}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap gap-[var(--s1u)]">
-                    <Button
-                      type="button"
-                      size="xs"
-                      disabled={busy || previewTooLarge}
-                      onClick={() => {
-                        const next = draft;
-                        const base = text;
-                        void run("diagnostics", "미리보기 분석", { bufferText: next }, (data) =>
-                          patchDoc({
-                            preview: {
-                              base,
-                              text: next,
-                              supported: data.supported,
-                              items: data.diagnostics,
-                            },
-                          }),
-                        );
-                      }}
-                    >
-                      미리보기 분석
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy || draft === text}
-                      onClick={() => {
-                        patchDoc({ draft: null, preview: null });
-                      }}
-                    >
-                      되돌리기
-                    </Button>
+                            );
+                          },
+                        )}
+                      </ul>
+                    )}
                   </div>
-                  {preview && previewStale && (
-                    <p role="status" className="text-[var(--fg2,var(--foreground))]">
-                      분석한 뒤 내용이 바뀌었습니다. 미리보기 분석을 다시 실행하세요.
+                )}
+
+                {tab === "preview" && !hasContent && contentNote && (
+                  <p role="note" className="text-[var(--fg3,var(--muted-foreground))]">
+                    {contentNote}
+                  </p>
+                )}
+                {tab === "preview" && hasContent && (
+                  <div className="space-y-[var(--s2u)]">
+                    <p className="text-[var(--fg3,var(--muted-foreground))]">
+                      고친 내용을 서버에서 분석만 합니다. 파일에 쓰지 않습니다.
                     </p>
-                  )}
-                  {preview && !previewStale && !preview.supported && (
-                    <p>이 언어 서버는 진단을 지원하지 않아 미리보기 결과를 보여 줄 수 없습니다.</p>
-                  )}
-                  {preview && !previewStale && preview.supported && (
-                    <div className="space-y-[var(--s2u)]">
-                      <DiagnosticList items={preview.items} content={preview.text} />
-                      {preview.text !== preview.base && (
-                        <div
-                          data-testid="lsp-virtual-diff"
-                          className="max-h-[30dvh] overflow-auto rounded-[var(--r-sm)] border border-[var(--line,var(--border))] scroll-thin"
-                        >
-                          <MultiFileDiff
-                            oldFile={{ name: path, contents: preview.base }}
-                            newFile={{ name: path, contents: preview.text }}
-                            options={{
-                              theme: { dark: "pierre-dark", light: "pierre-light" },
-                              themeType: theme,
-                              diffStyle: "unified",
-                              overflow: "wrap",
-                              disableFileHeader: true,
-                            }}
-                          />
-                        </div>
-                      )}
+                    <textarea
+                      aria-label="미리보기 내용"
+                      value={draft}
+                      onChange={(e) => patchDoc({ draft: e.target.value })}
+                      spellCheck={false}
+                      className="block h-40 w-full resize-y rounded-[var(--r-sm)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--background))] p-[var(--s2u)] font-mono text-2xs"
+                    />
+                    {previewTooLarge && (
+                      <p role="alert" className="text-[var(--fg2,var(--foreground))]">
+                        {ERROR_TEXT.lsp_request_too_large}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-[var(--s1u)]">
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={busy || previewTooLarge}
+                        onClick={() => {
+                          const next = draft;
+                          const base = text;
+                          void run("diagnostics", "미리보기 분석", { bufferText: next }, (data) =>
+                            patchDoc({
+                              preview: {
+                                base,
+                                text: next,
+                                supported: data.supported,
+                                items: data.diagnostics,
+                              },
+                            }),
+                          );
+                        }}
+                      >
+                        미리보기 분석
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy || draft === text}
+                        onClick={() => {
+                          patchDoc({ draft: null, preview: null });
+                        }}
+                      >
+                        되돌리기
+                      </Button>
                     </div>
-                  )}
-                </div>
-              )}
+                    {preview && previewStale && (
+                      <p role="status" className="text-[var(--fg2,var(--foreground))]">
+                        분석한 뒤 내용이 바뀌었습니다. 미리보기 분석을 다시 실행하세요.
+                      </p>
+                    )}
+                    {preview && !previewStale && !preview.supported && (
+                      <p>
+                        이 언어 서버는 진단을 지원하지 않아 미리보기 결과를 보여 줄 수 없습니다.
+                      </p>
+                    )}
+                    {preview && !previewStale && preview.supported && (
+                      <div className="space-y-[var(--s2u)]">
+                        <DiagnosticList items={preview.items} content={preview.text} />
+                        {preview.text !== preview.base && (
+                          <div
+                            data-testid="lsp-virtual-diff"
+                            className="max-h-[30dvh] overflow-auto rounded-[var(--r-sm)] border border-[var(--line,var(--border))] scroll-thin"
+                          >
+                            <MultiFileDiff
+                              oldFile={{ name: path, contents: preview.base }}
+                              newFile={{ name: path, contents: preview.text }}
+                              options={{
+                                theme: { dark: "pierre-dark", light: "pierre-light" },
+                                themeType: theme,
+                                diffStyle: "unified",
+                                overflow: "wrap",
+                                disableFileHeader: true,
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           ) : (
             <p role="status">이 파일의 언어 서버 정보를 찾을 수 없습니다.</p>

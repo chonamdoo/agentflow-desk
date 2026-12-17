@@ -683,6 +683,95 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
     }
   });
 
+  test("managed install proposal waits for desktop approval and the browser never approves or installs", async ({
+    browser,
+  }) => {
+    test.setTimeout(150_000);
+    const server = await startE2eServer({
+      useAfStub: true,
+      pinPath: true,
+      env: (base, env) => {
+        const toolDir = join(base, "lsp-tools");
+        mkdirSync(toolDir, { recursive: true });
+        const rest = (env.PATH ?? "")
+          .split(delimiter)
+          .filter((dir) => dir && !existsSync(join(dir, "rust-analyzer")));
+        return { ...env, PATH: [toolDir, ...rest].join(delimiter) };
+      },
+    });
+    try {
+      const sessionId = await setupProject(server, {
+        "Cargo.toml": CARGO_TOML,
+        "src/main.rs": MAIN_RS,
+        "src/util.rs": UTIL_RS,
+      });
+      await enableLsp(server);
+      const owner = {
+        authorization: `Bearer ${server.token}`,
+        "content-type": "application/json",
+      };
+      const previewRes = await fetch(`${server.url}/api/lsp/install/preview`, {
+        method: "POST",
+        headers: owner,
+        body: JSON.stringify({
+          language: "rust",
+          version: "2026-03-01",
+          source: {
+            officialProvider: "rust-lang/rust-analyzer",
+            httpsUrl:
+              "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-01/rust-analyzer",
+            sha256: "a".repeat(64),
+            sizeBytes: 128,
+          },
+        }),
+      });
+      const preview = (await previewRes.json()) as { proposal?: { approvalId?: string } };
+      expect(previewRes.status, JSON.stringify(preview)).toBe(200);
+      const approvalId = preview.proposal?.approvalId ?? "";
+      expect(approvalId).not.toBe("");
+
+      const { ctx, page } = await openFile(browser, server, sessionId, "src/main.rs");
+      const installCalls: string[] = [];
+      page.on("request", (req) => {
+        if (req.url().includes("/api/lsp/install")) installCalls.push(req.url());
+      });
+      const region = await openCodeIntel(page);
+      const card = region.getByRole("group", { name: "rust-analyzer 설치 안내" });
+      await expect(card).toBeVisible({ timeout: 15_000 });
+      await expect(card.getByText("데스크톱 앱 승인 대기")).toBeVisible();
+      await expect(card.getByRole("status")).toContainText("브라우저에서는 승인할 수 없습니다");
+      await expect(card.getByRole("button", { name: /승인/ })).toHaveCount(0);
+      await shot(page, "ls6-install-pending-approval.png");
+
+      const cancelRes = await fetch(`${server.url}/api/lsp/install/cancel`, {
+        method: "POST",
+        headers: owner,
+        body: JSON.stringify({ approvalId }),
+      });
+      expect(cancelRes.status).toBe(200);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.keyboard.press("Alt+2");
+      await page.getByRole("tab", { name: "폴더", exact: true }).first().click();
+      await selectFile(page, "src/main.rs");
+      const reopened = await openCodeIntel(page);
+      const cancelledCard = reopened.getByRole("group", { name: "rust-analyzer 설치 안내" });
+      await expect(cancelledCard.getByText("설치를 취소함")).toBeVisible({ timeout: 15_000 });
+      await expect(cancelledCard.getByRole("status")).toHaveCount(0);
+      await shot(page, "ls6-install-cancelled.png");
+      await cancelledCard.getByRole("button", { name: "다시 확인" }).click();
+      await expect(cancelledCard.getByText("설치를 취소함")).toHaveCount(0, { timeout: 15_000 });
+      await expect(cancelledCard.getByText("데스크톱 앱 승인 대기")).toHaveCount(0);
+      await expect(cancelledCard.getByRole("button", { name: "다시 확인" })).toBeEnabled();
+
+      const tools = join(server.home, "tools", "lsp", "rust-analyzer");
+      expect(existsSync(tools)).toBe(false);
+      expect(installCalls).toEqual([]);
+      await ctx.close();
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("remote ssh-attach viewer gets a read-only notice and no code analysis actions", async ({
     browser,
   }) => {
