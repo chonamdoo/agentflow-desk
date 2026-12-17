@@ -16,6 +16,74 @@ async function authenticate(page: Page) {
   expect(res.status()).toBeLessThan(300);
 }
 
+test("bundled v1.0 bot form keeps server values after reload without sending a submission", async ({
+  page,
+}) => {
+  await authenticate(page);
+  const headers = { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` };
+  const url = env("CODEDEN_E2E_URL");
+  const created = await page.request.post(`${url}/api/bots`, {
+    headers,
+    data: { displayName: "A2UI 카드 확인", role: "ops", kind: "assistant", autonomyLevel: 1 },
+  });
+  expect(created.ok()).toBe(true);
+  const bot = await created.json();
+  const id = bot.bot?.botId ?? bot.botId;
+  expect(id).toBeTruthy();
+  const path = `/bots/${encodeURIComponent(id)}`;
+  const surfaceId = "bundled-bot-form";
+  const result = await page.request.post(`${url}/api${path}/genui`, {
+    headers,
+    data: {
+      blockId: surfaceId,
+      content: {
+        messages: [
+          {
+            version: "1.0",
+            createSurface: {
+              surfaceId,
+              root: "root",
+              catalogId: "agentflow.a2ui.v1",
+              components: [
+                { id: "root", component: "Card", child: "col" },
+                { id: "col", component: "Column", children: ["title", "topic", "send"] },
+                { id: "title", component: "Text", text: "회의 준비" },
+                {
+                  id: "topic",
+                  component: "TextField",
+                  label: "안건",
+                  value: { "@path": "/topic" },
+                },
+                {
+                  id: "send",
+                  component: "Button",
+                  label: "보내기",
+                  action: { event: { name: "form.submit" } },
+                },
+              ],
+              dataModel: { topic: "전시 일정" },
+            },
+          },
+        ],
+      },
+    },
+  });
+  expect(result.status()).toBe(201);
+  const submissions: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/submit"))
+      submissions.push("submit");
+  });
+  await page.goto(url + path);
+  const input = page.locator('[data-slot="genui-form"] input[name="topic"]');
+  await expect(input).toHaveValue("전시 일정");
+  await page.reload();
+  await expect(input).toHaveValue("전시 일정");
+  await expect(page.getByTestId("bot-inline-approvals")).toHaveCount(0);
+  expect(submissions).toEqual([]);
+  await page.screenshot({ path: test.info().outputPath("bundled-form-replay.png") });
+});
+
 test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload persistence", async ({
   page,
 }) => {

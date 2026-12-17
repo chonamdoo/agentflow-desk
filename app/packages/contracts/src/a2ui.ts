@@ -526,6 +526,17 @@ export function normalizeA2UiComponentNode(raw: unknown): A2UiComponentNode | nu
   return { id, component, child, children, props };
 }
 
+function readComponentBatch(raw: unknown): Map<string, A2UiComponentNode> | null {
+  if (!Array.isArray(raw)) return null;
+  const batch = new Map<string, A2UiComponentNode>();
+  for (const entry of raw) {
+    const node = normalizeA2UiComponentNode(entry);
+    if (!node || batch.has(node.id)) return null;
+    batch.set(node.id, node);
+  }
+  return batch;
+}
+
 export function reduceA2UiMessages(messages: readonly unknown[]): {
   readonly surfaces: ReadonlyMap<string, A2UiSurfaceDocument>;
   readonly deleted: readonly string[];
@@ -542,6 +553,7 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
     }
   >();
   const deleted: string[] = [];
+  const rejected = new Set<string>();
 
   for (const raw of messages) {
     const env = parseA2UiServerMessage(raw);
@@ -551,12 +563,36 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
         ? env.payload.surfaceId.trim()
         : "default";
 
+    const version = raw && typeof raw === "object" && "version" in raw ? raw.version : undefined;
+    if (version !== undefined && version !== A2UI_SPEC_VERSION && version !== "0.9.1") {
+      surfaces.delete(surfaceId);
+      rejected.add(surfaceId);
+      continue;
+    }
     if (env.kind === "deleteSurface") {
       surfaces.delete(surfaceId);
+      rejected.add(surfaceId);
       deleted.push(surfaceId);
       continue;
     }
 
+    const creating = env.kind === "createSurface";
+    if (creating) rejected.delete(surfaceId);
+    if (rejected.has(surfaceId)) continue;
+    const dataModel = creating ? env.payload.dataModel : undefined;
+    const batch =
+      env.kind === "updateComponents" || (creating && env.payload.components !== undefined)
+        ? readComponentBatch(env.payload.components)
+        : undefined;
+    if (
+      batch === null ||
+      (dataModel !== undefined &&
+        (!dataModel || typeof dataModel !== "object" || Array.isArray(dataModel)))
+    ) {
+      surfaces.delete(surfaceId);
+      rejected.add(surfaceId);
+      continue;
+    }
     let state = surfaces.get(surfaceId);
     if (!state) {
       state = {
@@ -568,7 +604,11 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
       surfaces.set(surfaceId, state);
     }
 
-    if (env.kind === "createSurface") {
+    if (batch) {
+      for (const [id, node] of batch) state.components.set(id, node);
+    }
+    if (creating) {
+      if (dataModel !== undefined) state.dataModel = { ...dataModel };
       if (typeof env.payload.root === "string" && env.payload.root.trim().length > 0) {
         state.root = env.payload.root.trim();
       } else if (typeof env.payload.rootId === "string" && env.payload.rootId.trim().length > 0) {
@@ -579,12 +619,6 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
       }
       if (typeof env.payload.kind === "string") {
         state.kindHint = env.payload.kind;
-      }
-    } else if (env.kind === "updateComponents") {
-      const list = Array.isArray(env.payload.components) ? env.payload.components : [];
-      for (const rawNode of list) {
-        const node = normalizeA2UiComponentNode(rawNode);
-        if (node) state.components.set(node.id, node);
       }
     } else if (env.kind === "updateDataModel") {
       // Security boundary: updateDataModel mutates values ONLY and can never modify components.
@@ -637,10 +671,9 @@ export function extractA2UiSurface(raw: unknown): A2UiSurfaceDocument | null {
   if (!raw || typeof raw !== "object") return null;
   const record = raw as Record<string, unknown>;
 
-  if (Array.isArray(record.messages)) {
+  if (Array.isArray(record.messages) && record.messages.length > 0) {
     const reduced = reduceA2UiMessages(record.messages);
-    const first = reduced.surfaces.values().next().value;
-    if (first) return first;
+    return reduced.surfaces.values().next().value ?? null;
   }
 
   if (Array.isArray(record.components)) {
