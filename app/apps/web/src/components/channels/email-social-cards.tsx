@@ -1,7 +1,8 @@
-import { Mail, RefreshCw, Share2, ShieldAlert, Trash2, Wrench } from "lucide-react";
+import { Mail, RefreshCw, Share2, ShieldAlert, Wrench } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/design-system";
+import { useI18n } from "@/lib/i18n";
 import {
   type ConnectorGateState,
   deleteUnifiedConnector,
@@ -12,8 +13,10 @@ import {
   syncConnector,
   testUnifiedConnector,
 } from "./channels-api";
+import { DisconnectButton } from "./disconnect-button";
 
 export interface EmailSocialCardsProps {
+  readonly disconnectLocked?: boolean;
   readonly connectors: readonly ExternalConnectorStatus[];
   readonly mcpConnectors: readonly McpConnectorSummary[];
   readonly gate: ConnectorGateState | null;
@@ -56,12 +59,14 @@ function statePill(state: ExternalConnectorState | "unconnected"): {
 }
 
 export function EmailSocialCards({
+  disconnectLocked = false,
   connectors,
   mcpConnectors,
   gate,
   onOpenWizard,
   onReload,
 }: EmailSocialCardsProps) {
+  const { t } = useI18n();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
@@ -104,7 +109,8 @@ export function EmailSocialCards({
     setBanner(null);
     setBusyId(id);
     try {
-      await deleteUnifiedConnector(id);
+      const result = await deleteUnifiedConnector(id);
+      if (!result.ok) setBanner(t("channels.disconnect.changed"));
       await onReload();
     } catch (err) {
       setBanner(err instanceof Error ? err.message : "연결 해제 실패");
@@ -184,15 +190,15 @@ export function EmailSocialCards({
                       {existing ? "관리" : "연결하기"}
                     </Button>
                     {existing ? (
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        disabled={isBusy}
-                        onClick={() => void handleDisconnect(existing.id)}
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
+                      <DisconnectButton
+                        external={true}
+                        connector={existing}
+                        title={item.title}
+                        Icon={item.category === "email" ? Mail : Share2}
+                        disabled={disconnectLocked || Boolean(gate?.blocked) || busyId !== null}
+                        onManage={() => onOpenWizard(item.kind)}
+                        onDisconnect={handleDisconnect}
+                      />
                     ) : null}
                   </div>
                 </div>

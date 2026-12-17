@@ -1,4 +1,4 @@
-import { CheckCircle2, Copy, Plug, Send, ShieldCheck, ShieldOff, Unplug } from "lucide-react";
+import { CheckCircle2, Copy, Plug, Send, ShieldCheck, ShieldOff } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/design-system";
@@ -13,7 +13,10 @@ import {
   type MessengerProvider,
 } from "./channels-api";
 
+import { DisconnectButton } from "./disconnect-button";
+
 export interface ConnectorCardsProps {
+  readonly disconnectLocked: boolean;
   readonly connectors: readonly MessengerAdapterStatus[];
   readonly onConfigure: (
     provider: MessengerProvider,
@@ -108,6 +111,7 @@ function buildConfigPayload(
 }
 
 export function ConnectorCards({
+  disconnectLocked,
   connectors,
   onConfigure,
   onDisconnect,
@@ -160,7 +164,7 @@ export function ConnectorCards({
     }
   };
 
-  const handleDisconnect = async (provider: MessengerProvider, connectorId: string | null) => {
+  const handleDisconnect = async (provider: MessengerProvider, connectorId: string) => {
     setCardError(null);
     setBusyProvider(provider);
     try {
@@ -280,19 +284,15 @@ export function ConnectorCards({
                           : "Configure"}
                   </Button>
                   {connector.configured ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`${MESSENGER_PROVIDER_LABELS[connector.provider]} ${isKo ? "연결 해제" : "Disconnect"}`}
-                      data-testid={`connector-disconnect-btn-${connector.provider}`}
-                      onClick={() =>
-                        void handleDisconnect(connector.provider, connector.connectorId)
-                      }
-                      disabled={isBusy}
-                    >
-                      <Unplug className="size-3.5 text-fg3" />
-                    </Button>
+                    <DisconnectButton
+                      external={false}
+                      connector={connector}
+                      title={MESSENGER_PROVIDER_LABELS[connector.provider]}
+                      Icon={Plug}
+                      disabled={disconnectLocked || busyProvider !== null}
+                      onManage={() => openEditor(connector.provider)}
+                      onDisconnect={(id) => handleDisconnect(connector.provider, id)}
+                    />
                   ) : null}
                 </div>
               </div>

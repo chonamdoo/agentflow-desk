@@ -516,7 +516,7 @@ export function upsertUnifiedConnector(input: {
 }
 
 export function deleteUnifiedConnector(id: string) {
-  return requestConnectorJson<{ ok: true }>(`/${encodeURIComponent(id)}`, {
+  return requestConnectorJson<{ ok: boolean }>(`/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }

@@ -42,8 +42,18 @@
       "dark": "rgba(1,7,16,.63)"
     },
     "letterSpacing": -0.33,
+    "actionWeight": 670,
+    "labelSize": 13,
     "shadowOffset": 12,
     "shadowBlur": 36
+  },
+  "channelInbound": {
+    "maxWidth": 850,
+    "verticalInset": 18,
+    "labelGap": 7,
+    "inputHeight": 42,
+    "emptyInset": 13,
+    "textareaHeight": 90
   },
   "transcriptSearch": {
     "width": 750,
