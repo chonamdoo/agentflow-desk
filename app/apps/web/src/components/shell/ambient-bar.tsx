@@ -239,7 +239,7 @@ export function AmbientTopBar({
                 <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
                 <TodayUsageLink
                   enabled
-                  testId="connection-today"
+                  data-testid="connection-today"
                   onSelect={() => setConnectionOpen(false)}
                 />
                 <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
@@ -554,12 +554,12 @@ export function msUntilNextLocalMidnight(now: Date = new Date()): number {
 function TodayUsageLink({
   enabled,
   date,
-  testId,
+  "data-testid": testId,
   onSelect,
 }: {
   enabled: boolean;
   date?: { day: string; tzOffsetMinutes: number };
-  testId: string;
+  "data-testid": string;
   onSelect?: () => void;
 }) {
   const { t } = useI18n();
@@ -874,7 +874,7 @@ export function AmbientStatusFooter({
 
       <span className="flex-1" />
 
-      <TodayUsageLink enabled={shouldFetchQuota} date={todayWindow} testId="statusbar-today" />
+      <TodayUsageLink enabled={shouldFetchQuota} date={todayWindow} data-testid="statusbar-today" />
 
       <Link
         to="/inbox"

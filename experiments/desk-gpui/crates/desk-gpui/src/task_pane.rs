@@ -1423,7 +1423,7 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
 
 impl Render for TaskListPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_sidebar(window, cx, None)
+        self.render_sidebar(window, cx, None, None)
     }
 }
 
@@ -1433,6 +1433,7 @@ impl TaskListPane {
         window: &mut Window,
         cx: &mut Context<Self>,
         navigation: Option<(gpui::Div, ScrollHandle)>,
+        subscription_strip: Option<gpui::Div>,
     ) -> impl IntoElement + use<> {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
@@ -1633,7 +1634,9 @@ impl TaskListPane {
             .border_t_1()
             .border_color(rgba(palette.line))
             .px(px(space::S3U))
-            .py(px(space::S1U))
+            .when(subscription_strip.is_none(), |d| {
+                d.py(px(space::legacy::PX5))
+            })
             .flex()
             .items_center()
             .gap(px(space::S1U))
@@ -1663,26 +1666,26 @@ impl TaskListPane {
             })
             .child(utilities);
 
-        let footer = if let Some(version) = self.update_notice_version.as_deref() {
+        let update_notice = self.update_notice_version.as_deref().map(|version| {
             let on_open_notice = self
                 .on_open_update_notice
                 .clone()
                 .unwrap_or_else(|| self.callbacks.on_select_settings.clone());
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .child(crate::app_updates::render_sidebar_update_notice(
-                    version,
-                    palette,
-                    self.layout_probe.clone(),
-                    move || on_open_notice(),
-                ))
-                .child(footer)
-        } else {
-            footer
-        };
+            crate::app_updates::render_sidebar_update_notice(
+                version,
+                palette,
+                self.layout_probe.clone(),
+                move || on_open_notice(),
+            )
+        });
+        let footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .children(update_notice)
+            .child(footer)
+            .children(subscription_strip);
 
         let viewport_height: f32 = window.viewport_size().height.into();
         let density = sidebar_density_for_viewport(viewport_height);

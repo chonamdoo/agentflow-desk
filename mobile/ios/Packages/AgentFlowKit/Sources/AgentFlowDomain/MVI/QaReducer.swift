@@ -28,6 +28,7 @@ public struct QaState: Sendable, Equatable {
     public var isSubmitting: Bool
     public var errorMessage: String?
     public var refusalCode: String?
+    fileprivate var errorRequestId: String?
 
     public init(
         requests: [QaRequest] = [],
@@ -124,6 +125,17 @@ public struct QaState: Sendable, Equatable {
         }
     }
 
+    public func errorMessage(for requests: [QaRequest]) -> String? {
+        guard let errorRequestId else { return errorMessage }
+        return requests.contains { $0.requestId == errorRequestId } ? errorMessage : nil
+    }
+
+    fileprivate mutating func clearError() {
+        errorMessage = nil
+        refusalCode = nil
+        errorRequestId = nil
+    }
+
     public func displayedAttempt(for request: QaRequest, platform: QaPlatform) -> QaAttempt? {
         if let chosen = selectedAttemptByPlatform[platform],
            let match = request.attempt(for: platform, number: chosen) {
@@ -144,7 +156,7 @@ public enum QaIntent: Sendable, Equatable {
     case resumeFromBackgroundOrReconnect
     case requestsLoaded([QaRequest])
     case requestLoaded(QaRequest)
-    case loadFailed(code: String?, message: String)
+    case loadFailed(code: String?, message: String, requestId: String? = nil)
     case selectFilter(QaListFilter)
     case selectRequest(requestId: String, afRun: String, platform: QaPlatform?, attempt: Int?)
     case selectAttempt(platform: QaPlatform, attempt: Int)
@@ -154,7 +166,7 @@ public enum QaIntent: Sendable, Equatable {
     case cancel(requestId: String, platform: QaPlatform, attempt: Int)
     case rerun(requestId: String, platform: QaPlatform)
     case attemptUpdated(QaAttempt)
-    case mutationFailed(code: String?, message: String)
+    case mutationFailed(code: String?, message: String, requestId: String? = nil)
     case clearError
 }
 
@@ -199,8 +211,7 @@ public struct QaReducer: MviReducer {
 
         case .load(let projectId, let afRun):
             next.isLoading = true
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(state: next, effects: [.fetchQaRequests(projectId: projectId, afRun: afRun)])
 
         case .restoreResumeAnchor:
@@ -242,15 +253,13 @@ public struct QaReducer: MviReducer {
             if let online = requests.compactMap(\.nodeOnline).last {
                 next.nodeOnline = online
             }
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(state: next)
 
         case .requestLoaded(let request):
             next.isLoading = false
             next.isSubmitting = false
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             if let online = request.nodeOnline {
                 next.nodeOnline = online
             }
@@ -273,7 +282,8 @@ public struct QaReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .loadFailed(let code, let message):
+        case .loadFailed(let code, let message, let requestId):
+            next.errorRequestId = requestId
             next.isLoading = false
             next.refusalCode = code
             next.errorMessage = code.map { UserFacingCopy.refusalMessageKo(code: $0, fallback: message) } ?? message
@@ -326,8 +336,7 @@ public struct QaReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isSubmitting = true
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(
                 state: next,
                 effects: [.approveQaRequest(requestId: request.requestId, expectedPayloadSha256: request.payloadSha256)]
@@ -341,8 +350,7 @@ public struct QaReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isSubmitting = true
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(
                 state: next,
                 effects: [.discardQaRequest(requestId: request.requestId)]
@@ -354,8 +362,7 @@ public struct QaReducer: MviReducer {
             }
             guard !next.isSubmitting else { return ReduceResult(state: next) }
             next.isSubmitting = true
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(
                 state: next,
                 effects: [.cancelQaAttempt(requestId: requestId, platform: platform, attempt: attempt)]
@@ -367,8 +374,7 @@ public struct QaReducer: MviReducer {
             }
             guard !next.isSubmitting else { return ReduceResult(state: next) }
             next.isSubmitting = true
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(
                 state: next,
                 effects: [.rerunQaPlatform(requestId: requestId, platform: platform)]
@@ -376,8 +382,7 @@ public struct QaReducer: MviReducer {
 
         case .attemptUpdated(let updated):
             next.isSubmitting = false
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             if let idx = next.requests.firstIndex(where: { $0.requestId == updated.requestId }) {
                 next.requests[idx] = next.requests[idx].replacing(attempt: updated)
             }
@@ -391,20 +396,21 @@ public struct QaReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .mutationFailed(let code, let message):
+        case .mutationFailed(let code, let message, let requestId):
+            next.errorRequestId = requestId
             next.isSubmitting = false
             next.refusalCode = code
             next.errorMessage = code.map { UserFacingCopy.refusalMessageKo(code: $0, fallback: message) } ?? message
             return ReduceResult(state: next)
 
         case .clearError:
-            next.errorMessage = nil
-            next.refusalCode = nil
+            next.clearError()
             return ReduceResult(state: next)
         }
     }
 
     private func refuseReadonly(_ state: inout QaState) -> ReduceResult<QaState, QaEffect> {
+        state.errorRequestId = nil
         state.refusalCode = "mobile_scope_denied"
         state.errorMessage = UserFacingCopy.refusalMessageKo(code: "mobile_scope_denied", fallback: "")
         return ReduceResult(state: state)

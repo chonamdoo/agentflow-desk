@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 async function assertUnlocked(page: Page) {
   const status = await page.evaluate(async () => {
@@ -29,7 +30,7 @@ async function switchProductTheme(
 ) {
   const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
   if ((target === "dark" && !isDark) || (target === "light" && isDark)) {
-    const toggleBtn = page
+    const toggleBtn = (await openSidebarActions(page))
       .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });

@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 const phase = process.env.MATCHED_PHASE === "before" ? "before" : "after";
 const outDir = process.env.MATCHED_OUT_DIR;
@@ -96,7 +97,9 @@ exit 0
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(server.launchUrl, { waitUntil: "networkidle" });
       if (theme === "light") {
-        const lightBtn = page.getByRole("button", { name: /라이트 테마|Light theme/i });
+        const lightBtn = (await openSidebarActions(page)).getByRole("button", {
+          name: /라이트 테마|Light theme/i,
+        });
         await expect(lightBtn).toBeVisible({ timeout: 10000 });
         await lightBtn.click();
         await expect(page.locator("html")).not.toHaveClass(/\bdark\b/);

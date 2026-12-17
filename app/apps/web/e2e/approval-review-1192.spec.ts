@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { makeTempRepo, startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -127,7 +128,7 @@ async function switchProductTheme(
     document.documentElement.classList.contains("dark"),
   );
   if ((target === "dark" && !isDarkNow) || (target === "light" && isDarkNow)) {
-    const toggleBtn = widePage
+    const toggleBtn = (await openSidebarActions(widePage))
       .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
       .first();
     await expect(toggleBtn).toBeVisible({ timeout: 10_000 });

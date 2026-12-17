@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 async function assertUnlocked(page: Page) {
   const status = await page.evaluate(async () => {
@@ -57,8 +58,8 @@ async function switchProductTheme(
   await openMobileDrawerIfNeeded(page, isTouch);
   const isDark = await page.evaluate(() => document.documentElement.classList.contains("dark"));
   if ((target === "dark" && !isDark) || (target === "light" && isDark)) {
-    const toggleBtn = page
-      .getByTestId("app-sidebar")
+    const controls = await openSidebarActions(page);
+    const toggleBtn = controls
       .getByRole("button", { name: /^(라이트 테마|다크 테마|Light theme|Dark theme)$/i })
       .first();
     await toggleBtn.scrollIntoViewIfNeeded();

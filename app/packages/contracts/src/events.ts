@@ -152,6 +152,44 @@ export const BotPageUpdatedPayload = z
   .strict();
 export type BotPageUpdatedPayload = z.infer<typeof BotPageUpdatedPayload>;
 
+const memoryNoteRef = {
+  botId: z.string().min(1),
+  noteId: z.string().min(1),
+  rev: z.int().positive(),
+};
+const memoryGeneration = z.int().nonnegative();
+
+const BotMemoryChangedPayload = z.discriminatedUnion("action", [
+  z.strictObject({
+    ...memoryNoteRef,
+    action: z.enum(["append", "update", "unforget"]),
+    memoryGeneration,
+  }),
+  z.strictObject({
+    ...memoryNoteRef,
+    action: z.literal("propose"),
+    status: z.enum(["pending", "quarantined"]),
+  }),
+  z.strictObject({
+    ...memoryNoteRef,
+    action: z.literal("approve"),
+    provenance: z.enum(["owner", "verified"]),
+    memoryGeneration,
+  }),
+]);
+
+const BotMemoryForgottenPayload = z.strictObject({
+  ...memoryNoteRef,
+  forgottenAt: z.int().nonnegative(),
+  memoryGeneration,
+});
+
+const BotMemoryExpiredPayload = z.strictObject({
+  botId: memoryNoteRef.botId,
+  expiredNoteIds: z.array(memoryNoteRef.noteId).min(1),
+  memoryGeneration,
+});
+
 /**
  * A bot-drawn UI block (form, progress group, ...). `content` is the AG-UI activity content the
  * server built from the validated block; it never carries approval or authority chrome.
@@ -336,6 +374,9 @@ export const BOT_EVENT_PAYLOADS = {
   "bot.deliverable_sealed": BotDeliverableSealedPayload,
   "bot.workflow_updated": BotWorkflowUpdatedPayload,
   "bot.page_updated": BotPageUpdatedPayload,
+  "bot.memory.changed": BotMemoryChangedPayload,
+  "bot.memory.forgotten": BotMemoryForgottenPayload,
+  "bot.memory.expired": BotMemoryExpiredPayload,
   "bot.genui_block": BotGenUiBlockPayload,
   "bot.chat.delta": BotChatDeltaPayload,
   "bot.chat.done": BotChatDonePayload,
@@ -353,6 +394,9 @@ export const BOT_EVENT_TYPES = [
   "bot.deliverable_sealed",
   "bot.workflow_updated",
   "bot.page_updated",
+  "bot.memory.changed",
+  "bot.memory.forgotten",
+  "bot.memory.expired",
   "bot.genui_block",
   "bot.chat.delta",
   "bot.chat.done",
@@ -422,6 +466,21 @@ export const BotRealtimeEvent = z.discriminatedUnion("type", [
       ts: Timestamp,
     })
     .strict(),
+  z.strictObject({
+    type: z.literal("bot.memory.changed"),
+    payload: BotMemoryChangedPayload,
+    ts: Timestamp,
+  }),
+  z.strictObject({
+    type: z.literal("bot.memory.forgotten"),
+    payload: BotMemoryForgottenPayload,
+    ts: Timestamp,
+  }),
+  z.strictObject({
+    type: z.literal("bot.memory.expired"),
+    payload: BotMemoryExpiredPayload,
+    ts: Timestamp,
+  }),
   z
     .object({
       type: z.literal("bot.genui_block"),
@@ -794,6 +853,9 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("bot.deliverable_sealed", BOT_EVENT_PAYLOADS["bot.deliverable_sealed"]),
   globalEvent("bot.workflow_updated", BOT_EVENT_PAYLOADS["bot.workflow_updated"]),
   globalEvent("bot.page_updated", BOT_EVENT_PAYLOADS["bot.page_updated"]),
+  globalEvent("bot.memory.changed", BOT_EVENT_PAYLOADS["bot.memory.changed"]),
+  globalEvent("bot.memory.forgotten", BOT_EVENT_PAYLOADS["bot.memory.forgotten"]),
+  globalEvent("bot.memory.expired", BOT_EVENT_PAYLOADS["bot.memory.expired"]),
   globalEvent("bot.genui_block", BOT_EVENT_PAYLOADS["bot.genui_block"]),
   globalEvent("bot.chat.delta", BOT_EVENT_PAYLOADS["bot.chat.delta"]),
   globalEvent("bot.chat.done", BOT_EVENT_PAYLOADS["bot.chat.done"]),

@@ -50,7 +50,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: capability_hidden_models,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs"],
+        sources: &["settings_pane.rs", "ui_components/choice_menu.rs"],
         expect: Some(|| {
             super::sv(&[
                 "!id:settings-utility-model-section",
@@ -66,8 +66,19 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: enabled_models,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs"],
+        sources: &["settings_pane.rs", "ui_components/choice_menu.rs"],
         expect: Some(|| super::sv(&["id:settings-utility-model-section", "보조(Utility) 모델"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::SettingsGeneral,
+        state: "review-outcomes",
+        class: StateClass::Typical,
+        build: review_outcomes,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["review_outcomes.rs"],
+        expect: Some(|| super::sv(&["관찰 완료", "관찰 중", "확인 필요", "12"])),
         min_nodes: None,
     },
     GalleryEntry {
@@ -127,6 +138,22 @@ fn capability_hidden_models(fx: &mut FixtureCx) -> GalleryView {
 
 fn enabled_models(fx: &mut FixtureCx) -> GalleryView {
     build_settings_view(fx, SettingsTab::Models, super::all_available_caps())
+}
+
+fn review_outcomes(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let palette = crate::theme::ThemePalette::for_mode(theme);
+    let scroll = ScrollHandle::new();
+    let stats = json!({"small":{"eligible":9},"large":{"eligible":3},"pending":2});
+    let rows = [json!({"owner_verdict": null})];
+    Box::new(move || {
+        super::centered_scroll(
+            "gallery-review-outcomes",
+            &scroll,
+            theme,
+            crate::review_outcomes::review_stats(palette, &stats, &rows),
+        )
+    })
 }
 
 fn enabled_code_review(fx: &mut FixtureCx) -> GalleryView {

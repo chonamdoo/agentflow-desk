@@ -1230,7 +1230,7 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
-                        dispatch(.loadFailed(code: code, message: message))
+                        dispatch(.loadFailed(code: code, message: message, requestId: requestId))
                     }
                 case .approveQaRequest(let requestId, let expectedPayloadSha256):
                     do {
@@ -1238,7 +1238,7 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
-                        dispatch(.mutationFailed(code: code, message: message))
+                        dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .discardQaRequest(let requestId):
                     do {
@@ -1246,7 +1246,7 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
-                        dispatch(.mutationFailed(code: code, message: message))
+                        dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .cancelQaAttempt(let requestId, let platform, let attempt):
                     do {
@@ -1254,7 +1254,7 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
-                        dispatch(.mutationFailed(code: code, message: message))
+                        dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 case .rerunQaPlatform(let requestId, let platform):
                     do {
@@ -1262,7 +1262,7 @@ public final class AppStores {
                     } catch {
                         notifyIfUnauthorized(error)
                         let (code, message) = extractRefusal(error)
-                        dispatch(.mutationFailed(code: code, message: message))
+                        dispatch(.mutationFailed(code: code, message: message, requestId: requestId))
                     }
                 }
             }

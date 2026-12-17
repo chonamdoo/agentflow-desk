@@ -159,7 +159,7 @@
       "id": "done",
       "group": "status",
       "symbols": { "css": "--done", "rust": "done", "kotlin": "done", "swift": "done" },
-      "light": { "web": "#08725e", "gpui": "#08725e", "android": "#007F43", "ios": "#0D6E3B" },
+      "light": { "web": "#08725e", "gpui": "#086d5a", "android": "#007F43", "ios": "#0D6E3B" },
       "dark": { "web": "#6fe1c5", "gpui": "#6fe1c5", "android": "#62D99B", "ios": "#6DD4A0" }
     },
     {

@@ -51,10 +51,12 @@ test("the sidebar truncates long titles and keeps trailing details at its narrow
   await page.setViewportSize({ width: 1000, height: 800 });
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
   await api(page, "POST", "/setup/complete");
+  await api(page, "PATCH", "/settings", { automations: { enabled: true } });
   const project = await projectId(page);
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project,
-    provider: "fake",
+    role: "agent",
+    provider: "claude",
     purpose: LONG_TITLE,
     workKey: `task:e2e-narrow-${Date.now()}`,
   });
@@ -87,11 +89,10 @@ test("the sidebar truncates long titles and keeps trailing details at its narrow
     expect(await endsBefore(age, right)).toBe(true);
   });
 
-  await test.step("the PM badge and the automations count stay inside the sidebar", async () => {
-    const pm = group.getByRole("link", { name: /Project manager/ });
-    const badge = pm.getByText("PM", { exact: true });
-    await expect(badge).toBeVisible();
-    expect(await endsBefore(badge, right)).toBe(true);
+  await test.step("the project link and the automations count stay inside the sidebar", async () => {
+    const projectLink = group.locator(`a[href="/projects/${project}"]`);
+    await expect(projectLink).toBeVisible();
+    expect(await endsBefore(projectLink, right)).toBe(true);
     const on = group.getByTestId("sidebar-automations-on");
     await expect(on).toBeVisible();
     expect(await endsBefore(on, right)).toBe(true);
@@ -108,7 +109,9 @@ test("the sidebar truncates long titles and keeps trailing details at its narrow
   });
 
   await test.step("the thread header truncates the title instead of overflowing", async () => {
-    const header = page.locator("main header").first();
+    const header = page
+      .locator("main header")
+      .filter({ has: page.getByRole("heading", { level: 1 }) });
     const title = header.getByRole("heading", { level: 1 });
     await expect(title).toHaveText(LONG_TITLE);
     await expect.poll(() => isTruncated(title)).toBe(true);

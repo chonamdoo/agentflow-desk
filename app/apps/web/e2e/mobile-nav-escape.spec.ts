@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
-test.use({ hasTouch: true });
+test.use({ hasTouch: true, colorScheme: "dark" });
 
 test("closes mobile-nav on a single Escape press after toggling theme inside the drawer", async ({
   page,
@@ -38,7 +39,9 @@ test("closes mobile-nav on a single Escape press after toggling theme inside the
     await expect(menuBtn).toBeVisible();
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    const desktopThemeBtn = page.getByRole("button", { name: /다크 테마|Dark theme/i });
+    const desktopThemeBtn = (await openSidebarActions(page)).getByRole("button", {
+      name: /다크 테마|Dark theme/i,
+    });
     await expect(desktopThemeBtn).toBeVisible({ timeout: 10000 });
     await desktopThemeBtn.focus();
     await expect(page.locator('[data-slot="tooltip-content"]')).toBeVisible({ timeout: 5000 });

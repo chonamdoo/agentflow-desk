@@ -8,8 +8,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasStateDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -276,6 +281,19 @@ class ApprovalFreshnessNonDetailSurfacesTest {
         )
     }
 
+    private fun assertApprovalBadge(pending: Boolean) {
+        val tab = isSelectable() and hasText("확인")
+        composeRule.onAllNodesWithText("1").assertCountEquals(0)
+        if (pending) {
+            composeRule.onNode(tab and hasStateDescription("대기 중 1건")).assertIsDisplayed()
+            composeRule.onNodeWithText("1", useUnmergedTree = true).assertIsDisplayed()
+        } else {
+            val noCount = SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription)
+            composeRule.onNode(tab and noCount).assertIsDisplayed()
+            composeRule.onAllNodesWithText("1", useUnmergedTree = true).assertCountEquals(0)
+        }
+    }
+
     @Test
     fun renderedTabBarHomeScreenAndBotThreadHideStaleApprovalsDuringDisconnectAndRetry() {
         val approval = sampleApproval()
@@ -337,7 +355,7 @@ class ApprovalFreshnessNonDetailSurfacesTest {
             }
         }
 
-        composeRule.onNodeWithText("1").assertIsDisplayed()
+        assertApprovalBadge(pending = true)
 
         screenMode = 1
         composeRule.waitForIdle()
@@ -369,11 +387,11 @@ class ApprovalFreshnessNonDetailSurfacesTest {
 
         screenMode = 0
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("1").assertCountEquals(0)
+        assertApprovalBadge(pending = false)
 
         homeState = HomeReducer.reduce(homeState, HomeUiIntent.Refresh).state
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("1").assertCountEquals(0)
+        assertApprovalBadge(pending = false)
 
         screenMode = 1
         composeRule.waitForIdle()
@@ -397,7 +415,7 @@ class ApprovalFreshnessNonDetailSurfacesTest {
 
         screenMode = 0
         composeRule.waitForIdle()
-        composeRule.onAllNodesWithText("1").assertCountEquals(0)
+        assertApprovalBadge(pending = false)
 
         screenMode = 1
         composeRule.waitForIdle()
@@ -406,6 +424,31 @@ class ApprovalFreshnessNonDetailSurfacesTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("빌드 실행 중").assertIsDisplayed()
         composeRule.onAllNodesWithText("slack.send → C_TEST").assertCountEquals(0)
+
+        val fresh = approval.copy(
+            approvalId = "apr-new",
+            cardId = "apr:apr-new",
+            descriptor = approval.descriptor.copy(target = "C_NEW"),
+        )
+        homeState = HomeReducer.reduce(
+            homeState,
+            HomeUiIntent.SnapshotLoaded(snapshot(listOf(fresh), listOf(working))),
+        ).state
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("확인 1 · 작업 1").assertIsDisplayed()
+        composeRule.onNodeWithText("slack.send → C_NEW").assertIsDisplayed()
+        composeRule.onAllNodesWithText("slack.send → C_TEST").assertCountEquals(0)
+
+        screenMode = 0
+        composeRule.waitForIdle()
+        assertApprovalBadge(pending = true)
+
+        screenMode = 2
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("확인 대기").assertIsDisplayed()
+        composeRule.onNodeWithText("slack.send").assertIsDisplayed()
+        composeRule.onNodeWithText("C_NEW").assertIsDisplayed()
+        composeRule.onAllNodesWithText("C_TEST").assertCountEquals(0)
     }
 
     @Test
