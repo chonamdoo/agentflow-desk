@@ -24,15 +24,6 @@ public struct BriefingView: View {
     private let onOpenWorkflow: () -> Void
     private let onOpenConnections: () -> Void
     private let onOpenDiagnostics: () -> Void
-    @State private var showingRecent = false
-    private enum ProjectAction: Identifiable {
-        case work
-        case newSession
-
-        var id: Self { self }
-    }
-
-    @State private var choosingFor: ProjectAction?
     private let onOpenProjectSession: (String, String, String) -> Void
     private let onOpenQa: () -> Void
     private let onOpenNotifications: () -> Void
@@ -56,14 +47,12 @@ public struct BriefingView: View {
     @State private var quickAccessPresented = false
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
-    @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
     @State private var browsingMaterials = false
     @State private var focusComposerAfterTargetDismiss = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
     @AppStorage("home.showSuggestions") private var suggestions = true
-    @State private var pendingQuickAccessAction: HomeQuickAccessAction?
     @State private var attentionExpanded = false
 
     public init(
@@ -253,36 +242,6 @@ public struct BriefingView: View {
                             focusComposerAfterTargetDismiss = project == nil
                         }
                     }
-                    .sheet(item: $choosingFor) { action in
-                        ProjectChooser(store: projects, connection: connection, selected: nil, home: false, allowsAll: false) { project in
-                            if let project { open(action, for: project) }
-                        }
-                    }
-                    .sheet(isPresented: $showingRecent) {
-                        NavigationStack {
-                            let recent = projects.state.projects.flatMap { project in
-                                project.sessions.filter { !$0.isArchived && $0.projectId == project.id }.map { ($0, project) }
-                            }.sorted { ($0.0.updatedAt ?? .distantPast) > ($1.0.updatedAt ?? .distantPast) }
-                            List {
-                                if recent.isEmpty { Text("최근 대화가 없습니다.") }
-                                ForEach(recent, id: \.0.id) { session, project in
-                                    Button {
-                                        showingRecent = false
-                                        onOpenProjectSession(project.id, project.name, session.id)
-                                    } label: {
-                                        NavRowLabel(title: session.title, subtitle: project.name)
-                                    }
-                                }
-                            }
-                            .navigationTitle("최근 대화")
-                        }
-                    }
-                    .sheet(isPresented: $searching) {
-                        TranscriptSearch(store: projects, connection: connection) { session, project in
-                            searching = false
-                            onOpenProjectSession(project.id, project.name, session.id)
-                        }
-                    }
                 }
 
                 let allowsHomeAttachments = HomeComposerStateHelper.allowsHomeAttachments(
@@ -418,8 +377,6 @@ public struct BriefingView: View {
             }
         }
         .onChange(of: DirectoryScope(connection.state)) { _, _ in
-            choosingFor = nil
-            pendingQuickAccessAction = nil
             quickAccessPresented = false
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
@@ -442,39 +399,35 @@ public struct BriefingView: View {
             guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
             await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
-        .accessibilityHidden(quickAccessPresented)
-        .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
-            HomeQuickAccessSheet(
-                items: HomeQuickAccessItem.items(
-                    unreadCount: unreadCount,
-                    qaPendingCount: qaPendingCount,
-                    estopActive: estopActive,
-                    activeHostLabel: connection.state.activeProfile?.label
-                ),
-                activeHostLabel: connection.state.activeProfile?.label,
-                onSelect: { action in
-                    pendingQuickAccessAction = action
-                    quickAccessPresented = false
-                },
-                onClose: {
-                    quickAccessPresented = false
-                },
-                projects: projects?.state.projects ?? [],
-                onTarget: state.isSending ? nil : { project in
-                    target(project)
-                    quickAccessPresented = false
-                    composerFocused = false
-                },
-                installedVersion: appUpdates?.state.installed.version ?? InstalledAppIdentity.current().version,
-                availableUpdateVersion: appUpdates?.state.availableSnapshot?.latestVersion,
-                onOpenAppUpdates: {
-                    pendingOpenUpdatesAfterQuickAccess = true
-                    quickAccessPresented = false
-                },
-                selectedAccount: state.selectedModel?.accountId,
-                workspaceAvailable: isConnected && projects != nil
-            )
-        }
+        .modifier(WorkspaceDrawer(
+            quickAccessPresented: $quickAccessPresented,
+            searching: $searching,
+            onTarget: { target($0) },
+            orchestrator: orchestrator,
+            connection: connection,
+            projects: projects,
+            appUpdates: appUpdates,
+            unreadCount: unreadCount,
+            qaPendingCount: qaPendingCount,
+            estopActive: estopActive,
+            onOpenConfirmations: onOpenConfirmations,
+            onOpenProjects: onOpenProjects,
+            onOpenWork: onOpenWork,
+            onOpenWorkflow: onOpenWorkflow,
+            onOpenConnections: onOpenConnections,
+            onOpenDiagnostics: onOpenDiagnostics,
+            onOpenProjectSession: onOpenProjectSession,
+            onOpenQa: onOpenQa,
+            onOpenNotifications: onOpenNotifications,
+            onOpenHalt: onOpenHalt,
+            onOpenSettings: onOpenSettings,
+            onNewSession: onNewSession,
+            onOpenBots: onOpenBots,
+            onOpenSchedules: onOpenSchedules,
+            onOpenUsage: onOpenUsage,
+            onOpenAppUpdates: onOpenAppUpdates,
+            onPair: onPair
+        ))
         .sheet(isPresented: $deviceUpdateMenuPresented, onDismiss: executePendingDeviceUpdateAction) {
             DeviceUpdateMenuSheet(
                 installed: appUpdates?.state.installed ?? InstalledAppIdentity.current(),
@@ -825,66 +778,6 @@ public struct BriefingView: View {
             onPair()
         case .openSettings:
             onOpenSettings()
-        }
-    }
-
-    private func open(_ action: ProjectAction, for project: ProjectSummary) {
-        switch action {
-        case .work: onOpenWork(project.id)
-        case .newSession: onNewSession(project)
-        }
-    }
-
-    private func executePendingQuickAccess() {
-        if pendingOpenUpdatesAfterQuickAccess {
-            pendingOpenUpdatesAfterQuickAccess = false
-            onOpenAppUpdates()
-            return
-        }
-        guard let action = pendingQuickAccessAction else { return }
-        pendingQuickAccessAction = nil
-        switch action {
-        case .recent:
-            if connection.state.activeProfile == nil { onPair() }
-            else if projects != nil { showingRecent = true }
-            else { onOpenProjects() }
-        case .workflow:
-            onOpenWorkflow()
-        case .connections:
-            onOpenConnections()
-        case .diagnostics:
-            onOpenDiagnostics()
-        case .changes, .compose, .newTask:
-            guard connection.state.activeProfile != nil else { onPair(); return }
-            guard let projects else { onOpenProjects(); return }
-            let intent: ProjectAction = action == .changes ? .work : .newSession
-            if let project = projects.state.projects.first(where: { $0.id == orchestrator.state.selectedProjectId }) {
-                open(intent, for: project)
-            } else {
-                choosingFor = intent
-            }
-        case .search:
-            searching = true
-        case .bots:
-            onOpenBots()
-        case .approvals:
-            onOpenConfirmations()
-        case .schedules:
-            onOpenSchedules()
-        case .usage:
-            onOpenUsage()
-        case .projects:
-            onOpenProjects()
-        case .qa:
-            onOpenQa()
-        case .notifications:
-            onOpenNotifications()
-        case .halt:
-            onOpenHalt()
-        case .settings:
-            onOpenSettings()
-        case .pair:
-            onPair()
         }
     }
 

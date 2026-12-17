@@ -6,6 +6,20 @@ import XCTest
 
 final class WorkspaceNavigationTests: XCTestCase {
     @MainActor
+    func testProjectDrawerSwitchAndBackStayOnTheOriginatingTab() {
+        let router = AppRouter()
+        router.push(.projectWork(projectId: "one"))
+        router.selectedTab = .projects
+        router.push(.projectWork(projectId: "one"))
+        router.changeWorkProject(from: "one", to: "two")
+        XCTAssertEqual(router.projectsPath, [.projectWork(projectId: "two")])
+        router.changeWorkProject(from: "two", to: nil)
+        XCTAssertEqual(router.selectedTab, .projects)
+        XCTAssertEqual(router.shellDepth, .root)
+        XCTAssertEqual(router.homePath, [.projectWork(projectId: "one")])
+    }
+
+    @MainActor
     func testNotesSurviveTabChangesButRejectPreviousConnectionWrites() throws {
         let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
         let profile = RemoteHostProfile(id: "local", label: "Desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317")))

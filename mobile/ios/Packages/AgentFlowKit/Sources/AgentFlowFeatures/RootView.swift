@@ -63,6 +63,8 @@ public struct RootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
+    @State private var projectDrawerPresented = false
+    @State private var projectDrawerSearch = false
     @State private var keyboardVisible = false
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
@@ -124,6 +126,30 @@ public struct RootView: View {
         }
     }
 
+    private func openProjects() {
+        router.projectDetailId = nil
+        router.projectsPath = []
+        router.selectedTab = .projects
+    }
+
+    private func openProjectSession(_ projectId: String, _ projectName: String, _ sessionId: String) {
+        let project = stores.projects.state.projects.first { $0.id == projectId }
+        let session = project?.sessions.first { $0.id == sessionId }
+        router.push(
+            .projectSession(
+                projectId: projectId,
+                sessionId: sessionId,
+                projectName: projectName,
+                initialTitle: session?.title ?? "\(projectName) PM"
+            )
+        )
+    }
+
+    private func openBots() {
+        router.botsPath = []
+        router.selectedTab = .bots
+    }
+
     private func projectsView(selection: Binding<String?>, work: Bool, layout: AgentFlowTabLayout = .phone) -> some View {
         EvidenceListView(
             board: stores.board,
@@ -160,6 +186,7 @@ public struct RootView: View {
                 )
             },
             onOpenQa: { router.push(.qaList) },
+            onOpenDrawer: { projectDrawerPresented = true },
             onPair: { router.isPairingPresented = true }
         )
     }
@@ -187,29 +214,14 @@ public struct RootView: View {
                             estopActive: stores.halt.state.estop.active,
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
-                            onOpenProjects: {
-                                router.projectDetailId = nil
-                                router.projectsPath = []
-                                router.selectedTab = .projects
-                            },
+                            onOpenProjects: openProjects,
                             onOpenWork: { projectId in
                                 router.push(.projectWork(projectId: projectId))
                             },
                             onOpenWorkflow: { router.push(.workflowSettings) },
                             onOpenConnections: { router.push(.connectionSettings) },
                             onOpenDiagnostics: { router.push(.healthStudio) },
-                            onOpenProjectSession: { projectId, projectName, sessionId in
-                                let project = stores.projects.state.projects.first { $0.id == projectId }
-                                let session = project?.sessions.first { $0.id == sessionId }
-                                router.push(
-                                    .projectSession(
-                                        projectId: projectId,
-                                        sessionId: sessionId,
-                                        projectName: projectName,
-                                        initialTitle: session?.title ?? "\(projectName) PM"
-                                    )
-                                )
-                            },
+                            onOpenProjectSession: openProjectSession,
                             onOpenQa: { router.push(.qaList) },
                             onOpenNotifications: { router.push(.notifications) },
                             onOpenHalt: { router.push(.halt) },
@@ -217,10 +229,7 @@ public struct RootView: View {
                             onNewSession: { project in
                                 router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             },
-                            onOpenBots: {
-                                router.botsPath = []
-                                router.selectedTab = .bots
-                            },
+                            onOpenBots: openBots,
                             onOpenSchedules: { router.push(.schedules) },
                             onOpenUsage: { router.push(.usage) },
                             onOpenAppUpdates: { router.push(.appUpdates) },
@@ -246,6 +255,44 @@ public struct RootView: View {
                 case .projects:
                     NavigationStack(path: $router.projectsPath) {
                         projectsView(selection: $router.projectDetailId, work: false, layout: layout)
+                            .modifier(WorkspaceDrawer(
+                                quickAccessPresented: $projectDrawerPresented,
+                                searching: $projectDrawerSearch,
+                                onTarget: { project in
+                                    guard stores.projects.state.projects.contains(where: { $0.id == project.id }) else { return }
+                                    router.projectDetailId = project.id
+                                    stores.projects.send(.selectProject(project.id))
+                                },
+                                orchestrator: stores.orchestrator,
+                                usesHomeTarget: false,
+                                connection: stores.connection,
+                                projects: stores.projects,
+                                appUpdates: stores.appUpdates,
+                                unreadCount: stores.notifications.state.unreadCount,
+                                qaPendingCount: stores.qa.state.awaitingApprovalCount,
+                                estopActive: stores.halt.state.estop.active,
+                                onOpenConfirmations: { router.selectedTab = .confirmations },
+                                onOpenProjects: openProjects,
+                                onOpenWork: { projectId in
+                                    router.push(.projectWork(projectId: projectId))
+                                },
+                                onOpenWorkflow: { router.push(.workflowSettings) },
+                                onOpenConnections: { router.push(.connectionSettings) },
+                                onOpenDiagnostics: { router.push(.healthStudio) },
+                                onOpenProjectSession: openProjectSession,
+                                onOpenQa: { router.push(.qaList) },
+                                onOpenNotifications: { router.push(.notifications) },
+                                onOpenHalt: { router.push(.halt) },
+                                onOpenSettings: { router.push(.settings) },
+                                onNewSession: { project in
+                                    router.push(.newProjectSession(projectId: project.id, projectName: project.name))
+                                },
+                                onOpenBots: openBots,
+                                onOpenSchedules: { router.push(.schedules) },
+                                onOpenUsage: { router.push(.usage) },
+                                onOpenAppUpdates: { router.push(.appUpdates) },
+                                onPair: { router.isPairingPresented = true }
+                            ))
                             .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:

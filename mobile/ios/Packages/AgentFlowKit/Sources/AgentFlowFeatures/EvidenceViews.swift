@@ -18,6 +18,7 @@ public struct EvidenceListView: View {
     private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
     private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
+    private let onOpenDrawer: (() -> Void)?
     private let onPair: () -> Void
     @Binding private var selectedProjectId: String?
     private let work: Bool
@@ -41,6 +42,7 @@ public struct EvidenceListView: View {
         onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
         onNewSession: ((ProjectSummary) -> Void)? = nil,
         onOpenQa: (() -> Void)? = nil,
+        onOpenDrawer: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
         self.board = board
@@ -56,6 +58,7 @@ public struct EvidenceListView: View {
         self.onAttachMaterialToHome = onAttachMaterialToHome
         self.onNewSession = onNewSession
         self.onOpenQa = onOpenQa
+        self.onOpenDrawer = onOpenDrawer
         self.onPair = onPair
     }
 
@@ -134,43 +137,70 @@ public struct EvidenceListView: View {
 
         return VStack(spacing: 0) {
             if projectListWidth == nil || activeSelection == nil {
-                AgentFlowMobileHeader(
-                    title: activeSelection == nil ? "프로젝트 목록" : "프로젝트",
-                    leading: {
-                        if activeSelection != nil || work {
-                            AgentFlowCircleIconButton(
-                                systemName: "chevron.left",
-                                accessibilityLabel: work ? "뒤로" : "전체 목록",
-                                accessibilityIdentifier: "project-detail-back"
-                            ) {
-                                select(nil)
-                            }
-                        } else if projects != nil {
-                            AgentFlowCircleIconButton(
-                                systemName: "folder",
-                                accessibilityLabel: "프로젝트 선택 · \(projectItems.count)개"
-                            ) {
-                                choosing = true
-                            }
-                        } else {
-                            Color.clear.frame(width: 44, height: 44)
+                if activeSelection == nil, !work, let onOpenDrawer {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        WorkspaceMenuButton(hasAttentionDot: qaPendingCount > 0, estopActive: false) {
+                            searchFocused = false
+                            onOpenDrawer()
                         }
-                    },
-                    trailing: {
-                        if activeSelection != nil, projects != nil {
-                            AgentFlowCircleIconButton(systemName: "chevron.down", accessibilityLabel: "프로젝트 전환") {
-                                choosing = true
-                            }
-                        } else if onOpenSession != nil, projects != nil {
+                        Button { choosing = true } label: {
+                            Text("프로젝트 목록")
+                                .font(AgentFlowFont.title.weight(.bold))
+                                .foregroundStyle(palette.fg)
+                                .frame(minHeight: AgentFlowComponentSize.composerButton)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("프로젝트 선택 · \(projectItems.count)개")
+                        .accessibilityIdentifier("project-list-switch")
+                        Spacer(minLength: 0)
+                        if onOpenSession != nil, projects != nil {
                             AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
                                 searching = true
                             }
                             .keyboardShortcut("k")
-                        } else {
-                            Color.clear.frame(width: 44, height: 44)
                         }
                     }
-                )
+                    .padding(.horizontal, AgentFlowLayout.headerHorizontalPadding)
+                    .padding(.vertical, AgentFlowLayout.headerVerticalPadding)
+                } else {
+                    AgentFlowMobileHeader(
+                        title: activeSelection == nil ? "프로젝트 목록" : "프로젝트",
+                        leading: {
+                            if activeSelection != nil || work {
+                                AgentFlowCircleIconButton(
+                                    systemName: "chevron.left",
+                                    accessibilityLabel: work ? "뒤로" : "전체 목록",
+                                    accessibilityIdentifier: "project-detail-back"
+                                ) {
+                                    select(nil)
+                                }
+                            } else if projects != nil {
+                                AgentFlowCircleIconButton(
+                                    systemName: "folder",
+                                    accessibilityLabel: "프로젝트 선택 · \(projectItems.count)개"
+                                ) {
+                                    choosing = true
+                                }
+                            } else {
+                                Color.clear.frame(width: 44, height: 44)
+                            }
+                        },
+                        trailing: {
+                            if activeSelection != nil, projects != nil {
+                                AgentFlowCircleIconButton(systemName: "chevron.down", accessibilityLabel: "프로젝트 전환") {
+                                    choosing = true
+                                }
+                            } else if onOpenSession != nil, projects != nil {
+                                AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
+                                    searching = true
+                                }
+                                .keyboardShortcut("k")
+                            } else {
+                                Color.clear.frame(width: 44, height: 44)
+                            }
+                        }
+                    )
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
