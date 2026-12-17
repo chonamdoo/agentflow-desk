@@ -1,6 +1,8 @@
 package com.agentflow.mobile
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import com.agentflow.mobile.core.designsystem.components.AgentFlowStartArrangement
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
@@ -282,6 +284,25 @@ class HomeProjectStarterDPhaseATest {
             assertTrue((row2.bottom - row2.top).value >= 48f)
             assertTrue((row3.bottom - row3.top).value >= 48f)
         }
+    }
+
+    @Test
+    fun homeStarterAnchorUsesTheWholeWindowAndPreservesReadingOrderWhenShort() {
+        fun measure(width: Int, height: Int, header: Int, navigation: Int, welcome: Int, cards: Int): Float {
+            val layout = AgentFlowStartArrangement(width, header.dp, WindowInsets(top = 48, bottom = navigation * 2))
+            val origin = 24 + header + 8
+            val available = (height - origin - navigation - 210 - 12) * 2
+            val positions = IntArray(2)
+            with(layout) { with(Density(2f)) { arrange(available, intArrayOf(welcome, cards), positions) } }
+            assertTrue(positions[0] >= 0)
+            assertEquals(welcome + 24, positions[1] - positions[0])
+            return origin + positions[1] / 2f
+        }
+        assertEquals(278.11f, measure(360, 740, 62, 48, 318, 380), 0.25f)
+        assertEquals(331.08f, measure(390, 844, 74, 48, 322, 380), 0.25f)
+        assertEquals(332.22f, measure(720, 960, 74, 60, 335, 620), 0.25f)
+        assertEquals(331.08f, measure(390, 844, 74, 24, 322, 380), 0.25f)
+        assertEquals(265f, measure(360, 620, 62, 48, 318, 380), 0.25f)
     }
 
     @Test

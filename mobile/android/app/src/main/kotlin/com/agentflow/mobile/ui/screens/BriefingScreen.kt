@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -92,6 +94,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.components.AgentFlowStartArrangement
 import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -834,7 +837,8 @@ private fun HomeIdleCanvas(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val stacked = AgentFlowStartMetrics.stacked(LocalConfiguration.current.screenWidthDp)
+    val config = LocalConfiguration.current
+    val stacked = AgentFlowStartMetrics.stacked(config.screenWidthDp)
     val recentSession = remember(projects, selectedProject?.projectId) {
         val targetId = selectedProject?.projectId
         projects.asSequence()
@@ -846,6 +850,17 @@ private fun HomeIdleCanvas(
             }
             .maxByOrNull { (_, session) -> session.updatedAtEpochMs }
     }
+    val arrangement = if (showStarters && selectedProject == null && heroStatusPill == null &&
+        attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
+    ) {
+        AgentFlowStartArrangement(
+            config.screenWidthDp,
+            tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp),
+            WindowInsets.systemBars,
+        )
+    } else {
+        Arrangement.spacedBy(AgentFlowStartMetrics.groupGap, Alignment.CenterVertically)
+    }
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -854,10 +869,10 @@ private fun HomeIdleCanvas(
             .padding(
                 start = AgentFlowStartMetrics.horizontalInset(stacked),
                 end = AgentFlowStartMetrics.horizontalInset(stacked),
-                top = AgentFlowSpacing.s2u,
-                bottom = AgentFlowSpacing.s3u,
+                top = AgentFlowStartMetrics.panelTop,
+                bottom = AgentFlowStartMetrics.panelBottom,
             ),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u, Alignment.CenterVertically),
+        verticalArrangement = arrangement,
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
             HostModeBanner(

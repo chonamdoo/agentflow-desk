@@ -233,7 +233,7 @@ internal fun UnifiedChatComposer(
             .padding(
                 start = horizontalInset,
                 end = horizontalInset,
-                top = AgentFlowSpacing.s2u,
+                top = AgentFlowComposerMetrics.topGap,
                 bottom = AgentFlowComposerMetrics.bottomGap,
             ),
         horizontalAlignment = Alignment.CenterHorizontally,

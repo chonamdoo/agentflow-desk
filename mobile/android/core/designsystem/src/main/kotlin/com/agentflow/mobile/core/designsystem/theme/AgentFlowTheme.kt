@@ -172,6 +172,11 @@ object AgentFlowDockMetrics {
 }
 
 object AgentFlowStartMetrics {
+    val panelTop = AgentFlowSpacing.s2u
+    val panelBottom = AgentFlowSpacing.s3u
+    val groupGap = AgentFlowSpacing.s3u
+    val referenceHeader = AgentFlowLegacySpacing.dp56
+    val referenceComposerGap = AgentFlowLegacySpacing.dp3
     val logo = BuildConfig.START_LOGO.dp
     fun heading(width: Int) = (width * BuildConfig.MOBILE_START_HEADING_WIDTH_PERMILLE / 1000f)
         .coerceIn(BuildConfig.MOBILE_START_HEADING_SIZE.toFloat(), BuildConfig.MOBILE_START_HEADING_MAX.toFloat()).sp
@@ -188,6 +193,7 @@ object AgentFlowStartMetrics {
 }
 
 object AgentFlowComposerMetrics {
+    val topGap = AgentFlowSpacing.s2u
     fun horizontalInset(width: Int) = if (AgentFlowStartMetrics.stacked(width)) {
         BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
     } else BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
