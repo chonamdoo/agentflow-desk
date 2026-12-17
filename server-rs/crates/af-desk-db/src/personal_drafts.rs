@@ -2,6 +2,8 @@ use crate::personal_assist::{SignalOutcome, record_on_conn};
 use crate::{DbError, DeskDb};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+pub mod style;
+
 pub const DRAFT_LIFETIME_MS: i64 = 600_000;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,7 +65,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         UNIQUE(account_id,client_request_id)
     );
     CREATE INDEX IF NOT EXISTS draft_result_expiry ON personal_reply_drafts(closed_at_ms) WHERE status='succeeded';")?;
-    Ok(())
+    style::schema(conn)
 }
 
 const EXPIRE: &str = "UPDATE personal_reply_drafts SET status='expired', draft=NULL, input_mac=NULL,
@@ -447,6 +449,10 @@ impl DeskDb {
     pub fn delete_personal_draft_account(&self, account: &str) -> Result<(), DbError> {
         self.draft_transaction(|tx| {
             tx.execute(
+                "DELETE FROM personal_style_versions WHERE account_id=?1",
+                [account],
+            )?;
+            tx.execute(
                 "DELETE FROM personal_reply_drafts WHERE account_id=?1",
                 [account],
             )?;
@@ -462,6 +468,7 @@ impl DeskDb {
 
     pub fn recover_personal_drafts(&self) -> Result<(), DbError> {
         self.draft_transaction(|tx| {
+            tx.execute("UPDATE personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'", [])?;
             tx.execute(EXPIRE, [])?;
             tx.execute("UPDATE personal_reply_drafts SET status='store_failed',input_mac=NULL,closed_at_ms=?1 WHERE status='pending'", [chrono::Utc::now().timestamp_millis()])?;
             Ok(())

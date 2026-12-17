@@ -22,6 +22,7 @@ use crate::routes_personal_assist::PersonalAssistRequest;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 mod model;
+pub(crate) mod style;
 
 type Reply = Response<Full<Bytes>>;
 type Cancel = oneshot::Receiver<()>;
@@ -347,7 +348,15 @@ pub(crate) async fn handle<A: DraftAccess>(
     let state = Arc::clone(ctx.state);
     let dir = ctx.data_dir.to_owned();
     submit(req, grant, move |grant, job, input, cancel| {
-        model::invoke(db, state, dir, grant, job, input, cancel)
+        model::invoke(
+            db,
+            state,
+            dir,
+            grant,
+            job,
+            model::Prompt::Original(input),
+            cancel,
+        )
     })
     .await
 }
