@@ -2786,12 +2786,7 @@ impl BackendController {
         }
         let tx = self.scoped_tx(connection);
         self.runtime.spawn(async move {
-            if tx.current()
-                && client
-                    .interrupt_session(&plan.target_session_id)
-                    .await
-                    .is_err()
-            {
+            if tx.current() && client.stop_subagent(&plan).await.is_err() {
                 let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
             }
         });
@@ -13289,7 +13284,10 @@ mod tests {
             let mut v = json!({"kind":"subagent","id":id,"status":"in_progress","childThreadId":format!("child-{id}"),"description":format!("작업 {id}")});
             if controllable {
                 v["controllable"] = json!(true);
-                v["controlSessionId"] = json!(format!("ctl-{id}"));
+                v["controlId"] = json!(format!("ctl-{id}"));
+            } else {
+                v["controllable"] = json!(true);
+                v["controlSessionId"] = json!("legacy");
             }
             make_record("t1", 1, serde_json::from_value(v).unwrap())
         };
@@ -13333,7 +13331,9 @@ mod tests {
             connected: true,
         };
         let plan = coord.request_stop_child("child-a", &ctx).expect("stop a");
-        assert_eq!(plan.target_session_id, "ctl-a");
+        assert_eq!(plan.control_id, "ctl-a");
+        assert_eq!(plan.item_id, "a");
+        assert_eq!(plan.session_id, "sess-1");
         assert_eq!(
             coord.request_stop_child("child-b", &ctx),
             Err(desk_protocol::SubagentStopDenial::ObservationOnly)
@@ -13346,7 +13346,10 @@ mod tests {
         );
         coord.set_connected(true);
         coord.reconcile_projection(build_subagent_projection(&snap));
-        assert!(coord.is_stopping("child-a"));
+        assert_eq!(
+            coord.request_stop_child("child-a", &ctx),
+            Err(desk_protocol::SubagentStopDenial::ObservationOnly)
+        );
         assert_eq!(coord.projection().running_children_count(), 2);
         assert_eq!(coord.side_effect_count(), 1);
     }

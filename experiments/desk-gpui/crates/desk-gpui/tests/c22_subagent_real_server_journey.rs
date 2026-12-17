@@ -660,17 +660,21 @@ pub fn run() {
                         let child_id = child.child_thread_id.clone();
                         child.status = ItemStatus::InProgress;
                         child.control = desk_protocol::SubagentControlCapability::IndividuallyControllable {
-                            control_session_id: "missing-test-child".to_string(),
+                            control_id: "missing-test-child".to_string(),
                         };
                         pane.reset_subagents();
                         pane.set_subagents_connected(false);
-                        pane.set_subagents(&sid, projection, LiveStreamSupport::Unknown);
+                        pane.set_subagents(&sid, projection.clone(), LiveStreamSupport::Unknown);
                         assert!(!pane.subagent_coordinator().unwrap().is_connected());
                         pane.request_stop_subagent(&child_id);
                         assert_eq!(pane.subagent_coordinator().unwrap().side_effect_count(), 0);
                         pane.refresh_subagent_support(&sid, LiveStreamSupport::Supported);
                         assert_eq!(pane.subagent_coordinator().unwrap().projection().provider_support, LiveStreamSupport::Supported);
                         pane.set_subagents_connected(true);
+                        projection.children[0].control = desk_protocol::SubagentControlCapability::IndividuallyControllable {
+                            control_id: "refreshed-test-child".to_string(),
+                        };
+                        pane.set_subagents(&sid, projection, LiveStreamSupport::Supported);
                         let revoked = Arc::new(AtomicBool::new(true));
                         let revoked_check = revoked.clone();
                         pane.set_on_stop_subagent(Arc::new(move || revoked_check.load(Ordering::Acquire)), Arc::new(|_| false));
