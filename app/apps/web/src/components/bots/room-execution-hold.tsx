@@ -33,15 +33,23 @@ export function RoomExecutionHoldNotice({
   const { clientMessageId } = hold;
   const { lang } = useI18n();
   const ko = lang === "ko";
+  const identity = JSON.stringify([roomId, scope, clientMessageId]);
   useLayoutEffect(() => {
-    if (locked) {
-      setResult((previous) => (previous?.status === "accepted" ? previous : null));
-      setChecking(false);
-    }
+    void identity;
+    setResult(null);
+    setChecking(false);
     return () => {
       request.current?.abort();
       request.current = null;
     };
+  }, [identity]);
+
+  useLayoutEffect(() => {
+    if (!locked) return;
+    request.current?.abort();
+    request.current = null;
+    setChecking(false);
+    setResult((previous) => (previous?.status === "accepted" ? previous : null));
   }, [locked]);
 
   async function check() {
@@ -63,16 +71,21 @@ export function RoomExecutionHoldNotice({
     const token = result?.status === "resumable" ? result.resumeToken : undefined;
     setResult(null);
     const lookup = async () => {
-      const response = await checkRoomDelivery(
-        roomId,
-        scope,
-        clientMessageId,
-        controller.signal,
-        token,
-      );
-      if (controller.signal.aborted) return null;
-      if (token && response.status !== "accepted") return { status: "lookup_failed" as const };
-      return response;
+      try {
+        const response = await checkRoomDelivery(
+          roomId,
+          scope,
+          clientMessageId,
+          controller.signal,
+          token,
+        );
+        if (controller.signal.aborted) return null;
+        if (token && response.status !== "accepted") return { status: "lookup_failed" as const };
+        return response;
+      } catch (error) {
+        if (controller.signal.aborted) return null;
+        throw error;
+      }
     };
     try {
       const pending = outbox.getPending(scope);
