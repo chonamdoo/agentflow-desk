@@ -96,6 +96,8 @@ pub struct Batch3State {
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub active_bot_turns: Mutex<ActiveBotTurnMap>,
+    pub(crate) room_devices: Weak<Batch2State>,
+    pub(crate) room_attach: std::sync::OnceLock<Weak<crate::ssh_attach::SshAttachManager>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,

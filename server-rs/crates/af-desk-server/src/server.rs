@@ -642,6 +642,7 @@ impl ServerState {
         let batch4_state = Arc::new(Batch4State::default());
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
         let batch3_state = Arc::new(Batch3State {
+            room_devices: Arc::downgrade(&batch2_state),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
                     realtime: Arc::clone(&batch4_state),
@@ -723,6 +724,7 @@ impl ServerState {
             .personal
             .attach
             .set(Arc::downgrade(&ssh_attach));
+        let _ = batch3_state.room_attach.set(Arc::downgrade(&ssh_attach));
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
