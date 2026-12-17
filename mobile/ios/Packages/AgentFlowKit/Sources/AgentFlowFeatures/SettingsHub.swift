@@ -41,7 +41,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .general: "테마 · 표시 언어 · 후속 제안"
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
-        case .accounts: "계정 추가 · 제공자 · 대체 계정"
+        case .accounts: "역할별 기본 모델 · 구독 · 대체 계정"
         case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
         case .approvedMemory: "다음 대화 지속 기억 · 원문 확인 · 철회 · 감사 기록"
         case .images: "이미지 생성 엔진 · 일일 한도"
@@ -94,7 +94,7 @@ struct SettingsHub: View {
     private struct ModelRequest: Equatable {
         let session: WorkspaceRequest
         let profile: RemoteHostProfile?
-        let instanceId: String?
+        let scope: DirectoryScope
         let healthy: Bool?
         let retry: Int
     }
@@ -105,7 +105,7 @@ struct SettingsHub: View {
         let request = ModelRequest(
             session: WorkspaceRequest(state),
             profile: state.requiresRepair || scenePhase == .background ? nil : state.activeProfile,
-            instanceId: state.health?.instanceId, healthy: state.health?.ok, retry: retry
+            scope: DirectoryScope(state), healthy: state.health?.ok, retry: retry
         )
         let images = ImagePreferences(
             settings: loadedRequest == request ? models : nil,
@@ -172,10 +172,10 @@ struct SettingsHub: View {
             do {
                 guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
                 let result = try await client.modelSettings()
-                guard request.session.accepts(connection) else { return }
+                guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
                 models = result
             } catch {
-                guard request.session.accepts(connection, error: error) else { return }
+                guard request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
                 failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
             }
         }
@@ -199,6 +199,12 @@ struct PreferenceControls: View {
     @AppStorage("home.showSuggestions") private var suggestions = true
     @State private var adding = false
 
+    private func roleName(_ option: WorkspaceClient.ModelSettings.UtilityOptions?) -> String {
+        let parts = [option?.provider, option?.model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let label = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        return label.isEmpty ? "지정 안 됨" : label
+    }
+
     @ViewBuilder var body: some View {
         switch page {
         case .general:
@@ -213,9 +219,33 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
+            SectionHeading(text: "역할별 기본 모델")
+            if let roles = images.settings?.roles {
+                KeyValueCard(rows: [
+                    ("총괄", roleName(roles.orchestrator)),
+                    ("프로젝트 매니저", roleName(roles.pm))
+                ])
+                Text("기본 모델은 데스크톱에서 변경할 수 있습니다.").font(.footnote)
+            } else if let failure = images.failure {
+                EmptyStateCard(title: "기본 모델을 불러올 수 없습니다", detail: failure, actionTitle: "다시 시도", action: images.retry)
+            } else if images.settings == nil {
+                ProgressView("기본 모델 읽는 중")
+            } else {
+                Text("역할별 모델 정보가 없습니다.")
+            }
             if let failover {
+                SectionHeading(text: "계정")
+                if failover.state.hasLoadedSnapshot && failover.state.snapshot.accounts.isEmpty {
+                    Text("등록된 계정이 없습니다.")
+                }
                 ForEach(failover.state.snapshot.accounts) { account in
-                    LabeledContent(account.displayLabel, value: "\(account.provider.displayName) · \(account.enabled ? "사용 중" : "꺼짐")")
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text(account.displayLabel).font(.headline)
+                        Text([account.provider.displayName, account.isSubscriptionCli ? "구독" : nil, account.enabled ? "사용 중" : "꺼짐"]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.footnote)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
                 Button { adding = true } label: { Label("계정 추가", systemImage: "plus").frame(minHeight: 44) }
                     .disabled(!connection.state.canEditWorkspace)

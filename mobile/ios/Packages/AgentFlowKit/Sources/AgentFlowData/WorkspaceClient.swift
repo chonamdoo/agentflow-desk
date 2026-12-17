@@ -191,13 +191,18 @@ package struct WorkspaceClient: Sendable {
             package let provider: String?
             package let model: String?
         }
+        package struct RoleDefaults: Decodable, Sendable {
+            package let orchestrator: UtilityOptions?
+            package let pm: UtilityOptions?
+        }
+        package let roles: RoleDefaults?
         package let imageGeneration: ImageOptions?
         package let utilityModelAvailable: Bool
         package let utilityModel: UtilityOptions?
         package let parallelReviewAvailable: Bool
 
         private enum Key: String, CodingKey {
-            case settings, imageGeneration, utilityModel, capabilities, schema, items, state
+            case settings, providers, imageGeneration, utilityModel, capabilities, schema, items, state
             case utilityFlag = "settings.utility_model"
             case parallelReviewFlag = "af.parallel_review"
         }
@@ -205,6 +210,7 @@ package struct WorkspaceClient: Sendable {
         package init(from decoder: Decoder) throws {
             let snapshot = try decoder.container(keyedBy: Key.self)
             let settings = try snapshot.nestedContainer(keyedBy: Key.self, forKey: .settings)
+            roles = try? settings.decode(RoleDefaults.self, forKey: .providers)
             imageGeneration = try settings.decodeIfPresent(ImageOptions.self, forKey: .imageGeneration)
             if let capabilities = try? snapshot.nestedContainer(keyedBy: Key.self, forKey: .capabilities),
                (try? capabilities.decode(Int.self, forKey: .schema)) == 1,
@@ -429,6 +435,54 @@ extension WorkspaceClient {
             let rows = data.workflows.map(DtoMapper.mapWorkflowRun)
             guard rows.allSatisfy({ $0.botId == botId }), Set(rows.map(\.id)).count == rows.count else { throw Self.mismatch }
             return rows
+        }
+    }
+}
+
+extension WorkspaceClient {
+    package struct ProjectInspection: Sendable {
+        package let branch: String?
+        package let ahead: UInt64
+        package let behind: UInt64
+        package let clean: Bool
+        package let truncated: Bool
+        package let commandCount: Int
+    }
+
+    private struct WorkingTree: Decodable {
+        let branch: String?
+        let ahead: UInt64
+        let behind: UInt64
+        let clean: Bool
+        let truncated: Bool
+    }
+
+    package func projectInspection(projectID: String, session: ProjectSessionSummary) async throws -> ProjectInspection {
+        guard session.projectId == projectID, !session.isArchived else { throw Self.mismatch }
+        return try await execute { context in
+            try Task.checkCancellation()
+            let path = "/api/sessions/\(try segment(session.id))"
+            let detail: SessionDetailResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL, path: path, bearerToken: context.token
+            )
+            guard detail.session?.id == session.id, detail.session?.projectId == projectID,
+                  let items = detail.items, items.allSatisfy({ $0.sessionId == nil || $0.sessionId == session.id }) else {
+                throw Self.mismatch
+            }
+            try await profiles.verifyContextActive(context)
+            try Task.checkCancellation()
+            let git: WorkingTree = try await api.get(
+                baseURL: context.profile.baseURL, path: path + "/git/status", bearerToken: context.token
+            )
+            try Task.checkCancellation()
+            let commands = items.filter { item in
+                let type = item.item?.objectValue?["type"]?.stringValue
+                return type == "command_execution" || type == "commandExecution"
+            }
+            return ProjectInspection(
+                branch: git.branch, ahead: git.ahead, behind: git.behind, clean: git.clean,
+                truncated: git.truncated, commandCount: commands.count
+            )
         }
     }
 }
