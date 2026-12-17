@@ -5,14 +5,65 @@ import SwiftUI
 import UIKit
 #endif
 
+#if os(iOS)
+private struct WindowControlsInset: UIViewRepresentable {
+    @Binding var inset: CGFloat
+
+    final class Reader: UIView {
+        var report: ((CGFloat) -> Void)?
+        private var measuredInset: CGFloat?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            measure()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            measure()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            measure()
+        }
+
+        private func measure() {
+            guard let window, let scene = window.windowScene else { return }
+            let value = AgentFlowLayout.windowControlsInset(
+                window: window.bounds.size,
+                screen: scene.screen.bounds.size,
+                top: window.safeAreaInsets.top
+            )
+            guard measuredInset != value else { return }
+            measuredInset = value
+            Task { @MainActor [weak self] in
+                guard let self, self.measuredInset == value else { return }
+                self.report?(value)
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Reader {
+        let reader = Reader()
+        reader.isUserInteractionEnabled = false
+        return reader
+    }
+
+    func updateUIView(_ reader: Reader, context: Context) {
+        reader.report = { if inset != $0 { inset = $0 } }
+    }
+}
+#endif
+
 public struct RootView: View {
+    @State private var controlsInset: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
     @State private var projectNotes = ProjectNotes()
     @State private var keyboardVisible = false
-    @State private var workProjectId: String?
     @AppStorage("desk.appearance") private var appearance = "system"
     private let stores: AppStores
 
@@ -25,15 +76,98 @@ public struct RootView: View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
         }
+        .padding(.top, controlsInset)
+        #if os(iOS)
+        .background {
+            if #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .pad {
+                WindowControlsInset(inset: $controlsInset)
+            }
+        }
+        #endif
         .environment(projectNotes)
-        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { _, scope in
+        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
+            if previous != scope { router.reconcileProjects([]) }
             projectNotes.select(scope)
         }
+    }
+
+    private func botStack(visibility: RootShellVisibility) -> some View {
+        let back: (() -> Void)? = visibility == .botsBack ? { router.leaveCompactBots() } : nil
+        return NavigationStack(path: $router.botsPath) {
+            ThreadsView(
+                bots: stores.bots,
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active,
+                onBack: back,
+                onOpenBot: { bot in
+                    stores.bots.send(.selectBot(bot.id))
+                    router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                },
+                onOpenRoom: { room in
+                    router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
+                },
+                onOpenSchedules: {
+                    router.botsPath.append(.schedules)
+                },
+                onOpenCatalog: {
+                    router.botsPath.append(.botCatalog)
+                },
+                onOpenHealthStudio: {
+                    router.botsPath.append(.healthStudio)
+                },
+                onDeleteBot: { botId in
+                    stores.bots.send(.deleteBot(botId: botId))
+                },
+                onPair: { router.isPairingPresented = true }
+            )
+            .navigationDestination(for: AppRoute.self, destination: destination)
+        }
+    }
+
+    private func projectsView(selection: Binding<String?>, work: Bool, layout: AgentFlowTabLayout = .phone) -> some View {
+        EvidenceListView(
+            board: stores.board,
+            selectedProjectId: selection,
+            work: work,
+            layout: layout,
+            projects: stores.projects,
+            connection: stores.connection,
+            qaPendingCount: stores.qa.state.awaitingApprovalCount,
+            onOpen: open,
+            onOpenSession: { session, project in
+                router.push(
+                    .projectSession(
+                        projectId: project.id,
+                        sessionId: session.id,
+                        projectName: project.name,
+                        initialTitle: session.title
+                    )
+                )
+            },
+            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
+                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
+                stores.orchestrator.send(.attachMaterial(draft))
+                selection.wrappedValue = nil
+                router.selectedTab = .home
+            },
+            onNewSession: { project in
+                router.push(
+                    .newProjectSession(
+                        projectId: project.id,
+                        projectName: project.name
+                    )
+                )
+            },
+            onOpenQa: { router.push(.qaList) },
+            onPair: { router.isPairingPresented = true }
+        )
     }
 
     private func shell(layout: AgentFlowTabLayout) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
+        let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
         return VStack(spacing: 0) {
             Group {
                 switch router.selectedTab {
@@ -54,14 +188,12 @@ public struct RootView: View {
                             onOpenCard: open,
                             onOpenConfirmations: { router.selectedTab = .confirmations },
                             onOpenProjects: {
-                                workProjectId = nil
+                                router.projectDetailId = nil
                                 router.projectsPath = []
                                 router.selectedTab = .projects
                             },
                             onOpenWork: { projectId in
-                                workProjectId = projectId
-                                router.projectsPath = []
-                                router.selectedTab = .projects
+                                router.push(.projectWork(projectId: projectId))
                             },
                             onOpenWorkflow: { router.push(.workflowSettings) },
                             onOpenConnections: { router.push(.connectionSettings) },
@@ -71,6 +203,7 @@ public struct RootView: View {
                                 let session = project?.sessions.first { $0.id == sessionId }
                                 router.push(
                                     .projectSession(
+                                        projectId: projectId,
                                         sessionId: sessionId,
                                         projectName: projectName,
                                         initialTitle: session?.title ?? "\(projectName) PM"
@@ -82,8 +215,7 @@ public struct RootView: View {
                             onOpenHalt: { router.push(.halt) },
                             onOpenSettings: { router.push(.settings) },
                             onNewSession: { project in
-                                router.selectedTab = .projects
-                                router.projectsPath = [.newProjectSession(projectId: project.id, projectName: project.name)]
+                                router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             },
                             onOpenBots: {
                                 router.botsPath = []
@@ -113,80 +245,16 @@ public struct RootView: View {
                     }
                 case .projects:
                     NavigationStack(path: $router.projectsPath) {
-                        EvidenceListView(
-                            board: stores.board,
-                            workProjectId: workProjectId,
-                            projects: stores.projects,
-                            connection: stores.connection,
-                            qaPendingCount: stores.qa.state.awaitingApprovalCount,
-                            onOpen: open,
-                            onOpenSession: { session, project in
-                                router.push(
-                                    .projectSession(
-                                        sessionId: session.id,
-                                        projectName: project.name,
-                                        initialTitle: session.title
-                                    )
-                                )
-                            },
-                            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
-                                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
-                                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
-                                stores.orchestrator.send(.attachMaterial(draft))
-                                router.selectedTab = .home
-                            },
-                            onNewSession: { project in
-                                router.push(
-                                    .newProjectSession(
-                                        projectId: project.id,
-                                        projectName: project.name
-                                    )
-                                )
-                            },
-                            onOpenQa: { router.push(.qaList) },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .id(workProjectId)
-                        .navigationDestination(for: AppRoute.self, destination: destination)
+                        projectsView(selection: $router.projectDetailId, work: false, layout: layout)
+                            .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
-                    NavigationStack(path: $router.botsPath) {
-                        ThreadsView(
-                            bots: stores.bots,
-                            connection: stores.connection,
-                            estopActive: stores.halt.state.estop.active,
-                            onOpenBot: { bot in
-                                stores.bots.send(.selectBot(bot.id))
-                                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
-                            },
-                            onOpenRoom: { room in
-                                router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
-                            },
-                            onOpenSchedules: {
-                                router.botsPath.append(.schedules)
-                            },
-                            onOpenCatalog: {
-                                router.botsPath.append(.botCatalog)
-                            },
-                            onOpenHealthStudio: {
-                                router.botsPath.append(.healthStudio)
-                            },
-                            onDeleteBot: { botId in
-                                stores.bots.send(.deleteBot(botId: botId))
-                            },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destination)
-                    }
+                    botStack(visibility: visibility)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !router.isShowingSettings, RootShellVisibility.shouldShowTabBar(
-                keyboardVisible: keyboardVisible,
-                selectedTab: router.selectedTab,
-                botsPath: router.botsPath
-            ) {
+            if visibility == .tabs {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     layout: layout,
@@ -195,11 +263,8 @@ public struct RootView: View {
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
-        .onChange(of: router.selectedTab) { _, tab in
-            if tab != .projects { workProjectId = nil }
-        }
-        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
-            workProjectId = nil
+        .onChange(of: stores.projects.state.projects.map(\.id)) { _, ids in
+            router.reconcileProjects(Set(ids))
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(
@@ -399,10 +464,17 @@ public struct RootView: View {
             } else {
                 EmptyStateCard(title: "작업을 찾을 수 없습니다", detail: "목록에서 사라진 작업입니다.")
             }
-        case .projectSession(let sessionId, let projectName, let initialTitle):
+        case .projectWork(let projectId):
+            projectsView(
+                selection: Binding(
+                    get: { projectId },
+                    set: { router.changeWorkProject(from: projectId, to: $0) }
+                ),
+                work: true
+            )
+        case .projectSession(let projectId, let sessionId, let projectName, let initialTitle):
             let cached = stores.projects.state.projects
-                .flatMap(\.sessions)
-                .first { $0.id == sessionId }
+                .first { $0.id == projectId }?.sessions.first { $0.id == sessionId }
             ProjectSessionView(
                 sessionId: sessionId,
                 projectName: projectName,
@@ -415,7 +487,7 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 hostId: stores.connection.state.activeProfile?.id,
-                projectId: cached?.projectId,
+                projectId: projectId,
                 workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
                 workItemsRepository: stores.connection.state.workspace?.workItemsRepository(),
                 projectsStore: stores.projects,
@@ -434,11 +506,10 @@ public struct RootView: View {
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
-                    if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
-                        router.projectsPath.removeLast()
-                    }
-                    router.push(
-                        .projectSession(
+                    router.replace(
+                        .newProjectSession(projectId: projectId, projectName: projectName),
+                        with: .projectSession(
+                            projectId: projectId,
                             sessionId: created.id,
                             projectName: projectName,
                             initialTitle: created.title
@@ -450,6 +521,7 @@ public struct RootView: View {
                     let session = project?.sessions.first { $0.id == sessionId }
                     router.push(
                         .projectSession(
+                            projectId: existingProjectId,
                             sessionId: sessionId,
                             projectName: existingProjectName,
                             initialTitle: session?.title ?? fallbackTitle ?? existingProjectName
@@ -706,14 +778,7 @@ public struct RootView: View {
                 qaNodeOnline: stores.qa.state.nodeOnline,
                 pendingApprovals: stores.inbox.state.approvals,
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
-                onDismiss: {
-                    switch router.selectedTab {
-                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
-                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
-                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
-                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
-                    }
-                }
+                onDismiss: router.dismissal(for: route)
             )
         case .stopHandoff(let runId, let exitCode):
             RemoteStopHandoffView(
@@ -752,14 +817,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
-                onDismissAfterDefer: {
-                    switch router.selectedTab {
-                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
-                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
-                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
-                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
-                    }
-                }
+                onDismissAfterDefer: router.dismissal(for: route)
             )
         case .designReference(let reference):
             switch reference {
