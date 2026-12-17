@@ -64,6 +64,9 @@ struct ProjectWorkspace: View {
                     .buttonStyle(AchromaticPrimaryButtonStyle())
                     .accessibilityIdentifier("project-new-session-button")
                 }
+                ProjectNotebook(project: project, connection: connection)
+                    .id(project.id)
+                    .id(DirectoryScope(connection.state))
                 if store.state.serverCapabilities.supportsProjectsMaterials {
                     Button {
                         browsingMaterials = true

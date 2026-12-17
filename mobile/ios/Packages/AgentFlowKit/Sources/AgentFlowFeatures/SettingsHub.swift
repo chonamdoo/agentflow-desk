@@ -41,7 +41,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .general: "테마 · 표시 언어 · 후속 제안"
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
-        case .accounts: "계정 추가 · 제공자 · 대체 계정"
+        case .accounts: "역할별 기본 모델 · 구독 · 계정 추가 · 대체 계정"
         case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
         case .approvedMemory: "다음 대화 지속 기억 · 원문 확인 · 철회 · 감사 기록"
         case .images: "이미지 생성 엔진 · 일일 한도"
@@ -193,6 +193,11 @@ struct PreferenceControls: View {
     @AppStorage("home.showSuggestions") private var suggestions = true
     @State private var adding = false
 
+    private func modelLabel(_ value: WorkspaceClient.ModelSettings.UtilityOptions?) -> String {
+        let parts = [value?.provider, value?.model].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? "정보 없음" : parts.joined(separator: " · ")
+    }
+
     @ViewBuilder var body: some View {
         switch page {
         case .general:
@@ -207,10 +212,37 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
+            SectionHeading(text: "역할별 기본 모델")
+            if let failure = images.failure {
+                EmptyStateCard(title: "기본 모델을 확인할 수 없습니다", detail: failure, actionTitle: "다시 시도", action: images.retry)
+            } else if let settings = images.settings {
+                KeyValueCard(rows: [
+                    ("총괄", modelLabel(settings.roles?.orchestrator)),
+                    ("프로젝트 매니저", modelLabel(settings.roles?.pm))
+                ])
+                Text("총괄은 홈에서 여러 프로젝트를 조율하고 프로젝트 매니저는 프로젝트별 계획과 작업을 맡습니다. 기본 모델은 데스크톱에서 변경하세요.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+            }
             if let failover {
-                ForEach(failover.state.snapshot.accounts) { account in
-                    LabeledContent(account.displayLabel, value: "\(account.provider.displayName) · \(account.enabled ? "사용 중" : "꺼짐")")
+                SectionHeading(text: "계정")
+                if failover.state.hasLoadedSnapshot && failover.state.snapshot.accounts.isEmpty {
+                    Text("등록된 계정이 없습니다.")
                 }
+                ForEach(failover.state.snapshot.accounts) { account in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text(account.displayLabel).font(.headline)
+                        Text([account.provider.displayName, account.isSubscriptionCli ? "구독" : nil, account.enabled ? "사용 중" : "꺼짐"].compactMap { $0 }.joined(separator: " · "))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if let onSelectPage {
+                DirectoryLink(title: DeskPreference.images.title(utilityModelAvailable: images.utilityModelAvailable), detail: images.utilityModelAvailable ? "생성 및 요약에 사용할 모델" : "이미지 생성 엔진과 품질", button: "모델 설정") { onSelectPage(.images) }
+            }
+            DirectoryLink(title: "계정 관리", detail: "구독 한도와 비용", button: "내 사용량") { router.push(.usage) }
+            if let failover {
                 Button { adding = true } label: { Label("계정 추가", systemImage: "plus").frame(minHeight: 44) }
                     .disabled(!connection.state.canEditWorkspace)
                     .sheet(isPresented: $adding) { AddAccountSheet(connection: connection, store: failover) }

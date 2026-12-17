@@ -191,13 +191,19 @@ package struct WorkspaceClient: Sendable {
             package let provider: String?
             package let model: String?
         }
+        package struct Roles: Decodable, Sendable {
+            package let orchestrator: UtilityOptions?
+            package let pm: UtilityOptions?
+        }
+
+        package let roles: Roles?
         package let imageGeneration: ImageOptions?
         package let utilityModelAvailable: Bool
         package let utilityModel: UtilityOptions?
         package let parallelReviewAvailable: Bool
 
         private enum Key: String, CodingKey {
-            case settings, imageGeneration, utilityModel, capabilities, schema, items, state
+            case settings, providers, imageGeneration, utilityModel, capabilities, schema, items, state
             case utilityFlag = "settings.utility_model"
             case parallelReviewFlag = "af.parallel_review"
         }
@@ -205,6 +211,7 @@ package struct WorkspaceClient: Sendable {
         package init(from decoder: Decoder) throws {
             let snapshot = try decoder.container(keyedBy: Key.self)
             let settings = try snapshot.nestedContainer(keyedBy: Key.self, forKey: .settings)
+            roles = try? settings.decode(Roles.self, forKey: .providers)
             imageGeneration = try settings.decodeIfPresent(ImageOptions.self, forKey: .imageGeneration)
             if let capabilities = try? snapshot.nestedContainer(keyedBy: Key.self, forKey: .capabilities),
                (try? capabilities.decode(Int.self, forKey: .schema)) == 1,
@@ -430,5 +437,46 @@ extension WorkspaceClient {
             guard rows.allSatisfy({ $0.botId == botId }), Set(rows.map(\.id)).count == rows.count else { throw Self.mismatch }
             return rows
         }
+    }
+}
+
+extension WorkspaceClient {
+    package struct BranchStatus: Decodable, Sendable {
+        package let branch: String?
+        package let ahead: UInt64
+        package let behind: UInt64
+        package let clean: Bool
+        package let truncated: Bool
+    }
+
+    package func branchStatus(_ id: String) async throws -> BranchStatus {
+        try await execute { context in
+            try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/sessions/\(try segment(id))/git/status",
+                bearerToken: context.token
+            )
+        }
+    }
+
+    package func commandCount(_ session: ProjectSessionSummary) async throws -> Int {
+        try await execute { context in
+            let result: SessionDetailResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/sessions/\(try segment(session.id))",
+                bearerToken: context.token
+            )
+            return try Self.commandCount(result, for: session)
+        }
+    }
+
+    package static func commandCount(_ result: SessionDetailResponseDTO, for session: ProjectSessionSummary) throws -> Int {
+        guard result.session?.id == session.id, result.session?.projectId == session.projectId,
+              let items = result.items, items.allSatisfy({ $0.sessionId == nil || $0.sessionId == session.id })
+        else { throw Self.mismatch }
+        return items.filter { item in
+            guard case let .object(fields) = item.item else { return false }
+            return fields["type"] == .string("command_execution") || fields["type"] == .string("commandExecution")
+        }.count
     }
 }
