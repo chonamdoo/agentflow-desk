@@ -1,5 +1,20 @@
 import XCTest
 
+extension XCUIApplication {
+    @MainActor
+    func openBotsFromHomeDrawer() {
+        let home = buttons["main-tab-home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 15))
+        home.tap()
+        let drawer = buttons["home-drawer-button"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: 10))
+        drawer.tap()
+        let bots = buttons["내 봇과 그룹"]
+        XCTAssertTrue(bots.waitForExistence(timeout: 5))
+        bots.tap()
+    }
+}
+
 final class WorkspaceRealServerUITests: XCTestCase {
     @MainActor
     func testMobileToolsAndDrawerEvidence() throws {
@@ -14,6 +29,9 @@ final class WorkspaceRealServerUITests: XCTestCase {
         }
         let drawer = app.buttons["home-drawer-button"]
         XCTAssertTrue(drawer.waitForExistence(timeout: 12))
+        let tabs = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).allElementsBoundByIndex
+        XCTAssertEqual(tabs.map(\.identifier), ["main-tab-home", "main-tab-confirmations", "main-tab-projects"])
+        XCTAssertTrue(tabs.allSatisfy { $0.isHittable && $0.frame.width >= 44 && $0.frame.height >= 44 })
         let tools = app.buttons.matching(NSPredicate(format: "identifier IN %@", ["composer-plus", "home-composer-plus"])).firstMatch
         XCTAssertTrue(tools.waitForExistence(timeout: 5))
         XCTAssertTrue(tools.isHittable)

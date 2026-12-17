@@ -7,6 +7,12 @@ import XCTest
 final class MobileDesignTests: XCTestCase {
     // MARK: - SVG glyphs
 
+    @MainActor
+    func testMainTabBarExposesThreeDestinationsAndKeepsBotsAsDrawerRoute() {
+        XCTAssertEqual(AgentFlowTabBar.items, [.home, .confirmations, .projects])
+        XCTAssertTrue(AppTab.allCases.contains(.bots))
+    }
+
     func testSvgPathParserHandlesLinesCurvesArcsAndClose() {
         let polygon = SvgPathParser.parse("M0 0L24 0 24 24H0V0Z")
         XCTAssertEqual(polygon.first, .move(.zero))

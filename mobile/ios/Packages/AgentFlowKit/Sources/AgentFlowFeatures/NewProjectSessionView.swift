@@ -575,6 +575,7 @@ public struct NewProjectSessionView: View {
     @State private var viewModel = NewProjectSessionViewModel()
     @State private var recallController = NewSessionRecallController()
     @State private var showRecallSearch = false
+    @State private var browsingMaterials = false
     @FocusState private var composerFocused: Bool
     @AppStorage("newSession.showStarters") private var showStarters = true
 
@@ -655,17 +656,19 @@ public struct NewProjectSessionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    Text(NewProjectSessionCopy.title)
-                        .font(AgentFlowFont.h2)
-                        .foregroundStyle(palette.fg)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("new-session-title")
-                    Text(NewProjectSessionCopy.subtitle)
-                        .font(AgentFlowFont.ui)
-                        .foregroundStyle(palette.fg2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("new-session-subtitle")
+                    if projectsStore == nil || !isConnected {
+                        Text(NewProjectSessionCopy.title)
+                            .font(AgentFlowFont.h2)
+                            .foregroundStyle(palette.fg)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("new-session-title")
+                        Text(NewProjectSessionCopy.subtitle)
+                            .font(AgentFlowFont.ui)
+                            .foregroundStyle(palette.fg2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("new-session-subtitle")
+                    }
                     HStack {
                         StatusPill(text: projectName, tone: .idle)
                         Spacer(minLength: AgentFlowSpace.u2)
@@ -695,6 +698,26 @@ public struct NewProjectSessionView: View {
                         .accessibilityIdentifier("new-session-draft-notice")
                 }
 
+                if let projectsStore, isConnected {
+                    ProjectStartPanel(
+                        projectId: projectId,
+                        projectName: projectName,
+                        projects: projectsStore,
+                        showSuggestions: showStarters && !viewModel.isSending,
+                        onBrowseMaterials: {
+                            composerFocused = false
+                            browsingMaterials = true
+                        },
+                        onSuggest: { prompt in
+                            let preset = StarterUsagePreset(id: "project-start", title: projectName, draftText: prompt)
+                            if viewModel.selectUsagePreset(preset) {
+                                composerFocused = true
+                            }
+                        },
+                        isProjectPM: false
+                    )
+                }
+
                 if activeRecallClient != nil {
                     NewSessionApprovedMemoriesCard(
                         controller: recallController,
@@ -705,7 +728,9 @@ public struct NewProjectSessionView: View {
 
                 if showStarters {
                     issuesSection(palette: palette)
-                    usageSection(palette: palette)
+                    if projectsStore == nil || !isConnected {
+                        usageSection(palette: palette)
+                    }
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -803,6 +828,24 @@ public struct NewProjectSessionView: View {
                     }
                 }
             )
+        }
+        .sheet(isPresented: $browsingMaterials, onDismiss: {
+            if isConnected {
+                projectsStore?.send(.loadMaterials(projectId: projectId, query: nil))
+            }
+        }) {
+            if let projectsStore, isConnected {
+                ProjectMaterialsBrowserSheet(
+                    projectId: projectId,
+                    projectName: projectName,
+                    projects: projectsStore,
+                    canAttachForSend: false,
+                    onAttachMaterial: nil
+                )
+            }
+        }
+        .onChange(of: connectionBoundaryKey) { _, _ in
+            browsingMaterials = false
         }
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore {

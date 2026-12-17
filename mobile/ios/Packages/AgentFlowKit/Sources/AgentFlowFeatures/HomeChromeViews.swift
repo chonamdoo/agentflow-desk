@@ -17,30 +17,14 @@ struct HomeTopChrome: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let isDark = colorScheme == .dark
         let pillTint = palette.color(for: pillState.tone)
-        let pillTextColor = pillState.tone == .idle
-            ? palette.fg2
-            : palette.badgeTextColor(for: pillState.tone, isDark: isDark)
-
         HStack(spacing: AgentFlowSpace.u2) {
             Button(action: onOpenDrawer) {
                 ZStack(alignment: .topTrailing) {
-                    Circle()
-                        .fill(palette.s1)
-                        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                        .frame(width: 44, height: 44)
-                        .overlay {
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 15, height: 1.8)
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 11, height: 1.8)
-                            }
-                        }
+                    Image(systemName: "line.3.horizontal")
+                        .font(AgentFlowFont.ui.weight(.medium))
+                        .foregroundStyle(palette.fg)
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     if hasAttentionDot || estopActive {
                         Circle()
                             .fill(estopActive ? palette.failed : palette.needs)
@@ -58,16 +42,11 @@ struct HomeTopChrome: View {
 
             if let onChooseProject, let projectFocus {
                 Button(action: onChooseProject) {
-                    HStack(spacing: AgentFlowSpace.u1) {
-                        Text(title)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Image(systemName: "chevron.down")
-                            .font(AgentFlowFont.xxs)
-                    }
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                    .contentShape(Rectangle())
+                    Text("AgentFlow")
+                        .font(AgentFlowFont.title.weight(.bold))
+                        .foregroundStyle(palette.fg)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(targetDisabled)
@@ -79,42 +58,25 @@ struct HomeTopChrome: View {
                     .font(AgentFlowFont.title.weight(.bold))
                     .foregroundStyle(palette.fg)
                     .lineLimit(1)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("home-header-title")
             }
 
             Button(action: onTapPill) {
-                HStack(spacing: AgentFlowSpace.u1_5) {
-                    Circle()
-                        .fill(estopActive ? palette.failed : pillTint)
-                        .frame(width: 7, height: 7)
-                    Text(pillState.title)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(pillTextColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .frame(minHeight: 36)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            pillState.tone == .needs
-                                ? pillTint.opacity(0.14)
-                                : palette.s2.opacity(isDark ? 0.92 : 0.96)
-                        )
-                )
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
-                            lineWidth: AgentFlowBorder.hairline
-                        )
-                )
-                .frame(minHeight: 44)
-                .contentShape(Capsule(style: .continuous))
+                Image(systemName: "laptopcomputer")
+                    .foregroundStyle(palette.fg)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .background(palette.s2, in: Circle())
+                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                    .overlay {
+                        Circle()
+                            .fill(estopActive ? palette.failed : pillTint)
+                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowBorder.hairline))
+                            .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
+                    }
+                    .contentShape(Circle())
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel(pillState.accessibilityLabel)
@@ -780,6 +742,8 @@ struct HomeQuickAccessSheet: View {
     var workspaceAvailable = false
     @State private var query = ""
 
+    @State private var expanded = false
+
     private var matchingItems: [HomeQuickAccessItem] {
         items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
     }
@@ -818,28 +782,36 @@ struct HomeQuickAccessSheet: View {
                                     Button { onSelect(.compose) } label: {
                                         Label("새 대화", systemImage: "square.and.pencil")
                                             .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                            .foregroundStyle(palette.accentTintInk)
+                                            .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
                                     }
                                     Button { onSelect(.search) } label: {
                                         Image(systemName: "magnifyingglass")
                                             .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                                            .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+                                            .foregroundStyle(palette.accentTintInk)
+                                            .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
                                     }
                                     .accessibilityLabel("전체 검색")
                                     .keyboardShortcut("k")
                                 }
                             }
-                            WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
-                                if matches.count == 1, let match = matches.first { onTarget?(match) }
-                            }
-                            ForEach(matchingItems.filter { $0.id != .settings && $0.id != .usage }) { item in
-                                if item.id == .schedules && query.isEmpty {
-                                    Divider()
-                                    SectionHeading(text: "작업 도구")
-                                }
+                            ForEach(items.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
                                 entry(item, palette: palette)
                             }
-                            if let onOpenAppUpdates, showsUpdates {
+                            Divider().padding(.vertical, AgentFlowSpace.u2)
+                            SectionHeading(text: "작업 도구")
+                            ForEach(items.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                                entry(item, palette: palette)
+                            }
+                            if expanded {
+                                WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
+                                    if matches.count == 1, let match = matches.first { onTarget?(match) }
+                                }
+                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && (!query.isEmpty || !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id)) }) { item in
+                                    entry(item, palette: palette)
+                                }
+                            }
+                            if let onOpenAppUpdates, showsUpdates, expanded || availableUpdateVersion != nil {
                                 Button(action: onOpenAppUpdates) {
                                     HStack {
                                         Label("앱 업데이트", systemImage: "arrow.down.to.line")
@@ -867,7 +839,7 @@ struct HomeQuickAccessSheet: View {
                                 }
                                 .accessibilityIdentifier("quick-access-app-updates")
                             }
-                            if let onTarget, !matches.isEmpty {
+                            if let onTarget, expanded, !matches.isEmpty {
                                 SectionHeading(text: "프로젝트로 전환 · \(matches.count)개")
                                 ForEach(matches) { project in
                                     Button { onTarget(project) } label: {
@@ -877,7 +849,7 @@ struct HomeQuickAccessSheet: View {
                                             .contentShape(Rectangle())
                                     }
                                 }
-                            } else if !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
+                            } else if expanded && !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
                                 Text("검색 결과가 없습니다.")
                             }
                         }
@@ -885,7 +857,15 @@ struct HomeQuickAccessSheet: View {
                     .scrollDismissesKeyboard(.interactively)
                     Divider()
                     if let settings = items.first(where: { $0.id == .settings }) {
-                        entry(settings, palette: palette)
+                        HStack(spacing: AgentFlowSpace.u1) {
+                            entry(settings, palette: palette)
+                            Button { expanded.toggle() } label: {
+                                Image(systemName: expanded ? "chevron.up" : "chevron.right")
+                                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(expanded ? "추가 메뉴 접기" : "추가 메뉴와 프로젝트 검색")
+                        }
                     }
                     HStack(spacing: AgentFlowSpace.u2) {
                         MobileSubscriptionServices(selected: selectedAccount, compact: true)
@@ -929,7 +909,7 @@ struct HomeQuickAccessSheet: View {
                         .foregroundStyle(palette.badgeTextColor(for: item.badgeTone ?? .idle, isDark: colorScheme == .dark))
                 } else if item.id == .pair, let activeHostLabel {
                     Text(activeHostLabel).lineLimit(1).foregroundStyle(palette.fg2)
-                } else if item.id == .settings || item.id == .usage {
+                } else if item.id == .usage {
                     Image(systemName: "chevron.right").foregroundStyle(palette.fg2)
                 }
             }

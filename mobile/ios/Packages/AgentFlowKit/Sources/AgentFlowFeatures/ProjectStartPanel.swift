@@ -1,0 +1,162 @@
+import AgentFlowDesignSystem
+import AgentFlowDomain
+import SwiftUI
+
+struct ProjectStartContent {
+    let material: ProjectMaterialItem?
+    let suggestions: [StarterUsagePreset]
+
+    init(projectId: String, state: ProjectsState) {
+        let project = state.projects.first { $0.id == projectId }
+        let available = project != nil && state.serverCapabilities.supportsProjectsMaterials
+            && state.materialsErrorByProjectId[projectId] == nil
+            && !state.materialsLoadingProjectIds.contains(projectId)
+        let recent = available ? state.materialsByProjectId[projectId]?.first { $0.projectId == projectId } : nil
+        material = recent
+        let next = StarterUsagePreset(id: "next-plan", title: "다음 할 일 정리", draftText: "다음에 할 일을 순서대로 정리해 줘.")
+        if recent?.kind == .code || (recent == nil && project?.isGitRepo == true) {
+            suggestions = [
+                StarterUsagePreset(id: "review", title: "변경 내용 검토", draftText: "최근 변경 내용에서 확인할 부분과 테스트를 정리해 줘."),
+                StarterUsagePreset(id: "summary", title: "팀에 공유할 요약", draftText: "최근 작업 내용을 팀 공지로 요약해 줘."),
+                next
+            ]
+        } else if let recent, ["행사", "일정", "초대", "모임"].contains(where: { recent.title.contains($0) }) {
+            suggestions = [
+                StarterUsagePreset(id: "checklist", title: "빠진 준비 확인", draftText: "행사 준비 목록에서 빠진 항목을 찾아 줘."),
+                StarterUsagePreset(id: "invitation", title: "초대 문구 쓰기", draftText: "행사 안내를 짧은 초대 문구로 작성해 줘."),
+                next
+            ]
+        } else if recent?.kind == .document || recent?.kind == .notes {
+            suggestions = [
+                StarterUsagePreset(id: "paragraph", title: "첫 문단 다듬기", draftText: "원고 첫 문단을 내 말투를 살려 다듬어 줘."),
+                StarterUsagePreset(id: "headline", title: "제목 제안받기", draftText: "이 글의 분위기에 어울리는 제목을 제안해 줘."),
+                next
+            ]
+        } else {
+            suggestions = [
+                StarterUsagePreset(id: "progress", title: "프로젝트 상태 확인", draftText: "현재 진행 상황과 확인할 항목을 정리해 줘."),
+                StarterUsagePreset(id: "plan", title: "작업 계획 세우기", draftText: "작업 범위와 단계별 계획을 제안해 줘."),
+                next
+            ]
+        }
+    }
+}
+
+struct ProjectStartPanel: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let projectId: String
+    let projectName: String
+    let projects: ProjectsStore
+    let showSuggestions: Bool
+    let onBrowseMaterials: () -> Void
+    let onSuggest: (String) -> Void
+    var isProjectPM = true
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let state = projects.state
+        let content = ProjectStartContent(projectId: projectId, state: state)
+        let canBrowse = state.serverCapabilities.supportsProjectsMaterials && state.projects.contains { $0.id == projectId }
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+            Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의 AgentFlow PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
+                .font(AgentFlowFont.title.weight(.bold))
+                .foregroundStyle(palette.fg)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("project-start-title")
+            Text("할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.")
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                ForEach(["프로젝트 상태 확인 (QA, 열린 작업, 실행 중인 런)", "새 작업 범위 정하기와 계획 세우기", "작업 진행 확인과 결과 리뷰"], id: \.self) { example in
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
+                        Text("•").foregroundStyle(palette.fg3).accessibilityHidden(true)
+                        Text(example)
+                    }
+                }
+            }
+            if canBrowse {
+                if let item = content.material {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        Text("최근 자료").font(AgentFlowFont.xxs)
+                        AgentFlowGroupedBox {
+                            row(item.title, icon: "doc.text", detail: item.excerpt.isEmpty ? item.relPath : item.excerpt, action: onBrowseMaterials)
+                                .accessibilityIdentifier("project-start-material")
+                        }
+                    }
+                } else if state.materialsLoadingProjectIds.contains(projectId) {
+                    ProgressView("최근 자료 불러오는 중")
+                } else if state.materialsErrorByProjectId[projectId] != nil {
+                    Button("최근 자료 다시 불러오기", action: reload)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                } else {
+                    Button("자료 찾아보기", action: onBrowseMaterials)
+                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                }
+            }
+            if showSuggestions {
+                AgentFlowGroupedBox {
+                    ForEach(content.suggestions) { suggestion in
+                        if suggestion.id != content.suggestions.first?.id {
+                            AgentFlowGroupedRowDivider()
+                        }
+                        row(suggestion.title, icon: icon(suggestion.id)) {
+                            onSuggest(suggestion.draftText)
+                        }
+                        .accessibilityHint("입력창에 초안만 채웁니다. 전송하지 않습니다.")
+                        .accessibilityIdentifier("project-start-suggestion-\(suggestion.id)")
+                    }
+                }
+            }
+        }
+        .font(AgentFlowFont.body)
+        .foregroundStyle(palette.fg2)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: canBrowse ? projectId : nil) {
+            if canBrowse { reload() }
+        }
+    }
+
+    private func reload() {
+        projects.send(.loadMaterials(projectId: projectId, query: nil))
+    }
+
+    private func icon(_ id: String) -> String {
+        switch id {
+        case "headline": return "bookmark"
+        case "review": return "arrow.triangle.branch"
+        case "next-plan", "checklist": return "checklist"
+        case "progress": return "chart.bar"
+        default: return "pencil.line"
+        }
+    }
+
+    private func row(_ title: String, icon: String, detail: String? = nil, action: @escaping () -> Void) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return Button(action: action) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Image(systemName: icon)
+                    .font(AgentFlowFont.title)
+                    .foregroundStyle(palette.accentTintInk)
+                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
+                    .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
+                    if let detail {
+                        Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2).lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: detail == nil ? "arrow.up.right" : "chevron.right")
+                    .font(.system(size: AgentFlowComponentSize.iconLg))
+                    .foregroundStyle(palette.fg2)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u2)
+            .frame(minHeight: AgentFlowComponentSize.controlLg)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileCardButtonStyle())
+    }
+}

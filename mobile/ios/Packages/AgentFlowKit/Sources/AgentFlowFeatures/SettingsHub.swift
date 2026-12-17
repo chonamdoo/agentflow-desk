@@ -85,6 +85,12 @@ struct SettingsHub: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
+    init(settings: SettingsView, router: AppRouter, initialPage: DeskPreference? = nil) {
+        self.settings = settings
+        self.router = router
+        _page = State(initialValue: initialPage)
+    }
+
     private struct ModelRequest: Equatable {
         let session: WorkspaceRequest
         let profile: RemoteHostProfile?

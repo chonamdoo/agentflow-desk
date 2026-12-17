@@ -368,6 +368,8 @@ public struct ResultButton: View {
 }
 
 public struct AgentFlowTabBar: View {
+    public static let items: [AppTab] = [.home, .confirmations, .projects]
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let selection: AppTab
@@ -392,7 +394,7 @@ public struct AgentFlowTabBar: View {
         let shadowY = AgentFlowElevation.lift1.shadowY()
 
         HStack(spacing: 0) {
-            ForEach(AppTab.allCases, id: \.self) { tab in
+            ForEach(Self.items, id: \.self) { tab in
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
@@ -431,6 +433,7 @@ public struct AgentFlowTabBar: View {
                 }
                 .buttonStyle(TactilePillButtonStyle())
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
+                .accessibilityIdentifier("main-tab-\(tab.rawValue)")
                 .accessibilityLabel(badgeCount > 0 ? "\(tab.title), \(badgeCount)건" : tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
