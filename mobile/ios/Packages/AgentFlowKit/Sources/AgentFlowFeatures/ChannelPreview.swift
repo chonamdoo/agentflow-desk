@@ -47,6 +47,16 @@ struct ChannelPreview {
     }
 }
 
+private extension View {
+    func channelPrimaryAction(_ palette: AgentFlowPalette) -> some View {
+        buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: AgentFlowRadius.sm))
+            .controlSize(.large)
+            .tint(palette.accent)
+            .foregroundStyle(palette.actionInk)
+    }
+}
+
 private struct PreviewNotice: View {
     let text: String
     @Environment(\.colorScheme) private var scheme
@@ -166,7 +176,7 @@ struct ChannelManagementPreview: View {
                     Text("예시 연결").font(.footnote.weight(.semibold))
                 }
                 if confirming {
-                    PreviewNotice(text: account.state.lowercased() == "connected"
+                    PreviewNotice(text: ChannelIndex.Entry.channel(account).status == .active
                         ? "해제하면 이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 이 예시는 실제 계정에 영향을 주지 않습니다."
                         : "현재 활성 연결이 아닙니다. 연결된 계정을 해제하면 봇이 해당 도구를 쓸 수 없습니다. 여기서는 예시만 닫습니다.")
                     Button { preview.cancelDisconnect() } label: {
@@ -189,9 +199,9 @@ struct ChannelManagementPreview: View {
                         Button("예시 연결 해제") {
                             preview.finishDisconnect()
                             dismiss()
-                        }.buttonStyle(.borderedProminent).controlSize(.large)
+                        }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
                     } else {
-                        Button("미리보기 완료") { dismiss() }.buttonStyle(.borderedProminent).controlSize(.large)
+                        Button("미리보기 완료") { dismiss() }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
                     }
                 }
             }
@@ -323,7 +333,7 @@ private struct MessagePreview: View {
                 Button("허용 여부 확인") {
                     focused = nil
                     preview.preview(.unverified)
-                }.buttonStyle(.borderedProminent)
+                }.channelPrimaryAction(AgentFlowPalette.resolved(for: scheme))
             }
             .controlSize(.large).font(.footnote.weight(.semibold)).disabled(!preview.input.ready)
             switch preview.result {

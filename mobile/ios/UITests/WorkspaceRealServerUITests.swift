@@ -134,7 +134,8 @@ extension WorkspaceRealServerUITests {
 
         func tap(_ element: XCUIElement, towardTop: Bool = false) {
             XCTAssertTrue(element.waitForExistence(timeout: 10))
-            for _ in 0..<3 where !element.isHittable {
+            for _ in 0..<3 {
+                if element.isHittable { break }
                 if towardTop { app.swipeDown() } else { app.swipeUp() }
             }
             XCTAssertTrue(element.isHittable)
