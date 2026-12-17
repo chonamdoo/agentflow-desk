@@ -5,7 +5,49 @@ import SwiftUI
 import UIKit
 #endif
 
+#if os(iOS)
+private struct WindowControlsInset: UIViewRepresentable {
+    @Binding var inset: CGFloat
+
+    final class Reader: UIView {
+        var report: ((CGFloat) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            measure()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            measure()
+        }
+
+        private func measure() {
+            guard let window, let scene = window.windowScene else { return }
+            let value = AgentFlowLayout.windowControlsInset(
+                window: window.bounds.size,
+                screen: scene.screen.bounds.size,
+                top: window.safeAreaInsets.top
+            )
+            Task { @MainActor [weak self] in self?.report?(value) }
+        }
+    }
+
+    func makeUIView(context: Context) -> Reader {
+        let reader = Reader()
+        reader.isUserInteractionEnabled = false
+        reader.report = { if inset != $0 { inset = $0 } }
+        return reader
+    }
+
+    func updateUIView(_ reader: Reader, context: Context) {
+        reader.setNeedsLayout()
+    }
+}
+#endif
+
 public struct RootView: View {
+    @State private var controlsInset: CGFloat = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -24,6 +66,14 @@ public struct RootView: View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
         }
+        .padding(.top, controlsInset)
+        #if os(iOS)
+        .background {
+            if #available(iOS 26.0, *), UIDevice.current.userInterfaceIdiom == .pad {
+                WindowControlsInset(inset: $controlsInset)
+            }
+        }
+        #endif
         .environment(projectNotes)
         .onChange(of: DirectoryScope(stores.connection.state), initial: true) { previous, scope in
             if previous != scope { router.reconcileProjects([]) }
@@ -64,11 +114,12 @@ public struct RootView: View {
         }
     }
 
-    private func projectsView(selection: Binding<String?>, work: Bool) -> some View {
+    private func projectsView(selection: Binding<String?>, work: Bool, layout: AgentFlowTabLayout = .phone) -> some View {
         EvidenceListView(
             board: stores.board,
             selectedProjectId: selection,
             work: work,
+            layout: layout,
             projects: stores.projects,
             connection: stores.connection,
             qaPendingCount: stores.qa.state.awaitingApprovalCount,
@@ -182,8 +233,8 @@ public struct RootView: View {
                     }
                 case .projects:
                     NavigationStack(path: $router.projectsPath) {
-                        projectsView(selection: $router.projectDetailId, work: false)
-                        .navigationDestination(for: AppRoute.self, destination: destination)
+                        projectsView(selection: $router.projectDetailId, work: false, layout: layout)
+                            .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
                     botStack(visibility: visibility)

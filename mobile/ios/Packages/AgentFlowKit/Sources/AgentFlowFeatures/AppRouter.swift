@@ -89,7 +89,8 @@ public final class AppRouter {
 
     func shellVisibility(layout: AgentFlowTabLayout, keyboardVisible: Bool) -> RootShellVisibility {
         let depth = shellDepth
-        let wide = depth == .botDirectory && layout.destinations.contains(.bots)
+        let wide = (depth == .botDirectory && layout.destinations.contains(.bots))
+            || (depth == .projectDetail && layout.projectListWidth != nil)
         if !depth.showsTabs(wide: wide) { return depth == .botDirectory ? .botsBack : .hidden }
         return keyboardVisible ? .hidden : .tabs
     }

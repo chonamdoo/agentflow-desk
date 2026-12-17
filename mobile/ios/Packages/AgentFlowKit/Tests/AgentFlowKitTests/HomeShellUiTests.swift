@@ -364,8 +364,9 @@ final class HomeShellUiTests: XCTestCase {
     func testSingleProjectHidesTabsOnPhoneAndTabletAndSurvivesNestedBack() {
         let router = AppRouter()
         router.selectedTab = .projects
-        let tablet = AgentFlowTabLayout(isTablet: true, width: 1024)
+        let tablet = AgentFlowTabLayout(isTablet: true, width: 719)
         for layout in [AgentFlowTabLayout.phone, AgentFlowTabLayout(isTablet: false, width: 844), tablet] {
+            XCTAssertNil(layout.projectListWidth)
             XCTAssertEqual(router.shellDepth, .root)
             XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
             router.projectDetailId = "one"
@@ -382,6 +383,37 @@ final class HomeShellUiTests: XCTestCase {
             XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .hidden)
             XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
         }
+    }
+
+    @MainActor
+    func testFloatingWindowReservesOnlyMissingControlSpace() {
+        let screen = CGSize(width: 820, height: 1180)
+        let window = CGSize(width: 648, height: 980)
+        XCTAssertEqual(AgentFlowLayout.windowControlsInset(window: screen, screen: screen, top: 0), 0)
+        XCTAssertEqual(AgentFlowLayout.windowControlsInset(window: window, screen: screen, top: 0), AgentFlowLayout.controlMinHeight)
+        XCTAssertEqual(AgentFlowLayout.windowControlsInset(window: window, screen: screen, top: 16), AgentFlowLayout.controlMinHeight - 16)
+        XCTAssertEqual(AgentFlowLayout.windowControlsInset(window: window, screen: screen, top: 56), 0)
+    }
+
+    @MainActor
+    func testProjectSplitUsesAvailableTabletWidthAndKeepsSelectionThroughResize() {
+        let router = AppRouter()
+        router.selectedTab = .projects
+        router.projectDetailId = "one"
+        for width: CGFloat in [600, 719, 720, 1024, 719, 600, 720] {
+            let layout = AgentFlowTabLayout(isTablet: true, width: width)
+            XCTAssertEqual(layout.destinations.count, 4)
+            XCTAssertEqual(layout.projectListWidth, width >= 720 ? 320 : nil)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), width >= 720 ? .tabs : .hidden)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .hidden)
+            router.push(.newProjectSession(projectId: "one", projectName: "프로젝트"))
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .hidden)
+            router.pop()
+            XCTAssertEqual(router.projectDetailId, "one")
+        }
+        router.selectedTab = .home
+        router.push(.projectWork(projectId: "two"))
+        XCTAssertEqual(router.shellVisibility(layout: .init(isTablet: true, width: 1024), keyboardVisible: false), .hidden)
     }
 
     @MainActor
