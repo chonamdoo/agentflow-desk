@@ -2331,6 +2331,71 @@
             "upstream": "agentFlow@b421c977"
           },
           "revoked": false
+        },
+        {
+          "version": "1.1.0",
+          "source": {
+            "path": "skills/desk/qa/1.1.0",
+            "baseCommit": "64db37710e7397dba768ac61fa129b89691c3561"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "88fc48ebf706f7b40ef1b9382cd1e01def1f14a96639ff55d00c6058e9e565e7",
+              "bytes": 4482
+            },
+            {
+              "relPath": "references/app.md",
+              "sha256": "e0859b2a363a60f414d3996a6c0bfc1a3b3d37096188066afb75820fdfdf4860",
+              "bytes": 676
+            },
+            {
+              "relPath": "references/backend.md",
+              "sha256": "55df3c3bea03c4b3b6b1802f7178063d1e18de7fc074f652d222a93f4a40aee3",
+              "bytes": 637
+            },
+            {
+              "relPath": "references/behavior-verification.md",
+              "sha256": "e3a72dfa107a15d4eb761cdb63fbd8c0f1080ddbe3c54f3a7bfb6ea1319dea84",
+              "bytes": 3442
+            },
+            {
+              "relPath": "references/evidence.md",
+              "sha256": "5eb3790cdce8724823e79162cc7d93d366546a9687f976ebcb17fdfdeda37641",
+              "bytes": 488
+            },
+            {
+              "relPath": "references/exploratory.md",
+              "sha256": "e94e9287179180000bfa58e6e37bf6579c01e9e0e021b22e420c41900bd95586",
+              "bytes": 510
+            },
+            {
+              "relPath": "references/sources.md",
+              "sha256": "9c5e22322c86de13b8638f9cd4c6f9383098327ceb1a31be6577bb177f218439",
+              "bytes": 2562
+            },
+            {
+              "relPath": "references/web.md",
+              "sha256": "0ad81d48217aee7ccd241ef72d566a80ded2ee272800c5e7b78793029098f607",
+              "bytes": 820
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "43c16869f46eadaec8f33d4be5de04e50e4fe17c5e24e1455b2909fc3d702ea9"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "a9f9be26fe2ee1592d1003785dc87611cfa45b34fef39aebc193170ab7ac97e9",
+            "bytes": 4162
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
         }
       ]
     },

@@ -16,7 +16,7 @@ use af_desk_db::{
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
 use af_skill_bundle::verify::LoadedSkillReceiptEntry;
 use serde_json::{Value, json};
@@ -4119,7 +4119,7 @@ pub fn infer_session_auto_skills_policy(
     let query_hint = {
         let p = session.purpose.trim();
         let purpose_part = (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p);
-        if has_db_intent {
+        let hint = if has_db_intent {
             let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
             match (purpose_part, prompt_part) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
@@ -4129,6 +4129,11 @@ pub fn infer_session_auto_skills_policy(
             }
         } else {
             purpose_part.map(ToString::to_string)
+        };
+        if turn_prompt.is_some_and(requests_behavior_qa) {
+            Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
+        } else {
+            hint
         }
     };
 
