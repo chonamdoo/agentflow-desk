@@ -414,6 +414,7 @@ fun AgentFlowAppShell(
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
     LaunchedEffect(activeHost, homeState.authExpired) {
+        workspace.forgetNotesOutside(activeHost?.takeUnless { homeState.authExpired })
         val hostIdentityChanged = lastHost?.id != activeHost?.id ||
             lastHost?.baseUrl != activeHost?.baseUrl ||
             lastHost?.pairedAtEpochMs != activeHost?.pairedAtEpochMs

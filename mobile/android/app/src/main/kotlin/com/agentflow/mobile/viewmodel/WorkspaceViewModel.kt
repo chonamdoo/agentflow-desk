@@ -1,6 +1,7 @@
 package com.agentflow.mobile.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.Workspace
@@ -16,6 +17,16 @@ class WorkspaceViewModel @Inject constructor(
     private val prefs: DevicePrefs,
 ) : ViewModel() {
     private val mutation = Mutex()
+
+    private val editors = mutableMapOf<Pair<HostProfile, String>, ProjectNoteEditor>()
+
+    internal fun noteEditor(host: HostProfile, project: String) = editors.getOrPut(host to project) {
+        ProjectNoteEditor(viewModelScope) { query -> repository.record(host, project, query) }
+    }
+
+    internal fun forgetNotesOutside(host: HostProfile?) {
+        editors.keys.filter { it.first != host }.forEach { editors.remove(it)?.clear() }
+    }
 
     fun pins(host: HostProfile) = prefs.pinnedSessions(host.id)
 

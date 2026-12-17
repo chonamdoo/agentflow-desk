@@ -178,7 +178,6 @@ internal fun WorkspaceScreen(
             }
             if (selected != null) {
                 key(host, scope, selected, online) {
-                    val draft = remember { NoteDraft() }
                     ScreenList(Modifier.weight(1f)) {
                         item { BackHeader(onBack = { open(null) }, label = "프로젝트 목록") }
                         if (project == null) {
@@ -240,7 +239,7 @@ internal fun WorkspaceScreen(
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    tab == ProjectTab.NOTE -> WorkspaceNote(host, project.projectId, draft, workspace, writable)
+                                    tab == ProjectTab.NOTE -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
                                     else -> SessionRecords(host, project, workspace)
                                 }
                             }

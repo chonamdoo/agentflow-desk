@@ -131,8 +131,9 @@ class FourTabShellRealServerE2eTest {
             }
             composeRule.onNodeWithText("Git 상태").performClick()
             composeRule.waitUntil(10_000L) {
-                hasAnyText("활성 대화가 없습니다") || hasAnyText("새로 고침")
+                hasAnyText("활성 대화가 없습니다") || composeRule.onAllNodesWithText("앞섬 ", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
+            composeRule.onAllNodesWithText("조회 실패").assertCountEquals(0)
 
             composeRule.onNodeWithText("프로젝트 목록").performClick()
             composeRule.openBotsFromHeader()

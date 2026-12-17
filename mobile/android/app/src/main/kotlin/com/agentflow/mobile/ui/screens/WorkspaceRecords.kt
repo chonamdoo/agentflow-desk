@@ -16,7 +16,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -33,7 +32,8 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.ProjectQuery
 import com.agentflow.mobile.domain.repository.ProjectRecord
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
-import kotlinx.coroutines.launch
+import com.agentflow.mobile.viewmodel.ProjectNoteEditor
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 @Composable
 internal fun <T> WorkspaceChoices(
@@ -46,7 +46,7 @@ internal fun <T> WorkspaceChoices(
     val scroll = rememberLazyListState()
     val selectedIndex = options.indexOf(current)
     LaunchedEffect(selectedIndex) {
-        if (selectedIndex >= 0) scroll.scrollToItem(selectedIndex)
+        if (selectedIndex >= 0) scroll.requestScrollToItem(selectedIndex)
     }
     LazyRow(modifier.fillMaxWidth(), state = scroll, horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         itemsIndexed(options) { index, value ->
@@ -55,69 +55,34 @@ internal fun <T> WorkspaceChoices(
     }
 }
 
-internal class NoteDraft {
-    var original by mutableStateOf<String?>(null)
-    var text by mutableStateOf("")
-    var saving by mutableStateOf(false)
-    var message by mutableStateOf<String?>(null)
-    var failure by mutableStateOf<String?>(null)
-}
-
 @Composable
-internal fun WorkspaceNote(
-    host: HostProfile,
-    project: String,
-    draft: NoteDraft,
-    workspace: WorkspaceViewModel,
-    writable: Boolean,
-) {
-    var retry by remember { mutableIntStateOf(0) }
-    val coroutine = rememberCoroutineScope()
-    LaunchedEffect(host, project, retry) {
-        if (draft.original != null) return@LaunchedEffect
-        draft.failure = null
-        workspace.record(host, project, ProjectQuery.Note()).onSuccess {
-            draft.text = (it as ProjectRecord.Note).text
-            draft.original = it.text
-        }.onFailure { draft.failure = it.message }
-    }
+internal fun WorkspaceNote(editor: ProjectNoteEditor, writable: Boolean) {
+    val state by editor.state.collectAsStateWithLifecycle()
+    LaunchedEffect(editor) { editor.load() }
     DsCard {
         SectionLabel("생각 정리")
         Text("이 기기에만 암호화해 저장합니다.")
-        draft.failure?.let { NoticeBox("메모를 확인하세요", it) }
-        when {
-            draft.original == null && draft.failure != null -> TextButton({ retry++ }) { Text("다시 시도") }
-            draft.original == null -> Text("메모를 불러오는 중")
-            else -> {
-                OutlinedTextField(
-                    value = draft.text,
-                    onValueChange = { draft.text = it; draft.message = null },
-                    label = { Text("프로젝트 메모") },
-                    modifier = Modifier.fillMaxWidth().testTag("project-note"),
-                    readOnly = !writable || draft.saving,
-                    minLines = 4,
-                    maxLines = 8,
-                )
-                draft.message?.let { Text(it) }
-                if (writable) TextButton(
-                    enabled = !draft.saving && draft.text != draft.original,
-                    onClick = {
-                        val change = ProjectQuery.Note(draft.text, draft.original)
-                        draft.saving = true
-                        draft.failure = null
-                        coroutine.launch {
-                            try {
-                                workspace.record(host, project, change).onSuccess {
-                                    draft.original = (it as ProjectRecord.Note).text
-                                    draft.message = "저장했습니다"
-                                }.onFailure { draft.failure = it.message }
-                            } finally {
-                                draft.saving = false
-                            }
-                        }
-                    },
-                ) { Text(if (draft.saving) "저장 중" else "저장") }
-            }
+        state.failure?.let {
+            NoticeBox("메모를 확인하세요", it)
+            TextButton(editor::load) { Text("다시 시도") }
+        }
+        if (state.original != null) {
+            OutlinedTextField(
+                value = state.text,
+                onValueChange = editor::edit,
+                label = { Text("프로젝트 메모") },
+                modifier = Modifier.fillMaxWidth().testTag("project-note"),
+                readOnly = !writable || state.busy,
+                minLines = 4,
+                maxLines = 8,
+            )
+            if (state.saved) Text("저장했습니다")
+            if (writable) TextButton(
+                enabled = !state.busy && state.text != state.original && state.failure == null,
+                onClick = editor::save,
+            ) { Text(if (state.busy) "저장 중" else "저장") }
+        } else if (state.failure == null) {
+            Text("메모를 불러오는 중")
         }
     }
 }
