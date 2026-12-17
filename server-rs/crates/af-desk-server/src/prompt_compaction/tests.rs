@@ -1504,8 +1504,8 @@ fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
     let mut messages = vec![message(1, "user", keep), message(2, "user", reject)];
     messages.push(message(
         3,
-        "assistant",
-        &json!({"password":"private-sample-value"}).to_string(),
+        "user",
+        "Constraint: 저장 키 확인용 password=private-sample-value",
     ));
     for (seq, role, kind, has_result) in [
         (4, "assistant", "tool_use", false),
@@ -1533,6 +1533,7 @@ fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
     }
     let first = compact_structured_checkpoint(None, &messages, None, 8192).render_bounded(8192);
     assert!(paired(&first));
+    assert!(first.contains("저장 키 확인용") && first.contains("[REDACTED"));
     assert!(!first.contains("private-sample-value"));
     assert!(!paired(
         &first.replace(" because old saves depend on it", "")
