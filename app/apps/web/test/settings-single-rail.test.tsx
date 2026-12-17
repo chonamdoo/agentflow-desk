@@ -113,7 +113,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
     const search = screen.getByTestId("settings-search-input") as HTMLInputElement;
     fireEvent.change(search, { target: { value: "단축키" } });
-    expect(within(rail).getByText("키보드 단축키")).toBeTruthy();
+    expect(within(rail).getByText("단축키")).toBeTruthy();
     expect(within(rail).queryByText("네트워크 접근")).toBeNull();
 
     fireEvent.change(search, { target: { value: "존재하지않는검색어xyz" } });
@@ -130,9 +130,9 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
-    fireEvent.click(within(rail).getByText("자율 권한"));
+    fireEvent.click(within(rail).getByText("권한 · 프로젝트"));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("자율 권한"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("권한 · 프로젝트"),
     );
 
     fireEvent.click(screen.getByTestId("settings-close-btn"));

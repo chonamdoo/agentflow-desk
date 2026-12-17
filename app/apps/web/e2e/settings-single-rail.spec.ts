@@ -115,6 +115,23 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     expect(pageErrors).toEqual([]);
   });
 
+  test("keeps voice deep links and search in the shared notification section", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/voice`);
+    const rail = page.getByTestId("settings-rail");
+    const entry = rail.locator('[data-section="notifications"]');
+    await expect(entry).toHaveAttribute("aria-current", "page");
+    await expect(rail.locator('[data-section="voice"]')).toHaveCount(0);
+    const headings = page.locator(".set-detail h2");
+    await expect(headings.first()).toHaveText("음성 입력");
+    await rail.getByTestId("settings-search-input").fill("마이크");
+    await expect(entry).toBeVisible();
+    await entry.click();
+    await expect(headings.first()).toHaveText("알림");
+    await expect(headings.filter({ hasText: "음성 입력" })).toHaveCount(1);
+  });
+
   test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
     page,
   }) => {

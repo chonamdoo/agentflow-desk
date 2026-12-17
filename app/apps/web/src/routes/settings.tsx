@@ -19,7 +19,6 @@ import {
   Keyboard,
   type LucideIcon,
   MessageSquare,
-  Mic,
   RefreshCw,
   Search,
   Settings,
@@ -172,7 +171,7 @@ function About() {
   );
 }
 
-type SettingsGroupId = "personal" | "workspace" | "system";
+type SettingsGroupId = "personal" | "workspace" | "system" | "more";
 
 interface SettingsSectionDef {
   id: string;
@@ -182,11 +181,11 @@ interface SettingsSectionDef {
   descKey: MessageKey;
   keywords: string;
   icon: LucideIcon;
-  render: () => ReactNode;
+  render: (section: string) => ReactNode;
 }
 
 interface SettingsCrossLink {
-  to: "/channels" | "/agents" | "/reports" | "/incidents" | "/setup";
+  to: "/bots" | "/channels" | "/agents" | "/reports" | "/incidents" | "/setup";
   group: SettingsGroupId;
   labelKey: MessageKey;
   keywords: string;
@@ -197,6 +196,7 @@ const GROUP_ORDER: { id: SettingsGroupId; labelKey: MessageKey }[] = [
   { id: "personal", labelKey: "settings.group.personal" },
   { id: "workspace", labelKey: "settings.group.workspace" },
   { id: "system", labelKey: "settings.group.system" },
+  { id: "more", labelKey: "settings.group.more" },
 ];
 
 const SECTIONS: SettingsSectionDef[] = [
@@ -222,9 +222,21 @@ const SECTIONS: SettingsSectionDef[] = [
     group: "personal",
     labelKey: "settings.nav.notifications",
     descKey: "settings.desc.notifications",
-    keywords: "알림 소리 조용한 시간 notifications sound quiet",
+    keywords:
+      "알림 소리 조용한 시간 음성 받아쓰기 마이크 notifications sound quiet whisper voice dictation microphone",
     icon: Bell,
-    render: () => <NotificationSettings />,
+    render: (section) =>
+      section === "voice" ? (
+        <>
+          <VoiceSettings />
+          <NotificationSettings />
+        </>
+      ) : (
+        <>
+          <NotificationSettings />
+          <VoiceSettings />
+        </>
+      ),
   },
   {
     id: "shortcuts",
@@ -236,17 +248,8 @@ const SECTIONS: SettingsSectionDef[] = [
     render: () => <SettingsShortcuts />,
   },
   {
-    id: "voice",
-    group: "personal",
-    labelKey: "settings.nav.voice",
-    descKey: "settings.desc.voice",
-    keywords: "음성 받아쓰기 마이크 whisper voice dictation microphone",
-    icon: Mic,
-    render: () => <VoiceSettings />,
-  },
-  {
     id: "memory",
-    group: "personal",
+    group: "more",
     labelKey: "settings.nav.memory",
     descKey: "settings.desc.memory",
     keywords: "기억 회상 인용 이전 지시 철회 memory recall quote revoke instructions",
@@ -267,13 +270,13 @@ const SECTIONS: SettingsSectionDef[] = [
     group: "workspace",
     labelKey: "settings.nav.autonomy",
     descKey: "settings.desc.autonomy",
-    keywords: "자율 권한 승인 정책 autonomy permissions approvals",
+    keywords: "자율 권한 프로젝트 승인 정책 autonomy permissions approvals",
     icon: ShieldCheck,
     render: () => <AutonomySettings />,
   },
   {
     id: "code-review",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.codeReview",
     descKey: "settings.desc.codeReview",
     keywords: "코드 리뷰 병렬 리뷰어 슬롯 라운드 대체 정책 code review parallel slots rounds",
@@ -282,7 +285,7 @@ const SECTIONS: SettingsSectionDef[] = [
   },
   {
     id: "github",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.github",
     descKey: "settings.desc.github",
     keywords: "github pr 저장소 풀리퀘스트 repository",
@@ -291,7 +294,7 @@ const SECTIONS: SettingsSectionDef[] = [
   },
   {
     id: "images",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.images",
     descKey: "settings.desc.images",
     keywords: "이미지 생성 모델 images generation",
@@ -300,7 +303,7 @@ const SECTIONS: SettingsSectionDef[] = [
   },
   {
     id: "utility",
-    group: "workspace",
+    group: "more",
     labelKey: "settings.nav.utility",
     descKey: "settings.desc.utility",
     keywords: "유틸리티 보조 모델 요약 utility auxiliary",
@@ -349,6 +352,13 @@ const SECTIONS: SettingsSectionDef[] = [
 
 const CROSS_LINKS: SettingsCrossLink[] = [
   {
+    to: "/bots",
+    group: "workspace",
+    labelKey: "settings.nav.bots",
+    keywords: "봇 관리 그룹 대화 bots groups",
+    icon: Bot,
+  },
+  {
     to: "/channels",
     group: "workspace",
     labelKey: "settings.nav.connections",
@@ -395,6 +405,12 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
     </>
   );
   switch (link.to) {
+    case "/bots":
+      return (
+        <Link to="/bots" className={cls}>
+          {body}
+        </Link>
+      );
     case "/channels":
       return (
         <Link to="/channels" data-testid="settings-nav-connections" className={cls}>
@@ -498,7 +514,8 @@ export function SettingsPage({ section }: { section: string }) {
     if (s.id === "code-review" && !parallelReviewAvailable) return false;
     return true;
   });
-  const resolvedSectionId = section === "network" ? "updates" : section;
+  const resolvedSectionId =
+    section === "network" ? "updates" : section === "voice" ? "notifications" : section;
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
@@ -629,16 +646,12 @@ export function SettingsPage({ section }: { section: string }) {
                           setIndexFor(null);
                         }}
                         data-section={s.id}
-                        className={cn(
-                          "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
-                          current &&
-                            "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] font-semibold text-[var(--ember)]",
-                        )}
+                        className="set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]"
                       >
                         <s.icon
                           className={cn(
                             "size-[var(--sz-icon-md)] shrink-0",
-                            current ? "text-[var(--ember)]" : "text-[var(--fg3)]",
+                            current ? "text-[var(--tile-fg)]" : "text-[var(--fg3)]",
                           )}
                         />
                         <span className="min-w-0 flex-1">
@@ -711,7 +724,7 @@ export function SettingsPage({ section }: { section: string }) {
                 </p>
               </>
             ) : null}
-            {active?.render()}
+            {active?.render(section)}
           </div>
         </div>
       </div>
