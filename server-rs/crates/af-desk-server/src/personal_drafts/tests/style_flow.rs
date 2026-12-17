@@ -198,15 +198,15 @@ async fn style_pending_survives_disconnect_but_revoke_stops_before_reply() {
         assert_eq!(pending.0, 409);
         assert_eq!(pending.1["error"]["code"], "style_pending");
         if revoke {
-            db.revoke_personal_style("a", now()).unwrap();
-            style::changed(&db, "a");
+            style::change_examples(&db, "a", || db.revoke_personal_style("a", now())).unwrap();
             assert!(stopped.await.unwrap());
             let result = task.await.unwrap();
             assert_eq!(result.0, 409);
             assert_eq!(result.1["error"]["code"], "style_changed");
             assert_eq!(retry(&db, &id).await, result);
         } else {
-            style::changed(&db, "a");
+            assert!(style::change_examples(&db, "a", || Err::<(), _>(DbError::Poisoned)).is_err());
+            assert_eq!(retry(&db, &id).await, pending);
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
             release.send(()).unwrap();

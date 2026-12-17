@@ -298,7 +298,7 @@ fn original(db: &DeskDb, scope: &DraftScope, text: &str) -> DraftJob {
 
 fn reserve_style(db: &DeskDb, scope: &DraftScope, job: &DraftJob) -> Box<style::StyleJob> {
     let style::StyleResult::Start(job) = db
-        .reserve_personal_style(scope, &job.request_id, NOW, false)
+        .reserve_personal_style(scope, &job.request_id, NOW, None)
         .unwrap()
     else {
         panic!("style not started")
@@ -359,7 +359,7 @@ fn style_revoke_rolls_back_on_cleanup_error_and_purges_in_the_same_transaction()
     db.add_personal_style_example("a", "안녕하세요", NOW)
         .unwrap();
     assert!(matches!(
-        db.reserve_personal_style(&scope, &job.request_id, NOW, false)
+        db.reserve_personal_style(&scope, &job.request_id, NOW, None)
             .unwrap(),
         StyleResult::Changed
     ));
@@ -411,7 +411,7 @@ fn style_failure_retains_only_terminal_state_and_expiry_and_restart_precede_styl
             },
         );
         let replay = db
-            .reserve_personal_style(&scope, &job.request_id, NOW, false)
+            .reserve_personal_style(&scope, &job.request_id, NOW, None)
             .unwrap();
         match mode {
             "expiry" | "restart" => assert!(matches!(
@@ -473,4 +473,46 @@ fn style_expiry_propagates_cleanup_failure_and_can_retry() {
         WHERE d.status='expired' AND s.status='expired' AND d.draft IS NULL AND s.styled IS NULL",
         [],|r|r.get::<_, i64>(0)
     )?)).unwrap(),1);
+}
+
+#[test]
+fn style_pending_requires_the_reserved_generation() {
+    use style::StyleResult;
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    db.add_personal_style_example("a", "예시", NOW).unwrap();
+    let style = reserve_style(&db, &scope, &job);
+    let reserve = |active: &str| {
+        db.reserve_personal_style(&scope, &job.request_id, NOW, Some(active))
+            .unwrap()
+    };
+    assert!(matches!(reserve(&style.generation), StyleResult::Pending));
+    assert!(matches!(
+        reserve("other"),
+        StyleResult::Original(DraftResult::StoreFailed)
+    ));
+    assert!(matches!(
+        reserve(&style.generation),
+        StyleResult::Original(DraftResult::StoreFailed)
+    ));
+}
+
+#[test]
+fn style_expiry_without_style_row_still_purges_original() {
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    assert!(matches!(
+        db.read_personal_style(&scope, &job.request_id, NOW + DRAFT_LIFETIME_MS)
+            .unwrap(),
+        style::StyleResult::Original(DraftResult::Expired)
+    ));
+    assert_eq!(
+        db.with_conn(|c| Ok(c.query_row(
+            "SELECT count(*) FROM personal_reply_drafts WHERE status='expired' AND draft IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
+        1
+    );
 }

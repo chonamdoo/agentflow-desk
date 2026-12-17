@@ -284,8 +284,10 @@ async fn change_style<T: Send + 'static>(
 ) -> Result<T, DbError> {
     let writer = access.clone();
     guarded(db, access, Some(account), None, move |db, identity| {
-        let value = action(db, identity)?;
-        crate::personal_drafts::style::changed(db, &identity.account_id);
+        let value =
+            crate::personal_drafts::style::change_examples(db, &identity.account_id, || {
+                action(db, identity)
+            })?;
         writer.changed_locked();
         Ok(value)
     })

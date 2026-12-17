@@ -23,18 +23,22 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) fn changed(db: &DeskDb, account: &str) {
-    let mut jobs = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    let current = db.personal_style_generation(account).ok().flatten();
+pub(crate) fn change_examples<T>(
+    db: &DeskDb,
+    account: &str,
+    write: impl FnOnce() -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let mut jobs = RUNNING.lock().map_err(|_| DbError::Poisoned)?;
+    let result = write()?;
     for item in jobs.values_mut() {
         if std::ptr::eq(db, item.db.as_ptr())
             && item.account == account
-            && current.as_ref() != Some(&item.generation)
             && let Some(stop) = item.stop.take()
         {
             let _ = stop.send(());
         }
     }
+    Ok(result)
 }
 
 pub(crate) fn id(path: &str) -> Option<&str> {
@@ -169,9 +173,15 @@ async fn apply<A: DraftAccess>(
             guard.confirm(|| {
                 verify(&guard, &reserved)?;
                 let mut jobs = RUNNING.lock().map_err(|_| DbError::Poisoned)?;
-                let running = jobs.values().any(|job| {
-                    job.db.ptr_eq(&weak) && job.account == reserved.account_id && job.request == key
-                });
+                let running = jobs
+                    .values()
+                    .find(|job| {
+                        job.db.ptr_eq(&weak)
+                            && job.account == reserved.account_id
+                            && job.request == key
+                            && job.stop.is_some()
+                    })
+                    .map(|job| job.generation.as_str());
                 let state = db.reserve_personal_style(&reserved, &key, now(), running)?;
                 let lease = if let StyleResult::Start(job) = &state {
                     let token = Uuid::new_v4();
