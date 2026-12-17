@@ -354,3 +354,53 @@ test("shared 590px sheet applies shared touch-targets.css (>=44px) under hasTouc
     await server.stop();
   }
 });
+
+test("bot pause is scoped to the confirmed target and writes nothing on cancellation", async ({
+  page,
+}) => {
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => withClaudeDiscovery(base, env),
+  });
+  try {
+    await seedTwoBots(page, server);
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots/alpha-sheet-bot`);
+    const changes: string[] = [];
+    page.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() === "PATCH" && path.startsWith("/api/bots/")) changes.push(path);
+    });
+    const toggle = page.getByTestId("bot-guidance-toggle-state-btn");
+    const sheet = page.getByTestId("bot-pause-dialog");
+    await toggle.click();
+    await assertSheetBoundsAndCloseHit(sheet, false);
+    await expect(sheet).toContainText("alpha-sheet-bot");
+    await sheet.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
+    await expect(sheet).toBeHidden();
+    await expect(toggle).toBeFocused();
+    await page.locator('a[href="/bots/beta-sheet-bot"]').first().click({ button: "right" });
+    await page.getByTestId("ds-context-menu").getByText("이 봇 멈추기").click();
+    await expect(sheet).toContainText("beta-sheet-bot");
+    await page.keyboard.press("Escape");
+    await expect(sheet).toBeHidden();
+    expect(changes).toEqual([]);
+
+    await toggle.click();
+    await sheet.getByTestId("bot-pause-confirm").click();
+    await expect(toggle).toHaveText("다시 켜기");
+    expect(changes).toEqual(["/api/bots/alpha-sheet-bot"]);
+    const response = await page.request.get(`${server.url}/api/bots`, {
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(response.status()).toBe(200);
+    expect((await response.json()).bots).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ botId: "alpha-sheet-bot", state: "paused" }),
+        expect.objectContaining({ botId: "beta-sheet-bot", state: "active" }),
+      ]),
+    );
+  } finally {
+    await server.stop();
+  }
+});

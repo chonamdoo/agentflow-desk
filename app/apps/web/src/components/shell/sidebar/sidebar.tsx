@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { BotCharacter, type BotCharacterState } from "@/components/bots/bot-character";
+import { useBotPauseConfirmation } from "@/components/bots/bot-pause-dialog";
 import type { BotApiSummaryRow } from "@/components/bots/bots-api";
 import { SectionLabel } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
@@ -298,6 +299,10 @@ export function Sidebar({
     : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
+  const { requestPause, pauseDialog } = useBotPauseConfirmation(
+    (id) => bots.find((bot) => bot.botId === id && bot.state !== "paused")?.displayName,
+    (id) => void patchSidebarBot(id, { state: "paused" }),
+  );
   const rooms = botsQuery.data?.rooms ?? [];
   const compact = others.length > 5 && !term;
   const folded = compact && !showProjects;
@@ -599,6 +604,7 @@ export function Sidebar({
       </div>
       {onClose && <SidebarFooter />}
       <SubscriptionStrip activeId={selectedSession?.accountId} />
+      {pauseDialog}
       {botCtxMenu && (
         <DsContextMenu
           open
@@ -655,9 +661,8 @@ export function Sidebar({
                 label: isPaused ? "다시 켜기" : "이 봇 멈추기",
                 icon: isPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />,
                 onSelect: () => {
-                  void patchSidebarBot(target.botId, {
-                    state: isPaused ? "active" : "paused",
-                  });
+                  if (isPaused) void patchSidebarBot(target.botId, { state: "active" });
+                  else requestPause(target.botId);
                 },
               },
               {
