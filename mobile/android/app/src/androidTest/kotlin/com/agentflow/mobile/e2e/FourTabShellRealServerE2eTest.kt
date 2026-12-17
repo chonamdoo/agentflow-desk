@@ -104,6 +104,7 @@ class FourTabShellRealServerE2eTest {
             val confirmTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             composeRule.onAllNodesWithContentDescription("설정").assertCountEquals(1)
             verifyChannelJourney()
+            verifyWorkflowJourney()
             Log.i("FourTabShellE2E", "CONFIRM_TOPBAR h=${(confirmTopBar.bottom - confirmTopBar.top).value}")
             assertTrue("Confirm top bar height >= 62dp", (confirmTopBar.bottom - confirmTopBar.top).value >= 61.5f)
 
@@ -218,6 +219,28 @@ class FourTabShellRealServerE2eTest {
                 composeRule.onAllNodesWithText("서명 확인은 데스크톱에서 진행하세요.", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("연결 · 채널").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("설정").assertIsDisplayed().performClick()
+        leaveSettingsIndex()
+    }
+
+    private fun verifyWorkflowJourney() {
+        openSettingsPage("작업 흐름 · 에이전트")
+        composeRule.onNodeWithText("코딩 작업 흐름").performScrollTo().performClick()
+        composeRule.onNodeWithContentDescription("작업 계획 위로").performScrollTo().performClick()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("YAML 보기"))
+        composeRule.onNodeWithText("YAML 보기").performScrollTo().performClick()
+        val order = "steps:\n  - \"작업 계획\"\n  - \"요청 확인\""
+        composeRule.onNodeWithText(order, substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("실행 기록"))
+        composeRule.onNodeWithText("실행 기록").performScrollTo().performClick()
+        composeRule.waitUntil(10_000L) {
+            hasAnyText("아직 실행 기록이 없습니다") ||
+                composeRule.onAllNodesWithText("완료한 단계 ", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("설정").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("에이전트 구성").performScrollTo().performClick()
+        composeRule.onNodeWithText("프로젝트 작업 지침과 검증 방법").assertIsDisplayed()
+        composeRule.onNode(hasText("설정") or hasText("설정으로")).assertIsDisplayed().performClick()
         composeRule.onNodeWithText("설정").assertIsDisplayed().performClick()
         leaveSettingsIndex()
     }
