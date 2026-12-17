@@ -649,7 +649,9 @@ pub const RADIUS_SCALE: [f32; generated_tokens::radius::RADIUS_SCALE.len()] =
 
 pub mod motion {
     pub use super::generated_tokens::duration::*;
-    pub use super::generated_tokens::motion::*;
+    pub use super::generated_tokens::motion::PRESS_SCALE;
+
+    const _: () = assert!(PRESS_SCALE > 0.0 && PRESS_SCALE <= 1.0);
 
     pub mod legacy {
         pub const RATIO0_24: f32 = 0.24;

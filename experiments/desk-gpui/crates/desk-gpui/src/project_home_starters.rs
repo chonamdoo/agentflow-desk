@@ -1649,16 +1649,6 @@ pub struct ModalPrimaryActionBox {
     pub border_width: f32,
 }
 
-impl ModalPrimaryActionBox {
-    pub fn outer_inset_x(self) -> f32 {
-        self.padding_x + self.border_width
-    }
-
-    pub fn outer_inset_y(self) -> f32 {
-        self.padding_y + self.border_width
-    }
-}
-
 pub const MODAL_PRIMARY_ACTION_BOX: ModalPrimaryActionBox = ModalPrimaryActionBox {
     padding_x: space::S3_5U - border::HAIRLINE,
     padding_y: space::S1_5U - border::HAIRLINE,
@@ -2103,8 +2093,8 @@ mod tests {
     fn modal_primary_actions_add_focus_border_without_changing_outer_geometry() {
         let frame = super::MODAL_PRIMARY_ACTION_BOX;
         assert!(frame.border_width > 0.0);
-        assert_eq!(frame.outer_inset_x(), space::S3_5U);
-        assert_eq!(frame.outer_inset_y(), space::S1_5U);
+        assert_eq!(frame.padding_x + frame.border_width, space::S3_5U);
+        assert_eq!(frame.padding_y + frame.border_width, space::S1_5U);
         assert!(frame.padding_x > 0.0 && frame.padding_y > 0.0);
     }
 

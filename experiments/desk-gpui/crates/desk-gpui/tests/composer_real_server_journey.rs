@@ -1,4 +1,3 @@
-use crate::backend::BackendMsg;
 use crate::bots_pane;
 
 use std::collections::BTreeMap;
@@ -1518,7 +1517,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
 
 #[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
-    use crate::backend::BackendController;
+    use crate::backend::{BackendController, BackendMsg};
 
     let (root, data, home) = isolated_workspace();
     let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);

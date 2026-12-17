@@ -3330,6 +3330,7 @@ impl ThreadPane {
         self.subagents.as_ref()
     }
 
+    #[cfg(feature = "test-support")]
     pub fn subagent_row_models(&self) -> Vec<crate::working_card::SubagentRowRenderModel> {
         self.visible_subagents()
             .map(|coord| {
