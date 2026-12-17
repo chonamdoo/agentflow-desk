@@ -16,6 +16,9 @@ final class ChannelIndexTests: XCTestCase {
         XCTAssertEqual(title(ChannelDestination.installed.initialFilter), "검색 결과 · 0")
         XCTAssertEqual(title(ChannelIndex(), complete: false), "확인된 연결 · 1")
         XCTAssertNil(title(.management, complete: false))
+        XCTAssertFalse(ChannelIndex(order: .name, query: " ").filtered)
+        XCTAssertEqual(ChannelIndex().resultTitle(count: 0, isComplete: true), "전체 연결 · 0")
+        XCTAssertTrue(ChannelIndex.management.filtered)
     }
 
     func testDisconnectedAccountAndSearchGuideNeverAppearAsConnected() {

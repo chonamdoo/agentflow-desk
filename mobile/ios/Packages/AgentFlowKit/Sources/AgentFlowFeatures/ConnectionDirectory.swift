@@ -279,9 +279,12 @@ struct ChannelIndex {
     var order = Order.original
     var query = ""
 
+    var filtered: Bool {
+        group != .all || status != .all || source != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func resultTitle(count: Int, isComplete: Bool) -> String? {
         guard isComplete || count > 0 else { return nil }
-        let filtered = group != .all || status != .all || source != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let title = !isComplete ? "확인된 연결" : (filtered ? "검색 결과" : "전체 연결")
         return "\(title) · \(count)"
     }
@@ -456,7 +459,11 @@ private struct ChannelBrowser: View {
                 .font(.body.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if entries.isEmpty {
-                EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
+                if filters.filtered {
+                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
+                } else {
+                    EmptyStateCard(title: "연결 목록이 비어 있습니다", detail: "연결을 추가한 뒤 다시 불러오세요.", actionTitle: "새로 고침") { revision += 1 }
+                }
             }
         }
         ForEach(entries) { item in
