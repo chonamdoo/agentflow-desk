@@ -8,5 +8,6 @@ import javax.inject.Inject
 
 @HiltViewModel
 class ReplyStyleViewModel @Inject constructor(private val repository: ReplyStyleRepository) : ViewModel() {
+    fun onInvalidation(block: () -> Unit) = repository.onInvalidation(block)
     suspend fun open(host: HostProfile) = repository.open(host)
 }

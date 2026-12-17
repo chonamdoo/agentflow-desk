@@ -1,4 +1,4 @@
-use crate::{DeskClient, DeskError, client::decode_json_response};
+use crate::{DeskClient, DeskError, SessionGate, client::decode_json_response};
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::json;
@@ -25,7 +25,45 @@ impl Identity {
 }
 
 #[derive(Clone)]
+struct Binding {
+    gate: SessionGate,
+    cycle: u64,
+}
+
+impl Binding {
+    fn capture(gate: &SessionGate) -> Self {
+        Self {
+            gate: gate.clone(),
+            cycle: gate.connection_cycle(),
+        }
+    }
+
+    fn check(&self, client: &DeskClient) -> Result<(), DeskError> {
+        if self.gate.same_connection(client.gate())
+            && !client.is_session_revoked()
+            && self.cycle == client.gate().connection_cycle()
+        {
+            Ok(())
+        } else {
+            Err(DeskError::SessionRevoked)
+        }
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        client: &DeskClient,
+        request: RequestBuilder,
+    ) -> Result<T, DeskError> {
+        self.check(client)?;
+        let result = read(request).await;
+        self.check(client)?;
+        result
+    }
+}
+
+#[derive(Clone)]
 pub struct PersonalStyle {
+    binding: Binding,
     identity: Identity,
     count: usize,
 }
@@ -51,7 +89,7 @@ struct Style {
 }
 
 impl Style {
-    fn bind(self, identity: Identity) -> Result<PersonalStyle, DeskError> {
+    fn bind(self, identity: Identity, binding: Binding) -> Result<PersonalStyle, DeskError> {
         if !identity.valid()
             || self.account_id != identity.account_id
             || self.style_active == self.examples.is_empty()
@@ -64,6 +102,7 @@ impl Style {
             return Err(DeskError::SessionRevoked);
         }
         Ok(PersonalStyle {
+            binding,
             identity,
             count: self.examples.len(),
         })
@@ -82,37 +121,47 @@ async fn read<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result
         .send()
         .await
         .map_err(|_| DeskError::Transport("personal assist".into()))?;
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err(DeskError::SessionRevoked);
+    }
     decode_json_response(response)
         .await
         .map_err(|_| DeskError::Protocol("personal assist".into()))
 }
 
 impl DeskClient {
-    async fn personal_context(&self) -> Result<Identity, DeskError> {
+    async fn personal_context(&self, binding: &Binding) -> Result<Identity, DeskError> {
         let url = self.config().http_url("api/personal-assist/context")?;
-        let cycle = self.gate().connection_cycle();
-        let identity: Identity = read(self.authorized_request(Method::GET, url)?)
-            .await
-            .map_err(|_| DeskError::SessionRevoked)?;
-        if cycle != self.gate().connection_cycle() {
-            return Err(DeskError::SessionRevoked);
-        }
+        let identity: Identity = binding
+            .request(self, self.authorized_request(Method::GET, url)?)
+            .await?;
         if !identity.valid() || self.is_session_revoked() {
             return Err(DeskError::SessionRevoked);
         }
         Ok(identity)
     }
 
-    async fn style_for(&self, identity: Identity) -> Result<PersonalStyle, DeskError> {
+    async fn style_for(
+        &self,
+        identity: Identity,
+        binding: Binding,
+    ) -> Result<PersonalStyle, DeskError> {
         let mut url = self.config().http_url("api/personal-assist/style")?;
         url.query_pairs_mut()
             .append_pair("accountId", &identity.account_id);
-        let response: Style = read(self.authorized_request(Method::GET, url)?).await?;
-        response.bind(identity)
+        let response: Style = binding
+            .request(self, self.authorized_request(Method::GET, url)?)
+            .await?;
+        if self.personal_context(&binding).await? != identity {
+            return Err(DeskError::SessionRevoked);
+        }
+        response.bind(identity, binding)
     }
 
     pub async fn personal_style(&self) -> Result<PersonalStyle, DeskError> {
-        self.style_for(self.personal_context().await?).await
+        let binding = Binding::capture(self.gate());
+        self.style_for(self.personal_context(&binding).await?, binding)
+            .await
     }
 
     pub async fn save_personal_example(
@@ -127,22 +176,25 @@ impl DeskClient {
         if !valid_example(text) || style.count >= EXAMPLE_LIMIT {
             return Err(DeskError::InvalidConfig("personal example".into()));
         }
-        let identity = self.personal_context().await?;
+        let identity = self.personal_context(&style.binding).await?;
         if identity != style.identity {
             return Err(DeskError::SessionRevoked);
         }
         let url = self
             .config()
             .http_url("api/personal-assist/style/examples")?;
-        let saved: Saved = read(
-            self.authorized_request(Method::POST, url)?
-                .json(&json!({"accountId":identity.account_id, "text":text.trim()})),
-        )
-        .await?;
+        let saved: Saved = style
+            .binding
+            .request(
+                self,
+                self.authorized_request(Method::POST, url)?
+                    .json(&json!({"accountId":identity.account_id, "text":text.trim()})),
+            )
+            .await?;
         if saved.example.account_id != identity.account_id {
             return Err(DeskError::SessionRevoked);
         }
-        self.style_for(identity).await
+        self.style_for(identity, style.binding.clone()).await
     }
 
     pub async fn revoke_personal_style(
@@ -153,20 +205,30 @@ impl DeskClient {
         struct Revoked {
             revoked: bool,
         }
-        let identity = self.personal_context().await?;
+        let identity = self.personal_context(&style.binding).await?;
         if identity != style.identity {
             return Err(DeskError::SessionRevoked);
         }
         let url = self.config().http_url("api/personal-assist/style/revoke")?;
-        let result: Revoked = read(
-            self.authorized_request(Method::POST, url)?
-                .json(&json!({"accountId":identity.account_id})),
-        )
-        .await?;
+        let result: Revoked = style
+            .binding
+            .request(
+                self,
+                self.authorized_request(Method::POST, url)?
+                    .json(&json!({"accountId":identity.account_id})),
+            )
+            .await?;
+        if self.personal_context(&style.binding).await? != identity {
+            return Err(DeskError::SessionRevoked);
+        }
         if !result.revoked {
             return Err(DeskError::Protocol("personal style revoke".into()));
         }
-        Ok(PersonalStyle { identity, count: 0 })
+        Ok(PersonalStyle {
+            identity,
+            count: 0,
+            binding: style.binding.clone(),
+        })
     }
 }
 
@@ -191,13 +253,42 @@ mod tests {
             };
             assert_eq!(
                 style
-                    .bind(Identity {
-                        account_id: "a".into(),
-                        device_id: device.into()
-                    })
+                    .bind(
+                        Identity {
+                            account_id: "a".into(),
+                            device_id: device.into()
+                        },
+                        Binding::capture(&SessionGate::open())
+                    )
                     .is_ok(),
                 ok
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_before_poll_rejects_both_mutations_without_sending() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client =
+            DeskClient::new(crate::DeskConfig::new(url, "test-personal-style").unwrap()).unwrap();
+        let style = PersonalStyle {
+            binding: Binding::capture(client.gate()),
+            identity: Identity {
+                account_id: "a".into(),
+                device_id: "d".into(),
+            },
+            count: 1,
+        };
+        let save = client.save_personal_example(&style, "예문");
+        let revoke = client.revoke_personal_style(&style);
+        client.gate().advance_connection_cycle();
+        tokio::select! {
+            result = async { tokio::join!(save, revoke) } => {
+                assert!(matches!(result.0, Err(DeskError::SessionRevoked)));
+                assert!(matches!(result.1, Err(DeskError::SessionRevoked)));
+            }
+            _ = listener.accept() => panic!("stale connection issued a request"),
         }
     }
 
@@ -227,6 +318,7 @@ mod tests {
                     none.clone(),
                     json!({"accountId":"a","styleActive":false,"examples":[]}),
                 ),
+                ("context", none.clone(), context.clone()),
                 (
                     "context",
                     none.clone(),
@@ -243,12 +335,21 @@ mod tests {
                     none.clone(),
                     json!({"accountId":"a","styleActive":true,"examples":[{"accountId":"a"}]}),
                 ),
-                ("context", none, context),
+                ("context", none.clone(), context.clone()),
+                ("context", none.clone(), context.clone()),
                 (
                     "style/revoke",
                     json!({"accountId":"a"}),
                     json!({"revoked":true,"deletedCount":1}),
                 ),
+                ("context", none.clone(), context.clone()),
+                ("context", none.clone(), context),
+                (
+                    list,
+                    none.clone(),
+                    json!({"accountId":"a","styleActive":false,"examples":[]}),
+                ),
+                ("context", none, json!({"accountId":"b","deviceId":"d"})),
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
@@ -304,6 +405,10 @@ mod tests {
             client.revoke_personal_style(&saved).await.unwrap().count(),
             0
         );
+        assert!(matches!(
+            client.personal_style().await,
+            Err(DeskError::SessionRevoked)
+        ));
         server.await.unwrap();
     }
 }

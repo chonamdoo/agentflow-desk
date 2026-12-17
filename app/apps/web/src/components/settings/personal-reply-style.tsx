@@ -11,6 +11,7 @@ import {
   openPersonalStyle,
   type PersonalStyleChange,
   StyleChangeRejected,
+  StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
@@ -51,6 +52,30 @@ export function PersonalReplyStyleSettings() {
   return scope ? <PersonalStyleEditor key={scope} /> : null;
 }
 
+export function StyleRetry({
+  reason,
+  pending,
+  retry,
+}: {
+  reason: "revokeFailed" | "unconfirmed" | "accessFailed";
+  pending: boolean;
+  retry: () => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+      <p role="alert">{t(`settings.personalStyle.${reason}`)}</p>
+      <Button type="button" size="sm" variant="outline" disabled={pending} onClick={retry}>
+        {t(
+          reason === "accessFailed"
+            ? "settings.personalStyle.retryAccess"
+            : "settings.personalStyle.retry",
+        )}
+      </Button>
+    </div>
+  );
+}
+
 type Session = Awaited<ReturnType<typeof openPersonalStyle>>;
 function PersonalStyleEditor() {
   const { t } = useI18n();
@@ -59,6 +84,8 @@ function PersonalStyleEditor() {
   const [confirm, setConfirm] = useState(false);
   const [pending, setPending] = useState(false);
   const [rejected, setRejected] = useState(false);
+  const [failure, setFailure] = useState<"revokeFailed" | "unconfirmed" | null>(null);
+  const [reload, setReload] = useState(0);
   const session = useRef<Session | null>(null);
 
   useLayoutEffect(() => {
@@ -68,14 +95,20 @@ function PersonalStyleEditor() {
         if (!controller.signal.aborted) {
           session.current = current;
           setStyle(current.style);
+          setFailure(null);
+          setPending(false);
         }
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (reload > 0 && error instanceof StyleSessionEnded) setFailure(null);
+        setPending(false);
+      });
     return () => {
       session.current = null;
       controller.abort();
     };
-  }, []);
+  }, [reload]);
 
   async function submit(change: PersonalStyleChange) {
     const current = session.current;
@@ -94,6 +127,8 @@ function PersonalStyleEditor() {
         session.current = current;
         setRejected(true);
       } else {
+        if (!(error instanceof StyleSessionEnded))
+          setFailure(change.kind === "revoke" ? "revokeFailed" : "unconfirmed");
         setStyle(null);
         setDraft("");
       }
@@ -102,6 +137,19 @@ function PersonalStyleEditor() {
     }
   }
 
+  if (failure)
+    return (
+      <SettingRow label={t("settings.personalStyle.title")} stacked>
+        <StyleRetry
+          reason={failure}
+          pending={pending}
+          retry={() => {
+            setPending(true);
+            setReload((n) => n + 1);
+          }}
+        />
+      </SettingRow>
+    );
   if (!style) return null;
   const valid = PersonalStyleText.safeParse(draft).success;
   const limit = style.examples.length >= PERSONAL_STYLE_LIMIT;

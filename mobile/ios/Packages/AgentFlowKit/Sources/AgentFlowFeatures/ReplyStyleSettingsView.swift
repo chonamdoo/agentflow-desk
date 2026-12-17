@@ -6,6 +6,7 @@ struct ReplyStyleSettingsView: View {
     let client: WorkspaceClient
     @State private var settings: ReplyStyleSettings?
     @State private var draft = ""
+    @State private var failure: String?
     @State private var busy = false
     @State private var confirming = false
     @State private var request: Task<Void, Never>?
@@ -18,6 +19,8 @@ struct ReplyStyleSettingsView: View {
                     Text("저장한 예문 \(settings.count)개 · 허용한 내 기기에서 함께 사용해요.").font(.footnote)
                     TextField("민감한 정보를 빼고 답장 예문을 입력하세요", text: $draft, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
+                        .onChange(of: draft) { _, _ in failure = nil }
+                    if let failure { Text(failure).font(.footnote) }
                     Button("예문 저장") { perform(.save(settings, draft)) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!settings.canSave(draft))
@@ -28,15 +31,15 @@ struct ReplyStyleSettingsView: View {
                             }
                     }
                 }.disabled(busy).padding().agentFlowCard()
+            } else if let failure {
+                Text(failure).font(.footnote)
+                Button("다시 확인") { perform(.load) }.disabled(busy)
             }
         }
-        .task {
-            let loaded = try? await client.replyStyle(.load)
-            guard !Task.isCancelled else { return }
-            settings = loaded
-        }
+        .onAppear { perform(.load) }
         .onDisappear {
             request?.cancel()
+            failure = nil
             request = nil
             settings = nil
             draft = ""
@@ -49,10 +52,32 @@ struct ReplyStyleSettingsView: View {
         guard !busy else { return }
         busy = true
         request = Task {
-            let refreshed = try? await client.replyStyle(action)
-            guard !Task.isCancelled else { return }
-            settings = refreshed
-            draft = ""
+            do {
+                let refreshed = try await client.replyStyle(action)
+                guard !Task.isCancelled else { return }
+                settings = refreshed
+                draft = ""
+                failure = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                let cause = error as? ReplyStyleFailure
+                if cause == .rejected, case .save = action {
+                    failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
+                } else {
+                    settings = nil
+                    draft = ""
+                    confirming = false
+                    if cause == .denied {
+                        failure = nil
+                    } else {
+                        switch action {
+                        case .load: failure = failure ?? "예문 설정을 확인하지 못했어요."
+                        case .save: failure = "예문 저장 결과를 확인하지 못했어요."
+                        case .revoke: failure = "예문 철회 결과를 확인하지 못했어요."
+                        }
+                    }
+                }
+            }
             busy = false
             request = nil
         }

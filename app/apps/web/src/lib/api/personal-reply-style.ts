@@ -20,6 +20,8 @@ export type PersonalStyleChange =
   | { kind: "revoke" };
 
 export class StyleChangeRejected extends Error {}
+export class StyleSessionEnded extends Error {}
+export class StyleUnavailable extends Error {}
 
 async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
@@ -34,7 +36,7 @@ async function openPersonalContext(signal: AbortSignal) {
       current.hostInstanceId !== connection.hostInstanceId ||
       isClientDisconnected()
     ) {
-      throw new Error("Session ended");
+      throw new StyleSessionEnded("Session ended");
     }
   }
   async function request(path: string, method = "GET", body?: object) {
@@ -51,7 +53,14 @@ async function openPersonalContext(signal: AbortSignal) {
     });
     checkSession();
     if (!res.ok) {
-      if (method === "POST" && (res.status === 400 || res.status === 422))
+      if (res.status === 401 || res.status === 403) throw new StyleSessionEnded();
+      if (res.status === 404 && path.startsWith("devices/")) throw new StyleSessionEnded();
+      if (res.status === 503) throw new StyleUnavailable();
+      if (
+        path === "style/examples" &&
+        method === "POST" &&
+        (res.status === 400 || res.status === 422)
+      )
         throw new StyleChangeRejected();
       throw new Error("Style unavailable");
     }
@@ -59,12 +68,17 @@ async function openPersonalContext(signal: AbortSignal) {
     checkSession();
     return data;
   }
-  const context = PersonalAssistContext.parse(await request("context"));
+  async function identity() {
+    const result = PersonalAssistContext.safeParse(await request("context"));
+    if (!result.success) throw new StyleSessionEnded();
+    return result.data;
+  }
+  const context = await identity();
   const { accountId } = context;
   async function verify() {
-    const next = PersonalAssistContext.parse(await request("context"));
+    const next = await identity();
     if (next.accountId !== accountId || next.deviceId !== context.deviceId)
-      throw new Error("Session changed");
+      throw new StyleSessionEnded("Session changed");
   }
   return { context, request, verify };
 }
@@ -78,7 +92,7 @@ export async function openPersonalStyle(signal: AbortSignal) {
   const query = new URLSearchParams({ accountId });
   async function read() {
     const style = PersonalReplyStyle.parse(await request(`style?${query}`));
-    if (style.accountId !== accountId) throw new Error("Account changed");
+    if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
     return style;
   }
   let style = await read();
@@ -94,7 +108,7 @@ export async function openPersonalStyle(signal: AbortSignal) {
         const { example } = PersonalStyleAdded.parse(
           await request("style/examples", "POST", input),
         );
-        if (example.accountId !== accountId) throw new Error("Account changed");
+        if (example.accountId !== accountId) throw new StyleSessionEnded("Account changed");
       } else if (change.kind === "remove") {
         const example = style.examples.find((item) => item.exampleId === change.exampleId);
         if (!example) throw new Error("Unknown example");
@@ -106,6 +120,7 @@ export async function openPersonalStyle(signal: AbortSignal) {
         );
       } else {
         PersonalStyleRevoked.parse(await request("style/revoke", "POST", { accountId }));
+        await verify();
         style = { accountId, styleActive: false, examples: [] };
         return style;
       }
@@ -134,7 +149,7 @@ export async function openPersonalDevices(
   signal: AbortSignal,
 ) {
   const devices = personalStyleDevices(status);
-  if (!devices.length) throw new Error("No linked devices");
+  if (!devices.length) throw new StyleSessionEnded("No linked devices");
   const { context, request, verify } = await openPersonalContext(signal);
   const path = (id: string) => `devices/${encodeURIComponent(id)}/access`;
   const check = async (id: string) => PersonalStyleAccess.parse(await request(path(id))).allowed;
@@ -144,6 +159,10 @@ export async function openPersonalDevices(
       .map(async (device) => ({ device, allowed: await check(device.id) })),
   );
   await verify();
+  for (const result of access) {
+    if (result.status === "rejected" && !(result.reason instanceof StyleSessionEnded))
+      throw result.reason;
+  }
   const rows = access.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
   return {
     rows,
@@ -157,10 +176,10 @@ export async function openPersonalDevices(
         active.label !== previous.device.label ||
         active.platform !== previous.device.platform
       )
-        throw new Error("Device unavailable");
+        throw new StyleSessionEnded("Device unavailable");
       if ((await check(id)) !== previous.allowed) throw new Error("Permission changed");
       await verify();
-      if (Date.parse(active.expiresAt) <= Date.now()) throw new Error("Device expired");
+      if (Date.parse(active.expiresAt) <= Date.now()) throw new StyleSessionEnded("Device expired");
       const next = PersonalStyleAccess.parse(
         await request(path(id), "PUT", { accountId: context.accountId, allowed }),
       );

@@ -6457,6 +6457,7 @@ impl gpui::Element for SettingsTextInputHook {
 
 impl Render for SettingsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_personal_connection(cx);
         let is_focused = self.focus_handle.is_focused(window);
         let caret_visible = CursorBlink::sync(
             self,

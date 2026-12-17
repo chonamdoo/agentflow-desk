@@ -2,8 +2,16 @@ package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.HostProfile
 
+sealed interface ReplyStyleResult {
+    data class Ready(val session: ReplyStyleSession) : ReplyStyleResult
+    data object Denied : ReplyStyleResult
+    data object Retry : ReplyStyleResult
+    data object Rejected : ReplyStyleResult
+}
+
 interface ReplyStyleRepository {
-    suspend fun open(host: HostProfile): ReplyStyleSession?
+    fun onInvalidation(block: () -> Unit): () -> Unit
+    suspend fun open(host: HostProfile): ReplyStyleResult
 }
 
 interface ReplyStyleSession {
@@ -13,6 +21,6 @@ interface ReplyStyleSession {
         return count < 10 && trimmed.codePointCount(0, trimmed.length) in 1..1000 &&
             text.none { it.isISOControl() && it !in "\n\r\t" }
     }
-    suspend fun save(text: String): ReplyStyleSession?
-    suspend fun revoke(): ReplyStyleSession?
+    suspend fun save(text: String): ReplyStyleResult
+    suspend fun revoke(): ReplyStyleResult
 }

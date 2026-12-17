@@ -2,6 +2,21 @@
 import XCTest
 
 final class ReplyStyleBoundaryTests: XCTestCase {
+    func testOnlyRejectedSavesCanRetainInput() {
+        for saving in [false, true] {
+            for code in [401, 403] {
+                XCTAssertEqual(ReplyStyleFailure(status: code, saving: saving), .denied)
+            }
+            for code in [409, 500, 503] {
+                XCTAssertEqual(ReplyStyleFailure(status: code, saving: saving), .retry)
+            }
+        }
+        for code in [400, 422] {
+            XCTAssertEqual(ReplyStyleFailure(status: code, saving: true), .rejected)
+            XCTAssertEqual(ReplyStyleFailure(status: code, saving: false), .retry)
+        }
+    }
+
     func testContextRequiresVerifiedAccountAndDevice() throws {
         let decoder = JSONDecoder()
         let id = try decoder.decode(ReplyStyleContext.self, from: Data(#"{"accountId":"user:1","deviceId":"ios.2"}"#.utf8))

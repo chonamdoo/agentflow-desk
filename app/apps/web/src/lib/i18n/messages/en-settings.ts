@@ -159,6 +159,13 @@ export const enSettings = {
     "Permanently delete all saved reply examples on all linked devices?",
   "settings.personalStyle.cancel": "Cancel",
   "settings.personalStyle.erase": "Delete all examples",
+  "settings.personalStyle.revokeFailed":
+    "Could not confirm deletion. Your examples may still be in use.",
+  "settings.personalStyle.unconfirmed": "Could not confirm changes to your examples.",
+  "settings.personalStyle.accessFailed":
+    "Could not confirm the change. The device may still have access.",
+  "settings.personalStyle.retry": "Check examples again",
+  "settings.personalStyle.retryAccess": "Check access again",
   "settings.personalStyle.rejected":
     "Could not save the example. Check for sensitive information and the example limit.",
   "settings.responseStyle.customLabel": "Custom style rules",

@@ -10,6 +10,8 @@ pub(super) struct Editor {
     busy: bool,
     task: Option<tokio::task::AbortHandle>,
     failed: bool,
+    confirming_revoke: bool,
+    connected: Option<(desk_protocol::SessionGate, u64)>,
 }
 
 enum Action {
@@ -21,6 +23,7 @@ enum Action {
 impl Editor {
     pub(super) fn editable(&self) -> bool {
         !self.busy
+            && !self.confirming_revoke
             && self
                 .style
                 .as_ref()
@@ -37,9 +40,16 @@ impl Editor {
         };
     }
 
+    fn matches_gate(&self, gate: &desk_protocol::SessionGate) -> bool {
+        self.connected.as_ref().is_some_and(|(saved, cycle)| {
+            !gate.is_revoked() && saved.same_connection(gate) && *cycle == gate.connection_cycle()
+        })
+    }
+
     fn begin(&mut self) -> Arc<()> {
         self.generation = Arc::new(());
         self.busy = true;
+        self.confirming_revoke = false;
         self.failed = false;
         self.generation.clone()
     }
@@ -48,7 +58,9 @@ impl Editor {
         if !Arc::ptr_eq(&self.generation, generation) || !self.busy {
             return;
         }
+        let connected = self.connected.take();
         self.reset();
+        self.connected = connected;
         self.failed = mutation && result.is_none();
         self.style = result;
     }
@@ -71,6 +83,22 @@ impl SettingsPane {
         }
     }
 
+    pub(super) fn reconcile_personal_connection(&mut self, cx: &mut Context<Self>) {
+        if !self.personal_available() {
+            return;
+        }
+        let current = self
+            .backend_client_and_runtime()
+            .filter(|(client, _)| !client.is_session_revoked());
+        let changed = match &current {
+            Some((client, _)) => !self.personal.matches_gate(client.gate()),
+            None => self.personal.connected.is_some(),
+        };
+        if changed {
+            self.refresh_personal_style(cx);
+        }
+    }
+
     fn run_personal_action(&mut self, action: Action, cx: &mut Context<Self>) {
         if !self.personal_available() || self.personal.busy {
             return;
@@ -85,6 +113,12 @@ impl SettingsPane {
         };
         let style = self.personal.style.clone();
         let mutation = !matches!(action, Action::Load);
+        let cycle = client.gate().connection_cycle();
+        if mutation && !self.personal.matches_gate(client.gate()) {
+            self.refresh_personal_style(cx);
+            return;
+        }
+        self.personal.connected = Some((client.gate().clone(), cycle));
         let text = match action {
             Action::Load => None,
             Action::Save
@@ -92,7 +126,12 @@ impl SettingsPane {
             {
                 Some(self.personal.input.text().to_owned())
             }
-            Action::Revoke if style.as_ref().is_some_and(|s| s.count() > 0) => None,
+            Action::Revoke
+                if self.personal.confirming_revoke
+                    && style.as_ref().is_some_and(|s| s.count() > 0) =>
+            {
+                None
+            }
             _ => return,
         };
         let generation = self.personal.begin();
@@ -102,9 +141,12 @@ impl SettingsPane {
         }
         cx.notify();
         let (tx, rx) = async_channel::bounded(1);
-        let cycle = client.gate().connection_cycle();
         let worker = client.clone();
         let task = runtime.spawn(async move {
+            if cycle != worker.gate().connection_cycle() || worker.is_session_revoked() {
+                let _ = tx.send(Err(desk_protocol::DeskError::SessionRevoked)).await;
+                return;
+            }
             let result = match (action, style, text) {
                 (Action::Load, _, _) => worker.personal_style().await,
                 (Action::Save, Some(style), Some(text)) => {
@@ -130,6 +172,7 @@ impl SettingsPane {
                         view.personal.complete(&generation, result.ok(), mutation);
                     } else {
                         view.personal.reset();
+                        view.personal.connected = Some((client.gate().clone(), cycle));
                     }
                     cx.notify();
                 });
@@ -187,6 +230,40 @@ impl SettingsPane {
                 .child(format!("저장한 예문 {count} / {EXAMPLE_LIMIT}개")),
         );
         let mut row = render_wrap_row();
+        if self.personal.confirming_revoke {
+            let current = self.personal.generation.clone();
+            let cancel = current.clone();
+            row = row
+                .child(Self::render_action_button(
+                    "personal-revoke-cancel",
+                    "취소",
+                    false,
+                    palette,
+                    move |this, _, cx| {
+                        if Arc::ptr_eq(&cancel, &this.personal.generation) && !this.personal.busy {
+                            this.personal.confirming_revoke = false;
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(Self::render_action_button(
+                    "personal-revoke-confirm",
+                    "모든 예문 삭제",
+                    true,
+                    palette,
+                    move |this, _, cx| {
+                        if Arc::ptr_eq(&current, &this.personal.generation) {
+                            this.run_personal_action(Action::Revoke, cx);
+                        }
+                    },
+                    cx,
+                ));
+            return Some(
+                card.child("이 계정의 모든 기기에서 저장한 예문을 삭제할까요? 되돌릴 수 없어요.")
+                    .child(row),
+            );
+        }
         if self.personal.editable() {
             card = card.child(self.render_input_box(
                 SettingsInputSpec {
@@ -232,8 +309,12 @@ impl SettingsPane {
                 false,
                 palette,
                 move |this, _, cx| {
-                    if Arc::ptr_eq(&current, &this.personal.generation) {
-                        this.run_personal_action(Action::Revoke, cx);
+                    if Arc::ptr_eq(&current, &this.personal.generation) && !this.personal.busy {
+                        this.personal.confirming_revoke = true;
+                        if this.active_field == Some(SettingsTextField::PersonalExample) {
+                            this.active_field = None;
+                        }
+                        cx.notify();
                     }
                 },
                 cx,
@@ -246,6 +327,23 @@ impl SettingsPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_confirmation_does_not_cross_client_or_connection_cycles() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = Editor {
+            connected: Some((gate.clone(), gate.connection_cycle())),
+            confirming_revoke: true,
+            ..Default::default()
+        };
+        assert!(editor.matches_gate(&gate));
+        assert!(!editor.matches_gate(&desk_protocol::SessionGate::open()));
+        gate.advance_connection_cycle();
+        assert!(!editor.matches_gate(&gate));
+        editor.reset();
+        assert!(!editor.confirming_revoke);
+        assert!(!editor.matches_gate(&gate));
+    }
 
     #[test]
     fn reentry_and_disconnect_discard_old_results_and_input() {

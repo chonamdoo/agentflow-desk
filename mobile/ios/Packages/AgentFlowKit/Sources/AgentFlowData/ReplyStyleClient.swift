@@ -53,6 +53,20 @@ package struct ReplyStyleSettings: Sendable {
     }
 }
 
+package enum ReplyStyleFailure: Error, Equatable {
+    case denied
+    case rejected
+    case retry
+
+    init(status: Int, saving: Bool) {
+        switch status {
+        case 401, 403: self = .denied
+        case 400, 422: self = saving ? .rejected : .retry
+        default: self = .retry
+        }
+    }
+}
+
 package enum ReplyStyleAction: Sendable {
     case load
     case save(ReplyStyleSettings, String)
@@ -61,15 +75,30 @@ package enum ReplyStyleAction: Sendable {
 
 extension WorkspaceClient {
     package func replyStyle(_ action: ReplyStyleAction) async throws -> ReplyStyleSettings {
+        do {
+            return try await verifiedReplyStyle(action)
+        } catch let failure as ReplyStyleFailure {
+            throw failure
+        } catch DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused, is CancellationError {
+            throw ReplyStyleFailure.denied
+        } catch {
+            throw ReplyStyleFailure.retry
+        }
+    }
+
+    private func verifiedReplyStyle(_ action: ReplyStyleAction) async throws -> ReplyStyleSettings {
         let context = try await profiles.boundRequestContext(for: host, requireWrite: true)
         return try await profiles.executeIsolated(context: context) { session in
             let url = session.profile.baseURL
-            let snapshot: ReplyStyleSnapshot = try await api.get(baseURL: url, path: "/api/snapshot", bearerToken: session.token)
-            guard snapshot.available else { throw DomainError.noActiveProfile }
+            let snapshot: ReplyStyleSnapshot = try await api.get(baseURL: url, path: "/api/snapshot", bearerToken: session.token, classifyReplyStyle: true)
+            guard snapshot.available else {
+                if case .load = action { throw ReplyStyleFailure.denied }
+                throw ReplyStyleFailure.retry
+            }
             try Task.checkCancellation()
             try await profiles.verifyContextActive(session)
             let identity: ReplyStyleContext = try await api.get(
-                baseURL: url, path: "/api/personal-assist/context", bearerToken: session.token
+                baseURL: url, path: "/api/personal-assist/context", bearerToken: session.token, classifyReplyStyle: true
             )
             guard identity.valid else { throw DomainError.noActiveProfile }
             try Task.checkCancellation()
@@ -80,32 +109,43 @@ extension WorkspaceClient {
                 break
             case let .save(settings, text):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
-                guard settings.canSave(text) else { throw DomainError.invalidInput("예문을 확인하세요.") }
+                guard settings.canSave(text) else { throw ReplyStyleFailure.rejected }
                 struct Saved: Decodable { let example: ReplyStyleResponse.Example }
-                let saved: Saved = try await api.post(
-                    baseURL: url, path: path + "/examples",
-                    body: ["accountId": identity.accountId, "text": text.trimmingCharacters(in: .whitespacesAndNewlines)], bearerToken: session.token
-                )
+                let saved: Saved
+                do {
+                    saved = try await api.post(
+                        baseURL: url, path: path + "/examples",
+                        body: ["accountId": identity.accountId, "text": text.trimmingCharacters(in: .whitespacesAndNewlines)], bearerToken: session.token, classifyReplyStyle: true
+                    )
+                } catch ReplyStyleFailure.rejected {
+                    try Task.checkCancellation()
+                    try await profiles.verifyContextActive(session)
+                    let current: ReplyStyleContext = try await api.get(
+                        baseURL: url, path: "/api/personal-assist/context", bearerToken: session.token, classifyReplyStyle: true
+                    )
+                    guard current == identity else { throw ReplyStyleFailure.denied }
+                    throw ReplyStyleFailure.rejected
+                }
                 guard saved.example.accountId == identity.accountId else { throw DomainError.noActiveProfile }
             case let .revoke(settings):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
                 struct Revoked: Decodable { let revoked: Bool }
                 let result: Revoked = try await api.post(
-                    baseURL: url, path: path + "/revoke", body: ["accountId": identity.accountId], bearerToken: session.token
+                    baseURL: url, path: path + "/revoke", body: ["accountId": identity.accountId], bearerToken: session.token, classifyReplyStyle: true
                 )
-                guard result.revoked else { throw DomainError.noActiveProfile }
+                guard result.revoked else { throw ReplyStyleFailure.retry }
             }
             try Task.checkCancellation()
             try await profiles.verifyContextActive(session)
             let result: ReplyStyleResponse = try await api.get(
                 baseURL: url, path: path,
-                queryItems: [URLQueryItem(name: "accountId", value: identity.accountId)], bearerToken: session.token
+                queryItems: [URLQueryItem(name: "accountId", value: identity.accountId)], bearerToken: session.token, classifyReplyStyle: true
             )
             guard result.matches(identity) else { throw DomainError.noActiveProfile }
             try Task.checkCancellation()
             try await profiles.verifyContextActive(session)
             let latest: ReplyStyleContext = try await api.get(
-                baseURL: url, path: "/api/personal-assist/context", bearerToken: session.token
+                baseURL: url, path: "/api/personal-assist/context", bearerToken: session.token, classifyReplyStyle: true
             )
             guard latest == identity else { throw DomainError.noActiveProfile }
             return ReplyStyleSettings(identity: identity, count: result.examples.count)

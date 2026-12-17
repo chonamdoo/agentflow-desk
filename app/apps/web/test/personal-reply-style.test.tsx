@@ -78,7 +78,8 @@ it("sends only on explicit save, deduplicates while saving and confirms revocati
     .mockResolvedValueOnce(Response.json(full))
     .mockResolvedValueOnce(Response.json(context))
     .mockResolvedValueOnce(Response.json(context))
-    .mockResolvedValueOnce(Response.json({ revoked: true, deletedCount: 1 }));
+    .mockResolvedValueOnce(Response.json({ revoked: true, deletedCount: 1 }))
+    .mockResolvedValueOnce(Response.json(context));
   setup();
   const input = await screen.findByRole("textbox");
   fireEvent.change(input, { target: { value: " Thanks! " } });
@@ -100,8 +101,9 @@ it("sends only on explicit save, deduplicates while saving and confirms revocati
   expect(request).toHaveBeenCalledTimes(7);
   fireEvent.click(screen.getByText("Delete all examples"));
   await waitFor(() => expect(screen.queryByText(saved.text)).toBeNull());
-  expect(request).toHaveBeenCalledTimes(9);
-  expect(request).toHaveBeenLastCalledWith(
+  expect(request).toHaveBeenCalledTimes(10);
+  expect(request).toHaveBeenNthCalledWith(
+    9,
     expect.stringMatching(/\/style\/revoke$/),
     expect.objectContaining({ method: "POST", body: JSON.stringify({ accountId: "mine" }) }),
   );
@@ -278,4 +280,124 @@ it("blocks device writes when the owner's context changed", async () => {
   const access = await openPersonalDevices(local, async () => local, new AbortController().signal);
   await expect(access.change(mobile.id, true)).rejects.toThrow();
   expect(request.mock.calls.every(([, opts]) => opts?.method === "GET")).toBe(true);
+});
+it.each([400, 422])("reports a rejected revocation separately on %i", async (status) => {
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(full))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({ message: "private" }, { status }));
+  setup();
+  fireEvent.click(await screen.findByText("Stop using examples"));
+  fireEvent.click(screen.getByText("Delete all examples"));
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Could not confirm deletion. Your examples may still be in use.",
+  );
+  expect(screen.queryByText(saved.text)).toBeNull();
+});
+
+it.each([true, false])(
+  "rechecks device access after a failed removal without writing again (%s)",
+  async (allowed) => {
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockRejectedValueOnce(new Error("private"))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed }))
+      .mockResolvedValueOnce(Response.json(context));
+    setup(true, local);
+    fireEvent.click(await screen.findByText("Remove example access"));
+    expect((await screen.findByRole("alert")).textContent).not.toContain("private");
+    expect(screen.getByText(/Paired .*2026/)).toBeTruthy();
+    expect(screen.queryByText("Allow example access")).toBeNull();
+    fireEvent.click(screen.getByText("Check access again"));
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(9));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Check access again" }));
+    await screen.findByText(allowed ? "Remove example access" : "Allow example access");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(request.mock.calls.filter(([, opts]) => opts?.method === "PUT")).toHaveLength(1);
+  },
+);
+
+it.each([401, 403, 503])("clears private data on failed example changes (%i)", async (status) => {
+  const request = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(full))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({}, { status }))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(full))
+    .mockResolvedValueOnce(Response.json(context));
+  setup();
+  fireEvent.change(await screen.findByRole("textbox"), { target: { value: "unsaved" } });
+  fireEvent.click(screen.getByText("Save example"));
+  await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  expect(screen.queryByText(saved.text)).toBeNull();
+  if (status === 503) {
+    fireEvent.click(screen.getByText("Check examples again"));
+    expect(await screen.findByRole("textbox")).toHaveProperty("value", "");
+    expect(screen.getByText(saved.text)).toBeTruthy();
+    expect(request.mock.calls.filter(([, opts]) => opts?.method === "POST")).toHaveLength(1);
+  } else {
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Check examples again")).toBeNull();
+  }
+});
+it.each([401, 403, 503])(
+  "hides stale device access after a rejected permission update (%i)",
+  async (status) => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({}, { status }));
+    setup(true, local);
+    fireEvent.click(await screen.findByText("Remove example access"));
+    await waitFor(() => expect(screen.queryByText("Remove example access")).toBeNull());
+    expect(screen.queryByText(/Paired .*2026/)).toBeNull();
+    expect(!!screen.queryByText("Check access again")).toBe(status === 503);
+  },
+);
+it("discards a revocation result if the server-side identity changed during the request", async () => {
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(full))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({ revoked: true, deletedCount: 1 }))
+    .mockResolvedValueOnce(Response.json({ ...context, accountId: "other" }));
+  setup();
+  fireEvent.click(await screen.findByText("Stop using examples"));
+  fireEvent.click(screen.getByText("Delete all examples"));
+  await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  expect(screen.queryByText(saved.text)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+it("keeps other devices available when one linked device has disappeared", async () => {
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({}, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ allowed: true }))
+    .mockResolvedValueOnce(Response.json(context));
+  const status = { ...local, devices: [{ ...mobile, id: "gone" }, mobile] };
+  const result = await openPersonalDevices(
+    status,
+    async () => status,
+    new AbortController().signal,
+  );
+  expect(result.rows).toEqual([{ device: mobile, allowed: true }]);
 });

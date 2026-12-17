@@ -161,6 +161,13 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.personalStyle.confirm": "연결된 모든 기기에서 저장한 예문을 전부 삭제할까요?",
   "settings.personalStyle.cancel": "취소",
   "settings.personalStyle.erase": "예문 모두 삭제",
+  "settings.personalStyle.revokeFailed":
+    "예문 사용 철회 결과를 확인하지 못했어요. 예문이 계속 사용될 수 있어요.",
+  "settings.personalStyle.unconfirmed": "예문 변경 결과를 확인하지 못했어요.",
+  "settings.personalStyle.accessFailed":
+    "예문 권한 변경 결과를 확인하지 못했어요. 기존 권한이 유지될 수 있어요.",
+  "settings.personalStyle.retry": "예문 다시 확인",
+  "settings.personalStyle.retryAccess": "권한 다시 확인",
   "settings.personalStyle.rejected":
     "예문을 저장하지 못했어요. 민감한 내용과 예문 개수 제한을 확인해 주세요.",
   "settings.responseStyle.customLabel": "직접 입력 말투 규칙",
