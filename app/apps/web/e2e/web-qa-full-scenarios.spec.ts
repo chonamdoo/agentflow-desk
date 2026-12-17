@@ -465,6 +465,13 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
     const toggleBtn = page.getByTestId("inspector-toggle-bot-state");
     await expect(toggleBtn).toHaveText("이 봇 멈추기");
     await toggleBtn.click();
+    const pauseDialog = page.getByTestId("bot-pause-dialog");
+    await expect(pauseDialog).toContainText(botName);
+    await pauseDialog.getByRole("button", { name: /^(취소|Cancel)$/ }).click();
+    await expect(pauseDialog).toBeHidden();
+    await expect(toggleBtn).toHaveText("이 봇 멈추기");
+    await toggleBtn.click();
+    await pauseDialog.getByTestId("bot-pause-confirm").click();
     await expect(toggleBtn).toHaveText("다시 켜기");
     await expect(page.getByTestId("bot-thread-view")).toContainText("멈춤");
     await expect(page.getByTestId("bot-run-prompt-input")).toHaveAttribute(
