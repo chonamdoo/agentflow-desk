@@ -180,6 +180,12 @@ class ProjectHome1193RealServerE2eTest {
             val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
             val titleTop = AgentFlowStartMetrics.logo + AgentFlowStartMetrics.logoGap
             assertEquals(titleTop.value, (title.top - heading.top).value, 0.5f)
+            val titleSize = AgentFlowStartMetrics.heading(activity.resources.configuration.screenWidthDp)
+            with(composeRule.density) {
+                val referenceHeight = (titleSize * AgentFlowStartMetrics.headingLineRatio).toPx()
+                val measuredHeight = (title.bottom - title.top).toPx()
+                assertEquals(referenceHeight, measuredHeight, 0.5f)
+            }
             val directory = composeRule.onNodeWithText("내 봇과 그룹").getUnclippedBoundsInRoot()
             assertTrue(directory.top >= title.bottom + AgentFlowStartMetrics.directoryGap - 0.5.dp)
             assertTrue(directory.right - directory.left >= AgentFlowStartMetrics.directoryMinWidth - 0.5.dp)

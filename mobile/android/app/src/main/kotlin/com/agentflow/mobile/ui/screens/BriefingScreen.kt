@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -934,7 +935,11 @@ private fun HomeIdleCanvas(
                 verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
-                val lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio
+                val lineHeight = if (neutralStart) {
+                    AgentFlowStartMetrics.headingLine(config.screenWidthDp, LocalDensity.current)
+                } else {
+                    headingSize * AgentFlowStartMetrics.headingLineRatio
+                }
                 BrandLogo(size = AgentFlowStartMetrics.logo)
                 val titleSlot = if (neutralStart) {
                     Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)

@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
@@ -187,6 +188,9 @@ object AgentFlowStartMetrics {
         .coerceIn(BuildConfig.MOBILE_START_HEADING_SIZE.toFloat(), BuildConfig.MOBILE_START_HEADING_MAX.toFloat()).sp
 
     val headingLineRatio = BuildConfig.MOBILE_START_HEADING_LINE_PERCENT / 100f
+    fun headingLine(width: Int, density: Density) = with(density) {
+        (heading(width) * headingLineRatio).roundToPx().toSp()
+    }
     val rowGap = BuildConfig.MOBILE_START_STACKED_ROW_GAP.dp
     val cardPadding = AgentFlowSpacing.s3u + AgentFlowBorder.hairline
     fun stacked(width: Int) = width >= BuildConfig.MOBILE_START_STACKED_MIN_WIDTH

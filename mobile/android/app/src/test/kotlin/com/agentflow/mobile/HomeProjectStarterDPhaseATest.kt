@@ -313,6 +313,9 @@ class HomeProjectStarterDPhaseATest {
     @Test
     @Config(qualifiers = "sw720dp-w720dp-h960dp-xhdpi")
     fun tabletStartersStackLabelsAndShareWideComposerInsets() {
+        with(Density(2f)) {
+            assertEquals(70f, AgentFlowStartMetrics.headingLine(720, this).toPx(), 0.01f)
+        }
         var dark by mutableStateOf(false)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = dark) {
