@@ -194,63 +194,42 @@ fn parse_bundle(
 }
 
 fn plain_text(html: &str) -> String {
-    let wrapped = format!("<div>{html}</div>");
-    let Ok(document) = roxmltree::Document::parse(&wrapped) else {
-        return String::new();
-    };
-    document
-        .descendants()
-        .filter(|n| {
-            n.is_text()
-                && n.ancestors().filter(|a| a.is_element()).all(|a| {
-                    matches!(
-                        a.tag_name().name(),
-                        "article"
-                            | "section"
-                            | "header"
-                            | "footer"
-                            | "main"
-                            | "aside"
-                            | "div"
-                            | "span"
-                            | "p"
-                            | "h1"
-                            | "h2"
-                            | "h3"
-                            | "h4"
-                            | "h5"
-                            | "h6"
-                            | "strong"
-                            | "em"
-                            | "b"
-                            | "i"
-                            | "small"
-                            | "blockquote"
-                            | "code"
-                            | "pre"
-                            | "ul"
-                            | "ol"
-                            | "li"
-                            | "dl"
-                            | "dt"
-                            | "dd"
-                            | "table"
-                            | "caption"
-                            | "thead"
-                            | "tbody"
-                            | "tfoot"
-                            | "tr"
-                            | "th"
-                            | "td"
-                            | "a"
-                    )
-                })
-        })
-        .filter_map(|n| n.text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    use ego_tree::iter::Edge;
+    use scraper::{Html, Node};
+
+    let fragment = Html::parse_fragment(html);
+    let mut output = String::new();
+    let mut skip_until = None;
+    for edge in fragment.tree.root().traverse() {
+        let (node, opening) = match edge {
+            Edge::Open(node) => (node, true),
+            Edge::Close(node) => (node, false),
+        };
+        if let Some(id) = skip_until {
+            if !opening && id == node.id() {
+                skip_until = None;
+            }
+            continue;
+        }
+        match node.value() {
+            Node::Text(text) if opening => output.push_str(text),
+            Node::Element(element) => match element.name() {
+                "html" | "span" | "strong" | "em" | "b" | "i" | "small" | "code" | "a" => {}
+                "article" | "section" | "header" | "footer" | "main" | "aside" | "div" | "p"
+                | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol"
+                | "li" | "dl" | "dt" | "dd" | "table" | "caption" | "thead" | "tbody" | "tfoot"
+                | "tr" | "th" | "td" | "hr" | "br" => {
+                    if !output.ends_with('\n') {
+                        output.push('\n');
+                    }
+                }
+                _ if opening => skip_until = Some(node.id()),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    output.trim().to_owned()
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -422,8 +401,15 @@ mod tests {
     fn html_view_is_plain_text_and_empty_after_disallowed_elements() {
         assert_eq!(
             plain_text("<article><b>글</b><a href='url'>보기</a><script>숨김</script></article>"),
-            "글\n보기"
+            "글보기"
         );
+        assert_eq!(
+            plain_text(
+                "<!DOCTYPE html><P>가<b>나</b>다<br>봄&nbsp;& 여름<hr><span class=title>&copy;</span>"
+            ),
+            "가나다\n봄\u{a0}& 여름\n©"
+        );
+        assert_eq!(plain_text("<p>하나<p>둘<style>숨김</style>"), "하나\n둘");
         assert!(plain_text("<script>foo</script><iframe>bar</iframe>").is_empty());
     }
 }

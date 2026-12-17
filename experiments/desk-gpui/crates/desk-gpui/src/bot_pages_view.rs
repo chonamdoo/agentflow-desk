@@ -28,7 +28,12 @@ impl Viewer {
 }
 
 impl BotsPane {
-    pub(super) fn open_pages(&mut self, page_id: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn open_pages(
+        &mut self,
+        page_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
             return;
         };
@@ -38,6 +43,7 @@ impl BotsPane {
         let Some(load) = self.on_pages.as_ref() else {
             return;
         };
+        window.focus(&self.focus_handle);
         self.page_serial = self.page_serial.wrapping_add(1);
         self.page_viewer = Some(Viewer {
             serial: self.page_serial,
@@ -77,7 +83,8 @@ impl BotsPane {
                     let next = pane
                         .update(cx, |pane, cx| {
                             let current =
-                                pane.page_viewer.as_ref().filter(|v| v.serial == serial)?;
+                                pane.page_viewer.as_mut().filter(|v| v.serial == serial)?;
+                            current.expire();
                             cx.notify();
                             current.remaining()
                         })
@@ -113,6 +120,7 @@ impl BotsPane {
             .text_color(rgb(p.fg));
         let mut heading = "저장 자료";
         let mut badge = None;
+        let mut badge_color = p.running;
         let close = render_secondary_button("pages-close", "미리보기 닫기", p).on_click(
             cx.listener(|this, _, _, cx| {
                 this.page_viewer = None;
@@ -123,7 +131,7 @@ impl BotsPane {
         if view.page_id.is_some() {
             actions = actions.child(
                 render_secondary_button("pages-back", "자료 목록", p)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_pages(None, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_pages(None, window, cx))),
             );
         }
         actions = actions.child(close);
@@ -141,17 +149,14 @@ impl BotsPane {
                 for (i, (id, label)) in items.iter().enumerate() {
                     let id = id.to_owned();
                     body = body.child(
-                        div()
-                            .id(("pages-item", i))
-                            .flex_shrink_0()
-                            .p(px(space::S3U))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(p.s2))
-                            .hover(|s| s.bg(rgb(p.s3)))
-                            .cursor_pointer()
-                            .child(label.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_pages(Some(id.clone()), cx)
+                        render_secondary_button(("pages-item", i), label.clone(), p)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus(|s| s.border_color(rgb(p.running)))
+                            .whitespace_normal()
+                            .justify_start()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_pages(Some(id.clone()), window, cx)
                             })),
                     );
                 }
@@ -175,6 +180,7 @@ impl BotsPane {
                 };
                 let id = view.page_id.clone();
                 let color = if expired { p.needs } else { p.failed };
+                badge_color = color;
                 badge = Some(if expired {
                     "expired".to_owned()
                 } else {
@@ -191,7 +197,9 @@ impl BotsPane {
                     )
                     .child(actions.child(
                         render_secondary_button("pages-retry", "다시 시도", p).on_click(
-                            cx.listener(move |this, _, _, cx| this.open_pages(id.clone(), cx)),
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_pages(id.clone(), window, cx)
+                            }),
                         ),
                     ));
             }
@@ -212,7 +220,7 @@ impl BotsPane {
                     render_wrap_row_between()
                         .child(
                             render_fill_column_sm()
-                                .min_w(px(dim::legacy::D200))
+                                .min_w(px(crate::theme::genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
                                 .max_w_full()
                                 .child(
                                     div()
@@ -261,7 +269,7 @@ impl BotsPane {
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(p.fg))
             .child(heading)
-            .when_some(badge, |d, t| d.child(page_badge(t, p.running, p)));
+            .when_some(badge, |d, t| d.child(page_badge(t, badge_color, p)));
         div().size_full().child(
             div()
                 .id(("pages-scroll", view.serial as usize))
@@ -356,7 +364,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                                 .rounded(px(radius::XS))
                                 .bg(rgb(color))
                                 .w(px(space::S7U + space::S1U))
-                                .h(px(relative * space::legacy::PX64)),
+                                .h(px(relative * space::both_sides(space::S8U))),
                         )
                         .child(
                             div()
@@ -375,7 +383,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                         .flex()
                         .flex_col()
                         .flex_1()
-                        .min_w(px(space::legacy::PX60))
+                        .min_w(px(space::both_sides(space::S8U)))
                         .gap(px(space::S1U))
                         .p(px(space::S3U))
                         .rounded(px(radius::LG))
@@ -422,7 +430,7 @@ fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
                         .when(n == 0, |d| d.bg(rgb(p.s2)).font_weight(FontWeight::BOLD))
                         .children(row.iter().map(|cell| {
                             div()
-                                .min_w(px(space::legacy::PX60))
+                                .min_w(px(space::both_sides(space::S8U)))
                                 .max_w_full()
                                 .flex_1()
                                 .child(cell.clone())

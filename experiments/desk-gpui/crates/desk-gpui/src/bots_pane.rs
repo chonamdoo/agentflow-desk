@@ -9359,13 +9359,13 @@ impl Render for BotsPane {
                     if event.keystroke.key == "escape" {
                         this.page_viewer = None;
                         cx.notify();
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
                 }))
                 .child(self.render_pages(
                     viewer,
                     ThemePalette::for_mode(self.theme_mode),
-                    width > dim::legacy::D760,
+                    width > crate::theme::project_home_layout::STARTER_GRID_MIN,
                     cx,
                 ));
         }
@@ -10248,7 +10248,11 @@ impl BotsPane {
                 |bar| {
                     bar.child(
                         crate::ui_components::render_secondary_button("bot-pages", "자료", palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_pages(None, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_pages(None, window, cx)
+                                }),
+                            ),
                     )
                 },
             )
