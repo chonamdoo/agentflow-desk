@@ -76,9 +76,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                 Text(message)
                 TextButton({ refresh() }, enabled = !busy) { Text("다시 확인") }
             }
-            return@key
-        }
-        DsCard {
+        } else DsCard {
             SectionLabel("개인 답장 예문")
             Text("저장한 예문 ${settings.count}개 · 허용한 내 기기에서 함께 사용해요.")
             OutlinedTextField(
@@ -98,7 +96,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                 DangerActionButton("모두 삭제하고 철회", { confirming = true }, enabled = !busy)
             }
         }
-        if (confirming) {
+        if (confirming && settings != null) {
             AlertDialog(
                 onDismissRequest = { confirming = false },
                 title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
