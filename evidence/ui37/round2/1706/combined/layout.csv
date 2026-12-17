@@ -1,0 +1,6 @@
+anchor,reference_x_pt,reference_y_pt,before_x_pt,before_y_pt,after_x_pt,after_y_pt,delta_x_pt,delta_y_pt
+screen_title,327,84.5,313,129,313,129,-14,44.5
+dashboard,347.5,153,333.5,199,333.5,199,-14,46
+kpi,362.5,225,346.5,278.5,346.5,278.5,-16,53.5
+slides,362.5,377,346.5,446,346.5,446,-16,69
+table,362.5,572,346,675,346,643.5,-16.5,71.5
