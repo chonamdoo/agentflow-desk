@@ -187,9 +187,12 @@ impl LiveCdpClient {
                 .find(|t| t.session_id == observation.session)
                 .map(|t| t.tab_id.clone())
                 .ok_or_else(stale)?;
+            let permit = Arc::clone(&self.video_sampling).lock_owned().await;
+            observation.check(&*self.shared.lock().await)?;
             let client = Arc::clone(self);
             let session = observation.session.clone();
             let (first, last) = tokio::spawn(async move {
+                let _permit = permit;
                 let visibility = |enabled: bool| {
                     client.send(
                         "Emulation.setFocusEmulationEnabled",
@@ -205,7 +208,7 @@ impl LiveCdpClient {
                 pair
             })
             .await
-            .map_err(|_| stale())??;
+            .map_err(|_| LiveBrowserError::gateway("Video sampling task failed"))??;
             let age = boxing::age(last.metadata.timestamp.ok_or_else(stale)?)?;
             observation.started = Instant::now().checked_sub(age).ok_or_else(stale)?;
             observation.freshness = Duration::from_millis(2200);
