@@ -177,13 +177,20 @@ object AgentFlowStartMetrics {
         .coerceIn(BuildConfig.MOBILE_START_HEADING_SIZE.toFloat(), BuildConfig.MOBILE_START_HEADING_MAX.toFloat()).sp
 
     val headingLineRatio = BuildConfig.MOBILE_START_HEADING_LINE_PERCENT / 100f
-    val cardMinHeight = BuildConfig.MOBILE_START_CARD_HEIGHT.dp
+    val rowGap = BuildConfig.MOBILE_START_STACKED_ROW_GAP.dp
+    val cardPadding = AgentFlowSpacing.s3u + AgentFlowBorder.hairline
+    fun stacked(width: Int) = width >= BuildConfig.MOBILE_START_STACKED_MIN_WIDTH
+    fun horizontalInset(stacked: Boolean) = if (stacked) AgentFlowSpacing.s4u else AgentFlowSpacing.s3u
+    fun cardMinHeight(stacked: Boolean) =
+        if (stacked) BuildConfig.MOBILE_START_STACKED_CARD_HEIGHT.dp else BuildConfig.MOBILE_START_CARD_HEIGHT.dp
     val statusBorder = BuildConfig.MOBILE_STATUS_DOT_BORDER.dp
     val statusDot = BuildConfig.MOBILE_STATUS_DOT_SIZE.dp + statusBorder * 2
 }
 
 object AgentFlowComposerMetrics {
-    val horizontalInset = BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
+    fun horizontalInset(width: Int) = if (AgentFlowStartMetrics.stacked(width)) {
+        BuildConfig.MOBILE_ANDROID_WIDE_COMPOSER_HORIZONTAL_INSET.dp
+    } else BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
     val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
     val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
     val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
@@ -280,6 +287,15 @@ data class AgentFlowColors(
         done = Color(if (isDark) BuildConfig.SHELL_DONE_DARK else BuildConfig.SHELL_DONE_LIGHT),
         bg = Color(if (isDark) BuildConfig.SHELL_CANVAS_DARK else BuildConfig.SHELL_CANVAS_LIGHT),
     )
+
+    val mobileSurface: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_S1_DARK else BuildConfig.SHELL_S1_LIGHT)
+
+    val mintSoft: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_MINT_SOFT_DARK else BuildConfig.SHELL_MINT_SOFT_LIGHT)
+
+    val mintInk: Color
+        get() = Color(if (isDark) BuildConfig.SHELL_MERGED_DARK else BuildConfig.SHELL_MERGED_LIGHT)
 
     val menuBackground: Color
         get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)

@@ -92,6 +92,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
@@ -661,7 +662,7 @@ private fun HomeTopChrome(
             .fillMaxWidth()
             .heightIn(min = minHeight)
             .padding(
-                horizontal = if (statusPill.tone == StatusTone.DONE) AgentFlowSpacing.s2u else AgentFlowSpacing.s3u,
+                horizontal = AgentFlowSpacing.s3u,
                 vertical = AgentFlowSpacing.s1u,
             ),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -833,6 +834,7 @@ private fun HomeIdleCanvas(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
+    val stacked = AgentFlowStartMetrics.stacked(LocalConfiguration.current.screenWidthDp)
     val recentSession = remember(projects, selectedProject?.projectId) {
         val targetId = selectedProject?.projectId
         projects.asSequence()
@@ -850,8 +852,8 @@ private fun HomeIdleCanvas(
             .verticalScroll(rememberScrollState())
             .testTag("home-idle-scroll")
             .padding(
-                start = AgentFlowSpacing.s3u,
-                end = AgentFlowSpacing.s3u,
+                start = AgentFlowStartMetrics.horizontalInset(stacked),
+                end = AgentFlowStartMetrics.horizontalInset(stacked),
                 top = AgentFlowSpacing.s2u,
                 bottom = AgentFlowSpacing.s3u,
             ),
@@ -1038,6 +1040,7 @@ private fun HomeIdleCanvas(
                 }
                 val items = itemsState.value
                 HomeStarterList(
+                    stacked = stacked,
                     items = items ?: fallback,
                     loadingFirst = items == null,
                     onSelect = onSelectStarter,
@@ -1049,13 +1052,13 @@ private fun HomeIdleCanvas(
 
 @Composable
 private fun HomeStarterList(
+    stacked: Boolean,
     items: List<HomeStarterItem>,
     loadingFirst: Boolean,
     onSelect: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val groupShape = RoundedCornerShape(AgentFlowRadius.lg)
     Column(modifier.fillMaxWidth().testTag("home-starter-list")) {
         Column(
             modifier = Modifier.fillMaxWidth().testTag("home-starter-group"),
@@ -1064,7 +1067,7 @@ private fun HomeStarterList(
             items.forEachIndexed { index, item ->
                 if (index == 0 && loadingFirst) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight).padding(horizontal = AgentFlowSpacing.s4u),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowStartMetrics.cardMinHeight(stacked)).padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
@@ -1087,60 +1090,27 @@ private fun HomeStarterList(
                 } else {
                     "입력창에 예시 채우기"
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AgentFlowStartMetrics.cardMinHeight)
-                        .clip(groupShape)
-                        .background(tokens.s1, groupShape)
-                        .border(AgentFlowBorder.hairline, tokens.line, groupShape)
-                        .focusRequester(rowFocus)
-                        .clickable(role = Role.Button, onClickLabel = actionLabel) { onSelect(item, rowFocus) }
-                        .testTag("home-starter-row-${item.id}")
-                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(AgentFlowComponentSize.avatarMd)
-                            .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(
-                                when (item.icon) {
-                                    HomeStarterIcon.EDIT -> tokens.accentTint
-                                    HomeStarterIcon.CHECKLIST -> tokens.done.copy(alpha = 0.12f)
-                                    HomeStarterIcon.FOLDER -> tokens.s2
-                                },
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = iconVector,
-                            contentDescription = null,
-                            tint = when (item.icon) {
-                                HomeStarterIcon.EDIT -> tokens.accentTintInk
-                                HomeStarterIcon.CHECKLIST -> tokens.done
-                                HomeStarterIcon.FOLDER -> tokens.fg2
-                            },
-                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                        )
-                    }
-                    Text(
-                        text = item.label,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                        color = tokens.fg,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = trailingIcon,
-                        contentDescription = null,
-                        tint = tokens.fg3,
-                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
-                    )
-                }
+                AgentFlowStartCard(
+                    label = item.label,
+                    icon = iconVector,
+                    iconBackground = when (item.icon) {
+                        HomeStarterIcon.EDIT -> tokens.accentTint
+                        HomeStarterIcon.CHECKLIST -> tokens.mintSoft
+                        HomeStarterIcon.FOLDER -> tokens.s2
+                    },
+                    iconTint = when (item.icon) {
+                        HomeStarterIcon.EDIT -> tokens.accentTintInk
+                        HomeStarterIcon.CHECKLIST -> tokens.mintInk
+                        HomeStarterIcon.FOLDER -> tokens.fg2
+                    },
+                    trailingIcon = trailingIcon,
+                    actionLabel = actionLabel,
+                    stacked = stacked,
+                    modifier = Modifier.focusRequester(rowFocus).testTag("home-starter-row-${item.id}"),
+                    onClick = { onSelect(item, rowFocus) },
+                )
             }
         }
-
     }
 }
 
