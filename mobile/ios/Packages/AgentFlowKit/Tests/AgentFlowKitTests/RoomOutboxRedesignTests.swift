@@ -381,6 +381,7 @@ final class RoomOutboxRedesignTests: XCTestCase {
                 XCTAssertEqual(url.path, "/api/bots/rooms/\(room)/chains/c/reply-progress")
                 switch room {
                 case "offline": throw URLError(.timedOut)
+                case "cancel": throw CancellationError()
                 case "expired":
                     status = 401
                     body = "{}"
@@ -398,6 +399,10 @@ final class RoomOutboxRedesignTests: XCTestCase {
             _ = try await repo.loadRoom(roomId: "offline", isCompletionRefresh: true)
             XCTFail("An interrupted refresh cannot invalidate previously verified evidence")
         } catch DomainError.transportFailure {}
+        do {
+            _ = try await repo.loadRoom(roomId: "cancel", isCompletionRefresh: true)
+            XCTFail("Cancelled refresh must not be treated as a successful empty snapshot")
+        } catch is CancellationError {}
         for id in ["ok", "denied", "other", "missing", "offline"] {
             let room = try await repo.loadRoom(roomId: id).room
             XCTAssertEqual(room.name, "readable")

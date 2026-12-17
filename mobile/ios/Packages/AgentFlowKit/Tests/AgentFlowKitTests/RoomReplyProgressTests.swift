@@ -70,7 +70,7 @@ final class RoomReplyProgressTests: XCTestCase {
             var completed = try XCTUnwrap(store.state.room)
             completed.replyProgress = try make(true, true)
             store.send(.completedUsageLoaded(completed))
-            order.recordUsage(usage)
+            order.recordUsage(usage, snapshot: completed)
             XCTAssertNil(order.resolve(initial.applying(RoomSummaryPatch(roomId: "r", turnSeq: turn)), for: detail))
             XCTAssertEqual(store.state.room?.activeChainId, "c")
             XCTAssertEqual(store.state.room?.replyProgress?.label, "답장 완료 4/4")
@@ -90,7 +90,17 @@ final class RoomReplyProgressTests: XCTestCase {
         let ticket = order.start(.fetchRoom(roomId: "r"))
         let usage = order.start(.fetchCompletedUsage(roomId: "r"))
         XCTAssertEqual(order.resolve(detail, for: ticket)?.replyProgress?.label, "답장 완료 4/4")
-        order.recordUsage(usage)
+        for patch in [
+            RoomSummaryPatch(roomId: "r", activeChainId: "old"),
+            RoomSummaryPatch(roomId: "r", turnSeq: 1),
+            RoomSummaryPatch(roomId: "r", state: "ACTIVE")
+        ] {
+            let stale = completed.applying(patch)
+            order.recordUsage(usage, snapshot: stale)
+            store.send(.completedUsageLoaded(stale))
+            XCTAssertEqual(order.resolve(detail, for: ticket)?.replyProgress?.label, "답장 완료 4/4")
+        }
+        order.recordUsage(usage, snapshot: completed)
         store.send(.completedUsageLoaded(completed))
         XCTAssertNil(try XCTUnwrap(order.resolve(detail, for: ticket)).replyProgress)
     }

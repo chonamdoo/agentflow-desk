@@ -279,6 +279,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 )
             } catch DomainError.unauthorized {
                 throw DomainError.unauthorized
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as DomainError {
                 if isCompletionRefresh, case .transportFailure = error { throw error }
                 pinned = nil

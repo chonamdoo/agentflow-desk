@@ -285,6 +285,17 @@ public enum RoomDetailEffect: Sendable, Equatable {
     case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
 }
 
+extension RoomDetailState {
+    public func acceptsCompletedUsage(_ snapshot: RoomSummary) -> Bool {
+        guard roomId == snapshot.id, let room, room.id == snapshot.id, room.isCompleted,
+              snapshot.isCompleted, room.turnSeq == snapshot.turnSeq else { return false }
+        if let current = room.replyChainId, let incoming = snapshot.replyChainId, current != incoming {
+            return false
+        }
+        return snapshot.activeChainId == nil || snapshot.activeChainId == room.replyChainId
+    }
+}
+
 public struct RoomDetailReducer: MviReducer {
     public init() {}
 
@@ -357,18 +368,9 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .completedUsageLoaded(let snapshot):
-            guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
-            if let current = next.room?.replyChainId, let incoming = snapshot.replyChainId, current != incoming {
-                return ReduceResult(state: next)
-            }
-            if let current = next.room, current.turnSeq == snapshot.turnSeq, current.isCompleted,
-               snapshot.isCompleted,
-               current.activeChainId == snapshot.activeChainId ||
-                (snapshot.activeChainId == nil && current.activeChainId == snapshot.replyProgress?.chainId) {
-                next.room?.replyProgress = snapshot.replyProgress.flatMap {
-                    $0.matches(current.activeChainId) ? $0 : nil
-                }
-            }
+            guard next.acceptsCompletedUsage(snapshot) else { return ReduceResult(state: next) }
+            let chain = next.room?.replyChainId
+            next.room?.replyProgress = snapshot.replyProgress.flatMap { $0.matches(chain) ? $0 : nil }
             next.room?.refreshCompletedUsage(from: snapshot)
             return ReduceResult(state: next)
 

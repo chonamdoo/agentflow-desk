@@ -273,9 +273,15 @@ public final class AgentFlowAPIClient: Sendable {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError {
-            throw DomainError.transportFailure(Self.transportKind(for: urlError.code), urlError.localizedDescription)
         } catch {
+            let cancellation = CancellationError() as NSError
+            let failure = error as NSError
+            if failure.domain == cancellation.domain && failure.code == cancellation.code {
+                throw CancellationError()
+            }
+            if let urlError = error as? URLError {
+                throw DomainError.transportFailure(Self.transportKind(for: urlError.code), urlError.localizedDescription)
+            }
             throw DomainError.networkFailure(error.localizedDescription)
         }
 

@@ -66,8 +66,9 @@ final class RoomReadOrder {
 
     func acceptsDetail(_ ticket: Ticket) -> Bool { current.detail == ticket.detail }
 
-    func recordUsage(_ ticket: Ticket) {
-        if acceptsUsage(ticket) { receivedUsage = ticket }
+    func recordUsage(_ ticket: Ticket, snapshot: RoomSummary) {
+        guard acceptsUsage(ticket), store?.state.acceptsCompletedUsage(snapshot) == true else { return }
+        receivedUsage = ticket
     }
 
     func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
@@ -736,7 +737,9 @@ public final class AppStores {
                         isCurrent: { connection == selfRoomConnection.current && roomReads.acceptsUsage(read) },
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: {
-                            roomReads.recordUsage(read)
+                            if case .completedUsageLoaded(let snapshot) = $0 {
+                                roomReads.recordUsage(read, snapshot: snapshot)
+                            }
                             dispatch($0)
                         }
                     )
