@@ -1,0 +1,13 @@
+screen,theme,region,x_pt,y_pt,reference_rgb,actual_rgb
+settings,dark,sidebar,240,362,#161c26,#161c26
+settings,dark,header,775,28,#10141c,#10141c
+settings,dark,workspace,295,765,#10141c,#10141c
+settings,light,sidebar,240,362,#f6f8fb,#f6f8fb
+settings,light,header,775,28,#f6f8fb,#f6f8fb
+settings,light,workspace,295,765,#f6f8fb,#f6f8fb
+blocks,dark,sidebar,240,362,#161c26,#161c26
+blocks,dark,header,775,28,#10141c,#10141c
+blocks,dark,workspace,295,765,#10141c,#10141c
+blocks,light,sidebar,240,362,#f6f8fb,#f6f8fb
+blocks,light,header,775,28,#ffffff,#ffffff
+blocks,light,workspace,295,765,#f6f8fb,#f6f8fb
