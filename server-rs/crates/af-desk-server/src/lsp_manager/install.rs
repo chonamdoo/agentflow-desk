@@ -78,8 +78,8 @@ impl LspLanguage {
 
     pub fn default_args(self) -> Vec<String> {
         match self {
-            Self::TypeScript => vec!["--stdio".to_string()],
-            Self::Rust | Self::Kotlin | Self::Swift => Vec::new(),
+            Self::TypeScript | Self::Kotlin => vec!["--stdio".to_string()],
+            Self::Rust | Self::Swift => Vec::new(),
         }
     }
 
