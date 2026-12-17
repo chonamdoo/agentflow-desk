@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::capability::{Capability, ProbeCtx, State, capability_state, unavailable_response};
+use crate::personal_access::{PersonalAssistContext, PersonalAssistGrant};
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -50,7 +51,28 @@ pub async fn handle_batch3(
         csp_host: ctx.csp_host,
         skip_csp: ctx.skip_csp,
     };
-    handle_with_state(method, trimmed_path, &req, reply_style_state()).await
+    let state = reply_style_state();
+    let grant = if matches!(state, State::Available) {
+        Some(crate::personal_access::authorize(ctx))
+    } else {
+        None
+    };
+    let mut reply = match grant {
+        Some(Ok(grant))
+            if state == State::Available
+                && req.db.personal_assist_ready()
+                && *method == Method::POST
+                && trimmed_path.trim_end_matches('/') == "/personal-assist/drafts" =>
+        {
+            crate::personal_drafts::handle(&req, ctx, grant.for_draft()).await
+        }
+        grant => handle_with_state(method, trimmed_path, &req, state, grant).await?,
+    };
+    reply.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Some(reply)
 }
 
 fn now_ms() -> i64 {
@@ -68,6 +90,7 @@ fn error(
 
 fn db_error_response(req: &PersonalAssistRequest<'_>, err: DbError) -> Response<Full<Bytes>> {
     match err {
+        DbError::Forbidden { code, message } => error(req, StatusCode::FORBIDDEN, code, &message),
         DbError::InvalidInput { code, message } if code == "secret_detected" => {
             error(req, StatusCode::BAD_REQUEST, code, &message)
         }
@@ -95,15 +118,6 @@ fn respond<T: serde::Serialize>(
         Ok(payload) => json_response_opts(status, &payload, req.csp_host, req.skip_csp),
         Err(err) => db_error_response(req, err),
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SignalBody {
-    account_id: String,
-    request_id: String,
-    task_kind: String,
-    outcome: String,
 }
 
 #[derive(Deserialize)]
@@ -196,66 +210,177 @@ macro_rules! try_resp {
     };
 }
 
-pub(crate) async fn handle_with_state(
+pub(crate) trait Access: Clone + Send + 'static {
+    fn context(&self) -> &PersonalAssistContext;
+    fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError>;
+    fn changed_locked(&self);
+}
+
+impl Access for PersonalAssistGrant {
+    fn context(&self) -> &PersonalAssistContext {
+        &self.context
+    }
+
+    fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+        self.confirm(f)
+    }
+
+    fn changed_locked(&self) {
+        self.style_changed_locked()
+    }
+}
+
+fn refused(code: &'static str) -> DbError {
+    DbError::Forbidden {
+        code,
+        message: "Personal assist access required".into(),
+    }
+}
+
+async fn guarded<T: Send + 'static>(
+    db: &Arc<DeskDb>,
+    access: &impl Access,
+    account: Option<String>,
+    device: Option<String>,
+    action: impl FnOnce(&DeskDb, &PersonalAssistContext) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError> {
+    let access = access.clone();
+    run_db(db, move |db| {
+        access.checked(|| {
+            let context = access.context();
+            if let Some(account) = account {
+                if af_desk_db::personal_assist::validate_opaque_id(&account, "invalid_account_id")?
+                    != context.account_id
+                {
+                    return Err(refused("owner_required"));
+                }
+            }
+            if let Some(device) = device {
+                if af_desk_db::personal_assist::validate_opaque_id(&device, "invalid_device_id")?
+                    != context.device_id
+                {
+                    return Err(refused("device_mismatch"));
+                }
+            }
+            action(db, context)
+        })
+    })
+    .await
+}
+
+async fn change_style<T: Send + 'static>(
+    db: &Arc<DeskDb>,
+    access: &impl Access,
+    account: String,
+    action: impl FnOnce(&DeskDb, &PersonalAssistContext) -> Result<T, DbError> + Send + 'static,
+) -> Result<T, DbError> {
+    let writer = access.clone();
+    guarded(db, access, Some(account), None, move |db, identity| {
+        let value = action(db, identity)?;
+        writer.changed_locked();
+        Ok(value)
+    })
+    .await
+}
+
+pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Response<Full<Bytes>> {
+    let (status, code) = if crate::oncall_repro::is_owner_approval_actor(actor) {
+        (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+    } else {
+        (StatusCode::FORBIDDEN, "owner_required")
+    };
+    let mut response = json_error_opts(status, code, code, host, skip);
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        response
+            .headers_mut()
+            .insert(http::header::ALLOW, http::HeaderValue::from_static(""));
+    }
+    response
+}
+
+pub(crate) fn before_body(
     method: &Method,
     trimmed_path: &str,
     req: &PersonalAssistRequest<'_>,
     state: State,
 ) -> Option<Response<Full<Bytes>>> {
-    if !is_personal_assist_path(trimmed_path) {
-        return None;
-    }
-    if let State::Unavailable(reason) = state {
-        return Some(unavailable_response(
+    let mut reply = if !req.db.personal_assist_ready() {
+        unavailable_response(
+            Capability::PersonalAssistReplyStyle,
+            crate::capability::Reason::MissingDependency,
+            req.csp_host,
+            req.skip_csp,
+        )
+    } else if let State::Unavailable(reason) = state {
+        unavailable_response(
             Capability::PersonalAssistReplyStyle,
             reason,
             req.csp_host,
             req.skip_csp,
-        ));
+        )
+    } else if *method == Method::POST
+        && trimmed_path.trim_end_matches('/') == "/personal-assist/signals"
+    {
+        retired_signal(req.actor, req.csp_host, req.skip_csp)
+    } else {
+        return None;
+    };
+    reply.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Some(reply)
+}
+
+pub(crate) async fn handle_with_state<A: Access>(
+    method: &Method,
+    trimmed_path: &str,
+    req: &PersonalAssistRequest<'_>,
+    state: State,
+    grant: Option<Result<A, DbError>>,
+) -> Option<Response<Full<Bytes>>> {
+    if !is_personal_assist_path(trimmed_path) {
+        return None;
     }
-    if !crate::oncall_repro::is_owner_approval_actor(req.actor) {
-        return Some(error(
-            req,
-            StatusCode::FORBIDDEN,
-            "owner_required",
-            "Only the Desk owner can use personal assist.",
-        ));
+    if let Some(rejection) = before_body(method, trimmed_path, req, state) {
+        return Some(rejection);
     }
+    let access = match grant {
+        Some(Ok(access)) => access,
+        Some(Err(err)) => return Some(db_error_response(req, err)),
+        None => return Some(db_error_response(req, refused("owner_required"))),
+    };
     let rest = trimmed_path.strip_prefix(PREFIX).unwrap_or_default();
     let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let db = Arc::clone(req.db);
     let resp = match (method, segments.as_slice()) {
-        (&Method::POST, ["signals"]) => {
-            let SignalBody {
-                account_id,
-                request_id,
-                task_kind,
-                outcome,
-            } = try_resp!(parse_body(req));
-            let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.record_personal_assist_signal(
-                    &account_id,
-                    &request_id,
-                    &task_kind,
-                    &outcome,
-                    now,
-                )
-            })
-            .await;
-            respond(req, StatusCode::OK, res)
-        }
         (&Method::POST, ["suggestions", "evaluate"]) => {
             let EvaluateBody {
                 account_id,
                 device_id,
                 request_id,
             } = try_resp!(parse_body(req));
+            if let Err(err) =
+                af_desk_db::personal_assist::validate_opaque_id(&request_id, "invalid_request_id")
+            {
+                return Some(db_error_response(req, err));
+            }
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.evaluate_and_claim_reply_style(&account_id, &device_id, &request_id, now)
+            let res = guarded(
+                &db,
+                &access,
+                Some(account_id),
+                Some(device_id),
+                move |db, identity| {
+                    db.evaluate_and_claim_reply_style(
+                        &identity.account_id,
+                        &identity.device_id,
+                        &request_id,
+                        now,
+                    )
                     .map(decision_json)
-            })
+                },
+            )
             .await;
             respond(req, StatusCode::OK, res)
         }
@@ -263,9 +388,14 @@ pub(crate) async fn handle_with_state(
             let ShownBody { device_id } = try_resp!(parse_body(req));
             let suggestion_id = (*suggestion_id).to_string();
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.mark_personal_assist_suggestion_shown(&suggestion_id, &device_id, now)
-                    .map(|suggestion| json!({ "suggestion": suggestion }))
+            let res = guarded(&db, &access, None, Some(device_id), move |db, identity| {
+                db.mark_personal_assist_suggestion_shown(
+                    &identity.account_id,
+                    &suggestion_id,
+                    &identity.device_id,
+                    now,
+                )
+                .map(|suggestion| json!({ "suggestion": suggestion }))
             })
             .await;
             respond(req, StatusCode::OK, res)
@@ -282,17 +412,23 @@ pub(crate) async fn handle_with_state(
             };
             let suggestion_id = (*suggestion_id).to_string();
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.record_personal_assist_feedback(&suggestion_id, action, now)
-                    .map(|prefs| json!({ "preferences": prefs }))
+            let res = guarded(&db, &access, None, None, move |db, identity| {
+                db.record_personal_assist_feedback(
+                    &identity.account_id,
+                    &suggestion_id,
+                    &identity.device_id,
+                    action,
+                    now,
+                )
+                .map(|prefs| json!({ "preferences": prefs }))
             })
             .await;
             respond(req, StatusCode::OK, res)
         }
         (&Method::GET, ["preferences"]) => {
             let account_id = try_resp!(required_query(req, "accountId"));
-            let res = run_db(&db, move |db| {
-                db.personal_assist_reply_style_prefs(&account_id)
+            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+                db.personal_assist_reply_style_prefs(&identity.account_id)
                     .map(|prefs| json!({ "preferences": prefs }))
             })
             .await;
@@ -301,8 +437,8 @@ pub(crate) async fn handle_with_state(
         (&Method::POST, ["preferences", "opt-in"]) => {
             let AccountBody { account_id } = try_resp!(parse_body(req));
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.opt_in_personal_assist_reply_style(&account_id, now)
+            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+                db.opt_in_personal_assist_reply_style(&identity.account_id, now)
                     .map(|prefs| json!({ "preferences": prefs }))
             })
             .await;
@@ -312,11 +448,11 @@ pub(crate) async fn handle_with_state(
             let account_id = try_resp!(required_query(req, "accountId"))
                 .trim()
                 .to_string();
-            let res = run_db(&db, move |db| {
-                db.list_personal_style_examples(&account_id)
+            let res = guarded(&db, &access, Some(account_id), None, move |db, identity| {
+                db.list_personal_style_examples(&identity.account_id)
                     .map(|examples| {
                         json!({
-                            "accountId": account_id,
+                            "accountId": identity.account_id,
                             "styleActive": !examples.is_empty(),
                             "examples": examples,
                         })
@@ -328,8 +464,8 @@ pub(crate) async fn handle_with_state(
         (&Method::POST, ["style", "examples"]) => {
             let StyleExampleBody { account_id, text } = try_resp!(parse_body(req));
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.add_personal_style_example(&account_id, &text, now)
+            let res = change_style(&db, &access, account_id, move |db, identity| {
+                db.add_personal_style_example(&identity.account_id, &text, now)
                     .map(|example| json!({ "example": example }))
             })
             .await;
@@ -338,8 +474,8 @@ pub(crate) async fn handle_with_state(
         (&Method::DELETE, ["style", "examples", example_id]) => {
             let account_id = try_resp!(required_query(req, "accountId"));
             let example_id = (*example_id).to_string();
-            let res = run_db(&db, move |db| {
-                db.delete_personal_style_example(&account_id, &example_id)
+            let res = change_style(&db, &access, account_id, move |db, identity| {
+                db.delete_personal_style_example(&identity.account_id, &example_id)
                     .map(|()| json!({ "deleted": true }))
             })
             .await;
@@ -348,8 +484,8 @@ pub(crate) async fn handle_with_state(
         (&Method::POST, ["style", "revoke"]) => {
             let AccountBody { account_id } = try_resp!(parse_body(req));
             let now = now_ms();
-            let res = run_db(&db, move |db| {
-                db.revoke_personal_style(&account_id, now)
+            let res = change_style(&db, &access, account_id, move |db, identity| {
+                db.revoke_personal_style(&identity.account_id, now)
                     .map(|removed| json!({ "revoked": true, "deletedCount": removed }))
             })
             .await;
@@ -362,7 +498,11 @@ pub(crate) async fn handle_with_state(
             "Unsupported personal assist route.",
         ),
     };
-    Some(resp)
+    Some(
+        access
+            .checked(|| Ok(resp))
+            .unwrap_or_else(|err| db_error_response(req, err)),
+    )
 }
 
 #[cfg(test)]
@@ -381,6 +521,19 @@ mod tests {
         )
     }
 
+    #[derive(Clone)]
+    struct TestAccess(PersonalAssistContext);
+
+    impl Access for TestAccess {
+        fn context(&self) -> &PersonalAssistContext {
+            &self.0
+        }
+        fn checked<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+            f()
+        }
+        fn changed_locked(&self) {}
+    }
+
     async fn call_as(
         db: &Arc<DeskDb>,
         actor: &str,
@@ -390,6 +543,34 @@ mod tests {
         query: Option<&str>,
         body: Value,
     ) -> (StatusCode, Value) {
+        call_for(
+            db,
+            (actor, "acct-a", "dev-1"),
+            state,
+            method,
+            path,
+            query,
+            body,
+        )
+        .await
+    }
+
+    async fn call_for(
+        db: &Arc<DeskDb>,
+        identity: (&str, &str, &str),
+        state: State,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let (actor, account, device) = identity;
+        let grant = crate::oncall_repro::is_owner_approval_actor(actor).then(|| {
+            Ok(TestAccess(PersonalAssistContext {
+                account_id: account.into(),
+                device_id: device.into(),
+            }))
+        });
         let raw = if body.is_null() {
             Vec::new()
         } else {
@@ -403,7 +584,7 @@ mod tests {
             csp_host: None,
             skip_csp: true,
         };
-        let resp = handle_with_state(&method, path, &req, state)
+        let resp = handle_with_state(&method, path, &req, state, grant)
             .await
             .expect("handled");
         let status = resp.status();
@@ -426,26 +607,13 @@ mod tests {
         call_as(db, OWNER, State::Available, method, path, query, body).await
     }
 
-    async fn record_success(db: &Arc<DeskDb>, account: &str, request: &str) {
-        let (status, body) = call(
-            db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": account,
-                "requestId": request,
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
+    use crate::personal_drafts::tests::success as record_success;
 
     async fn evaluate(db: &Arc<DeskDb>, account: &str, device: &str, request: &str) -> Value {
-        let (status, body) = call(
+        let (status, body) = call_for(
             db,
+            (OWNER, account, device),
+            State::Available,
             Method::POST,
             "/personal-assist/suggestions/evaluate",
             None,
@@ -467,7 +635,9 @@ mod tests {
         .expect("count")
     }
 
-    const TABLES: [&str; 4] = [
+    const TABLES: [&str; 6] = [
+        "personal_reply_drafts",
+        "personal_assist_server_receipts",
         "personal_assist_signals",
         "personal_assist_feature_prefs",
         "personal_assist_exposures",
@@ -492,6 +662,12 @@ mod tests {
 
     fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
         vec![
+            (
+                Method::POST,
+                "/personal-assist/drafts",
+                None,
+                json!({"clientRequestId":"9af75cb2-27d8-4ad0-aa22-cc3dbc418e72","input":"답장"}),
+            ),
             (
                 Method::POST,
                 "/personal-assist/signals",
@@ -651,6 +827,7 @@ mod tests {
                     skip_csp: true,
                 },
                 State::Available,
+                None::<Result<TestAccess, DbError>>,
             )
             .await
             .is_none()
@@ -694,25 +871,24 @@ mod tests {
     #[tokio::test]
     async fn daily_cap_and_two_device_claim_over_http() {
         let db = test_db();
-        for id in ["r1", "r2"] {
-            record_success(&db, "acct-a", id).await;
-        }
-        record_success(&db, "acct-b", "rb").await;
+        record_success(&db, "acct-a", "r1").await;
+        let r2 = record_success(&db, "acct-a", "r2").await;
+        let rb = record_success(&db, "acct-b", "rb").await;
         assert_eq!(
-            evaluate(&db, "acct-b", "dev-1", "rb").await["reason"],
+            evaluate(&db, "acct-b", "dev-1", &rb).await["reason"],
             "insufficient_signals"
         );
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-1", "r2").await["reason"],
+            evaluate(&db, "acct-a", "dev-1", &r2).await["reason"],
             "insufficient_signals"
         );
-        record_success(&db, "acct-a", "r3").await;
-        let first = evaluate(&db, "acct-a", "dev-1", "r3").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
+        let first = evaluate(&db, "acct-a", "dev-1", &r3).await;
         assert_eq!(first["decision"], "show", "{first}");
         assert_eq!(first["reused"], false);
         assert_eq!(first["suggestion"]["completedCount"], 3);
         assert_eq!(first["suggestion"]["windowDays"], 7);
-        let second = evaluate(&db, "acct-a", "dev-2", "r3").await;
+        let second = evaluate(&db, "acct-a", "dev-2", &r3).await;
         assert_eq!(
             second,
             json!({ "decision": "none", "reason": "already_claimed" })
@@ -721,8 +897,10 @@ mod tests {
             .as_str()
             .expect("id")
             .to_string();
-        let (status, body) = call(
+        let (status, body) = call_for(
             &db,
+            (OWNER, "acct-a", "dev-2"),
+            State::Available,
             Method::POST,
             &format!("/personal-assist/suggestions/{id}/shown"),
             None,
@@ -742,9 +920,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["suggestion"]["status"], "shown");
 
-        record_success(&db, "acct-a", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-2", "r4").await,
+            evaluate(&db, "acct-a", "dev-2", &r4).await,
             json!({ "decision": "none", "reason": "daily_cap" })
         );
         assert_eq!(row_count(&db, "personal_assist_exposures", "acct-a"), 1);
@@ -753,13 +931,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_http_claims_grant_exactly_one_device() {
         let db = test_db();
-        for id in ["r1", "r2", "r3"] {
-            record_success(&db, "acct-a", id).await;
-        }
+        record_success(&db, "acct-a", "r1").await;
+        record_success(&db, "acct-a", "r2").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
         let (a, b, c) = tokio::join!(
-            evaluate(&db, "acct-a", "dev-1", "r3"),
-            evaluate(&db, "acct-a", "dev-2", "r3"),
-            evaluate(&db, "acct-a", "dev-3", "r3"),
+            evaluate(&db, "acct-a", "dev-1", &r3),
+            evaluate(&db, "acct-a", "dev-2", &r3),
+            evaluate(&db, "acct-a", "dev-3", &r3),
         );
         let results = [a, b, c];
         let shown = results.iter().filter(|r| r["decision"] == "show").count();
@@ -777,10 +955,10 @@ mod tests {
     #[tokio::test]
     async fn dismiss_and_opt_out_feedback_block_reexposure() {
         let db = test_db();
-        for id in ["r1", "r2", "r3"] {
-            record_success(&db, "acct-a", id).await;
-        }
-        let first = evaluate(&db, "acct-a", "dev-1", "r3").await;
+        record_success(&db, "acct-a", "r1").await;
+        record_success(&db, "acct-a", "r2").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
+        let first = evaluate(&db, "acct-a", "dev-1", &r3).await;
         let id = first["suggestion"]["suggestionId"]
             .as_str()
             .expect("id")
@@ -822,22 +1000,24 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "suggestion_closed");
-        record_success(&db, "acct-a", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-1", "r4").await,
+            evaluate(&db, "acct-a", "dev-1", &r4).await,
             json!({ "decision": "none", "reason": "cooldown" })
         );
 
-        for id in ["s1", "s2", "s3"] {
-            record_success(&db, "acct-c", id).await;
-        }
-        let card = evaluate(&db, "acct-c", "dev-1", "s3").await;
+        record_success(&db, "acct-c", "s1").await;
+        record_success(&db, "acct-c", "s2").await;
+        let s3 = record_success(&db, "acct-c", "s3").await;
+        let card = evaluate(&db, "acct-c", "dev-1", &s3).await;
         let cid = card["suggestion"]["suggestionId"]
             .as_str()
             .expect("id")
             .to_string();
-        let (status, body) = call(
+        let (status, body) = call_for(
             &db,
+            (OWNER, "acct-c", "dev-1"),
+            State::Available,
             Method::POST,
             &format!("/personal-assist/suggestions/{cid}/feedback"),
             None,
@@ -846,13 +1026,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["preferences"]["optedOut"], true);
-        record_success(&db, "acct-c", "s4").await;
+        let s4 = record_success(&db, "acct-c", "s4").await;
         assert_eq!(
-            evaluate(&db, "acct-c", "dev-1", "s4").await["reason"],
+            evaluate(&db, "acct-c", "dev-1", &s4).await["reason"],
             "opted_out"
         );
-        let (status, body) = call(
+        let (status, body) = call_for(
             &db,
+            (OWNER, "acct-c", "dev-1"),
+            State::Available,
             Method::GET,
             "/personal-assist/preferences",
             Some("accountId=acct-c"),
@@ -861,8 +1043,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["preferences"]["optedOut"], true);
-        let (status, body) = call(
+        let (status, body) = call_for(
             &db,
+            (OWNER, "acct-c", "dev-1"),
+            State::Available,
             Method::POST,
             "/personal-assist/preferences/opt-in",
             None,
@@ -1094,6 +1278,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_scope_rejects_another_account_or_device_before_mutation() {
+        let db = test_db();
+        for (path, body, code) in [
+            (
+                "style/examples",
+                json!({"accountId":"acct-b","text":"hello"}),
+                "owner_required",
+            ),
+            (
+                "suggestions/evaluate",
+                json!({"accountId":"acct-a","deviceId":"dev-2","requestId":"r1"}),
+                "device_mismatch",
+            ),
+            (
+                "style/revoke",
+                json!({"accountId":"acct-b"}),
+                "owner_required",
+            ),
+        ] {
+            let (status, resp) = call(
+                &db,
+                Method::POST,
+                &format!("/personal-assist/{path}"),
+                None,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(resp["error"]["code"], code);
+        }
+        let (status, _) = call(
+            &db,
+            Method::GET,
+            "/personal-assist/style",
+            Some("accountId=acct-b"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(total_rows(&db), 0);
+    }
+
+    #[tokio::test]
     async fn every_route_rejects_non_owner_with_zero_mutations() {
         let db = test_db();
         for actor in ["mobile:readonly", "mobile:standard", "bot:b-1", "qa_node"] {
@@ -1120,20 +1347,6 @@ mod tests {
         let db = test_db();
         let cases = [
             (
-                "/personal-assist/signals",
-                json!({
-                    "accountId": "acct-a",
-                    "requestId": "r1",
-                    "taskKind": "personal_reply",
-                    "outcome": "succeeded",
-                    "extra": true,
-                }),
-            ),
-            (
-                "/personal-assist/signals",
-                json!(["acct-a", "r1", "personal_reply", "succeeded"]),
-            ),
-            (
                 "/personal-assist/suggestions/evaluate",
                 json!({ "accountId": "acct-a", "deviceId": 7, "requestId": "r1" }),
             ),
@@ -1152,51 +1365,73 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
             assert_eq!(resp["error"]["code"], "invalid_request", "{path} {body}");
         }
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "  ",
-                "requestId": "r1",
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "invalid_account_id");
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "acct-a",
-                "requestId": "r".repeat(129),
-                "taskKind": "personal_reply",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "invalid_request_id");
-        let (status, resp) = call(
-            &db,
-            Method::POST,
-            "/personal-assist/signals",
-            None,
-            json!({
-                "accountId": "acct-a",
-                "requestId": "r1",
-                "taskKind": "email",
-                "outcome": "succeeded",
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(resp["error"]["code"], "unsupported_task_kind");
+        for (account, request, code) in [
+            ("  ", "r1", "invalid_account_id"),
+            ("acct-a", "r".repeat(129).as_str(), "invalid_request_id"),
+        ] {
+            let (status, resp) = call(
+                &db,
+                Method::POST,
+                "/personal-assist/suggestions/evaluate",
+                None,
+                json!({"accountId": account, "requestId": request, "deviceId": "device"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(resp["error"]["code"], code);
+        }
+        assert_eq!(total_rows(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn retired_signal_intake_never_reads_body_or_grants_display_rights() {
+        let db = test_db();
+        for (state, actor, status) in [
+            (
+                State::Unavailable(Reason::Disabled),
+                OWNER,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (State::Available, "mobile:standard", StatusCode::FORBIDDEN),
+            (State::Available, OWNER, StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            for body in [
+                b"{".as_slice(),
+                b"",
+                br#"{"taskKind":"personal_reply","outcome":"succeeded"}"#,
+            ] {
+                let req = PersonalAssistRequest {
+                    db: &db,
+                    actor,
+                    raw_query: None,
+                    body,
+                    csp_host: None,
+                    skip_csp: true,
+                };
+                let response = handle_with_state::<TestAccess>(
+                    &Method::POST,
+                    "/personal-assist/signals",
+                    &req,
+                    state,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), status);
+            }
+        }
+        for id in ["r1", "r2", "r3"] {
+            let (status, body) = call(
+                &db, Method::POST, "/personal-assist/signals", None,
+                json!({"accountId": "acct-a", "requestId": id, "taskKind": "personal_reply", "outcome": "succeeded"}),
+            ).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(body["error"]["code"], "method_not_allowed");
+            assert_eq!(
+                evaluate(&db, "acct-a", "dev-1", id).await["reason"],
+                "unknown_request"
+            );
+        }
         assert_eq!(total_rows(&db), 0);
     }
 
@@ -1285,17 +1520,22 @@ mod tests {
     async fn feedback_on_expired_unshown_reservation_returns_410_and_keeps_cap_free() {
         let db = test_db();
         let past = now_ms() - af_desk_db::personal_assist::EXPOSURE_LEASE_MS - 60_000;
-        for id in ["r1", "r2", "r3"] {
-            db.record_personal_assist_signal("acct-a", id, "personal_reply", "succeeded", past)
-                .expect("seed");
+        for id in ["r1", "r2"] {
+            record_success(&db, "acct-a", id).await;
         }
+        let request = record_success(&db, "acct-a", "r3").await;
         let stale = match db
-            .evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", past)
+            .evaluate_and_claim_reply_style("acct-a", "dev-1", &request, now_ms())
             .expect("claim")
         {
             SuggestionDecision::Show { suggestion, .. } => suggestion,
             SuggestionDecision::Quiet { reason } => panic!("expected show, got {reason}"),
         };
+        db.with_conn(|conn|{
+            conn.execute("UPDATE personal_assist_exposures SET claimed_at_ms=?1,lease_expires_at_ms=?2 WHERE suggestion_id=?3",
+                (past,past+af_desk_db::personal_assist::EXPOSURE_LEASE_MS,&stale.suggestion_id))?;
+            Ok(())
+        }).unwrap();
         for action in ["dismiss", "opt_out"] {
             let (status, body) = call(
                 &db,
@@ -1322,8 +1562,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["preferences"]["optedOut"], false);
         assert_eq!(body["preferences"]["snoozedUntilMs"], Value::Null);
-        record_success(&db, "acct-a", "r4").await;
-        let next = evaluate(&db, "acct-a", "dev-1", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
+        let next = evaluate(&db, "acct-a", "dev-1", &r4).await;
         assert_eq!(next["decision"], "show", "{next}");
     }
 }

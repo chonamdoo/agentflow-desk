@@ -1,7 +1,7 @@
 # 중단 프로토콜 모델 (7판)
 
 - `src/bin/abort_model.rs`: 외부 의존성 없는 Rust 전수 탐색기다(`src/lib.rs`의 `explore`/`found`/`report`). 네트워크와 모델 호출이 없다.
-- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15)의 출력이다.
+- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
@@ -25,6 +25,7 @@
 - `policy_output.txt`: `policy_model`의 출력이다.
 - `src/bin/project_materials_model.rs`: 비-GitHub 최근 자료 권한·비밀 보호(19a, B1: `M1`–`M6`), 전송 전 서버 권위 `materialRef` 재검증(19b, B3: `S1`–`S5`), 비승인 결과 카드 체크리스트 영속·승인/`run.done` 분리(19c, B2: `C1`–`C4`) 모델이다(`SPEC/CONTRACTS.md` §46, `#1194` 대안 A, `#1193`).
 - `project_materials_output.txt`: `project_materials_model`의 출력이다.
+- [수신자별 답장 모델](room_delivery.md)은 #1744의 역순·부분 답장과 중복·연쇄 종료를 검사한다.
 - [방 발신자 모델](room_sender.md)은 #1743의 발신자 표시, 소유자 자동 실행 분기, 승인 권한을 분리한다.
 - `coverage.tsv`: 전체 15개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
@@ -48,6 +49,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_
 cargo run --release --manifest-path design/model/Cargo.toml --bin swarm_board_model > /tmp/sb.txt; echo "rc=$?"
 diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model | diff -u - design/model/project_materials_output.txt && echo SAME
+cargo run --locked --release --manifest-path design/model/Cargo.toml --bin room_delivery_model | diff -u - design/model/room_delivery_output.txt
 cargo run --release --manifest-path design/model/Cargo.toml --bin room_sender_model | diff -u - design/model/room_sender_output.txt
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
@@ -76,6 +78,8 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 - 재시도(F3 취소 다시 내기, F4 워커 다시 붙이기)는 다른 `prog` 전이가 없을 때만 켠다.
 
 ## 결과
+
+- `src/bin/abort_model/subagent.rs`는 #1747 개별 자식 멈춤 계약을 검사한다. 어댑터 네 종류, 독립 제어·부모 일치·쓰기 권한의 여덟 조합, 첫 전달 전 상태 아홉 종류, 두 요청 사이의 상태 아홉 종류, 제공자 결과 다섯 종류를 조합한다. 각 경로에서 같은 멈춤을 두 번 요청한다. 결과 불명 직후 재시작과 재연결에서 중복 방지를 확인한다. 다른 연결에서의 중복 요청과 취소·자연 종료·실패 뒤 중복 응답도 검사한다. 부모·형제 격리, 중복 호출 방지, 거부 시 부작용 0건, 유효한 실행 한 건, 종료 증거 보존을 확인한다. 실제 제공자 지원 여부는 별도 실서버 검증이 필요하다.
 
 - 설계(모든 장치 켬): 여섯 모델(1–4, 12, 15) 모두 반례 0, 순환 0.
 - 겹침 확인(꺼도 반례가 없어야 하는 보조 장치): 모델 1 다섯(감시자, PDEATHSIG, 감독자의 표지 감시, 잎에 넣을 때의 게이트 재검사, 잎 안의 af가 감시자를 뗌), 모델 12 셋(SIGHUP 무시, F3 없음, 상시 타이머 끔 + 서버 불사 + 전원 장애 없음), 모델 15 셋(job 주인이 띄우기 전에 표지를 보지 않음, 슬롯 실행기의 `PDEATHSIG` 끔, 게이트 4단계의 같은 프로바이더 리뷰 잎 검사 끔). 모두 반례 0.
@@ -434,6 +438,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `swarm_board_model` | `9241c59e9` | #1702 `routes_batch3`에 `/personal-assist` 경로 분기만 추가했다. 슬롯과 임대 상태는 유지한다. |
 | `policy_model` | `31888d57d` | #1685 사용률 입력 형식 추가. 정책 판정 절차는 유지한다. |
 | `project_materials_model` | `4abb62ac1` | #1687 백업 메모리 복원 요청 추가. 프로젝트 자료 경로는 유지한다. |
+| `room_delivery_model` | `8ebd64997` | #1744 [원문과 수신자별 답장](room_delivery.md). 도착 순서에 의존하거나 접수를 완료로 보는 결함을 변이로 보존한다. |
 | `room_sender_model` | `460a2fa5f` | #1743 [방 발신자](room_sender.md). 현행 본문 판정은 변이로 보존한다. 두 대안은 계약 개정 전이다. |
 
 ## Rust 모델(pstack) 작성·유지 절차

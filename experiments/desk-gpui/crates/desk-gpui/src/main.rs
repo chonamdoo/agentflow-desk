@@ -5367,12 +5367,7 @@ impl DeskApp {
             cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
         ];
 
-        cx.observe(&app.task_pane, |this, _, cx| {
-            if this.center_mode == CenterMode::Settings {
-                cx.notify();
-            }
-        })
-        .detach();
+        cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
         let mut viewing_pages = false;
         cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
@@ -12024,6 +12019,7 @@ impl DeskApp {
                         .lock()
                         .expect("provider_accounts") = list.accounts.clone();
                     self.provider_accounts_state.host_kind = list.host_kind;
+                    self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     if let Some(probed_account_id) = self.pending_account_reauth_recheck.take() {
@@ -12049,6 +12045,7 @@ impl DeskApp {
                     cx.notify();
                 }
                 Err(err) => {
+                    self.provider_accounts_state.account_list_loaded = Some(false);
                     self.provider_accounts_state.error_message = Some(err);
                     cx.notify();
                 }
@@ -21309,16 +21306,11 @@ impl Render for DeskApp {
                                 self.settings_navigation_scroll.clone(),
                             )
                         });
-                        let strip = (!subscriptions.is_empty())
-                            .then(|| self.subscription_strip(&subscriptions, visible, palette, cx));
-                        let sidebar = if navigation.is_some() || strip.is_some() {
-                            self.task_pane.update(cx, |pane, cx| {
-                                pane.render_sidebar(window, cx, navigation, strip)
-                                    .into_any_element()
-                            })
-                        } else {
-                            self.task_pane.clone().into_any_element()
-                        };
+                        let strip = self.subscription_strip(&subscriptions, visible, palette, cx);
+                        let sidebar = self.task_pane.update(cx, |pane, cx| {
+                            pane.render_sidebar(window, cx, navigation, Some(strip))
+                                .into_any_element()
+                        });
                         d.child(
                             div()
                                 .w(px(rail_width))
@@ -21702,6 +21694,28 @@ pub fn run() -> Result<()> {
         }
     };
     args.apply_worktree_decision(&worktree_decision);
+    if args.live_boxing {
+        let url = args
+            .url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--url required"))?;
+        let token = args
+            .resolve_explicit_token()?
+            .ok_or_else(|| anyhow::anyhow!("local token required"))?;
+        let session = args
+            .session_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--session-id required"))?;
+        let client = desk_protocol::DeskClient::new(desk_protocol::DeskConfig::new(url, token)?)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sent = runtime
+            .block_on(client.play_live_game(session, |event| println!("{event}")))
+            .map_err(|e| anyhow::anyhow!("live game stopped: {e}"))?;
+        println!("sent={sent}");
+        return Ok(());
+    }
     if let Some(reg_path) = resolve_registry_path(args.home.as_deref()) {
         let startup_reg = load_registry(&reg_path);
         if apply_saved_startup_target(&mut args, &startup_reg) {

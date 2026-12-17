@@ -2547,7 +2547,7 @@ mod tests {
                         "childThreadId": "thr-ctrl",
                         "description": "제어 자식",
                         "controllable": true,
-                        "controlSessionId": "s-child-ctrl"
+                        "controlId": "s-child-ctrl"
                     }))
                     .expect("ctrl subagent"),
                     created_at: "2026-12-13T00:00:00Z".to_string(),

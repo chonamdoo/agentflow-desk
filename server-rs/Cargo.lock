@@ -104,6 +104,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "icu_properties",
  "idna",
  "libc",
  "mime_guess",

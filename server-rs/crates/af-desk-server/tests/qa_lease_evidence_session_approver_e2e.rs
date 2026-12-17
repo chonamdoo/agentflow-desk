@@ -541,26 +541,55 @@ async fn qa_report_requires_lease_and_binding_evidence_and_first_wins() {
     );
 
     qa_evidence::upload_qa_evidence(port, TEST_TOKEN, "req-e2e-lease-1", "android", 3).await;
+    let report = json!({
+        "leaseId": lease_3,
+        "nodeId": "node-e2e-1",
+        "afRun": "run-e2e-1",
+        "verdict": "PASS",
+        "deviceId": "registered-device",
+        "devices": [{ "id": "registered-device", "platform": "android" }],
+        "builtCommitSha": commit_sha,
+        "checkoutSha": commit_sha,
+        "artifactSha256": artifact_sha,
+        "installedSha256": artifact_sha,
+        "appQaRunId": "dq-req-e2e-lease-1-android-3",
+        "requiredTestIds": ["smoke.launch"],
+        "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "registered-device" }]
+    });
+    let report_path = "/api/qa-node/jobs/req-e2e-lease-1/android/3/report";
+    for (field, value, status, code) in [
+        (
+            "nodeId",
+            "node-e2e-2",
+            StatusCode::FORBIDDEN,
+            "lease_owner_mismatch",
+        ),
+        (
+            "afRun",
+            "run-e2e-2",
+            StatusCode::CONFLICT,
+            "report_target_mismatch",
+        ),
+    ] {
+        let mut other = report.clone();
+        other[field] = json!(value);
+        let (st, rejected) = http_req_with_token(
+            port,
+            Method::POST,
+            report_path,
+            Some(TEST_TOKEN),
+            Some(other),
+        )
+        .await;
+        assert_eq!(st, status, "{field}: {rejected}");
+        assert_eq!(rejected["error"]["code"], code, "{field}");
+    }
     let (st, valid_pass) = http_req_with_token(
         port,
         Method::POST,
-        "/api/qa-node/jobs/req-e2e-lease-1/android/3/report",
+        report_path,
         Some(TEST_TOKEN),
-        Some(json!({
-            "leaseId": lease_3,
-            "nodeId": "node-e2e-1",
-            "afRun": "run-e2e-1",
-            "verdict": "PASS",
-            "deviceId": "registered-device",
-            "devices": [{ "id": "registered-device", "platform": "android" }],
-            "builtCommitSha": commit_sha,
-            "checkoutSha": commit_sha,
-            "artifactSha256": artifact_sha,
-            "installedSha256": artifact_sha,
-            "appQaRunId": "dq-req-e2e-lease-1-android-3",
-            "requiredTestIds": ["smoke.launch"],
-            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "registered-device" }]
-        })),
+        Some(report),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{valid_pass}");

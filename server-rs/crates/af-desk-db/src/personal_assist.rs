@@ -137,8 +137,19 @@ pub struct StyleExample {
 }
 
 pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS personal_assist_signals (
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS personal_assist_install_owner (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            account_id TEXT NOT NULL UNIQUE,
+            binding_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
+        );
+        CREATE TRIGGER IF NOT EXISTS personal_owner_changed AFTER UPDATE OF account_id
+        ON personal_assist_install_owner WHEN OLD.account_id <> NEW.account_id
+        BEGIN
+            UPDATE personal_assist_install_owner SET binding_id = lower(hex(randomblob(16))) WHERE singleton = 1;
+        END;
+        CREATE TABLE IF NOT EXISTS personal_assist_signals (
             account_id TEXT NOT NULL,
             request_id TEXT NOT NULL,
             task_kind TEXT NOT NULL,
@@ -150,6 +161,13 @@ pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbE
         );
         CREATE INDEX IF NOT EXISTS personal_assist_signals_account_completed
             ON personal_assist_signals (account_id, completed_at_ms);
+        CREATE TABLE IF NOT EXISTS personal_assist_server_receipts (
+            account_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            received_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (account_id, request_id),
+            FOREIGN KEY (account_id, request_id) REFERENCES personal_assist_signals(account_id, request_id)
+        );
         CREATE TABLE IF NOT EXISTS personal_assist_feature_prefs (
             account_id TEXT NOT NULL,
             feature TEXT NOT NULL,
@@ -191,6 +209,44 @@ pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbE
         CREATE INDEX IF NOT EXISTS personal_assist_style_examples_account
             ON personal_assist_style_examples (account_id, created_at_ms);",
     )?;
+    crate::personal_drafts::ensure_schema(&tx)?;
+    let valid_receipts: bool = tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check('personal_assist_server_receipts'))
+         AND (SELECT COUNT(*) FROM pragma_table_info('personal_assist_server_receipts')
+             WHERE [notnull] = 1 AND ((name = 'account_id' AND pk = 1)
+                OR (name = 'request_id' AND pk = 2)
+                OR (name = 'received_at_ms' AND type = 'INTEGER' AND pk = 0))) = 3
+         AND (SELECT COUNT(*) FROM pragma_foreign_key_list('personal_assist_server_receipts')
+             WHERE [table] = 'personal_assist_signals' AND [from] = [to]
+               AND [from] IN ('account_id','request_id') AND id = 0) = 2",
+        [],
+        |row| row.get(0),
+    )?;
+    if !valid_receipts {
+        return Err(DbError::ForeignKeyCheck(
+            "table=personal_assist_server_receipts".into(),
+        ));
+    }
+    let pending = "status IN ('reserved','shown') AND NOT EXISTS (
+        SELECT 1 FROM personal_assist_server_receipts r
+        WHERE r.account_id = e.account_id AND r.request_id = e.request_id
+    )";
+    tx.execute(
+        &format!("UPDATE personal_assist_exposures AS e SET status='invalidated', closed_at_ms=?1 WHERE {pending}"),
+        [chrono::Utc::now().timestamp_millis()],
+    )?;
+    let incomplete: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM personal_assist_exposures AS e WHERE {pending})"),
+        [],
+        |row| row.get(0),
+    )?;
+    if incomplete {
+        return Err(DbError::Conflict {
+            code: "assist_transition_failed",
+            message: "Open suggestions lack server receipts.".to_owned(),
+        });
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -286,8 +342,10 @@ fn suggestion_for_request_on_conn(
     Ok(conn
         .query_row(
             &format!(
-                "SELECT {SUGGESTION_COLUMNS} FROM personal_assist_exposures \
-                 WHERE account_id = ?1 AND feature = ?2 AND request_id = ?3"
+                "SELECT {SUGGESTION_COLUMNS} FROM personal_assist_exposures e
+                 WHERE e.account_id = ?1 AND feature = ?2 AND e.request_id = ?3
+                   AND (status != 'invalidated' OR EXISTS (SELECT 1 FROM personal_assist_server_receipts r
+                        WHERE r.account_id = e.account_id AND r.request_id = e.request_id))"
             ),
             params![account_id, FEATURE_REPLY_STYLE, request_id],
             suggestion_from_row,
@@ -320,22 +378,19 @@ fn prefs_on_conn(conn: &Connection, account_id: &str) -> Result<FeaturePrefs, Db
     })
 }
 
-fn count_recent_successes_on_conn(
+fn recent_successes_on_conn(
     conn: &Connection,
     account_id: &str,
+    request_id: &str,
     now_ms: i64,
-) -> Result<i64, DbError> {
+) -> Result<(i64, Option<i64>), DbError> {
     Ok(conn.query_row(
-        "SELECT COUNT(DISTINCT request_id) FROM personal_assist_signals \
-         WHERE account_id = ?1 AND task_kind = ?2 AND outcome = 'succeeded' \
-           AND completed_at_ms > ?3 AND completed_at_ms <= ?4",
-        params![
-            account_id,
-            TASK_KIND_PERSONAL_REPLY,
-            now_ms - TRIGGER_WINDOW_MS,
-            now_ms
-        ],
-        |r| r.get(0),
+        "SELECT COUNT(*), MAX(CASE WHEN s.request_id = ?5 THEN s.completed_at_ms END)
+         FROM personal_assist_signals s JOIN personal_assist_server_receipts r USING(account_id, request_id)
+         WHERE s.account_id = ?1 AND s.task_kind = ?2 AND s.outcome = 'succeeded'
+           AND s.completed_at_ms > ?3 AND s.completed_at_ms <= r.received_at_ms AND r.received_at_ms <= ?4",
+        params![account_id, TASK_KIND_PERSONAL_REPLY, now_ms.saturating_sub(TRIGGER_WINDOW_MS), now_ms, request_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
 
@@ -345,8 +400,10 @@ fn count_cap_exposures_on_conn(
     now_ms: i64,
 ) -> Result<i64, DbError> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM personal_assist_exposures \
-         WHERE account_id = ?1 AND claimed_at_ms > ?2 \
+        "SELECT COUNT(*) FROM personal_assist_exposures e
+         WHERE e.account_id = ?1 AND claimed_at_ms > ?2
+           AND (status != 'invalidated' OR EXISTS (SELECT 1 FROM personal_assist_server_receipts r
+                WHERE r.account_id = e.account_id AND r.request_id = e.request_id))
            AND (shown_at_ms IS NOT NULL OR (status = 'reserved' AND lease_expires_at_ms > ?3))",
         params![account_id, now_ms - GLOBAL_CAP_WINDOW_MS, now_ms],
         |r| r.get(0),
@@ -399,15 +456,72 @@ fn upsert_prefs_on_conn(
     Ok(())
 }
 
+pub(crate) fn record_on_conn(
+    tx: &Connection,
+    account_id: &str,
+    request_id: &str,
+    outcome: SignalOutcome,
+    completed_at_ms: i64,
+    received_at_ms: i64,
+) -> Result<SignalRecord, DbError> {
+    let inserted = tx.execute(
+        "INSERT INTO personal_assist_signals
+             (account_id, request_id, task_kind, outcome, completed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(account_id, request_id) DO NOTHING",
+        params![
+            account_id,
+            request_id,
+            TASK_KIND_PERSONAL_REPLY,
+            outcome.as_str(),
+            completed_at_ms
+        ],
+    )?;
+    if inserted == 1 {
+        let receipt = tx.execute(
+            "INSERT INTO personal_assist_server_receipts (account_id, request_id, received_at_ms)
+                 VALUES (?1, ?2, ?3)",
+            params![account_id, request_id, received_at_ms],
+        )?;
+        if receipt != 1 {
+            return Err(DbError::Conflict {
+                code: "receipt_missing",
+                message: "The server receipt was not stored.".to_owned(),
+            });
+        }
+    }
+
+    Ok(SignalRecord {
+        recorded: inserted == 1,
+        duplicate: inserted == 0,
+    })
+}
+
 impl DeskDb {
-    pub fn record_personal_assist_signal(
+    pub fn personal_assist_ready(&self) -> bool {
+        self.personal_assist_ready
+    }
+
+    fn require_personal_assist_ready(&self) -> Result<(), DbError> {
+        if !self.personal_assist_ready {
+            return Err(DbError::Conflict {
+                code: "assist_transition_failed",
+                message: "Server receipts are unavailable.".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn record_personal_assist_signal(
         &self,
         account_id: &str,
         request_id: &str,
         task_kind: &str,
         outcome: &str,
-        now_ms: i64,
+        completed_at_ms: i64,
+        received_at_ms: i64,
     ) -> Result<SignalRecord, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let request_id = validate_opaque_id(request_id, "invalid_request_id")?;
         if task_kind != TASK_KIND_PERSONAL_REPLY {
@@ -420,24 +534,19 @@ impl DeskDb {
             code: ERR_INVALID_OUTCOME,
             message: "outcome must be one of succeeded, failed, cancelled.".to_string(),
         })?;
-        self.with_conn(|conn| {
-            let inserted = conn.execute(
-                "INSERT OR IGNORE INTO personal_assist_signals \
-                 (account_id, request_id, task_kind, outcome, completed_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    account_id,
-                    request_id,
-                    TASK_KIND_PERSONAL_REPLY,
-                    outcome.as_str(),
-                    now_ms
-                ],
-            )?;
-            Ok(SignalRecord {
-                recorded: inserted == 1,
-                duplicate: inserted == 0,
-            })
-        })
+        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = record_on_conn(
+            &tx,
+            &account_id,
+            &request_id,
+            outcome,
+            completed_at_ms,
+            received_at_ms,
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn evaluate_and_claim_reply_style(
@@ -447,6 +556,7 @@ impl DeskDb {
         request_id: &str,
         now_ms: i64,
     ) -> Result<SuggestionDecision, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let device_id = validate_opaque_id(device_id, "invalid_device_id")?;
         let request_id = validate_opaque_id(request_id, "invalid_request_id")?;
@@ -478,15 +588,8 @@ impl DeskDb {
         if style_example_count_on_conn(&tx, &account_id)? > 0 {
             return quiet(NONE_STYLE_EXISTS);
         }
-        let request_completed_at: Option<i64> = tx
-            .query_row(
-                "SELECT completed_at_ms FROM personal_assist_signals \
-                 WHERE account_id = ?1 AND request_id = ?2 AND task_kind = ?3 \
-                   AND outcome = 'succeeded' AND completed_at_ms <= ?4",
-                params![account_id, request_id, TASK_KIND_PERSONAL_REPLY, now_ms],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let (completed, request_completed_at) =
+            recent_successes_on_conn(&tx, &account_id, &request_id, now_ms)?;
         let Some(request_completed_at) = request_completed_at else {
             return quiet(NONE_UNKNOWN_REQUEST);
         };
@@ -497,7 +600,6 @@ impl DeskDb {
         {
             return quiet(NONE_COOLDOWN);
         }
-        let completed = count_recent_successes_on_conn(&tx, &account_id, now_ms)?;
         if completed < TRIGGER_MIN_SUCCESSES {
             return quiet(NONE_INSUFFICIENT_SIGNALS);
         }
@@ -535,21 +637,24 @@ impl DeskDb {
 
     pub fn mark_personal_assist_suggestion_shown(
         &self,
+        account_id: &str,
         suggestion_id: &str,
         device_id: &str,
         now_ms: i64,
     ) -> Result<Suggestion, DbError> {
+        self.require_personal_assist_ready()?;
         let suggestion_id = validate_opaque_id(suggestion_id, "invalid_suggestion_id")?;
         let device_id = validate_opaque_id(device_id, "invalid_device_id")?;
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
-        if existing.device_id != device_id {
+        if existing.status != STATUS_INVALIDATED && existing.device_id != device_id {
             return Err(DbError::Conflict {
                 code: ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE,
                 message: "Another device holds the display right for this suggestion.".to_string(),
@@ -576,8 +681,9 @@ impl DeskDb {
              WHERE suggestion_id = ?1",
             params![suggestion_id, now_ms],
         )?;
-        let updated =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let updated = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
@@ -587,19 +693,29 @@ impl DeskDb {
 
     pub fn record_personal_assist_feedback(
         &self,
+        account_id: &str,
         suggestion_id: &str,
+        device_id: &str,
         action: FeedbackAction,
         now_ms: i64,
     ) -> Result<FeaturePrefs, DbError> {
+        self.require_personal_assist_ready()?;
         let suggestion_id = validate_opaque_id(suggestion_id, "invalid_suggestion_id")?;
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing =
-            suggestion_by_id_on_conn(&tx, &suggestion_id)?.ok_or_else(|| DbError::NotFound {
+        let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
+            .filter(|row| row.account_id == account_id)
+            .ok_or_else(|| DbError::NotFound {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
+        if existing.device_id != device_id {
+            return Err(DbError::Conflict {
+                code: ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE,
+                message: "Another device holds the display right for this suggestion.".to_string(),
+            });
+        }
         if existing.status != STATUS_RESERVED && existing.status != STATUS_SHOWN {
             return Err(DbError::Conflict {
                 code: ERR_SUGGESTION_CLOSED,
@@ -638,6 +754,7 @@ impl DeskDb {
         account_id: &str,
         now_ms: i64,
     ) -> Result<FeaturePrefs, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
@@ -653,6 +770,7 @@ impl DeskDb {
         &self,
         account_id: &str,
     ) -> Result<FeaturePrefs, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         self.with_conn(|conn| prefs_on_conn(conn, &account_id))
     }
@@ -663,6 +781,7 @@ impl DeskDb {
         text: &str,
         now_ms: i64,
     ) -> Result<StyleExample, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let text = validate_style_example_text(text)?;
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
@@ -699,6 +818,7 @@ impl DeskDb {
         &self,
         account_id: &str,
     ) -> Result<Vec<StyleExample>, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -723,6 +843,7 @@ impl DeskDb {
         account_id: &str,
         example_id: &str,
     ) -> Result<(), DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let example_id = validate_opaque_id(example_id, "invalid_example_id")?;
         self.with_conn(|conn| {
@@ -742,6 +863,7 @@ impl DeskDb {
     }
 
     pub fn revoke_personal_style(&self, account_id: &str, now_ms: i64) -> Result<usize, DbError> {
+        self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
@@ -759,6 +881,7 @@ impl DeskDb {
         &self,
         account_id: &str,
     ) -> Result<Option<Vec<String>>, DbError> {
+        self.require_personal_assist_ready()?;
         let examples = self.list_personal_style_examples(account_id)?;
         if examples.is_empty() {
             return Ok(None);
@@ -769,6 +892,7 @@ impl DeskDb {
 
 #[cfg(test)]
 mod tests {
+    mod receipt_tests;
     use std::sync::{Arc, Barrier};
 
     use super::*;
@@ -785,7 +909,7 @@ mod tests {
     fn seed_successes(db: &DeskDb, account: &str, ids: &[&str], at: i64) {
         for id in ids {
             let rec = db
-                .record_personal_assist_signal(account, id, "personal_reply", "succeeded", at)
+                .record_personal_assist_signal(account, id, "personal_reply", "succeeded", at, at)
                 .expect("record");
             assert!(rec.recorded);
         }
@@ -817,7 +941,7 @@ mod tests {
         let db = test_db();
         seed_successes(&db, "acct-a", &["r1", "r2"], T0);
         let dup = db
-            .record_personal_assist_signal("acct-a", "r2", "personal_reply", "succeeded", T0)
+            .record_personal_assist_signal("acct-a", "r2", "personal_reply", "succeeded", T0, T0)
             .expect("dup");
         assert_eq!(
             dup,
@@ -826,9 +950,9 @@ mod tests {
                 duplicate: true
             }
         );
-        db.record_personal_assist_signal("acct-a", "r3", "personal_reply", "failed", T0)
+        db.record_personal_assist_signal("acct-a", "r3", "personal_reply", "failed", T0, T0)
             .expect("failed");
-        db.record_personal_assist_signal("acct-a", "r4", "personal_reply", "cancelled", T0)
+        db.record_personal_assist_signal("acct-a", "r4", "personal_reply", "cancelled", T0, T0)
             .expect("cancelled");
         seed_successes(&db, "acct-b", &["rb1"], T0);
         assert_eq!(
@@ -855,13 +979,13 @@ mod tests {
         assert_eq!(s.status, STATUS_RESERVED);
 
         let err = db
-            .record_personal_assist_signal("acct-a", "r9", "group_reply", "succeeded", T0)
+            .record_personal_assist_signal("acct-a", "r9", "group_reply", "succeeded", T0, T0)
             .expect_err("kind");
         assert!(
             matches!(err, DbError::InvalidInput { code, .. } if code == ERR_UNSUPPORTED_TASK_KIND)
         );
         let err = db
-            .record_personal_assist_signal("acct a", "r9", "personal_reply", "succeeded", T0)
+            .record_personal_assist_signal("acct a", "r9", "personal_reply", "succeeded", T0, T0)
             .expect_err("account");
         assert!(matches!(err, DbError::InvalidInput { code, .. } if code == "invalid_account_id"));
     }
@@ -895,8 +1019,13 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
                 .expect("eval"),
         );
-        db.mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-1", T0 + 1)
-            .expect("shown");
+        db.mark_personal_assist_suggestion_shown(
+            &first.account_id,
+            &first.suggestion_id,
+            "dev-1",
+            T0 + 1,
+        )
+        .expect("shown");
         seed_successes(&db, "acct-a", &["r4"], T0 + HOUR);
         assert_eq!(
             quiet(
@@ -930,7 +1059,12 @@ mod tests {
         );
         let after = T0 + EXPOSURE_LEASE_MS;
         let err = db
-            .mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-1", after)
+            .mark_personal_assist_suggestion_shown(
+                &first.account_id,
+                &first.suggestion_id,
+                "dev-1",
+                after,
+            )
             .expect_err("expired");
         assert!(matches!(err, DbError::Gone { code, .. } if code == ERR_SUGGESTION_EXPIRED));
         assert_eq!(
@@ -963,12 +1097,24 @@ mod tests {
                 .expect("eval"),
         );
         let prefs = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0 + 1)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::Dismiss,
+                T0 + 1,
+            )
             .expect("dismiss");
         assert_eq!(prefs.snoozed_until_ms, Some(T0 + 1 + DISMISS_COOLDOWN_MS));
         assert!(!prefs.opted_out);
         let err = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0 + 2)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::Dismiss,
+                T0 + 2,
+            )
             .expect_err("closed");
         assert!(matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLOSED));
 
@@ -1006,8 +1152,14 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
                 .expect("eval"),
         );
-        db.record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::Dismiss, T0)
-            .expect("dismiss");
+        db.record_personal_assist_feedback(
+            &s.account_id,
+            &s.suggestion_id,
+            &s.device_id,
+            FeedbackAction::Dismiss,
+            T0,
+        )
+        .expect("dismiss");
         let end = T0 + DISMISS_COOLDOWN_MS;
         seed_successes(&db, "acct-a", &["n1", "n2", "n3"], end);
         show(
@@ -1025,7 +1177,13 @@ mod tests {
                 .expect("eval"),
         );
         let prefs = db
-            .record_personal_assist_feedback(&s.suggestion_id, FeedbackAction::OptOut, T0)
+            .record_personal_assist_feedback(
+                &s.account_id,
+                &s.suggestion_id,
+                &s.device_id,
+                FeedbackAction::OptOut,
+                T0,
+            )
             .expect("opt out");
         assert!(prefs.opted_out);
         let later = T0 + 30 * DAY;
@@ -1073,7 +1231,12 @@ mod tests {
             SuggestionDecision::Quiet { reason } => panic!("{reason}"),
         }
         let err = db
-            .mark_personal_assist_suggestion_shown(&first.suggestion_id, "dev-2", T0 + 3)
+            .mark_personal_assist_suggestion_shown(
+                &first.account_id,
+                &first.suggestion_id,
+                "dev-2",
+                T0 + 3,
+            )
             .expect_err("other device");
         assert!(
             matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE)
@@ -1247,7 +1410,7 @@ mod tests {
         db.add_personal_style_example("acct-a", "목요일 오후 2시에 뵙겠습니다", T0 + 1)
             .expect("add");
         let err = db
-            .mark_personal_assist_suggestion_shown(&s.suggestion_id, "dev-1", T0 + 2)
+            .mark_personal_assist_suggestion_shown(&s.account_id, &s.suggestion_id, "dev-1", T0 + 2)
             .expect_err("invalidated");
         assert!(matches!(err, DbError::Conflict { code, .. } if code == ERR_SUGGESTION_CLOSED));
         seed_successes(&db, "acct-a", &["r4"], T0 + 2 * DAY);
@@ -1270,7 +1433,7 @@ mod tests {
     fn unknown_or_unsuccessful_request_never_triggers() {
         let db = test_db();
         seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
-        db.record_personal_assist_signal("acct-a", "rf", "personal_reply", "failed", T0)
+        db.record_personal_assist_signal("acct-a", "rf", "personal_reply", "failed", T0, T0)
             .expect("failed");
         assert_eq!(
             quiet(
@@ -1349,6 +1512,45 @@ mod tests {
     }
 
     #[test]
+    fn feedback_and_display_require_the_claimed_account_and_device() {
+        let db = test_db();
+        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
+        let claim = show(
+            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
+                .expect("claim"),
+        );
+        let id = &claim.suggestion_id;
+        for (account, device, expected) in [
+            ("acct-b", "dev-1", ERR_SUGGESTION_NOT_FOUND),
+            ("acct-a", "dev-2", ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE),
+        ] {
+            let display = db
+                .mark_personal_assist_suggestion_shown(account, id, device, T0)
+                .expect_err("display denied");
+            let feedback = db
+                .record_personal_assist_feedback(account, id, device, FeedbackAction::OptOut, T0)
+                .expect_err("feedback denied");
+            for err in [display, feedback] {
+                match err {
+                    DbError::NotFound { code, .. } | DbError::Conflict { code, .. } => {
+                        assert_eq!(code, expected)
+                    }
+                    other => panic!("unexpected error {other:?}"),
+                }
+            }
+        }
+        assert!(
+            !db.personal_assist_reply_style_prefs("acct-a")
+                .expect("prefs")
+                .opted_out
+        );
+        db.mark_personal_assist_suggestion_shown("acct-a", id, "dev-1", T0)
+            .expect("owner display");
+        db.record_personal_assist_feedback("acct-a", id, "dev-1", FeedbackAction::Dismiss, T0)
+            .expect("owner feedback");
+    }
+
+    #[test]
     fn feedback_on_expired_unshown_reservation_is_gone_and_frees_cap() {
         let db = test_db();
         seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
@@ -1359,7 +1561,13 @@ mod tests {
         let after = T0 + EXPOSURE_LEASE_MS;
         for action in [FeedbackAction::Dismiss, FeedbackAction::OptOut] {
             let err = db
-                .record_personal_assist_feedback(&first.suggestion_id, action, after)
+                .record_personal_assist_feedback(
+                    &first.account_id,
+                    &first.suggestion_id,
+                    &first.device_id,
+                    action,
+                    after,
+                )
                 .expect_err("expired");
             assert!(matches!(err, DbError::Gone { code, .. } if code == ERR_SUGGESTION_EXPIRED));
         }

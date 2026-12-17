@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page, type Request, type Response, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
@@ -150,7 +150,29 @@ for (const layout of [
 
     const box = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
     await box.fill(`${layout.name} 요청: 릴리스 노트 정리`);
+    const reads = new Set<string>();
+    const prefix = `/api/sessions/${encodeURIComponent(sourceSessionId)}/items/`;
+    const requests = new Set<Request>();
+    const onRequest = (request: Request) => {
+      if (request.method() === "GET" && new URL(request.url()).pathname.startsWith(prefix))
+        requests.add(request);
+    };
+    const onResponse = (response: Response) => {
+      if (response.ok() && requests.has(response.request()))
+        reads.add(new URL(response.url()).pathname);
+    };
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    const beforeSend = page
+      .waitForRequest(
+        (request) =>
+          request.method() === "POST" && new URL(request.url()).pathname === "/api/sessions",
+      )
+      .then(() => new Set(reads));
     await box.press("Enter");
+    const verified = await beforeSend;
+    page.off("request", onRequest);
+    page.off("response", onResponse);
     await expect(page).toHaveURL(/\/sessions\//, { timeout: 30_000 });
     const quotedSessionId = page.url().split("/sessions/")[1]?.split(/[?#]/)[0] ?? "";
     expect(quotedSessionId).toBeTruthy();
@@ -164,6 +186,9 @@ for (const layout of [
         a.targetSessionId === quotedSessionId,
     );
     expect(allows.length).toBe(1);
+    const itemId = allows[0]?.sourceItemId;
+    expect(itemId).toBeTruthy();
+    expect(verified.has(`${prefix}${encodeURIComponent(itemId ?? "")}/source`)).toBe(true);
 
     await page.goto(`${server.url}/projects/${projectId}/new`);
     await expect(page.getByTestId("new-session")).toBeVisible();

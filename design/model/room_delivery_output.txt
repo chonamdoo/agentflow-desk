@@ -1,0 +1,20 @@
+Q2-A → Q1-A  답장 2/4  완료 false
+원문과 수신자별 답장 #1744  경로 32736  반례 0
+  AcceptCompletes -> completion
+  RecreateOrigin -> pair
+  RetryUnknown -> unknown
+  HandoffReplies -> pair
+  TrustSender -> pair
+  CrossRoom -> pair
+  CrossGeneration -> pair
+  MissingExecution -> pair
+  InferByOrder -> pair
+  RecipientOnly -> pair
+  CountDuplicates -> pair
+  ReuseAcrossPairs -> pair
+  RequireKnownReceipt -> pair
+  DropReservedReply -> pair
+  LegacyCompletes -> completion
+  IgnoreTerminal -> completion
+  DropOnRestart -> pair
+변이 검출: 17 / 17

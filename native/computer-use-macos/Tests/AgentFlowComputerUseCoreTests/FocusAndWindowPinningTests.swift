@@ -106,6 +106,32 @@ private final class AtomicFlag: @unchecked Sendable {
 }
 
 final class FocusAndWindowPinningTests: XCTestCase {
+    func testBackgroundButtonNeverFallsBackToActivationOrPointerInput() async {
+        let activated = AtomicFlag()
+        let poster = RecordingHIDEventPoster()
+        let driver = AccessibilityDriver(
+            isTrustedProvider: { true },
+            isSessionLockedProvider: { false },
+            activateAppProvider: { _ in activated.mark(); return true }
+        )
+        let dispatcher = RPCDispatcher(driver: driver, eventPoster: poster)
+        let base: [String: JSONValue] = [
+            "bundleId": .string("com.example.MissingTarget"),
+            "windowId": .int(81),
+            "backgroundButton": .string("Save")
+        ]
+        for key in ["refId", "x", "y", "button", "doubleClick", "restorePreviousApp"] {
+            var mixed = base
+            mixed[key] = .string("unexpected")
+            let response = await dispatcher.dispatch(RPCRequest(id: key, method: "click", params: .object(mixed)))
+            XCTAssertEqual(response.error?.code, .invalidParams)
+        }
+        let missing = await dispatcher.dispatch(RPCRequest(id: "missing", method: "click", params: .object(base)))
+        XCTAssertEqual(missing.error?.code, .notFound)
+        XCTAssertFalse(activated.value)
+        XCTAssertTrue(poster.events.isEmpty)
+    }
+
     func testClickAbortsWithOutOfScopeWhenFrontmostPidDriftsToBlockedAppAfterActivation() async {
         let targetPid: pid_t = 4242
         let blockedPid: pid_t = 9001

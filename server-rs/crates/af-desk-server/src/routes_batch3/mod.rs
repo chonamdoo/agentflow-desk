@@ -96,6 +96,8 @@ pub struct Batch3State {
         Mutex<HashMap<String, HashMap<String, crate::orchestration::role_wake::TurnWake>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub active_bot_turns: Mutex<ActiveBotTurnMap>,
+    pub(crate) room_devices: Weak<Batch2State>,
+    pub(crate) room_attach: std::sync::OnceLock<Weak<crate::ssh_attach::SshAttachManager>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
@@ -1136,6 +1138,9 @@ pub async fn try_handle_batch3_with_headers(
         return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;
     }
     if crate::routes_personal_assist::is_personal_assist_path(trimmed) {
+        if let Some(response) = crate::personal_access::handle(method, trimmed, ctx) {
+            return Some(response);
+        }
         return crate::routes_personal_assist::handle_batch3(method, trimmed, ctx).await;
     }
     if trimmed == "/schedules/calendar" {

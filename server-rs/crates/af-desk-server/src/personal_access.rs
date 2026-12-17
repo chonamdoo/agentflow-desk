@@ -1,0 +1,571 @@
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use af_desk_db::personal_assist::validate_opaque_id;
+use af_desk_db::{DbError, DeskDb};
+use bytes::Bytes;
+use http::{HeaderValue, Method, StatusCode, header::CACHE_CONTROL};
+use http_body_util::Full;
+use hyper::Response;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::auth::IngressMode;
+use crate::capability::{Capability, State, unavailable_response};
+use crate::routes_batch2::Batch2State;
+use crate::routes_batch3::Batch3Context;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::ssh_attach::SshAttachManager;
+
+const LOCAL: &str = "desktop_owner:local-human";
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonalAssistContext {
+    pub account_id: String,
+    pub device_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Principal {
+    Local,
+    Attach(String),
+    Mobile(String),
+}
+
+impl Principal {
+    fn from_session(
+        state: &Batch2State,
+        mode: &IngressMode,
+        actor: &str,
+        bearer: Option<&str>,
+        ticket_session: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(id) = ticket_session {
+            return Some(Self::Mobile(id.to_owned()));
+        }
+        if actor == LOCAL && matches!(mode, IngressMode::Local) {
+            return Some(Self::Local);
+        }
+        if let IngressMode::SshAttach { .. } = mode {
+            let id = actor.strip_prefix("ssh_attach:")?;
+            return Some(Self::Attach(id.to_owned()));
+        }
+        if actor == "mobile:standard" {
+            let verified = state.verify_cds_token(bearer?)?;
+            if verified.scope == actor {
+                return Some(Self::Mobile(verified.session_id));
+            }
+        }
+        None
+    }
+
+    fn device_id(&self) -> String {
+        match self {
+            Self::Local => LOCAL.to_owned(),
+            Self::Attach(id) => format!("ssh_attach:{id}"),
+            Self::Mobile(id) => id.clone(),
+        }
+    }
+
+    fn generation(&self, b2: &Batch2State, account: &str) -> Option<Uuid> {
+        match self {
+            Self::Local => Some(Uuid::nil()),
+            Self::Attach(id) => b2
+                .personal
+                .attach
+                .get()?
+                .upgrade()?
+                .session_subscription(id)?
+                .is_active()
+                .then_some(Uuid::nil()),
+            Self::Mobile(id) => b2.personal_mobile(id, account, None)?.0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PersonalAccess {
+    pub(crate) attach: OnceLock<Weak<SshAttachManager>>,
+    listeners: Mutex<Vec<Listener>>,
+    binding: Mutex<Option<String>>,
+    feature: OnceLock<Uuid>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PersonalConnection(pub Uuid);
+
+#[derive(Clone)]
+pub struct PersonalAssistGrant {
+    pub context: PersonalAssistContext,
+    principal: Principal,
+    generation: Uuid,
+    binding: String,
+    connection: Option<PersonalConnection>,
+    b2: Arc<Batch2State>,
+    db: Arc<DeskDb>,
+}
+
+tokio::task_local! {
+    pub(crate) static REQUEST_GRANT: Option<PersonalAssistGrant>;
+}
+
+fn denied() -> DbError {
+    DbError::Forbidden {
+        code: "owner_required",
+        message: "Personal assist access required".into(),
+    }
+}
+
+impl PersonalAssistGrant {
+    fn issue(
+        db: &Arc<DeskDb>,
+        b2: &Arc<Batch2State>,
+        principal: Principal,
+    ) -> Result<Self, DbError> {
+        b2.with_remote_access_lock(|| {
+            if matches!(principal, Principal::Attach(_)) && principal.generation(b2, "").is_none() {
+                return Err(denied());
+            }
+            let (account_id, binding) =
+                b2.personal
+                    .identity(db, b2, !matches!(principal, Principal::Mobile(_)))?;
+            let generation = principal.generation(b2, &binding).ok_or_else(denied)?;
+            Ok(Self {
+                context: PersonalAssistContext {
+                    account_id,
+                    device_id: principal.device_id(),
+                },
+                principal,
+                generation,
+                binding,
+                connection: None,
+                b2: Arc::clone(b2),
+                db: Arc::clone(db),
+            })
+        })
+    }
+
+    pub fn confirm<T>(&self, action: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+        self.b2.with_remote_access_lock(|| {
+            let account = &self.context.account_id;
+            if self.b2.personal.identity(&self.db, &self.b2, false)?
+                != (account.clone(), self.binding.clone())
+                || self.principal.generation(&self.b2, &self.binding) != Some(self.generation)
+            {
+                return Err(denied());
+            }
+            action()
+        })
+    }
+
+    pub fn draft_identity(&self) -> Result<(String, String, String, String), DbError> {
+        let session = match &self.principal {
+            Principal::Local => format!("local:{}", self.connection.ok_or_else(denied)?.0),
+            Principal::Attach(id) => format!("attach:{id}"),
+            Principal::Mobile(id) => format!("mobile:{id}"),
+        };
+        let feature = self.b2.personal.feature.get_or_init(Uuid::new_v4);
+        Ok((
+            session,
+            self.generation.to_string(),
+            self.binding.clone(),
+            feature.to_string(),
+        ))
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.confirm(|| Ok(())).is_ok()
+    }
+
+    pub(crate) fn style_changed_locked(&self) {
+        self.b2.personal.notify(&self.b2, &self.binding, None);
+    }
+
+    fn decision(&self, id: &str, decision: Option<bool>) -> Result<bool, DbError> {
+        if self.principal != Principal::Local {
+            return Err(denied());
+        }
+        let id = validate_opaque_id(id, "invalid_device_id")?;
+        self.confirm(|| {
+            let account = &self.binding;
+            let (generation, revoked) = self
+                .b2
+                .personal_mobile(&id, account, decision)
+                .ok_or_else(|| DbError::NotFound {
+                    code: "device_not_found",
+                    message: "Device not found".into(),
+                })?;
+            if revoked {
+                let _ = self.db.purge_personal_draft_session(
+                    &self.context.account_id,
+                    &format!("mobile:{id}"),
+                );
+                self.b2.personal.notify(&self.b2, account, Some(&id));
+            }
+            Ok(generation.is_some())
+        })
+    }
+}
+
+pub(crate) fn capture(
+    db: &Arc<DeskDb>,
+    b2: &Arc<Batch2State>,
+    mode: &IngressMode,
+    actor: &str,
+    bearer: Option<&str>,
+) -> Result<PersonalAssistGrant, DbError> {
+    let principal = Principal::from_session(b2, mode, actor, bearer, None).ok_or_else(denied)?;
+    PersonalAssistGrant::issue(db, b2, principal)
+}
+
+pub fn authorize(ctx: &Batch3Context<'_>) -> Result<PersonalAssistGrant, DbError> {
+    let grant = match REQUEST_GRANT.try_with(Clone::clone) {
+        Ok(grant) => grant.ok_or_else(denied)?,
+        Err(_) => capture(
+            ctx.db,
+            ctx.b2,
+            ctx.ingress_mode,
+            ctx.actor,
+            ctx.bearer_token,
+        )?,
+    };
+    if !grant.is_current() {
+        return Err(denied());
+    }
+    Ok(grant)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Decision {
+    account_id: String,
+    allowed: bool,
+}
+
+type Reply = Response<Full<Bytes>>;
+
+fn error(err: DbError, host: Option<&str>, skip: bool) -> Reply {
+    let (status, code) = match err {
+        DbError::Forbidden { code, .. } => (StatusCode::FORBIDDEN, code),
+        DbError::NotFound { code, .. } => (StatusCode::NOT_FOUND, code),
+        DbError::InvalidInput {
+            code: "invalid_request",
+            ..
+        } => (StatusCode::BAD_REQUEST, "invalid_request"),
+        DbError::InvalidInput { code, .. } => (StatusCode::UNPROCESSABLE_ENTITY, code),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "capability_unavailable"),
+    };
+    json_error_opts(status, code, code, host, skip)
+}
+
+fn invalid() -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_request",
+        message: "Invalid request".into(),
+    }
+}
+
+fn resolve(
+    grant: &PersonalAssistGrant,
+    method: &Method,
+    device: Option<&str>,
+    raw_query: Option<&str>,
+    body: &[u8],
+) -> Result<serde_json::Value, DbError> {
+    if device.is_some() && grant.principal != Principal::Local {
+        return Err(denied());
+    }
+    if raw_query.is_some() || *method == Method::GET && !body.is_empty() {
+        return Err(invalid());
+    }
+    let Some(id) = device else {
+        return grant.confirm(|| Ok(json!(grant.context)));
+    };
+    let decision = if *method == Method::PUT {
+        let change: Decision = serde_json::from_slice(body).map_err(|_| invalid())?;
+        let account = validate_opaque_id(&change.account_id, "invalid_account_id")?;
+        validate_opaque_id(id, "invalid_device_id")?;
+        if account != grant.context.account_id {
+            return Err(denied());
+        }
+        Some(change.allowed)
+    } else {
+        None
+    };
+    let allowed = grant.decision(id, decision)?;
+    Ok(json!({"allowed":allowed}))
+}
+
+pub(crate) fn handle(method: &Method, path: &str, ctx: &Batch3Context<'_>) -> Option<Reply> {
+    let route = path
+        .strip_prefix("/personal-assist/")?
+        .trim_end_matches('/');
+    let device = if method == Method::GET && route == "context" {
+        None
+    } else if matches!(*method, Method::GET | Method::PUT) {
+        let id = route.strip_prefix("devices/")?.strip_suffix("/access")?;
+        if id.contains('/') {
+            return None;
+        }
+        Some(id)
+    } else {
+        return None;
+    };
+    let host = ctx.csp_host;
+    let skip = ctx.skip_csp;
+    let mut reply = match crate::routes_personal_assist::reply_style_state() {
+        State::Unavailable(reason) => {
+            unavailable_response(Capability::PersonalAssistReplyStyle, reason, host, skip)
+        }
+        State::Available => {
+            let result = authorize(ctx).and_then(|grant| {
+                let payload = resolve(&grant, method, device, ctx.raw_query, ctx.body)?;
+                grant.confirm(|| Ok(json_response_opts(StatusCode::OK, &payload, host, skip)))
+            });
+            result.unwrap_or_else(|err| error(err, host, skip))
+        }
+    };
+    reply
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(reply)
+}
+
+pub(crate) fn admit(
+    grant: Result<PersonalAssistGrant, DbError>,
+    parts: &mut http::request::Parts,
+    path: &str,
+    has_body: bool,
+    host: Option<&str>,
+    skip: bool,
+) -> Option<Reply> {
+    let result = grant.and_then(|mut grant| {
+        grant.connection = parts.extensions.get::<PersonalConnection>().copied();
+        let manages = path.starts_with("/personal-assist/devices/");
+        if manages && grant.principal != Principal::Local {
+            return Err(denied());
+        }
+        if parts.method == Method::GET
+            && has_body
+            && (manages || path.trim_end_matches('/') == "/personal-assist/context")
+        {
+            return Err(invalid());
+        }
+        parts.extensions.insert(grant);
+        Ok(())
+    });
+    result.err().map(|err| {
+        let mut reply = error(err, host, skip);
+        reply
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        reply
+    })
+}
+
+#[derive(Clone)]
+struct Listener {
+    principal: Principal,
+    tx: mpsc::Sender<Notice>,
+}
+
+pub(crate) enum Notice {
+    Revoked,
+    Changed(String, Uuid),
+}
+
+pub struct PersonalSocket {
+    principal: Principal,
+    b2: Arc<Batch2State>,
+    rx: mpsc::Receiver<Notice>,
+}
+
+impl PersonalAccess {
+    fn identity(
+        &self,
+        db: &DeskDb,
+        b2: &Batch2State,
+        provision: bool,
+    ) -> Result<(String, String), DbError> {
+        let identity = db.personal_install_owner(provision)?.ok_or_else(denied)?;
+        let mut binding = self.binding.lock().map_err(|_| DbError::Poisoned)?;
+        if let Some(previous) = binding.as_deref()
+            && previous != identity.1
+        {
+            let mut listeners = self.listeners.lock().map_err(|_| DbError::Poisoned)?;
+            listeners.retain(|peer| {
+                if peer.tx.is_closed() {
+                    return false;
+                }
+                peer.principal.generation(b2, previous).is_none()
+                    || peer.tx.try_send(Notice::Revoked).is_ok()
+            });
+        }
+        *binding = Some(identity.1.clone());
+        Ok(identity)
+    }
+
+    fn notify(&self, b2: &Batch2State, account: &str, revoked: Option<&str>) {
+        if let Ok(mut listeners) = self.listeners.lock() {
+            listeners.retain(|peer| {
+                if peer.tx.is_closed() {
+                    return false;
+                }
+                let event = match revoked {
+                    Some(id) if matches!(&peer.principal,Principal::Mobile(device) if device==id) => Notice::Revoked,
+                    Some(_) => return true,
+                    None => {
+                        let Some(generation) = peer.principal.generation(b2,account) else {
+                            return true;
+                        };
+                        Notice::Changed(account.to_owned(),generation)
+                    }
+                };
+                peer.tx.try_send(event).is_ok()
+            });
+        }
+    }
+}
+
+impl PersonalSocket {
+    pub(crate) fn register(
+        b2: &Arc<Batch2State>,
+        mode: &IngressMode,
+        actor: &str,
+        bearer: Option<&str>,
+        ticket: Option<&str>,
+    ) -> Option<Self> {
+        if crate::routes_personal_assist::reply_style_state() != State::Available {
+            return None;
+        }
+        let principal = Principal::from_session(b2, mode, actor, bearer, ticket)?;
+        Self::listen(b2, principal)
+    }
+
+    fn listen(b2: &Arc<Batch2State>, principal: Principal) -> Option<Self> {
+        let (tx, rx) = mpsc::channel(32);
+        let mut listeners = b2.personal.listeners.lock().ok()?;
+        listeners.retain(|peer| !peer.tx.is_closed());
+        listeners.push(Listener {
+            principal: principal.clone(),
+            tx,
+        });
+        Some(Self {
+            principal,
+            b2: Arc::clone(b2),
+            rx,
+        })
+    }
+
+    pub(crate) async fn receive(socket: &mut Option<Self>) -> Option<Notice> {
+        match socket {
+            Some(socket) => socket.rx.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(crate) fn deliver<T>(
+        &self,
+        db: &DeskDb,
+        notice: Notice,
+        send: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        self.b2.with_remote_access_lock(|| {
+            let event = match notice {
+                Notice::Revoked => "personal_assist.access_revoked",
+                Notice::Changed(account, generation) => {
+                    if self.principal.generation(&self.b2, &account) != Some(generation)
+                        || self
+                            .b2
+                            .personal
+                            .identity(db, &self.b2, false)
+                            .ok()
+                            .map(|(_, binding)| binding)
+                            != Some(account)
+                    {
+                        return None;
+                    }
+                    "personal_assist.style_changed"
+                }
+            };
+            Some(send(event))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DraftGrant {
+    grant: PersonalAssistGrant,
+    capability: fn() -> State,
+}
+
+impl PersonalAssistGrant {
+    pub(crate) fn for_draft(self) -> DraftGrant {
+        DraftGrant {
+            grant: self,
+            capability: crate::routes_personal_assist::reply_style_state,
+        }
+    }
+}
+
+fn session_lost() -> DbError {
+    DbError::Forbidden {
+        code: "session_expired",
+        message: "Session ended".into(),
+    }
+}
+
+impl crate::personal_drafts::DraftAccess for DraftGrant {
+    fn scope(&self) -> Result<af_desk_db::personal_drafts::DraftScope, DbError> {
+        let issued = &self.grant;
+        let generation = issued.principal.generation(&issued.b2, &issued.binding);
+        let missing = match &issued.principal {
+            Principal::Mobile(id) => {
+                generation.is_none() && !issued.b2.live_mobile_device_ids().contains(id)
+            }
+            Principal::Attach(_) => generation.is_none(),
+            Principal::Local => false,
+        };
+        if missing {
+            return Err(session_lost());
+        }
+        if (self.capability)() != State::Available {
+            return Err(DbError::Conflict {
+                code: "capability_unavailable",
+                message: "Personal assist unavailable".into(),
+            });
+        }
+        if generation != Some(issued.generation) {
+            return Err(denied());
+        }
+        let (session_id, grant_generation, account_generation, feature_generation) =
+            issued.draft_identity()?;
+        Ok(af_desk_db::personal_drafts::DraftScope {
+            account_id: issued.context.account_id.clone(),
+            session_id,
+            grant_generation,
+            account_generation,
+            feature_generation,
+        })
+    }
+
+    fn confirm<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
+        let issued = &self.grant;
+        issued.b2.with_remote_access_lock(|| {
+            let (owner, binding) = issued
+                .db
+                .personal_install_owner(false)?
+                .ok_or_else(session_lost)?;
+            self.scope()?;
+            if owner != issued.context.account_id || binding != issued.binding {
+                return Err(denied());
+            }
+            f()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

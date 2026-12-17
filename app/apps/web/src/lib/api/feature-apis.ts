@@ -10,6 +10,7 @@ import type {
   AgentConfigWriteResponse,
   AgentSkillListResponse,
   AnySecretKey,
+  BrowserDecisionCommand,
   BrowserHistoryRequest,
   BrowserInput,
   BrowserNavigateResponse,
@@ -96,6 +97,7 @@ export interface BrowserChannelOptions extends BrowserScreencastSettings {
 
 /** One live viewer of a session's browser (`/ws/browser`). */
 export interface BrowserChannel {
+  decision(command: BrowserDecisionCommand): boolean;
   onMessage(listener: (msg: BrowserServerMessage) => void): () => void;
   onConnection(listener: (state: BrowserConnection) => void): () => void;
   /** Human input for the active tab (coordinates in displayed-frame space). */

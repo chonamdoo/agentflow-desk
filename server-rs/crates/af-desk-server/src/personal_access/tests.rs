@@ -1,0 +1,630 @@
+use super::*;
+use crate::routes_batch2::{PairExchangeInput, PairExchangeOutput};
+use crate::routes_personal_assist::{PersonalAssistRequest, handle_with_state};
+
+fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
+    let db = Arc::new(
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
+    );
+    let state = Arc::new(Batch2State::default());
+    let grant = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
+    (db, state, grant)
+}
+
+fn pair(state: &Batch2State, scope: &str) -> PairExchangeOutput {
+    let issued = state.issue_pair_code("localhost".into(), "test".into(), scope.into());
+    state
+        .exchange_pair_code(PairExchangeInput {
+            code: issued.code,
+            device_name: "phone".into(),
+            platform: Some("ios".into()),
+            requested_scope: None,
+            env: Some(issued.environment_id),
+            host: Some(issued.bound_host),
+            biometric_public_key: None,
+            node_id: None,
+            requested_project_ids: None,
+            requested_platforms: None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn personal_access_checks_authority_before_decoding_and_refuses_foreign_accounts() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    let mode = IngressMode::Local;
+    let attempt = || {
+        capture(
+            &db,
+            &state,
+            &mode,
+            "mobile:standard",
+            Some(&phone.session_token),
+        )
+    };
+    let mut parts = http::Request::get("/api/personal-assist/context")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let response = admit(
+        attempt(),
+        &mut parts,
+        "/personal-assist/context",
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    let response = admit(
+        Ok(owner.clone()),
+        &mut parts,
+        "/personal-assist/context",
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    assert!(
+        capture(
+            &db,
+            &state,
+            &IngressMode::TailscaleServe {
+                host: "test".into()
+            },
+            LOCAL,
+            None
+        )
+        .is_err()
+    );
+    assert!(capture(&db, &state, &mode, "desktop_owner:other", None).is_err());
+    assert!(
+        capture(
+            &db,
+            &state,
+            &mode,
+            "mobile:readonly",
+            Some(&phone.session_token)
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        resolve(
+            &owner,
+            &Method::PUT,
+            Some(id),
+            None,
+            br#"{"accountId":"other","allowed":true}"#
+        ),
+        Err(DbError::Forbidden { .. })
+    ));
+    assert!(matches!(
+        resolve(
+            &owner,
+            &Method::PUT,
+            Some(id),
+            None,
+            br#"{"accountId":"","allowed":true}"#
+        ),
+        Err(DbError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        resolve(
+            &owner,
+            &Method::PUT,
+            Some(id),
+            None,
+            br#"{"accountId":"other","allowed":true,"generation":"x"}"#
+        ),
+        Err(DbError::InvalidInput {
+            code: "invalid_request",
+            ..
+        })
+    ));
+    assert!(attempt().is_err());
+    let account = &owner.context.account_id;
+    let accept = serde_json::to_vec(&json!({"accountId":account,"allowed":true})).unwrap();
+    assert_eq!(
+        resolve(&owner, &Method::PUT, Some(id), None, &accept).unwrap(),
+        json!({"allowed":true})
+    );
+    let phone_grant = attempt().unwrap();
+    assert!(matches!(
+        resolve(&phone_grant, &Method::PUT, Some(id), None, &accept),
+        Err(DbError::Forbidden { .. })
+    ));
+    assert_eq!(
+        resolve(&phone_grant, &Method::GET, None, None, b"").unwrap(),
+        json!({"accountId":account,"deviceId":id})
+    );
+    assert_eq!(
+        capture(&db, &state, &mode, LOCAL, None)
+            .unwrap()
+            .context
+            .account_id,
+        *account
+    );
+}
+
+#[test]
+fn personal_access_denies_old_generations_after_reapproval_and_pairing_again() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    let acquire = || {
+        capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token),
+        )
+    };
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let before = acquire().unwrap();
+    assert!(owner.decision(id, Some(true)).unwrap());
+    assert!(before.is_current());
+    assert!(!owner.decision(id, Some(false)).unwrap());
+    assert!(!owner.decision(id, Some(false)).unwrap());
+    assert!(acquire().is_err());
+    assert!(state.verify_cds_token(&phone.session_token).is_some());
+    assert!(owner.decision(id, Some(true)).unwrap());
+    assert!(before.confirm::<()>(|| panic!("stale generation")).is_err());
+    let after = acquire().unwrap();
+    assert!(after.is_current());
+    assert!(state.revoke_device(id));
+    assert!(!after.is_current());
+    assert!(acquire().is_err());
+    let next = pair(&state, "mobile:standard");
+    assert_ne!(next.session_id, *id);
+    assert!(!owner.decision(&next.session_id, None).unwrap());
+    assert!(matches!(
+        owner.decision(id, Some(true)),
+        Err(DbError::NotFound { .. })
+    ));
+}
+
+async fn style(grant: &PersonalAssistGrant, path: &str, body: serde_json::Value) -> StatusCode {
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let req = PersonalAssistRequest {
+        db: &grant.db,
+        actor: if matches!(grant.principal, Principal::Mobile(_)) {
+            "mobile:standard"
+        } else {
+            LOCAL
+        },
+        raw_query: None,
+        body: &bytes,
+        csp_host: None,
+        skip_csp: false,
+    };
+    handle_with_state(
+        &Method::POST,
+        path,
+        &req,
+        State::Available,
+        Some(Ok(grant.clone())),
+    )
+    .await
+    .unwrap()
+    .status()
+}
+
+fn delivered(socket: &mut PersonalSocket, db: &DeskDb) -> Option<String> {
+    let event = socket.rx.try_recv().unwrap();
+    socket.deliver(db, event, str::to_owned)
+}
+
+#[tokio::test]
+async fn personal_access_style_changes_are_private_and_recheck_the_socket_generation() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    let other = pair(&state, "mobile:standard");
+    let mut local = PersonalSocket::listen(&state, Principal::Local).unwrap();
+    let mut socket = PersonalSocket::listen(&state, Principal::Mobile(id.clone())).unwrap();
+    let mut unapproved =
+        PersonalSocket::listen(&state, Principal::Mobile(other.session_id)).unwrap();
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let acquire = || {
+        capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token),
+        )
+    };
+    let before = acquire().unwrap();
+    let account = &owner.context.account_id;
+    let examples = "/personal-assist/style/examples";
+    let revoke = "/personal-assist/style/revoke";
+    let body = json!({"accountId":account,"text":"확인한 내용부터 간단히 알려 주세요."});
+    assert_eq!(
+        style(&before, examples, body.clone()).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 1);
+    assert!(unapproved.rx.try_recv().is_err());
+    assert!(!owner.decision(id, Some(false)).unwrap());
+    assert_eq!(
+        delivered(&mut local, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    assert!(owner.decision(id, Some(true)).unwrap());
+    assert_eq!(delivered(&mut socket, &db), None);
+    assert_eq!(
+        delivered(&mut socket, &db).as_deref(),
+        Some("personal_assist.access_revoked")
+    );
+    assert_eq!(style(&before, examples, body).await, StatusCode::FORBIDDEN);
+    assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 1);
+    assert!(local.rx.try_recv().is_err());
+    assert!(socket.rx.try_recv().is_err());
+    let now = acquire().unwrap();
+    assert_eq!(
+        style(&now, revoke, json!({"accountId":account})).await,
+        StatusCode::OK
+    );
+    assert!(db.list_personal_style_examples(account).unwrap().is_empty());
+    assert_eq!(
+        delivered(&mut local, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    assert_eq!(
+        delivered(&mut socket, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    assert!(unapproved.rx.try_recv().is_err());
+}
+
+#[test]
+fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let other = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let mut local = PersonalSocket::listen(&state, Principal::Local).unwrap();
+    let mut socket = PersonalSocket::listen(&state, Principal::Mobile(id.clone())).unwrap();
+    let mut unapproved =
+        PersonalSocket::listen(&state, Principal::Mobile(other.session_id)).unwrap();
+    owner.confirm(|| Ok(owner.style_changed_locked())).unwrap();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE personal_assist_install_owner SET account_id=?1 WHERE singleton=1",
+            ["next-account"],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!owner.is_current());
+    let next = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
+    assert_eq!(next.context.account_id, "next-account");
+    assert!(matches!(
+        next.decision(id, Some(true)),
+        Err(DbError::NotFound {
+            code: "device_not_found",
+            ..
+        })
+    ));
+    assert!(
+        capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token)
+        )
+        .is_err()
+    );
+    for peer in [&mut local, &mut socket] {
+        assert_eq!(delivered(peer, &db), None);
+        assert_eq!(
+            delivered(peer, &db).as_deref(),
+            Some("personal_assist.access_revoked")
+        );
+        assert!(peer.rx.try_recv().is_err());
+    }
+    next.confirm(|| Ok(next.style_changed_locked())).unwrap();
+    assert_eq!(
+        delivered(&mut local, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    assert!(socket.rx.try_recv().is_err());
+    assert!(unapproved.rx.try_recv().is_err());
+}
+
+#[test]
+fn personal_access_local_connections_do_not_share_draft_session_ids() {
+    let (_, _, grant) = setup();
+    assert!(grant.draft_identity().is_err());
+    let issue = |connection: PersonalConnection| {
+        let mut parts = http::Request::post("/api/personal-assist/drafts")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        parts.extensions.insert(connection);
+        assert!(
+            admit(
+                Ok(grant.clone()),
+                &mut parts,
+                "/personal-assist/drafts",
+                true,
+                None,
+                true
+            )
+            .is_none()
+        );
+        let issued = parts.extensions.get::<PersonalAssistGrant>().unwrap();
+        issued
+            .confirm(|| issued.draft_identity())
+            .expect("authorized")
+    };
+    let web = PersonalConnection(Uuid::new_v4());
+    let desktop = PersonalConnection(Uuid::new_v4());
+    let first = issue(web);
+    assert_eq!(first, issue(web));
+    let second = issue(desktop);
+    assert_ne!(first.0, second.0);
+    assert_eq!(first.2, second.2);
+    assert_eq!(first.3, second.3);
+}
+
+#[tokio::test]
+async fn personal_access_revoke_during_draft_suppresses_result_and_signal() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let mobile = || DraftGrant {
+        grant: capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token),
+        )
+        .unwrap(),
+        capability: || State::Available,
+    };
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: "mobile:standard",
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let original = mobile();
+    let draft = crate::personal_drafts::submit(&req, original.clone(), {
+        let owner = owner.clone();
+        let id = id.clone();
+        move |_, _, _, _| {
+            assert!(!owner.decision(&id, Some(false)).unwrap());
+            af_desk_db::personal_drafts::DraftCompletion::Success("discarded".into())
+        }
+    })
+    .await;
+    assert_eq!(draft.status(), StatusCode::FORBIDDEN);
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let retry =
+        crate::personal_drafts::submit(&req, mobile(), |_, _, _, _| panic!("unexpected retry"))
+            .await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    assert!(state.revoke_device(id));
+    let expired =
+        crate::personal_drafts::submit(&req, original, |_, _, _, _| panic!("expired device")).await;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    let counts=db.with_conn(|c|Ok(c.query_row(
+       "SELECT count(draft),count(input_mac),(SELECT COUNT(*) FROM personal_assist_signals) FROM personal_reply_drafts",[],
+       |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+    )?)).unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+async fn personal_assist_http(
+    listener: tokio::net::TcpListener,
+    db: Arc<DeskDb>,
+    mut grant: PersonalAssistGrant,
+    capability: State,
+    actor: &'static str,
+) {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    let (stream, _) = listener.accept().await.unwrap();
+    grant.connection = Some(PersonalConnection(Uuid::new_v4()));
+    let service = hyper::service::service_fn(move |wire: hyper::Request<hyper::body::Incoming>| {
+        let db = Arc::clone(&db);
+        let grant = grant.clone();
+        async move {
+            let (parts, body) = wire.into_parts();
+            let path = parts.uri.path().strip_prefix("/api").unwrap();
+            let mut req = PersonalAssistRequest {
+                db: &db,
+                actor,
+                body: &[],
+                raw_query: parts.uri.query(),
+                csp_host: None,
+                skip_csp: true,
+            };
+            if let Some(mut rejection) =
+                crate::routes_personal_assist::before_body(&parts.method, path, &req, capability)
+            {
+                rejection
+                    .headers_mut()
+                    .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                return Ok::<_, std::convert::Infallible>(rejection);
+            }
+            let value = body.collect().await.unwrap().to_bytes();
+            req.body = &value;
+            let response = if path == "/personal-assist/drafts" {
+                let access = DraftGrant {
+                    grant,
+                    capability: || State::Available,
+                };
+                crate::personal_drafts::submit(&req, access, |_, _, _, _| {
+                    af_desk_db::personal_drafts::DraftCompletion::Success("답장".into())
+                })
+                .await
+            } else {
+                handle_with_state(&parts.method, path, &req, capability, Some(Ok(grant)))
+                    .await
+                    .unwrap()
+            };
+            Ok(response)
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn personal_access_http_signal_rejected_before_body_without_writes() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+    let (db, b2, owner) = setup();
+    let phone = pair(&b2, "mobile:standard");
+    assert!(owner.decision(&phone.session_id, Some(true)).unwrap());
+    let mobile = capture(
+        &db,
+        &b2,
+        &IngressMode::Local,
+        "mobile:standard",
+        Some(&phone.session_token),
+    )
+    .unwrap();
+    let changes = || db.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let start = changes();
+    for (state, grant, actor, expected) in [
+        (
+            State::Unavailable(crate::capability::Reason::Disabled),
+            owner.clone(),
+            LOCAL,
+            503,
+        ),
+        (State::Available, mobile, "mobile:standard", 403),
+        (State::Available, owner, LOCAL, 405),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = tokio::spawn(personal_assist_http(
+            listener,
+            db.clone(),
+            grant,
+            state,
+            actor,
+        ));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /api/personal-assist/signals HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2048\r\nExpect: 100-continue\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let n = stream.read_line(&mut headers).await.unwrap();
+                assert_ne!(n, 0);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("read request body before rejecting");
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{headers}"
+        );
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("cache-control: no-store"));
+        let allow = headers
+            .lines()
+            .find_map(|h| h.strip_prefix("allow:"))
+            .map(str::trim);
+        assert_eq!(allow, (expected == 405).then_some(""));
+        drop(stream);
+        service.await.unwrap();
+        assert_eq!(changes(), start);
+    }
+}
+
+#[tokio::test]
+async fn personal_access_http_drafts_only_new_successes_advance_the_suggestion() {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    async fn post(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let req = hyper::Request::post(format!("/api/personal-assist/{path}"))
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = sender.send_request(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    let (db, _b2, owner) = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let identity = owner.context.clone();
+    let service = tokio::spawn(personal_assist_http(
+        listener,
+        db.clone(),
+        owner,
+        State::Available,
+        LOCAL,
+    ));
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let connection = tokio::spawn(conn);
+    for expected in ["none", "none", "show"] {
+        let request = json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"hello"});
+        let result = post(&mut sender, "drafts", request.clone()).await;
+        assert_eq!(post(&mut sender, "drafts", request).await, result);
+        let evaluation=post(&mut sender,"suggestions/evaluate",json!({
+           "accountId":identity.account_id, "deviceId":identity.device_id,"requestId":result["requestId"]
+        })).await;
+        assert_eq!(evaluation["decision"], expected);
+    }
+    drop(sender);
+    connection.await.unwrap().unwrap();
+    service.await.unwrap();
+    let counts = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*),(SELECT COUNT(*) FROM personal_assist_server_receipts),
+        (SELECT COUNT(*) FROM personal_assist_exposures) FROM personal_assist_signals",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counts, (3, 3, 1));
+}

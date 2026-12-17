@@ -2527,13 +2527,24 @@ async fn run_room_cli_pass(
                 let bot_id = params.bot_id.to_owned();
                 let write_mode = params.write_mode;
                 let tool_profile = params.tool_profile;
+                let state = Arc::clone(&params.runtime.state);
                 let admission = run_db(&params.runtime.db, move |db| {
-                    db.begin_room_bot_launch(&room_id, chain_id.as_deref(), &bot_id, |bot| {
-                        (write_mode == BotWriteMode::ReadOnly
-                            || BotWriteMode::from_bot(bot) == write_mode)
-                            && (tool_profile == ToolProfile::NoTools
-                                || tool_profile_for_bot(bot) == tool_profile)
-                    })
+                    db.begin_verified_room_bot_launch(
+                        &room_id,
+                        chain_id.as_deref(),
+                        &bot_id,
+                        |bot| {
+                            (write_mode == BotWriteMode::ReadOnly
+                                || BotWriteMode::from_bot(bot) == write_mode)
+                                && (tool_profile == ToolProfile::NoTools
+                                    || tool_profile_for_bot(bot) == tool_profile)
+                        },
+                        |principal| {
+                            crate::routes_batch3::bots_platform::current_room_owner(
+                                &state, &room_id, principal,
+                            )
+                        },
+                    )
                 })
                 .await
                 .map_err(|err| match err {
@@ -4966,8 +4977,13 @@ async fn execute_room_chain(
                             }
                         }
                         let rid_queue = req.room_id.clone();
+                        let state = Arc::clone(&runtime.state);
                         if let Ok(Some((queued_item, reopened))) = run_db(&runtime.db, move |db| {
-                            db.pop_next_p4_room_queued_item_and_open_turn(&rid_queue)
+                            db.pop_verified_room_queue(&rid_queue, |principal| {
+                                crate::routes_batch3::bots_platform::current_room_owner(
+                                    &state, &rid_queue, principal,
+                                )
+                            })
                         })
                         .await
                         {
@@ -5205,6 +5221,7 @@ fn latest_unhandled_steer_after_seq(
     let cid = chain_id?;
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
+            && !msg.get("turnSeq").is_some_and(Value::is_null)
             && msg["chainId"].as_str() == Some(cid)
             && pending_queue_seq.is_none_or(|seq| msg["turnSeq"] != seq)
             && msg["seqOrder"]
@@ -5236,6 +5253,7 @@ fn latest_owner_steer_message<'a>(
         })
         .find(|msg| {
             msg["senderRole"].as_str() == Some("user")
+                && !msg.get("turnSeq").is_some_and(Value::is_null)
                 && msg["originClass"]
                     .as_str()
                     .is_none_or(|origin| origin.eq_ignore_ascii_case("owner"))
