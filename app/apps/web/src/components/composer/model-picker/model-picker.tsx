@@ -255,8 +255,11 @@ export function ModelPicker({
 
   // Ctrl/Cmd+Shift+Up/Down switch provider from anywhere in the popover.
   const onContentKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const mod = e.ctrlKey || e.metaKey;
-    if (!mod || !e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    if (
+      !matchesCombo(e.nativeEvent, "mod+shift+arrowup") &&
+      !matchesCombo(e.nativeEvent, "mod+shift+arrowdown")
+    )
+      return;
     const next = adjacentTab(tabs, tab?.id ?? "", e.key === "ArrowDown" ? 1 : -1);
     if (!next) return;
     e.preventDefault();
@@ -270,9 +273,9 @@ export function ModelPicker({
     if (!listen || disabled) return;
     const combo = shortcut("modelPicker").combo;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (!matchesCombo(e, combo)) return;
+      if (e.defaultPrevented || !matchesCombo(e, combo)) return;
       e.preventDefault();
-      onShortcut();
+      if (!e.repeat) onShortcut();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

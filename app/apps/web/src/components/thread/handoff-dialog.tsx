@@ -33,6 +33,7 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import { useHandoffBlocked, useHandoffSession } from "@/lib/session-actions";
+import { matchesCombo } from "@/lib/shortcuts";
 import { useUiStore } from "@/stores/ui";
 
 /**
@@ -192,8 +193,9 @@ function HandoffForm({
             disabled={handoff.isPending}
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+              if (matchesCombo(e.nativeEvent, "mod+enter")) {
                 e.preventDefault();
+                if (e.repeat) return;
                 submit();
               }
             }}
