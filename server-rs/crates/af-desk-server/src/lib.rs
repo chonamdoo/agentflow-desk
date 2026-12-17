@@ -88,5 +88,6 @@ pub mod tool_approvals;
 pub mod triangulation;
 mod turn_files;
 pub mod vault;
+mod visual_choice;
 pub mod work_items;
 pub mod workspace_isolation;

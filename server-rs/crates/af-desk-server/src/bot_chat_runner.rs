@@ -55,6 +55,7 @@ use crate::workspace_isolation::{BotCwdKind, classify_bot_cwd, classify_executed
 
 #[path = "turn_order.rs"]
 pub mod turn_order;
+pub(crate) mod visual_decision;
 
 use self::turn_order::{
     TurnEnqueueMeta, TurnOrderRegistry, TurnTicket, shared_turn_order_registry,
@@ -1226,7 +1227,10 @@ pub fn bot_direct_message_provider_rejection(
     provider_override: Option<&str>,
     body: &Value,
 ) -> Result<Option<ProviderError>, DbError> {
-    let bot = db.get_bot(bot_id)?;
+    let mut bot = db.get_bot(bot_id)?;
+    if body.get("visualDecision").is_some() {
+        bot["writeMode"] = json!("read_only");
+    }
     let context = bot_turn_context_for_direct_body(&bot, body);
     bot_provider_rejection_for_bot(db, &bot, provider_override, context, None)
 }
@@ -1373,6 +1377,7 @@ enum BoundDirectMemory {
 }
 
 pub struct BotChatTurn {
+    visual_decision: bool,
     pub(crate) model_selection: Option<ChatTurnModel>,
     pub(crate) subscription_only: bool,
     pub(crate) effort_override: Option<String>,
@@ -1432,6 +1437,7 @@ impl BotChatTurn {
 
     fn clone_for_subagent(&self) -> Self {
         Self {
+            visual_decision: false,
             model_selection: self.model_selection.clone(),
             subscription_only: self.subscription_only,
             effort_override: self.effort_override.clone(),
@@ -1673,6 +1679,22 @@ fn prepare_chat_turn(
     } else {
         None
     };
+    let visual_decision = body.get("visualDecision").is_some();
+    if visual_decision
+        && (direct != Some(af_protocol::policy::ElevationGrant::Owner)
+            || memory_boundary != MemoryInjectionBoundary::DirectOwner
+            || delegation.is_some()
+            || is_deep_drill_bot(&bot)
+            || direct_cwd.is_some()
+            || body.get("proposedAction").is_some()
+            || body.get("visualDecision").and_then(Value::as_str) != Some("horizontal")
+            || !matches!(uploads.files(), [image] if image.is_image))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_visual_decision",
+            message: "An isolated, single-pass owner turn with one image is required".to_owned(),
+        });
+    }
     let ((result, attachments), ticket) = registry.enqueue_with_commit(|| {
         let result = db.upsert_checked_bot_chat_turn_with_hook(
             &canonical_id,
@@ -1749,6 +1771,7 @@ fn prepare_chat_turn(
         consumed: AtomicBool::new(false),
     });
     let turn = BotChatTurn {
+        visual_decision,
         model_selection: None,
         subscription_only: true,
         effort_override: None,
@@ -2515,6 +2538,7 @@ impl DirectMemoryQuery {
 }
 
 struct BotCliTurn {
+    decision: Option<visual_decision::DecisionFormat>,
     db: Arc<DeskDb>,
     bound_memory: BoundDirectMemory,
     prior_instruction_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
@@ -2998,6 +3022,7 @@ impl BotCliTurn {
         let write_mode = BotWriteMode::from_bot(spec.bot);
         Ok(Self {
             db: Arc::clone(&runtime.db),
+            decision: None,
             bound_memory: spec.bound_memory,
             prior_instruction_units,
             bot_id,
@@ -3552,7 +3577,7 @@ impl BotCliTurn {
             Arc::clone(&self.db),
             cancel_ctx.runtime.data_dir.clone(),
             &self.bot_id,
-            transport,
+            transport.filter(|_| self.decision.is_none()),
             effective_permission,
             pass.pass_context,
             (&effective_prompt, pass.prompt),
@@ -3560,7 +3585,10 @@ impl BotCliTurn {
         .await;
         let (exec_transport, readonly_mcp_session, _external_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
-                let session =
+                let (session, external_mcp_session) = if self.decision.is_some() {
+                    (None, None)
+                } else {
+                    let session =
                     crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
                         Arc::clone(&self.db),
                         cancel_ctx.runtime.data_dir.clone(),
@@ -3569,17 +3597,19 @@ impl BotCliTurn {
                         Some(self.readonly_mcp_budget.clone()),
                     )
                     .await;
-                let external_mcp_session =
-                    crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
-                        &self.db,
-                        &cancel_ctx.runtime.data_dir,
-                        cancel_ctx.runtime.state.vault(),
-                        provider,
-                        IsolationScope::Bot,
-                        effective_permission,
-                        Some(&self.bot_id),
-                    )
-                    .await;
+                    let external_mcp_session =
+                        crate::mcp_marketplace_runtime::maybe_prepare_external_mcp_installs(
+                            &self.db,
+                            &cancel_ctx.runtime.data_dir,
+                            cancel_ctx.runtime.state.vault(),
+                            provider,
+                            IsolationScope::Bot,
+                            effective_permission,
+                            Some(&self.bot_id),
+                        )
+                        .await;
+                    (session, external_mcp_session)
+                };
                 let effective_instructions = skill_context.instructions(pass.instructions);
                 let transport = match provider.try_launch_in(
                     Some(&cancel_ctx.runtime.data_dir),
@@ -3606,7 +3636,14 @@ impl BotCliTurn {
                         cwd: Some(self.cli.cwd.as_path()),
                     },
                 ) {
-                    Ok(t) => t.with_trace(&self.trace),
+                    Ok(mut t) => {
+                        if let Some(format) = &self.decision {
+                            format
+                                .configure(&mut t)
+                                .map_err(|err| (err, snapshot_evidence(&evidence_sink)))?;
+                        }
+                        t.with_trace(&self.trace)
+                    }
                     Err(err) => {
                         if let Some(mcp_session) = session {
                             mcp_session.server.close();
@@ -7040,6 +7077,9 @@ async fn run_bot_passes(
         && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
     {
         return Ok(BotPassesOutcome::Deferred(reason));
+    }
+    if turn.visual_decision {
+        return visual_decision::run(runtime, turn, cancel, tool_events).await;
     }
     let (delegation_context, delegation_events) =
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
