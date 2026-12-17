@@ -21,6 +21,21 @@ use crate::routes_batch1::{parse_query_map, run_db};
 const MAX_TRACKED_TERMINAL_IDS: usize = 512;
 const WS_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
+const TERMINAL_ROOM_STATES: [&str; 4] = ["COMPLETED", "HALTED_LOOP", "HALTED_BUDGET", "ESTOPPED"];
+
+fn room_chain_id(payload: &Value) -> Option<&str> {
+    payload
+        .get("chainId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .get("activeChainId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
 #[derive(Default)]
 struct BoundedIdSet {
     set: HashSet<String>,
@@ -77,16 +92,22 @@ impl TerminalProgressGate {
                     self.terminal_bot_messages.insert(msg_id.to_string());
                 }
             }
-            "room.chain_completed"
+            "room.completed"
+            | "room.chain_completed"
+            | "room.halted_loop"
             | "room.halted_budget"
             | "room.halted"
             | "room.chain_cancelled" => {
-                if let Some(chain_id) = payload
-                    .get("chainId")
-                    .or_else(|| payload.get("activeChainId"))
+                if let Some(chain_id) = room_chain_id(payload) {
+                    self.terminal_room_chains.insert(chain_id.to_string());
+                }
+            }
+            "room.updated" => {
+                let is_terminal = payload
+                    .get("state")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                    .is_some_and(|state| TERMINAL_ROOM_STATES.contains(&state));
+                if is_terminal && let Some(chain_id) = room_chain_id(payload) {
                     self.terminal_room_chains.insert(chain_id.to_string());
                 }
             }
@@ -110,10 +131,7 @@ impl TerminalProgressGate {
                 .get("messageId")
                 .and_then(Value::as_str)
                 .is_some_and(|msg_id| self.terminal_bot_messages.contains(msg_id)),
-            "room.progress" => payload
-                .get("chainId")
-                .or_else(|| payload.get("activeChainId"))
-                .and_then(Value::as_str)
+            "room.progress" => room_chain_id(payload)
                 .is_some_and(|chain_id| self.terminal_room_chains.contains(chain_id)),
             _ => false,
         }
@@ -694,6 +712,125 @@ mod tests {
         assert!(!gate.should_drop_ephemeral(
             "room.progress",
             &json!({ "roomId": "r1", "chainId": "chain-live" })
+        ));
+    }
+
+    fn room_event(seq: i64, event_type: &str, payload: serde_json::Value) -> EventRecord {
+        EventRecord {
+            seq,
+            session_id: None,
+            event_type: event_type.to_string(),
+            payload,
+            ts: String::new(),
+        }
+    }
+
+    fn room_progress(chain_id: &str) -> serde_json::Value {
+        json!({ "roomId": "r1", "chainId": chain_id, "botId": "b1", "phase": "running" })
+    }
+
+    #[test]
+    fn terminal_progress_gate_drops_late_room_progress_after_db_room_completed() {
+        let mut gate = TerminalProgressGate::default();
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-b")));
+
+        gate.record_persisted(&[room_event(
+            20,
+            "room.completed",
+            json!({
+                "roomId": "r1",
+                "chainId": "chain-b",
+                "state": "COMPLETED",
+                "turnSeq": 4,
+                "hopCount": 2,
+                "hops": 2
+            }),
+        )]);
+
+        assert!(gate.should_drop_ephemeral("room.progress", &room_progress("chain-b")));
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-next")));
+        assert!(!gate.should_drop_ephemeral(
+            "room.progress",
+            &json!({ "roomId": "r1", "chainId": null, "botId": "b1" })
+        ));
+    }
+
+    #[test]
+    fn terminal_progress_gate_drops_room_progress_for_db_halt_events() {
+        let mut gate = TerminalProgressGate::default();
+        gate.record_persisted(&[
+            room_event(
+                30,
+                "room.halted_loop",
+                json!({ "roomId": "r1", "chainId": "chain-loop", "reason": "loop" }),
+            ),
+            room_event(
+                31,
+                "room.halted_budget",
+                json!({ "roomId": "r2", "chainId": "chain-budget", "reason": "budget" }),
+            ),
+        ]);
+
+        assert!(gate.should_drop_ephemeral("room.progress", &room_progress("chain-loop")));
+        assert!(gate.should_drop_ephemeral("room.progress", &room_progress("chain-budget")));
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-live")));
+    }
+
+    #[test]
+    fn terminal_progress_gate_uses_terminal_room_updated_state_for_halt_without_chain_id() {
+        let mut gate = TerminalProgressGate::default();
+        gate.record_persisted(&[
+            room_event(
+                40,
+                "room.halted",
+                json!({ "roomId": "r1", "state": "ESTOPPED", "reason": "owner" }),
+            ),
+            room_event(
+                41,
+                "room.updated",
+                json!({ "roomId": "r1", "state": "ESTOPPED", "activeChainId": "chain-stopped" }),
+            ),
+        ]);
+        assert!(gate.should_drop_ephemeral("room.progress", &room_progress("chain-stopped")));
+
+        gate.record_persisted(&[
+            room_event(
+                42,
+                "room.updated",
+                json!({ "roomId": "r2", "state": "RUNNING", "activeChainId": "chain-running" }),
+            ),
+            room_event(
+                43,
+                "room.updated",
+                json!({ "roomId": "r3", "state": "AWAITING_OWNER", "activeChainId": "chain-waiting" }),
+            ),
+            room_event(
+                44,
+                "room.updated",
+                json!({ "roomId": "r4", "state": "IDLE", "activeChainId": "chain-idle" }),
+            ),
+        ]);
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-running")));
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-waiting")));
+        assert!(!gate.should_drop_ephemeral("room.progress", &room_progress("chain-idle")));
+    }
+
+    #[test]
+    fn terminal_progress_gate_falls_back_to_active_chain_id_when_chain_id_is_null() {
+        let mut gate = TerminalProgressGate::default();
+        gate.record_persisted(&[room_event(
+            50,
+            "room.completed",
+            json!({ "roomId": "r1", "chainId": null, "activeChainId": "chain-active" }),
+        )]);
+        assert!(gate.should_drop_ephemeral("room.progress", &room_progress("chain-active")));
+        assert!(gate.should_drop_ephemeral(
+            "room.progress",
+            &json!({ "roomId": "r1", "chainId": null, "activeChainId": "chain-active" })
+        ));
+        assert!(!gate.should_drop_ephemeral(
+            "room.progress",
+            &json!({ "roomId": "r1", "chainId": "", "activeChainId": "" })
         ));
     }
 }
