@@ -9,6 +9,7 @@ import {
   compileGenUiBlockToA2UiSurface,
   evaluateA2UiChecks,
   evaluateA2UiExpression,
+  extractA2UiSurface,
   reduceA2UiMessages,
   reevaluateA2UiSurface,
   resolveA2UiActionName,
@@ -224,6 +225,135 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     const rSpoof = validateAndClassifyA2UiSurface(spoofButton);
     expect(rSpoof.ok).toBe(false);
     if (!rSpoof.ok) expect(rSpoof.code).toBe("authority_mimicry");
+  });
+
+  it("reads a bundled v1.0 card exactly like the previous split messages", () => {
+    const surfaceId = "bot-form";
+    const components = [
+      { id: "root", component: "Card", child: "col" },
+      { id: "col", component: "Column", children: ["title", "topic", "send"] },
+      { id: "title", component: "Text", text: "회의 준비" },
+      { id: "topic", component: "TextField", label: "안건", value: { "@path": "/topic" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "보내기",
+        action: { event: { name: "form.submit" } },
+      },
+    ];
+    const dataModel = { topic: "전시 일정" };
+    const bundled = [{ version: "1.0", createSurface: { surfaceId, components, dataModel } }];
+    const split = [
+      { version: "0.9.1", createSurface: { surfaceId } },
+      { version: "0.9.1", updateComponents: { surfaceId, components } },
+      { version: "0.9.1", updateDataModel: { surfaceId, value: dataModel } },
+    ];
+    const expected = validateAndClassifyA2UiSurface(split);
+    expect(expected.ok).toBe(true);
+    expect(validateAndClassifyA2UiSurface(bundled)).toEqual(expected);
+    const next = [
+      ...bundled,
+      {
+        updateComponents: {
+          surfaceId,
+          components: [{ id: "title", component: "Text", text: "회의 결과" }],
+        },
+      },
+      {
+        updateDataModel: {
+          surfaceId,
+          path: "/topic",
+          value: "수정한 안건",
+          components: [{ id: "inject", component: "Text" }],
+        },
+      },
+    ];
+    const updated = reduceA2UiMessages(next).surfaces.get(surfaceId);
+    expect(updated?.components.map((node) => node.id)).toEqual(components.map((node) => node.id));
+    expect(updated?.components.find((node) => node.id === "title")?.props.text).toBe("회의 결과");
+    expect(updated?.dataModel).toEqual({ topic: "수정한 안건" });
+    expect(dataModel.topic).toBe("전시 일정");
+    expect(reduceA2UiMessages([...next, { deleteSurface: { surfaceId } }]).surfaces.size).toBe(0);
+  });
+
+  it("rejects malformed bundled nodes and duplicate IDs without retaining a partial surface", () => {
+    const root = { id: "root", component: "Card", child: "col" };
+    for (const payload of [
+      { components: [root, root] },
+      { components: [root, null] },
+      { components: [root], dataModel: [] },
+      { components: "bad" },
+    ]) {
+      const messages = [{ version: "1.0", createSurface: { surfaceId: "bad", ...payload } }];
+      expect(reduceA2UiMessages(messages).surfaces.has("bad")).toBe(false);
+      const afterUpdate = [
+        ...messages,
+        { updateComponents: { surfaceId: "bad", components: [root] } },
+      ];
+      expect(reduceA2UiMessages(afterUpdate).surfaces.has("bad")).toBe(false);
+    }
+  });
+
+  it("does not revive a deleted or unsupported card from trailing updates or flat data", () => {
+    const surfaceId = "bot-replay";
+    const components = [{ id: "root", component: "Text", text: "안내" }];
+    const createSurface = { surfaceId, components };
+    const restored = { version: "1.0", createSurface };
+    for (const record of [{ version: "2.0", createSurface }, { deleteSurface: { surfaceId } }]) {
+      const messages = [restored, record, { updateComponents: { surfaceId, components } }];
+      expect(reduceA2UiMessages(messages).surfaces.size).toBe(0);
+      expect(extractA2UiSurface({ messages, components })).toBeNull();
+      expect(reduceA2UiMessages([...messages, restored]).surfaces.size).toBe(1);
+    }
+  });
+
+  it("keeps a legacy split card usable after a malformed update", () => {
+    const surfaceId = "legacy-card";
+    const update = (text: string) => ({
+      version: "0.9.1",
+      updateComponents: { surfaceId, components: [{ id: "root", component: "Text", text }] },
+    });
+    const history = [
+      { version: "0.9.1", createSurface: { surfaceId } },
+      update("첫 안내"),
+      { version: "0.9.1", updateComponents: { surfaceId, components: [null] } },
+    ];
+    const read = (messages: readonly unknown[]) =>
+      reduceA2UiMessages(messages).surfaces.get(surfaceId)?.components[0]?.props.text;
+    expect(read(history)).toBe("첫 안내");
+    expect(read([...history, update("두 번째 안내")])).toBe("두 번째 안내");
+    const mixed = {
+      version: "0.9.1",
+      updateComponents: {
+        surfaceId,
+        components: [
+          { id: "root", component: "Text", text: "안내 변경" },
+          null,
+          { id: "root", component: "Text", text: "최종 안내" },
+        ],
+      },
+    };
+    expect(read([...history, mixed])).toBe("최종 안내");
+  });
+
+  it("keeps nested input values intact when replaying a bundled card after an update", () => {
+    const surfaceId = "nested";
+    const dataModel = { form: { topic: "전시 일정" } };
+    const initial = {
+      version: "1.0",
+      createSurface: {
+        surfaceId,
+        dataModel,
+        components: [{ id: "root", component: "Text", text: "일정" }],
+      },
+    };
+    const update = { updateDataModel: { surfaceId, path: "/form/topic", value: "수정한 안건" } };
+    const surface = reduceA2UiMessages([initial, update]).surfaces.get(surfaceId);
+    expect(surface?.dataModel).toEqual({ form: { topic: "수정한 안건" } });
+    expect(dataModel.form.topic).toBe("전시 일정");
+    expect(reduceA2UiMessages([initial]).surfaces.get(surfaceId)?.dataModel).toEqual({
+      form: { topic: "전시 일정" },
+    });
   });
 
   it("ensures updateDataModel only updates values and cannot alter component structure", () => {
