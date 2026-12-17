@@ -55,6 +55,7 @@ struct ProjectStartContent {
 
 struct ProjectStartPanel: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var widthClass
     let projectId: String
     let projectName: String
     let projects: ProjectsStore
@@ -62,35 +63,60 @@ struct ProjectStartPanel: View {
     let onBrowseMaterials: () -> Void
     let onSuggest: (String) -> Void
     var isProjectPM = true
+    @State private var opened = Date()
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = projects.state
         let content = ProjectStartContent(projectId: projectId, state: state)
         let canBrowse = state.serverCapabilities.supportsProjectsMaterials && state.projects.contains { $0.id == projectId }
+        let separator = widthClass == .compact ? "\n" : " "
         VStack(alignment: .leading, spacing: isProjectPM ? AgentFlowSpace.u4 : AgentFlowSpace.u3) {
-            Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의 AgentFlow PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
+            Text(isProjectPM ? "안녕하세요! \(projectName) 프로젝트의\(separator)AgentFlow PM이에요." : "\(projectName) 프로젝트에서 새 대화 시작")
                 .font(AgentFlowFont.title.weight(.bold))
                 .foregroundStyle(palette.fg)
                 .accessibilityAddTraits(.isHeader)
+                .lineSpacing(AgentFlowSpace.u1_5)
+                .padding(.vertical, isProjectPM ? AgentFlowSpace.u1 : 0)
                 .accessibilityIdentifier("project-start-title")
             Text("할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.")
+                .frame(minHeight: AgentFlowSpace.u6 + AgentFlowSpace.u0_5, alignment: .leading)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 ForEach(["프로젝트 상태 확인 (QA, 열린 작업, 실행 중인 런)", "새 작업 범위 정하기와 계획 세우기", "작업 진행 확인과 결과 리뷰"], id: \.self) { example in
                     HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u2) {
-                        Text("•").foregroundStyle(palette.fg3).accessibilityHidden(true)
+                        Text("•")
+                            .foregroundStyle(palette.fg3)
+                            .frame(width: AgentFlowSpace.u3_5, alignment: .trailing)
+                            .accessibilityHidden(true)
                         Text(example)
                     }
+                    .frame(minHeight: AgentFlowSpace.u6 + AgentFlowSpace.u0_5, alignment: .leading)
                 }
+            }
+            if isProjectPM {
+                Text(opened, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                    .font(AgentFlowFont.monoSmall)
+                    .frame(minHeight: AgentFlowSpace.u4 + AgentFlowSpace.u0_5)
+                    .foregroundStyle(palette.fg3)
+                    .padding(.bottom, AgentFlowSpace.u1_5)
             }
             if canBrowse {
                 if let item = content.material {
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                        Text("최근 자료").font(AgentFlowFont.xxs)
-                        AgentFlowGroupedBox {
-                            row(item.title, icon: "doc.text", detail: item.excerpt.isEmpty ? item.relPath : item.excerpt, action: onBrowseMaterials)
-                                .accessibilityIdentifier("project-start-material")
-                        }
+                        Text("최근 자료")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .frame(minHeight: AgentFlowSpace.u5)
+                            .padding(.leading, AgentFlowSpace.u1)
+                        StarterSuggestionCard(
+                            title: item.title,
+                            systemImage: content.suggestions.first?.id == "checklist" ? "calendar" : "square.and.pencil",
+                            trailingSystemImage: "chevron.right",
+                            tone: .accent,
+                            supportingText: item.excerpt.isEmpty ? item.relPath : item.excerpt,
+                            action: onBrowseMaterials
+                        )
+                        .accessibilityIdentifier("project-start-material")
                     }
                 } else if state.materialsLoadingProjectIds.contains(projectId) {
                     ProgressView("최근 자료 불러오는 중")
@@ -124,6 +150,7 @@ struct ProjectStartPanel: View {
                         .accessibilityIdentifier("project-start-suggestion-\(suggestion.id)")
                     }
                 }
+                .padding(.top, isProjectPM ? AgentFlowSpace.u0_5 : 0)
             }
         }
         .font(AgentFlowFont.body)
@@ -149,35 +176,5 @@ struct ProjectStartPanel: View {
         case "ideas": return "lightbulb"
         default: return "pencil.line"
         }
-    }
-
-    private func row(_ title: String, icon: String, detail: String? = nil, action: @escaping () -> Void) -> some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        return Button(action: action) {
-            HStack(spacing: AgentFlowSpace.u3) {
-                Image(systemName: icon)
-                    .font(AgentFlowFont.title)
-                    .foregroundStyle(palette.accentTintInk)
-                    .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
-                    .background(palette.accentTint, in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                    if let detail {
-                        Text(detail).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2).lineLimit(2)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: detail == nil ? "arrow.up.right" : "chevron.right")
-                    .font(.system(size: AgentFlowComponentSize.iconLg))
-                    .foregroundStyle(palette.fg2)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, AgentFlowSpace.u4)
-            .padding(.vertical, AgentFlowSpace.u2)
-            .frame(minHeight: AgentFlowComponentSize.controlLg)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(TactileCardButtonStyle())
     }
 }

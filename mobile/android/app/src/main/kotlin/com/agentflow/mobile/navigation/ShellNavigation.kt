@@ -14,7 +14,11 @@ internal data class ShellUiState(
     val pendingConfirmCount: Int,
     val showingBots: Boolean = false,
     val projectDetail: Boolean = false,
+    val projectTarget: Boolean = false,
 ) {
+    val selectedTab: TopLevelTab?
+        get() = if (tab == TopLevelTab.HOME && projectTarget) TopLevelTab.PROJECTS else tab
+
     fun showsTabs(tablet: Boolean, splitProjects: Boolean): Boolean = when {
         showingBots -> AgentFlowMobileDepth.BOT_DIRECTORY.showsTabs(tablet)
         tab == TopLevelTab.PROJECTS && projectDetail -> AgentFlowMobileDepth.PROJECT_DETAIL.showsTabs(splitProjects)
@@ -23,12 +27,13 @@ internal data class ShellUiState(
     }
 }
 
-internal fun shellUiState(current: NavKey, pendingConfirmCount: Int, projectDetail: Boolean = false) =
+internal fun shellUiState(current: NavKey, pendingConfirmCount: Int, projectDetail: Boolean = false, projectTarget: Boolean = false) =
     ShellUiState(
         tab = TopLevelTab.entries.firstOrNull { it.destination == current },
         pendingConfirmCount = pendingConfirmCount,
         showingBots = current == AppDestination.Bots,
         projectDetail = projectDetail,
+        projectTarget = projectTarget,
     )
 
 @Immutable

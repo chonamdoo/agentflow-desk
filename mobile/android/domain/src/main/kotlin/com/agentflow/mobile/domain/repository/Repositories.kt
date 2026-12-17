@@ -242,7 +242,7 @@ data class HomeInstructionReceipt(
 
 enum class RecentSessionLogin { REQUIRED, EXPIRED }
 
-class RecentProjectMaterial(val kind: String, val title: String)
+class RecentProjectMaterial(val kind: String, val title: String, val excerpt: String = "")
 
 interface QuickInstructionRepository {
     suspend fun recentProjectMaterial(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> =

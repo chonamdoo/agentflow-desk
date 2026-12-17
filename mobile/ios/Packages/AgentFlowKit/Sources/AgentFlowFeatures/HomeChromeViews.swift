@@ -45,6 +45,7 @@ struct HomeTopChrome: View {
     var onChooseProject: (() -> Void)?
     var projectFocus: AccessibilityFocusState<Bool>.Binding?
     var targetDisabled = false
+    var scoped = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -55,16 +56,18 @@ struct HomeTopChrome: View {
             if let onChooseProject, let projectFocus {
                 Button(action: onChooseProject) {
                     HStack(spacing: AgentFlowSpace.u1) {
-                        Text(title)
-                            .font(AgentFlowFont.ui.weight(.semibold))
+                        Text(scoped ? "AgentFlow" : title)
+                            .font(scoped ? AgentFlowFont.title.weight(.bold) : AgentFlowFont.ui.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(AgentFlowFont.xxs)
-                            .accessibilityHidden(true)
+                        if !scoped {
+                            Image(systemName: "chevron.down")
+                                .font(AgentFlowFont.xxs)
+                                .accessibilityHidden(true)
+                        }
                     }
                     .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: scoped ? .leading : .center)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -122,11 +125,13 @@ struct StarterSuggestionCard: View {
     let trailingSystemImage: String
     let tone: HomeStarterItem.IconTone
     var compactHeight = false
+    var supportingText: String?
     let action: () -> Void
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tile = tone.colors(in: palette)
+        let minHeight = compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         Button(action: action) {
             HStack(spacing: AgentFlowSpace.u3) {
@@ -139,21 +144,29 @@ struct StarterSuggestionCard: View {
                             .foregroundStyle(tile.foreground)
                     }
                     .accessibilityHidden(true)
-                Text(title)
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.fg)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    Text(title)
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(palette.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let supportingText {
+                        Text(supportingText)
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(2)
+                    }
+                }
+                .multilineTextAlignment(.leading)
                 Spacer(minLength: AgentFlowSpace.u2)
                 Image(systemName: trailingSystemImage)
-                    .font(.system(size: AgentFlowComponentSize.iconLg, weight: .medium))
+                    .font(.system(size: supportingText == nil ? AgentFlowComponentSize.iconLg : AgentFlowComponentSize.iconSm, weight: .medium))
                     .foregroundStyle(palette.fg3)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-            .frame(maxWidth: .infinity, minHeight: compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight, alignment: .leading)
-            .background(containerShape.fill(palette.s1))
+            .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : AgentFlowSpace.u9, alignment: .leading)
+            .background(containerShape.fill(supportingText == nil ? palette.s1 : palette.s2))
             .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(containerShape)
         }

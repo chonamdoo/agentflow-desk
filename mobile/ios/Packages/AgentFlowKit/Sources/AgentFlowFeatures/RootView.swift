@@ -305,10 +305,16 @@ public struct RootView: View {
 
             if visibility == .tabs {
                 AgentFlowTabBar(
-                    selection: router.selectedTab,
+                    selection: router.selectedTab == .home && stores.orchestrator.state.selectedProjectId != nil ? .projects : router.selectedTab,
                     layout: layout,
                     confirmationsBadgeCount: stores.board.state.titleCount
-                ) { router.selectedTab = $0 }
+                ) { tab in
+                    if tab == .home && stores.orchestrator.state.selectedProjectId != nil {
+                        guard !stores.orchestrator.state.isSending else { return }
+                        stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
+                    }
+                    router.selectedTab = tab
+                }
             }
         }
         .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)

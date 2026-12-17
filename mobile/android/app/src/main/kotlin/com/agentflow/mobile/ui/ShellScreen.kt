@@ -127,7 +127,7 @@ internal fun ShellNavigation(
     val tablet = minOf(configuration.smallestScreenWidthDp, configuration.screenWidthDp).dp >= AgentFlowDockMetrics.tabletMinWidth
     if (!state.showsTabs(tablet, splitProjects)) return
     val base = buildTopLevelTabSpecs(state.pendingConfirmCount)
-    val current = state.tab?.ordinal ?: base.size
+    val current = state.selectedTab?.ordinal ?: base.size
     AgentFlowTabBar(
         tabs = if (tablet) base + TabSpec("봇", DsIcons.TabBots) else base,
         selectedIndex = current,

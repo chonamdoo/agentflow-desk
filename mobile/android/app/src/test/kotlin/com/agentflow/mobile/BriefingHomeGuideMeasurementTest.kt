@@ -342,8 +342,10 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
 
+        composeRule.onNodeWithTag("project-start-material").assertExists()
         snapshotTime = "2026-12-13T00:00:15Z"
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("project-start-material").assertDoesNotExist()
         assertEquals(2, pendingReads.size)
         composeRule.onAllNodesWithTag("home-starter-row-review-change").assertCountEquals(0)
         composeRule.onAllNodesWithText("변경 내용 검토").assertCountEquals(0)
@@ -412,7 +414,7 @@ class BriefingHomeGuideMeasurementTest {
     }
 
     @Test
-    fun homeComposerIntegratesProjectAndPermissionInsideCardAndTopChromeUsesDeviceControl() {
+    fun homeComposerPlacesProjectAndPermissionBelowCardAndTopChromeUsesDeviceControl() {
         assertEquals(24f, DsIcons.Checklist.viewportWidth)
         assertEquals(24f, DsIcons.Device.viewportWidth)
 
@@ -492,8 +494,8 @@ class BriefingHomeGuideMeasurementTest {
             .assertIsDisplayed()
             .getUnclippedBoundsInRoot()
 
-        assertTrue("Project picker must sit above composer card", pickerBounds.bottom <= cardBounds.top)
-        assertTrue("Permission control must sit above composer card", permBounds.bottom <= cardBounds.top)
+        assertTrue("Project picker must sit below composer card", pickerBounds.top >= cardBounds.bottom)
+        assertTrue("Permission control must sit below composer card", permBounds.top >= cardBounds.bottom)
         assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
         assertTrue("Permission touch height >= 48dp", (permBounds.bottom - permBounds.top).value >= 48f)
 

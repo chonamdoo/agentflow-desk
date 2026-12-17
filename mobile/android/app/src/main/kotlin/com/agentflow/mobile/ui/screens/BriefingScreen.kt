@@ -102,6 +102,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.components.AgentFlowStartArrangement
 import com.agentflow.mobile.core.designsystem.components.AgentFlowStartCard
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowStartMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -343,24 +344,27 @@ fun BriefingScreen(
             .imePadding(),
     ) {
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
+        val targetPicker: (@Composable () -> Unit)? = if (showHeaderContext) {
+            {
+                HomeComposerContextRow(
+                    projects = projects,
+                    selectedProjectId = state.selectedProjectId,
+                    hostLabel = home.activeHost?.displayName,
+                    writable = writable,
+                    activeScope = activeScope,
+                    disabled = state.isSending,
+                    onSelect = onSelectProjectTarget,
+                    onOpenSettings = onOpenSettings,
+                    onOpenProjects = onOpenProjects,
+                )
+            }
+        } else {
+            null
+        }
         HomeTopChrome(
-            projectSlot = if (showHeaderContext) {
-                {
-                    HomeComposerContextRow(
-                        projects = projects,
-                        selectedProjectId = state.selectedProjectId,
-                        writable = writable,
-                        activeScope = activeScope,
-                        disabled = state.isSending,
-                        onSelect = onSelectProjectTarget,
-                        onOpenSettings = onOpenSettings,
-                        onOpenProjects = onOpenProjects,
-                    )
-                }
-            } else {
-                null
-            },
-            title = selectedProject?.name ?: "AgentFlow",
+            projectSlot = if (selectedProject == null) targetPicker else null,
+            projectSelected = selectedProject != null,
+            title = "AgentFlow",
             statusPill = topStatusPill,
             onOpenDrawer = { showQuickMenu = true },
             onClickStatusPill = { handlePillAction(topStatusPill.action) },
@@ -406,7 +410,7 @@ fun BriefingScreen(
                     onOpenProjectSession = onOpenProjectSession,
                     activeHost = home.activeHost,
                     onRecentSessionLogin = onRecentSessionLogin,
-                    canReadMaterials = home.snapshot?.projectMaterialsAvailable == true,
+                    canReadMaterials = !hostOffline && contentState is HomeContentState.Loaded && home.snapshot?.projectMaterialsAvailable == true,
                     snapshotTime = home.snapshot?.generatedAt,
                     onReadMaterial = onReadMaterial,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
@@ -476,7 +480,21 @@ fun BriefingScreen(
                 Modifier
             },
             value = state.input,
-            placeholder = if (selectedProject != null) "요청을 입력하세요" else "메시지 또는 작업을 입력하세요…",
+            placeholder = "메시지 또는 작업을 입력하세요…",
+            footerSlot = if (selectedProject != null) targetPicker else null,
+            leadingActionSlot = {
+                val model = selectedProject?.defaultModel?.trim()
+                if (isConnected && !hostOffline && !model.isNullOrEmpty()) {
+                    Text(
+                        text = model,
+                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 기본 모델 $model" },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
@@ -656,6 +674,7 @@ fun BriefingScreen(
 @Composable
 private fun HomeTopChrome(
     projectSlot: (@Composable () -> Unit)?,
+    projectSelected: Boolean,
     title: String,
     statusPill: HomeStatusPill,
     onOpenDrawer: () -> Unit,
@@ -664,7 +683,7 @@ private fun HomeTopChrome(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val minHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
+    val minHeight = if (projectSelected) AgentFlowStartMetrics.referenceHeader else tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -685,8 +704,8 @@ private fun HomeTopChrome(
                 .weight(1f)
                 .padding(horizontal = AgentFlowSpacing.s2u)
                 .semantics { heading() },
-            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-            textAlign = TextAlign.Center,
+            style = (if (projectSelected) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleLarge).copy(fontWeight = FontWeight.Bold),
+            textAlign = TextAlign.Start,
             color = tokens.fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -856,7 +875,9 @@ private fun HomeIdleCanvas(
     }
     val neutralStart = showStarters && selectedProject == null && heroStatusPill == null &&
         attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
-    val arrangement = if (neutralStart) {
+    val arrangement = if (selectedProject != null) {
+        Arrangement.spacedBy(AgentFlowSpacing.s4u + AgentFlowSpacing.s0_5u)
+    } else if (neutralStart) {
         val bars = WindowInsets.systemBars
         val width = config.screenWidthDp
         val header = tabTopBarMinHeight(width, config.screenHeightDp)
@@ -867,12 +888,12 @@ private fun HomeIdleCanvas(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(key(activeHost, selectedProject?.projectId) { rememberScrollState() })
             .testTag("home-idle-scroll")
             .padding(
                 start = AgentFlowStartMetrics.horizontalInset(stacked),
                 end = AgentFlowStartMetrics.horizontalInset(stacked),
-                top = AgentFlowStartMetrics.panelTop,
+                top = if (selectedProject != null) AgentFlowSpacing.s3u else AgentFlowStartMetrics.panelTop,
                 bottom = AgentFlowStartMetrics.panelBottom,
             ),
         verticalArrangement = arrangement,
@@ -926,51 +947,56 @@ private fun HomeIdleCanvas(
                 }
             }
         } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u)
-                    .testTag("home-welcome-header"),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
-            ) {
-                val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
-                val lineHeight = if (neutralStart) {
-                    AgentFlowStartMetrics.headingLine(config.screenWidthDp, LocalDensity.current)
-                } else {
-                    headingSize * AgentFlowStartMetrics.headingLineRatio
+            if (selectedProject != null) {
+                key(activeHost, selectedProject.projectId) {
+                    ProjectWelcome(selectedProject.name, stacked)
                 }
-                BrandLogo(size = AgentFlowStartMetrics.logo)
-                val titleSlot = if (neutralStart) {
-                    Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
-                } else {
-                    Modifier
+                if (heroStatusPill != null) {
+                    HeroActionPill(pill = heroStatusPill, onClick = onClickHeroPill)
                 }
-                Box(titleSlot) {
-                    Text(
-                        text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                        modifier = if (neutralStart) Modifier.fillMaxWidth() else Modifier,
-                        style = MaterialTheme.typography.titleLarge.copy(
-                            fontSize = headingSize,
-                            lineHeight = lineHeight,
-                            lineHeightStyle = if (neutralStart) {
-                                LineHeightStyle(
-                                    alignment = LineHeightStyle.Alignment.Center,
-                                    trim = LineHeightStyle.Trim.Both,
-                                    mode = LineHeightStyle.Mode.Tight,
-                                )
-                            } else {
-                                MaterialTheme.typography.titleLarge.lineHeightStyle
-                            },
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = tokens.fg,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-                if (selectedProject != null) {
-                    Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                } else {
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u)
+                        .testTag("home-welcome-header"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
+                    val lineHeight = if (neutralStart) {
+                        AgentFlowStartMetrics.headingLine(config.screenWidthDp, LocalDensity.current)
+                    } else {
+                        headingSize * AgentFlowStartMetrics.headingLineRatio
+                    }
+                    BrandLogo(size = AgentFlowStartMetrics.logo)
+                    val titleSlot = if (neutralStart) {
+                        Modifier.padding(top = AgentFlowStartMetrics.logoGap, bottom = AgentFlowStartMetrics.directoryGap)
+                    } else {
+                        Modifier
+                    }
+                    Box(titleSlot) {
+                        Text(
+                            text = "무엇을 도와드릴까요?",
+                            modifier = if (neutralStart) Modifier.fillMaxWidth() else Modifier,
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontSize = headingSize,
+                                lineHeight = lineHeight,
+                                lineHeightStyle = if (neutralStart) {
+                                    LineHeightStyle(
+                                        alignment = LineHeightStyle.Alignment.Center,
+                                        trim = LineHeightStyle.Trim.Both,
+                                        mode = LineHeightStyle.Mode.Tight,
+                                    )
+                                } else {
+                                    MaterialTheme.typography.titleLarge.lineHeightStyle
+                                },
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = tokens.fg,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                     TextButton(
                         onClick = onOpenBots,
                         modifier = if (neutralStart) Modifier.widthIn(min = AgentFlowStartMetrics.directoryMinWidth) else Modifier,
@@ -982,12 +1008,12 @@ private fun HomeIdleCanvas(
                         Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accentTintInk)
                         Icon(DsIcons.Chevron, null, Modifier.size(arrowSize), tint = tokens.accent)
                     }
-                }
-                if (heroStatusPill != null) {
-                    HeroActionPill(
-                        pill = heroStatusPill,
-                        onClick = onClickHeroPill,
-                    )
+                    if (heroStatusPill != null) {
+                        HeroActionPill(
+                            pill = heroStatusPill,
+                            onClick = onClickHeroPill,
+                        )
+                    }
                 }
             }
 
@@ -1070,27 +1096,104 @@ private fun HomeIdleCanvas(
                 }
             }
 
+            val projectId = selectedProject?.projectId
+            val canLoad = activeHost != null && projectId != null && canReadMaterials
+            val recent = remember(activeHost, projectId, canLoad, snapshotTime) {
+                mutableStateOf<RecentProjectMaterial?>(null)
+            }
+            var awaitingMaterial by remember(recent) { mutableStateOf(canLoad) }
+            val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
+            LaunchedEffect(recent) {
+                if (activeHost != null && projectId != null && canReadMaterials) {
+                    val material = latestOnReadMaterial(activeHost, projectId)
+                    ensureActive()
+                    recent.value = material
+                    awaitingMaterial = false
+                }
+            }
+            val material = recent.value
+            if (material != null && material.title.isNotBlank()) {
+                key(activeHost, projectId, material) {
+                    ProjectMaterialPreview(material)
+                }
+            }
             if (showStarters) {
-                val projectId = selectedProject?.projectId
-                val fallback = remember(projectId) { HomeBriefingHelpers.homeStartItems(selectedProject) }
-                val itemsState = remember(activeHost, projectId, canReadMaterials, snapshotTime) {
-                    mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
-                }
-                val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
-                LaunchedEffect(itemsState) {
-                    if (activeHost != null && projectId != null && canReadMaterials) {
-                        val material = latestOnReadMaterial(activeHost, projectId)
-                        ensureActive()
-                        itemsState.value = HomeBriefingHelpers.homeStartItems(selectedProject, material)
-                    }
-                }
-                val items = itemsState.value
                 HomeStarterList(
                     stacked = stacked,
-                    items = items ?: fallback,
-                    loadingFirst = items == null,
+                    items = remember(projectId, material) { HomeBriefingHelpers.homeStartItems(selectedProject, material) },
+                    loadingFirst = awaitingMaterial,
                     onSelect = onSelectStarter,
                 )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProjectWelcome(name: String, stacked: Boolean) {
+    val colors = AgentFlowTokens.colors
+    val opened = remember { java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) }
+    val body = MaterialTheme.typography.bodyLarge.copy(lineHeight = AgentFlowTypeScale.h2LineHeight)
+    Column(
+        Modifier.fillMaxWidth().testTag("home-welcome-header"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u),
+    ) {
+        val titleStyle = body.copy(fontWeight = FontWeight.Bold)
+        val lineHeight = Modifier.heightIn(min = AgentFlowSpacing.s6u + AgentFlowSpacing.s0_5u)
+        FlowRow(
+            modifier = Modifier.semantics(mergeDescendants = true) { heading() },
+            maxItemsInEachRow = if (stacked) 2 else 1,
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        ) {
+            Text("안녕하세요! ${name} 프로젝트의", modifier = lineHeight, style = titleStyle, color = colors.fg)
+            Text("AgentFlow PM이에요.", modifier = lineHeight, style = titleStyle, color = colors.fg)
+        }
+        Text("할 일을 말해 주세요. 예를 들면 이런 걸 도와드려요.", style = body, color = colors.fg2)
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
+            for (line in listOf("프로젝트 상태 확인 (QA, 열린 작업, 실행 중인 런)", "새 작업 범위 정하기와 계획 세우기", "작업 진행 확인과 결과 리뷰")) {
+                Row(
+                    modifier = lineHeight,
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("•", Modifier.widthIn(min = AgentFlowSpacing.s3_5u), style = body, color = colors.fg3, textAlign = TextAlign.End)
+                    Text(line, style = body, color = colors.fg2)
+                }
+            }
+        }
+        Text(opened, Modifier.padding(bottom = AgentFlowSpacing.s0_5u), style = MaterialTheme.typography.labelMedium, color = colors.fg3)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProjectMaterialPreview(material: RecentProjectMaterial) {
+    val colors = AgentFlowTokens.colors
+    var expanded by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+        SectionLabel("최근 자료")
+        AgentFlowStartCard(
+            label = material.title,
+            icon = if (HomeBriefingHelpers.isEventMaterial(material)) DsIcons.Schedule else DsIcons.EditNote,
+            iconBackground = colors.accentTint,
+            iconTint = colors.accentTintInk,
+            trailingIcon = DsIcons.Chevron,
+            actionLabel = "최근 자료 미리보기",
+            stacked = false,
+            supportingText = material.excerpt,
+            modifier = Modifier.testTag("project-start-material"),
+        ) { expanded = true }
+    }
+    if (expanded) {
+        AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(AgentFlowSpacing.s4u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+            ) {
+                Text(material.title, style = MaterialTheme.typography.titleMedium, color = colors.fg)
+                Text(material.excerpt.ifBlank { "미리 볼 내용이 없어요." }, color = colors.fg2)
+                TextButton(onClick = { expanded = false }) { Text("닫기") }
             }
         }
     }
@@ -1873,6 +1976,7 @@ private fun QuickMenuSheetRow(
 private fun HomeComposerContextRow(
     projects: List<RegisteredProject>,
     selectedProjectId: String?,
+    hostLabel: String?,
     writable: Boolean,
     activeScope: String,
     disabled: Boolean,
@@ -1932,40 +2036,35 @@ private fun HomeComposerContextRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    Icon(
+                        imageVector = DsIcons.ChevronDown,
+                        contentDescription = null,
+                        tint = if (disabled) tokens.fg3 else tokens.fg,
+                        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
+                    )
                 } else {
+                    if (selected != null) {
+                        if (!hostLabel.isNullOrBlank()) {
+                            Icon(DsIcons.Device, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.fg3)
+                            Text(
+                                text = hostLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg3,
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text("·", style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
+                        }
+                        Icon(DsIcons.Folder, null, Modifier.size(AgentFlowComponentSize.iconSm), tint = tokens.fg3)
+                    }
                     Text(
-                        text = selected?.let { "${it.name} · PM 직접 요청" } ?: "받는 곳 다시 선택",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (disabled) tokens.fg3 else tokens.accent,
+                        text = selected?.name ?: "받는 곳 다시 선택",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
                         modifier = Modifier.weight(1f, fill = false),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Icon(
-                    imageVector = DsIcons.ChevronDown,
-                    contentDescription = null,
-                    tint = if (disabled) tokens.fg3 else tokens.fg,
-                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
-                )
-            }
-
-            if (selected != null) {
-                Box(
-                    modifier = Modifier
-                        .size(AgentFlowSpacing.s8u)
-                        .clip(CircleShape)
-                        .clickable(enabled = !disabled, role = Role.Button, onClickLabel = "프로젝트 지정 해제") {
-                            onSelect(null)
-                        }
-                        .testTag("home-project-target-clear"),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "프로젝트 지정 해제",
-                        tint = tokens.fg3,
-                        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                     )
                 }
             }

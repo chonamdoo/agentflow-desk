@@ -125,7 +125,7 @@ class HomeProjectRequestRenderTest {
     fun homePickerKeepsTheMentionDraftAndExposesProjectPermissionsOnDemand() {
         val draft = "@bot-b 요약해줘"
         var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1", input = draft))
-        val projects = listOf(RegisteredProject("p-alpha-1", "Alpha", autonomy = "read_only"))
+        val projects = listOf(RegisteredProject("p-alpha-1", "Alpha", autonomy = "read_only", defaultModel = "configured-model"))
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 BriefingScreen(
@@ -145,12 +145,18 @@ class HomeProjectRequestRenderTest {
         composeRule.onNodeWithText("홈 전체").assertIsSelected()
         composeRule.onNodeWithText("Alpha").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
-        composeRule.onNodeWithText("Alpha · PM 직접 요청").assertIsDisplayed()
+        composeRule.onNode(hasText("Test Desk") and hasText("Alpha")).assertIsDisplayed()
+        composeRule.onNodeWithText("configured-model").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer-model-picker").assertDoesNotExist()
+        composeRule.onNode(hasText("안녕하세요! Alpha 프로젝트의") and hasText("AgentFlow PM이에요.")).assertExists()
         composeRule.onNodeWithText("읽기 전용").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("읽기 전용")
             .assertHasClickAction().assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
-        composeRule.onNodeWithTag("home-project-target-clear").performClick()
+        composeRule.onNodeWithTag("home-project-target-clear").assertDoesNotExist()
+        composeRule.onNodeWithTag("home-project-target-picker").performClick()
+        composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithText("configured-model").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("프로젝트 선택").assertIsDisplayed()
         composeRule.onNodeWithText(draft).assertIsDisplayed()
         assertEquals(null, state.selectedProjectId)
@@ -340,8 +346,8 @@ class HomeProjectRequestRenderTest {
             }
         }
 
-        composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed()
-        composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(null, clearedTo)
 
         composeRule.onNodeWithTag("home-project-ambiguity-card").assertIsDisplayed()

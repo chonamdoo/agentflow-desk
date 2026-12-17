@@ -236,7 +236,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         ) return@runSuspendCatching null
         response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()
             ?.takeIf { it.projectId == projectId }
-            ?.let { RecentProjectMaterial(it.kind, it.title) }
+            ?.let { RecentProjectMaterial(it.kind, it.title, it.excerpt) }
     }
 
     override suspend fun recentSessionLogin(
