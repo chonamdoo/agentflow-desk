@@ -168,6 +168,37 @@ python3 tools/dev-check.py changed main
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
 - 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
 
+<a id="reclaim-merged"></a>
+
+#### 병합 뒤 산출물 보존과 작업 공간 회수
+
+병합이 끝나면 근거를 먼저 남기고, 그 작업이 소유한 작업 트리와 `/tmp/af-*`만 휴지통으로 옮깁니다. 영구 삭제는 하지 않습니다. 휴지통 비우기는 소유자가 직접 합니다.
+
+```sh
+python3 tools/reclaim-merged.py
+python3 tools/reclaim-merged.py --pr 1716 --apply
+```
+
+- 기본은 계획만 출력합니다. `--apply`를 붙여야 옮깁니다. `--pr`은 여러 번 쓸 수 있고, 없으면 끝난 PR 전체를 봅니다.
+- 작업 트리는 아래 조건을 모두 만족할 때만 옮깁니다. 하나라도 어기면 `keep`과 이유를 남깁니다.
+
+  | 조건 | 어길 때 이유 |
+  |---|---|
+  | 기본 체크아웃이나 지금 실행한 작업 트리가 아님 | `current-or-main` |
+  | `git worktree lock`이 없음 | `locked` |
+  | `.codex-attachments`, `server-rs/target` 경로가 아님 | `protected-path` |
+  | 브랜치에 PR이 있음 | `no-pr`, `detached-no-pr` |
+  | 같은 브랜치에 열린 PR이 없고 최신 PR이 `MERGED` 또는 `CLOSED` | `open-pr`, `state-*` |
+  | 추적하지 않는 파일까지 변경 0건 | `dirty-<건수>` |
+  | 로컬 HEAD가 PR head와 같거나 그 조상(`refs/pull/<n>/head`로 복구 가능) | `local-commits-not-in-pr` |
+  | 경로를 작업 폴더나 명령 인수로 쓰는 프로세스가 없음 | `in-use` |
+
+- `/tmp/af-<번호>*`는 병합된 PR 번호, 그 PR이 닫은 이슈, PR 제목의 `#번호`와 같을 때만 옮깁니다. `.lock` 파일, 열린 PR이 같은 번호를 가리키는 항목, 사용 중인 항목은 남깁니다. 번호가 없는 폴더는 보지 않습니다.
+- 옮기기 전에 작업 트리의 무시된 파일 중 `*.log`, `*.jsonl`, `*receipt*`, `*evidence*`를 기록 폴더로 복사합니다. `target`·`node_modules`·`build`·`.build`·`.gradle`·`dist` 안의 파일은 복사하지 않습니다. 합계가 200 MiB를 넘으면 옮기지 않고 `evidence-over-cap-<바이트>`로 남깁니다.
+- 기록은 `~/.agentflow-evidence/reclaim/<시각>/`의 `record.json`·`record.md`에 남습니다. 항목마다 PR, 상태, 병합 SHA, PR head, 로컬 HEAD, 크기(`du -sk`), 결정, 이유를 적고, 실행 전후 여유 공간(KiB)을 적습니다. `AF_RECLAIM_LEDGER`나 `--ledger`로 위치를 바꿉니다. `record.md` 표를 병합 기록 댓글에 붙입니다.
+- 옮긴 항목은 `~/.Trash/af-reclaim-<시각>/`에 있고, 끝나면 `git worktree prune`을 실행합니다. 로컬 브랜치와 공용 캐시는 지우지 않습니다. 휴지통을 비우기 전에는 여유 공간이 늘지 않습니다.
+- 시험은 `python3 tools/test-reclaim-merged.py`로 실행합니다.
+
 
 ## 주요 기능 (v0.7.14)
 
