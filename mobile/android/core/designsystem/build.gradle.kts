@@ -1,8 +1,21 @@
+import groovy.json.JsonSlurper
+
 plugins {
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
+
+fun shellTokens(name: String): Map<*, *> {
+    val file = rootProject.layout.projectDirectory.file("../../design/tokens/$name.json")
+    return JsonSlurper().parseText(providers.fileContents(file).asText.get()) as Map<*, *>
+}
+
+val drawer = shellTokens("web-shell")["mobileDrawer"] as Map<*, *>
+val palette = shellTokens("preview")
+val drawerWidth = drawer["maxWidth"] as Int
+val drawerShare = (drawer["viewportShare"] as Number).toFloat()
+require(drawerWidth > 0 && drawerShare > 0f && drawerShare < 1f)
 
 android {
     namespace = "com.agentflow.mobile.core.designsystem"
@@ -10,6 +23,13 @@ android {
 
     defaultConfig {
         minSdk = 26
+        buildConfigField("int", "DRAWER_MAX_WIDTH", drawerWidth.toString())
+        buildConfigField("float", "DRAWER_VIEWPORT_SHARE", "${drawerShare}f")
+        for (theme in listOf("light", "dark")) {
+            val sidebar = (palette[theme] as Map<*, *>)["sidebar"] as String
+            require(sidebar.matches(Regex("#[0-9a-fA-F]{6}")))
+            buildConfigField("int", "DRAWER_${theme.uppercase()}", "0xff${sidebar.drop(1)}")
+        }
     }
 
     compileOptions {
@@ -23,6 +43,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

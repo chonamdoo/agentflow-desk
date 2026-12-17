@@ -510,7 +510,9 @@ pub(crate) fn render_sized_model_picker_trigger(
                 rgb(palette.fg2)
             })
             .when(!disabled, |d| {
-                d.cursor_pointer()
+                d.tab_index(0)
+                    .focus(|s| s.bg(rgb(palette.s3)))
+                    .cursor_pointer()
                     .on_click(move |ev, win, app| on_click(ev, win, app))
             })
             .child(

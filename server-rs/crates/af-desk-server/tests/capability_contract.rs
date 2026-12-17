@@ -91,6 +91,7 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.openai_responses",
     "providers.google_generate_content",
     "bots.memory_restore_review",
+    "personal_assist.reply_style",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[

@@ -37,6 +37,7 @@ import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.AgentFlowAppShell
 import com.agentflow.mobile.ui.BiometricAuthGate
+import com.agentflow.mobile.ui.components.ActivityDrawerHost
 import com.agentflow.mobile.ui.components.NotificationDeepLinkGateOverlay
 import com.agentflow.mobile.viewmodel.NotificationDeepLinkViewModel
 import dagger.hilt.android.AndroidEntryPoint
@@ -154,7 +155,7 @@ class MainActivity : FragmentActivity() {
 
             AgentFlowTheme(darkTheme = darkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    Box(modifier = shellModifier) {
+                    ActivityDrawerHost(blocked = isGateBlocking, modifier = shellModifier) {
                         AgentFlowAppShell(
                             incomingPairingUri = pendingPairingUri,
                             onPairingUriConsumed = {

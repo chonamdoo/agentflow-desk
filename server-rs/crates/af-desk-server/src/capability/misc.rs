@@ -310,6 +310,11 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: disabled,
     },
+    Row {
+        capability: Capability::PersonalAssistReplyStyle,
+        routes: &[route(Verb::Any, "/api/personal-assist/**")],
+        state: disabled,
+    },
 ];
 
 #[cfg(test)]

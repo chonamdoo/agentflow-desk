@@ -319,6 +319,14 @@ pub fn gate(
     }
 }
 
+pub(crate) fn capability_state(capability: Capability, probe: &ProbeCtx<'_>) -> State {
+    rows()
+        .find(|row| row.capability == capability)
+        .map_or(State::Unavailable(Reason::Disabled), |row| {
+            (row.state)(probe)
+        })
+}
+
 pub(crate) fn direct_api_runtime_unavailable(raw: &str) -> Option<(Capability, Reason)> {
     let capability = Capability::for_direct_api_runtime(raw)?;
     let state = rows()
