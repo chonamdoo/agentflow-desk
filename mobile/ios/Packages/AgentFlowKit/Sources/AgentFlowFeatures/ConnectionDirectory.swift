@@ -262,9 +262,12 @@ struct ChannelIndex {
     var order = Order.original
     var query = ""
 
+    var filtered: Bool {
+        group != .all || status != .all || source != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func resultTitle(count: Int, isComplete: Bool) -> String? {
         guard isComplete || count > 0 else { return nil }
-        let filtered = group != .all || status != .all || source != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let title = !isComplete ? "확인된 연결" : (filtered ? "검색 결과" : "전체 연결")
         return "\(title) · \(count)"
     }
@@ -326,7 +329,11 @@ private struct ChannelBrowser: View {
                 }
             }.padding(AgentFlowSpace.u4)
         }
+        .scrollDismissesKeyboard(.interactively)
         .screenBackground(AgentFlowPalette.resolved(for: scheme))
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
         .navigationTitle("연결 · 채널")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
@@ -341,31 +348,41 @@ private struct ChannelBrowser: View {
 
     @ViewBuilder private var search: some View {
         let entries = filters.filter(rows)
-        Text("연결 탐색").font(.title2.bold())
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                Text("연결 탐색").font(.headline).fixedSize()
+                Spacer()
+                browseActions.fixedSize()
+            }
+            VStack(alignment: .leading) {
+                Text("연결 탐색").font(.headline)
+                browseActions
+            }
+        }
         HStack {
-            Button("연결 관리") { filters = .management }
-            NavigationLink("MCP 추가") { ChannelGuide.manual }
-            Spacer()
-            Button { revision += 1 } label: { Image(systemName: "arrow.clockwise").frame(minWidth: AgentFlowComponentSize.controlMd, minHeight: AgentFlowComponentSize.controlMd) }
-                .accessibilityLabel("새로 고침").disabled(loading)
-        }.buttonStyle(.bordered)
-        WorkspaceSearchField(text: $filters.query, prompt: "이름 또는 설명 검색") {}
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: AgentFlowComponentSize.controlMd * 2.5))], alignment: .leading) {
-            picker("종류", $filters.group)
+            WorkspaceSearchField(text: $filters.query, prompt: "이름 또는 설명 검색") {}
             picker("정렬", $filters.order)
+        }
+        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+            picker("종류", $filters.group)
             picker("상태", $filters.status)
             picker("출처", $filters.source)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         if loading { ProgressView("연결 목록 확인 중") }
         ForEach(errors, id: \.self) { message in
             RefusalNoticeBanner(title: message, detail: "연결과 권한을 확인한 뒤 새로 고침을 누르세요.")
         }
         if !loading, let title = filters.resultTitle(count: entries.count, isComplete: errors.isEmpty) {
             Text(title)
-                .font(.subheadline.weight(.semibold))
+                .font(.body.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             if entries.isEmpty {
-                EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
+                if filters.filtered {
+                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
+                } else {
+                    EmptyStateCard(title: "연결 목록이 비어 있습니다", detail: "연결을 추가한 뒤 다시 불러오세요.", actionTitle: "새로 고침") { revision += 1 }
+                }
             }
         }
         ForEach(entries) { item in
@@ -375,6 +392,22 @@ private struct ChannelBrowser: View {
                 NavRowLabel(title: item.name, subtitle: "\(item.category.rawValue) · \(item.detail)").agentFlowCard()
             }.buttonStyle(TactileCardButtonStyle())
         }
+    }
+
+    private var browseActions: some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            Button("연결 관리") { filters = .management }
+                .buttonStyle(.bordered)
+            NavigationLink("MCP 추가") { ChannelGuide.manual }
+                .buttonStyle(.bordered)
+            Button { revision += 1 } label: {
+                Image(systemName: "arrow.clockwise")
+                    .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+            }
+            .accessibilityLabel("새로 고침")
+            .disabled(loading)
+        }
+        .font(.subheadline)
     }
 
     private func picker<T: CaseIterable & Hashable & RawRepresentable>(_ title: String, _ value: Binding<T>) -> some View where T.RawValue == String {
