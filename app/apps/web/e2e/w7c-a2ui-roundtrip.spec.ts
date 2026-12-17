@@ -79,6 +79,8 @@ test("bundled v1.0 bot form keeps server values after reload without sending a s
   await expect(input).toHaveValue("전시 일정");
   await page.reload();
   await expect(input).toHaveValue("전시 일정");
+  await expect(input).toBeEditable();
+  await expect(page.locator('[data-slot="genui-form"] button[type="submit"]')).toBeEnabled();
   await expect(page.getByTestId("bot-inline-approvals")).toHaveCount(0);
   expect(submissions).toEqual([]);
   await page.screenshot({ path: test.info().outputPath("bundled-form-replay.png") });

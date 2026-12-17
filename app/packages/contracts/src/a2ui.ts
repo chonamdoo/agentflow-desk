@@ -581,7 +581,7 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
     if (rejected.has(surfaceId)) continue;
     const dataModel = creating ? env.payload.dataModel : undefined;
     const batch =
-      env.kind === "updateComponents" || (creating && env.payload.components !== undefined)
+      creating && env.payload.components !== undefined
         ? readComponentBatch(env.payload.components)
         : undefined;
     if (
@@ -604,10 +604,10 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
       surfaces.set(surfaceId, state);
     }
 
-    if (batch) {
-      for (const [id, node] of batch) state.components.set(id, node);
-    }
     if (creating) {
+      if (batch) {
+        for (const [id, node] of batch) state.components.set(id, node);
+      }
       if (dataModel !== undefined) state.dataModel = { ...dataModel };
       if (typeof env.payload.root === "string" && env.payload.root.trim().length > 0) {
         state.root = env.payload.root.trim();
@@ -619,6 +619,12 @@ export function reduceA2UiMessages(messages: readonly unknown[]): {
       }
       if (typeof env.payload.kind === "string") {
         state.kindHint = env.payload.kind;
+      }
+    } else if (env.kind === "updateComponents") {
+      const list = Array.isArray(env.payload.components) ? env.payload.components : [];
+      for (const rawNode of list) {
+        const node = normalizeA2UiComponentNode(rawNode);
+        if (node) state.components.set(node.id, node);
       }
     } else if (env.kind === "updateDataModel") {
       // Security boundary: updateDataModel mutates values ONLY and can never modify components.

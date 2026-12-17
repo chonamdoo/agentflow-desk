@@ -307,6 +307,55 @@ describe("A2UI v1.0 finalized protocol & catalog contract", () => {
     }
   });
 
+  it("keeps a legacy split card usable after a malformed update", () => {
+    const surfaceId = "legacy-card";
+    const update = (text: string) => ({
+      version: "0.9.1",
+      updateComponents: { surfaceId, components: [{ id: "root", component: "Text", text }] },
+    });
+    const history = [
+      { version: "0.9.1", createSurface: { surfaceId } },
+      update("첫 안내"),
+      { version: "0.9.1", updateComponents: { surfaceId, components: [null] } },
+    ];
+    const read = (messages: readonly unknown[]) =>
+      reduceA2UiMessages(messages).surfaces.get(surfaceId)?.components[0]?.props.text;
+    expect(read(history)).toBe("첫 안내");
+    expect(read([...history, update("두 번째 안내")])).toBe("두 번째 안내");
+    const mixed = {
+      version: "0.9.1",
+      updateComponents: {
+        surfaceId,
+        components: [
+          { id: "root", component: "Text", text: "안내 변경" },
+          null,
+          { id: "root", component: "Text", text: "최종 안내" },
+        ],
+      },
+    };
+    expect(read([...history, mixed])).toBe("최종 안내");
+  });
+
+  it("keeps nested input values intact when replaying a bundled card after an update", () => {
+    const surfaceId = "nested";
+    const dataModel = { form: { topic: "전시 일정" } };
+    const initial = {
+      version: "1.0",
+      createSurface: {
+        surfaceId,
+        dataModel,
+        components: [{ id: "root", component: "Text", text: "일정" }],
+      },
+    };
+    const update = { updateDataModel: { surfaceId, path: "/form/topic", value: "수정한 안건" } };
+    const surface = reduceA2UiMessages([initial, update]).surfaces.get(surfaceId);
+    expect(surface?.dataModel).toEqual({ form: { topic: "수정한 안건" } });
+    expect(dataModel.form.topic).toBe("전시 일정");
+    expect(reduceA2UiMessages([initial]).surfaces.get(surfaceId)?.dataModel).toEqual({
+      form: { topic: "전시 일정" },
+    });
+  });
+
   it("ensures updateDataModel only updates values and cannot alter component structure", () => {
     const compiled = compileGenUiBlockToA2UiSurface("surf_dm", {
       kind: "progress_group",
