@@ -572,6 +572,7 @@ impl Directory {
 /// Modal dialog for searching across all session transcripts with project, provider, and kind filters.
 pub struct GlobalSearchModal {
     recall: recall::Recall,
+    memory_change_pending: bool,
     pub focus_handle: FocusHandle,
     cursor_blink: CursorBlink,
     scroll_handle: ScrollHandle,
@@ -636,6 +637,7 @@ impl GlobalSearchModal {
             directory: None,
             callbacks,
             recall: Default::default(),
+            memory_change_pending: false,
             click_probe: None,
         }
     }
@@ -1285,9 +1287,14 @@ impl GlobalSearchModal {
             cx.stop_propagation();
             return;
         }
-        if self.directory.is_none() && self.handle_recall_key(event, cx) {
-            cx.stop_propagation();
-            return;
+        if self.directory.is_none() {
+            if self.handle_recall_key(event, cx) {
+                cx.stop_propagation();
+                return;
+            }
+            if self.recall.open() {
+                return;
+            }
         }
         if let Some(directory) = &self.directory {
             match key {

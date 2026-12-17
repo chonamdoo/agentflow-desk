@@ -1104,6 +1104,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_revoke_accepts_only_the_requested_revoked_memory() {
+        for (id, status, ok) in [
+            ("m1", "active", false),
+            ("m2", "revoked", false),
+            ("m1", "revoked", true),
+        ] {
+            let body = json!({"alreadyRevoked":false,"memory":{
+                "memoryId":id,"approvedBy":"owner","sourceSessionId":"s1","sourceItemId":"i1",
+                "contentRevision":1,"contentSha256":"ab".repeat(32),"targetKind":"new_session",
+                "visibilityScope":"private_session","pinned":false,"approvedAt":"2026-12-12",
+                "status":status,"updatedAt":"2026-12-12"
+            }});
+            let (url, rx) = spawn_one_shot_server("application/json", body.to_string()).await;
+            let client = DeskClient::new(DeskConfig::new(&url, "tok-123456").unwrap()).unwrap();
+            assert_eq!(client.revoke_recall_memory("m1").await.is_ok(), ok);
+            assert!(
+                rx.await
+                    .unwrap()
+                    .starts_with("POST /api/recall/memories/m1/revoke ")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recall_approval_checks_exact_source_and_sends_only_the_reference() {
         let private = "example-private-origin";
         let digest = crate::digest::sha256_hex(private.as_bytes());

@@ -145,6 +145,7 @@ impl BackendController {
                         .filter(|client| {
                             backend.connection_generation() == intent.generation
                                 && client.gate().connection_cycle() == cycle
+                                && intent.recall_allowed(cycle)
                                 && !client.gate().is_revoked()
                         })
                         .cloned()
@@ -178,6 +179,13 @@ impl BackendController {
                                     || message.contains("invalid_effort")
                                     || message.contains("subscription model")) =>
                             {
+                                if backend.connection_generation() != intent.generation
+                                    || client.gate().connection_cycle() != cycle
+                                    || client.gate().is_revoked()
+                                    || !intent.recall_allowed(cycle)
+                                {
+                                    return Err(SendFailure::ConnectionChanged);
+                                }
                                 client
                                     .send_session_message_with_recall(
                                         sid,

@@ -16,8 +16,10 @@ pub(super) struct Recall {
     host: Option<Host>,
     page: Option<Page>,
     request: Option<Arc<()>>,
+    completed: Option<&'static str>,
 }
 
+#[derive(Clone)]
 struct Host {
     backend: Arc<BackendController>,
     pane: Entity<ThreadPane>,
@@ -29,7 +31,51 @@ struct Host {
     memory: bool,
 }
 
+fn selection(
+    quotes: Vec<QuoteRef>,
+    excluded: Vec<String>,
+) -> Result<Option<RecallSelection>, &'static str> {
+    if quotes.is_empty() && excluded.is_empty() {
+        return Ok(None);
+    }
+    let mut nonce = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| "요청 번호를 만들 수 없어요.")?;
+    RecallSelection::new(
+        format!("mac-{:032x}", u128::from_le_bytes(nonce)),
+        quotes,
+        excluded,
+    )
+    .map(Some)
+    .map_err(|_| "선택할 수 있는 기억 수를 확인하세요.")
+}
+
+fn without_revoked(current: &RecallSelection, id: &str) -> Option<RecallSelection> {
+    let excluded = current
+        .exclusions()
+        .iter()
+        .filter(|s| *s != id)
+        .cloned()
+        .collect();
+    selection(current.quotes().to_vec(), excluded).unwrap_or_default()
+}
+
 impl Host {
+    fn remove_revoked(&self, id: &str, cx: &mut App) {
+        if self.client(cx).is_none() {
+            return;
+        }
+        self.pane.update(cx, |pane, cx| {
+            if let Some(current) = pane.recall_selection()
+                && current.exclusions().iter().any(|s| s == id)
+            {
+                let next = without_revoked(current, id);
+                pane.remove_revoked_recall(next, cx);
+            }
+        });
+    }
+
     fn client(&self, cx: &App) -> Option<DeskClient> {
         let pane = self.pane.read(cx);
         if pane.send_connection() != Some(self.generation) || pane.draft_origin() != self.origin {
@@ -81,9 +127,6 @@ impl Operation {
                 .map(Page::Memories),
             Self::Revoke(id) => {
                 let result = client.revoke_recall_memory(&id).await?;
-                if result.memory.memory_id != id || result.memory.status != MemoryStatus::Revoked {
-                    return Err(DeskError::Protocol("unexpected recall status".into()));
-                }
                 Ok(Page::Notice(if result.already_revoked {
                     "이미 철회한 기억이에요."
                 } else {
@@ -187,6 +230,9 @@ impl GlobalSearchModal {
             .map(|c| c.gate().connection_cycle());
         let origin = pane.read(cx).draft_origin();
         let (quote, memory) = capabilities(caps);
+        pane.update(cx, |pane, cx| {
+            pane.sync_recall_access(cycle, quote, memory, cx)
+        });
         self.recall = Recall {
             host: Some(Host {
                 backend,
@@ -204,11 +250,23 @@ impl GlobalSearchModal {
 
     pub(crate) fn check_recall_access(
         &mut self,
+        backend: &BackendController,
+        pane: &Entity<ThreadPane>,
         caps: Option<&Capabilities>,
         cx: &mut Context<Self>,
     ) {
+        let (quote, memory) = capabilities(caps);
+        let cycle = pane
+            .read(cx)
+            .send_connection()
+            .and_then(|g| backend.client_for_view(g))
+            .filter(|c| !c.gate().is_revoked())
+            .map(|c| c.gate().connection_cycle());
+        pane.update(cx, |pane, cx| {
+            pane.sync_recall_access(cycle, quote, memory, cx)
+        });
         if let Some(host) = &self.recall.host
-            && (capabilities(caps) != (host.quote, host.memory) || host.client(cx).is_none())
+            && ((quote, memory) != (host.quote, host.memory) || host.client(cx).is_none())
         {
             self.recall = Recall::default();
             cx.notify();
@@ -222,7 +280,7 @@ impl GlobalSearchModal {
     }
 
     fn perform(&mut self, operation: Operation, cx: &mut Context<Self>) {
-        if self.recall.request.is_some() {
+        if self.memory_change_pending || self.recall.request.is_some() {
             return;
         }
         self.debounce_task = None;
@@ -234,6 +292,13 @@ impl GlobalSearchModal {
             self.notice(offline_search_error_message(), cx);
             return;
         };
+        let revoked = match &operation {
+            Operation::Revoke(id) => Some((host.clone(), id.clone())),
+            _ => None,
+        };
+        let changing = matches!(operation, Operation::Approve(_) | Operation::Revoke(_));
+        self.memory_change_pending = changing;
+        self.recall.completed = None;
         let task = host.backend.runtime.spawn(operation.run(client));
         let key = Arc::new(());
         self.recall.request = Some(key.clone());
@@ -244,6 +309,15 @@ impl GlobalSearchModal {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if changing {
+                    this.memory_change_pending = false;
+                    if result.as_ref().is_ok_and(|outcome| outcome.is_ok())
+                        && let Some((host, id)) = &revoked
+                    {
+                        host.remove_revoked(id, cx);
+                    }
+                    cx.notify();
+                }
                 if !this
                     .recall
                     .request
@@ -264,6 +338,11 @@ impl GlobalSearchModal {
                     return;
                 }
                 this.recall.page = Some(match result {
+                    Ok(Ok(Page::Notice(message))) if changing => {
+                        this.list_memories(cx);
+                        this.recall.completed = Some(message);
+                        return;
+                    }
                     Ok(Ok(page)) => page,
                     Ok(Err(error)) => Page::Notice(detail(&error)),
                     Err(_) => Page::Notice(offline_search_error_message()),
@@ -318,23 +397,9 @@ impl GlobalSearchModal {
                 excluded.push(id);
             }
         }
-        let next = if excluded.is_empty() && quotes.is_empty() {
-            None
-        } else {
-            let mut nonce = [0u8; 16];
-            if SystemRandom::new().fill(&mut nonce).is_err() {
-                self.notice("요청 번호를 만들 수 없어요.", cx);
-                return;
-            }
-            let Ok(s) = RecallSelection::new(
-                format!("mac-{:032x}", u128::from_le_bytes(nonce)),
-                quotes,
-                excluded,
-            ) else {
-                self.notice("선택할 수 있는 기억 수를 확인하세요.", cx);
-                return;
-            };
-            Some(s)
+        let next = match selection(quotes, excluded) {
+            Ok(next) => next,
+            Err(message) => return self.notice(message, cx),
         };
         if !host.pane.update(cx, |pane, cx| {
             pane.choose_recall(host.generation, origin, next, cx)
@@ -362,6 +427,9 @@ impl GlobalSearchModal {
             .py(px(space::S2U));
         if h.client(cx).is_none() || self.gen_state.is_auth_revoked() {
             return Some(row.child(offline_search_error_message()));
+        }
+        if self.memory_change_pending {
+            return Some(row.child("승인 기억을 변경하고 있어요…"));
         }
         if h.quote {
             row = row.child(
@@ -405,18 +473,22 @@ impl GlobalSearchModal {
         let Some(host) = self.recall.host.as_ref() else {
             return false;
         };
-        if self.gen_state.is_auth_revoked() || !host.quote || host.client(cx).is_none() {
-            return self.recall.open();
+        if self.memory_change_pending
+            || self.gen_state.is_auth_revoked()
+            || !host.quote
+            || host.client(cx).is_none()
+            || mods.platform
+            || mods.control
+            || mods.shift
+            || event.is_held
+        {
+            return false;
         }
         match self.recall.page.as_ref() {
-            None if choose => {
-                if !event.is_held {
-                    self.owner_page(None, cx);
-                }
-            }
+            None if choose => self.owner_page(None, cx),
             None => return false,
             Some(Page::Hits(results)) if !results.hits.is_empty() => {
-                if matches!(key, "up" | "down") {
+                if !mods.alt && matches!(key, "up" | "down") {
                     let delta = if key == "up" { -1 } else { 1 };
                     self.selected_index = self
                         .selected_index
@@ -425,11 +497,7 @@ impl GlobalSearchModal {
                     self.reveal_selected_hit();
                     cx.notify();
                 } else if key == "enter"
-                    && !event.is_held
                     && !mods.alt
-                    && !mods.control
-                    && !mods.platform
-                    && !mods.shift
                     && let Some(hit) = results.hits.get(self.selected_index)
                 {
                     self.perform(
@@ -439,6 +507,8 @@ impl GlobalSearchModal {
                         ),
                         cx,
                     );
+                } else {
+                    return false;
                 }
             }
             Some(Page::Source(_))
@@ -451,7 +521,7 @@ impl GlobalSearchModal {
             {
                 self.use_source(false, cx);
             }
-            _ => {}
+            _ => return false,
         }
         true
     }
@@ -617,6 +687,9 @@ impl GlobalSearchModal {
                         .read(cx)
                         .recall_selection()
                         .map_or(&[][..], |s| s.exclusions());
+                    if let Some(message) = self.recall.completed {
+                        body = body.child(message);
+                    }
                     if result.items.is_empty() {
                         body = body.child("승인한 기억이 없어요.");
                     }
@@ -720,6 +793,20 @@ impl GlobalSearchModal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recall_revocation_removes_only_selected_id_and_rotates_request_key() {
+        let selected = selection(vec![], vec!["m1".into(), "m2".into()])
+            .unwrap()
+            .unwrap();
+        let kept = without_revoked(&selected, "m1").unwrap();
+        assert_eq!(kept.exclusions(), ["m2"]);
+        assert_ne!(
+            serde_json::to_value(&selected).unwrap()["clientMessageId"],
+            serde_json::to_value(&kept).unwrap()["clientMessageId"]
+        );
+        assert!(without_revoked(&kept, "m2").is_none());
+    }
 
     #[test]
     fn recall_timestamp_matches_local_clock_and_handles_invalid_payload() {

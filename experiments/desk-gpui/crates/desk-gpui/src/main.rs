@@ -13936,7 +13936,12 @@ impl DeskApp {
             .and_then(|snap| snap.capabilities.clone());
         let caps_for_panes = self.capabilities.clone();
         self.global_search_modal.update(cx, |m, cx| {
-            m.check_recall_access(caps_for_panes.as_ref(), cx);
+            m.check_recall_access(
+                &self.backend,
+                &self.thread_pane,
+                caps_for_panes.as_ref(),
+                cx,
+            );
         });
         self.settings_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);

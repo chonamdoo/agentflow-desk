@@ -3106,7 +3106,7 @@ impl ThreadPane {
     }
 
     pub fn suspend_send(&mut self) {
-        self.outbox.recall = None;
+        self.outbox.sync_recall(None, false, false);
         self.send_ready = false;
         self.displayed_session_id = None;
         self.items.clear();
@@ -3125,7 +3125,7 @@ impl ThreadPane {
         }
         self.send_ready = true;
         if self.outbox.generation != generation {
-            self.outbox.recall = None;
+            self.outbox.sync_recall(None, false, false);
         }
         self.outbox.generation = generation;
         if self.send_server.as_ref() == Some(&server) && self.outbox.active.is_some() {
@@ -3803,8 +3803,29 @@ impl ThreadPane {
         self.on_toggle_diff = on_toggle_diff;
     }
 
+    pub(crate) fn sync_recall_access(
+        &mut self,
+        cycle: Option<u64>,
+        quote: bool,
+        memory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.outbox.sync_recall(cycle, quote, memory) {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn recall_selection(&self) -> Option<&desk_protocol::recall::RecallSelection> {
         self.outbox.recall.as_ref()
+    }
+
+    pub(crate) fn remove_revoked_recall(
+        &mut self,
+        remaining: Option<desk_protocol::recall::RecallSelection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.outbox.recall = remaining;
+        cx.notify();
     }
 
     pub(crate) fn choose_recall(

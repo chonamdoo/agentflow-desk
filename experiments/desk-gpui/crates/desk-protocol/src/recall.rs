@@ -320,6 +320,11 @@ impl DeskClient {
 
     pub async fn revoke_recall_memory(&self, memory_id: &str) -> Result<RevokedMemory, DeskError> {
         let url = self.recall_url("api/recall/memories", &[memory_id, "revoke"])?;
-        self.post_url_json(url, &serde_json::json!({})).await
+        let response: RevokedMemory = self.post_url_json(url, &serde_json::json!({})).await?;
+        if response.memory.memory_id != memory_id || response.memory.status != MemoryStatus::Revoked
+        {
+            return Err(DeskError::Protocol("unexpected recall status".into()));
+        }
+        Ok(response)
     }
 }
