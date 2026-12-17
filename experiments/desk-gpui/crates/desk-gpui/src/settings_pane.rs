@@ -3537,6 +3537,93 @@ impl SettingsPane {
         col
     }
 
+    pub(crate) fn render_primary_roles(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let roles = [
+            (
+                "orchestrator",
+                "총괄",
+                "홈에서 여러 프로젝트의 요청을 조율합니다.",
+            ),
+            (
+                "pm",
+                "프로젝트 매니저",
+                "프로젝트별 계획과 작업을 잇습니다.",
+            ),
+        ];
+        self.render_role_rows(palette, "역할별 기본 모델", roles, cx)
+    }
+
+    fn render_role_rows(
+        &self,
+        palette: &'static ThemePalette,
+        title: &'static str,
+        roles: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut roles_card = div().flex().flex_col().w_full().gap(px(space::S3U)).child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.running))
+                .child(title),
+        );
+        for (role, label, help) in roles {
+            let def = self.settings.providers.role_defaults(role);
+            let prov_label = if def.provider == "auto" {
+                "자동".to_string()
+            } else {
+                def.provider.clone()
+            };
+            let model_label = def.model.clone().unwrap_or_else(|| "기본 모델".to_string());
+            roles_card = roles_card.child(
+                Self::render_setting_row(
+                    palette,
+                    label,
+                    Some(help.to_string()),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            Self::render_action_button(
+                                format!("settings-role-prov-{role}"),
+                                format!("프로바이더: {prov_label}"),
+                                false,
+                                palette,
+                                move |this, _, cx| this.cycle_role_provider(role, cx),
+                                cx,
+                            )
+                            .tab_index(0)
+                            .focus(|style| style.border_color(palette.active_border())),
+                        )
+                        .when(def.provider != "auto", |d| {
+                            d.child(
+                                Self::render_action_button(
+                                    format!("settings-role-model-{role}"),
+                                    format!("모델: {model_label}"),
+                                    false,
+                                    palette,
+                                    move |this, _, cx| this.cycle_role_model(role, cx),
+                                    cx,
+                                )
+                                .tab_index(0)
+                                .focus(|style| style.border_color(palette.active_border())),
+                            )
+                        }),
+                )
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .pb(px(space::S3U)),
+            );
+        }
+        roles_card
+    }
+
     fn render_models_tab(
         &mut self,
         palette: &'static ThemePalette,
@@ -3546,60 +3633,12 @@ impl SettingsPane {
     ) -> gpui::Div {
         let mut col = render_section_stack();
 
-        let mut roles_card = Self::render_section_card(
+        let mut roles_card = self.render_role_rows(
             palette,
-            "역할별 기본 프로바이더 · 모델",
-            Some("각 역할의 기본 모델과 한도 도달 시 자동 전환 정책을 설정합니다."),
+            "코딩 세션과 자동 전환",
+            [("agent", "코딩 에이전트", "새 코딩 세션의 기본값")],
+            cx,
         );
-        for (role, label, help) in [
-            (
-                "orchestrator",
-                "총괄(Orchestrator)",
-                "프로젝트 전체를 조율하는 진입 창구",
-            ),
-            (
-                "pm",
-                "프로젝트 매니저(PM)",
-                "프로젝트별 분류, 계획 및 후속 처리",
-            ),
-            ("agent", "코딩 에이전트", "새 코딩 세션의 기본값"),
-        ] {
-            let def = self.settings.providers.role_defaults(role);
-            let prov_label = if def.provider == "auto" {
-                "자동".to_string()
-            } else {
-                def.provider.clone()
-            };
-            let model_label = def.model.clone().unwrap_or_else(|| "기본 모델".to_string());
-            roles_card = roles_card.child(Self::render_setting_row(
-                palette,
-                label,
-                Some(help.to_string()),
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(Self::render_action_button(
-                        format!("settings-role-prov-{role}"),
-                        format!("프로바이더: {prov_label}"),
-                        false,
-                        palette,
-                        move |this, _, cx| this.cycle_role_provider(role, cx),
-                        cx,
-                    ))
-                    .when(def.provider != "auto", |d| {
-                        d.child(Self::render_action_button(
-                            format!("settings-role-model-{role}"),
-                            format!("모델: {model_label}"),
-                            false,
-                            palette,
-                            move |this, _, cx| this.cycle_role_model(role, cx),
-                            cx,
-                        ))
-                    }),
-            ));
-        }
         let mut failover_toggles = div()
             .flex()
             .flex_wrap()

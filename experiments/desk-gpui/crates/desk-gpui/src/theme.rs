@@ -423,6 +423,7 @@ pub mod channels_ops {
 }
 
 pub mod settings_layout {
+    pub const NAVIGATION_WIDTH_PX: f32 = 272.0;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 

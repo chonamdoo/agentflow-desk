@@ -355,7 +355,7 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     },
     SettingsLink {
         group: "작업 공간",
-        title: "모델과 계정",
+        title: "모델 · 계정",
         detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
     },
@@ -2323,6 +2323,8 @@ pub struct DeskApp {
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
+    subscription_focus: subscription_rail::SubscriptionFocus,
+    subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
@@ -5124,6 +5126,8 @@ impl DeskApp {
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
+            subscription_anchor: Default::default(),
+            subscription_focus: subscription_rail::SubscriptionFocus::new(cx),
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -5296,6 +5300,12 @@ impl DeskApp {
             cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
         ];
 
+        cx.observe(&app.task_pane, |this, _, cx| {
+            if this.center_mode == CenterMode::Settings {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&app.bots_pane, |this, _, cx| {
             this.sync_bot_usage(cx);
         })
@@ -6784,6 +6794,8 @@ impl DeskApp {
     }
 
     fn choose_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.provider_accounts_state.accounts_collapsed =
+            page == SettingsPage::Native(SettingsTab::Models);
         self.settings_page = page;
         self.settings_scroll.set_offset(Point::default());
         self.pending_settings_focus = true;
@@ -6892,7 +6904,7 @@ impl DeskApp {
         let b_cr_save = backend.clone();
         let b_cr_floor = backend.clone();
         let b_cr_accounts = backend.ui_tx.clone();
-        cx.new(|cx| {
+        let pane = cx.new(|cx| {
             let mut pane = SettingsPane::new(
                 cx,
                 factory_stop,
@@ -7014,7 +7026,16 @@ impl DeskApp {
             }));
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane
+        });
+        cx.observe(&pane, |this, _, cx| {
+            if this.center_mode == CenterMode::Settings
+                && this.settings_page == SettingsPage::Native(SettingsTab::Models)
+            {
+                cx.notify();
+            }
         })
+        .detach();
+        pane
     }
 
     fn new_account_modal(
@@ -12359,6 +12380,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenAddAccountModal(connection) => {
+                self.provider_accounts_state.accounts_collapsed = false;
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();
@@ -13065,6 +13087,7 @@ impl DeskApp {
                 }
             }
             BackendMsg::ProviderAccountSearch(action) => {
+                self.provider_accounts_state.accounts_collapsed = false;
                 let clear_requested = matches!(action, ProviderAccountSearchAction::ClearQuery);
                 let should_focus =
                     apply_account_search_action(&mut self.provider_account_search_state, action);
@@ -14922,13 +14945,22 @@ impl DeskApp {
 
     fn workspace_rail_width(&self, viewport: f32) -> f32 {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
-        if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
+        if matches!(
+            self.center_mode,
+            CenterMode::Home | CenterMode::Project | CenterMode::Settings
+        ) {
             let visible = if viewport < DESKTOP_RAIL_MIN {
                 self.narrow_start_rail_expanded
             } else {
                 self.show_sidebar
             };
-            if visible { rail_width(viewport) } else { 0. }
+            if !visible {
+                0.
+            } else if self.center_mode == CenterMode::Settings {
+                theme::settings_layout::NAVIGATION_WIDTH_PX
+            } else {
+                rail_width(viewport)
+            }
         } else if self.show_sidebar {
             SIDEBAR_WIDTH_PX
         } else {
@@ -14937,9 +14969,11 @@ impl DeskApp {
     }
 
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
-            && f32::from(window.viewport_size().width)
-                < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
+        if matches!(
+            self.center_mode,
+            CenterMode::Home | CenterMode::Project | CenterMode::Settings
+        ) && f32::from(window.viewport_size().width)
+            < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
         } else {
@@ -18228,23 +18262,41 @@ impl DeskApp {
         wrapper
     }
 
-    fn render_settings_body(
+    fn render_settings_navigation(
         &self,
         palette: &'static ThemePalette,
-        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let page = self.settings_page;
-        let current = SETTINGS_LINKS
-            .iter()
-            .find(|link| link.page == page)
-            .expect("settings page");
         let mut nav = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(space::S1U))
-            .p(px(space::S3U));
+            .p(px(space::S3U))
+            .border_t_1()
+            .border_color(rgba(palette.line))
+            .child(
+                ui_components::render_secondary_button(
+                    "settings-workspace",
+                    "작업으로 돌아가기",
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_session_submode(this.last_workspace_mode, window, cx);
+                })),
+            )
+            .child(
+                div()
+                    .pt(px(space::S2U))
+                    .text_size(px(type_scale::BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("설정"),
+            )
+            .child(
+                ui_components::render_secondary_button("settings-rail-find", "설정 검색", palette)
+                    .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
+            );
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
             desk_protocol::CapabilityId::AfParallelReview,
@@ -18279,11 +18331,13 @@ impl DeskApp {
                     .rounded(px(radius::MD))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(if page == link.page {
-                        palette.action_fg
+                        palette.running
                     } else {
                         palette.fg
                     }))
-                    .when(page == link.page, |d| d.bg(rgb(palette.action_bg)))
+                    .when(page == link.page, |d| {
+                        d.bg(palette.tint_bg(palette.running))
+                    })
                     .when(page != link.page, |d| d.hover(|s| s.bg(rgb(palette.s2))))
                     .focus(|s| s.border_1().border_color(palette.active_border()))
                     .cursor_pointer()
@@ -18299,6 +18353,20 @@ impl DeskApp {
                     .child(link.title),
             );
         }
+        nav
+    }
+
+    fn render_settings_body(
+        &self,
+        palette: &'static ThemePalette,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let page = self.settings_page;
+        let current = SETTINGS_LINKS
+            .iter()
+            .find(|link| link.page == page)
+            .expect("settings page");
         let heading = div()
             .w_full()
             .flex_shrink_0()
@@ -18309,12 +18377,14 @@ impl DeskApp {
             .p(px(space::S3U))
             .border_b_1()
             .border_color(rgba(palette.line))
-            .child(
-                ui_components::render_secondary_button("settings-back", "돌아가기", palette)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.switch_session_submode(this.last_workspace_mode, window, cx);
-                    })),
-            )
+            .when(self.workspace_rail_width(viewport_width) == 0., |row| {
+                row.child(
+                    ui_components::render_secondary_button("settings-back", "돌아가기", palette)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_session_submode(this.last_workspace_mode, window, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -18322,12 +18392,18 @@ impl DeskApp {
                     .truncate()
                     .text_color(rgb(palette.fg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} · {}", current.group, current.title)),
+                    .child(if page == SettingsPage::Native(SettingsTab::Models) {
+                        format!("설정 / {}", current.group)
+                    } else {
+                        format!("{} · {}", current.group, current.title)
+                    }),
             )
-            .child(
-                ui_components::render_secondary_button("settings-find", "설정 검색", palette)
-                    .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
-            );
+            .when(self.workspace_rail_width(viewport_width) == 0., |row| {
+                row.child(
+                    ui_components::render_secondary_button("settings-find", "설정 검색", palette)
+                        .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
+                )
+            });
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let theme_label = match self.theme_mode {
             ThemeMode::Dark => "다크 모드",
@@ -18413,8 +18489,37 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::H2))
+                            .font_weight(FontWeight::BOLD)
+                            .child(current.title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::BODY))
+                            .text_color(rgb(palette.fg2))
+                            .pb(px(space::S4U))
+                            .child("기본 모델, 프로바이더와 계정 전환"),
+                    )
+                    .child(
+                        self.settings_pane
+                            .update(cx, |pane, cx| pane.render_primary_roles(palette, cx)),
+                    )
+                    .child(
+                        div()
+                            .pt(px(space::S3U))
+                            .text_size(px(type_scale::BODY))
+                            .text_color(rgb(palette.running))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("계정"),
+                    )
+                    .children(self.settings_subscriptions(palette, cx))
+                    .child(self.render_account_controls(view_generation, palette, cx))
+                    .when(self.provider_accounts_state.show_accounts(), |d| {
+                        d.child(self.provider_account_search_input.clone())
+                    })
                     .child(card)
-                    .child(self.provider_account_search_input.clone())
             });
 
         let connections_card = (page == SettingsPage::Connections).then(|| {
@@ -18911,18 +19016,6 @@ impl DeskApp {
             })
             .children(agent_config_card)
             .children(provider_accounts_section)
-            .when(page == SettingsPage::Native(SettingsTab::Models), |body| {
-                body.child(
-                    ui_components::render_secondary_button(
-                        "settings-image-model",
-                        "이미지 생성 모델과 품질",
-                        palette,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.choose_settings_page(SettingsPage::Native(SettingsTab::Media), cx);
-                    })),
-                )
-            })
             .children(connections_card)
             .children(mobile_pairing_card)
             .when(page == SettingsPage::Native(SettingsTab::General), |body| {
@@ -19148,7 +19241,6 @@ impl DeskApp {
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
-        let wide = viewport_width >= SIDEBAR_WIDTH_PX * 4.0;
         div()
             .flex_1()
             .min_w_0()
@@ -19165,7 +19257,9 @@ impl DeskApp {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    if this.settings_pane.read(cx).app_update.guide_open {
+                    if this.dismiss_subscription(window) {
+                        cx.notify();
+                    } else if this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
                     } else {
@@ -19180,32 +19274,7 @@ impl DeskApp {
                 }
             }))
             .child(heading)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .when(wide, |row| {
-                        row.child(
-                            div()
-                                .w(px(SIDEBAR_WIDTH_PX))
-                                .flex_shrink_0()
-                                .min_h_0()
-                                .h_full()
-                                .flex()
-                                .flex_col()
-                                .border_r_1()
-                                .border_color(rgba(palette.line))
-                                .child(render_block_scroll_viewport(
-                                    "settings-navigation",
-                                    &self.settings_navigation_scroll,
-                                    nav,
-                                )),
-                        )
-                    })
-                    .child(render_fill_column().child(scroll)),
-            )
+            .child(render_fill_column().child(scroll))
     }
 
     fn is_workflow_chat(&self) -> bool {
@@ -19488,7 +19557,7 @@ impl DeskApp {
                 format!("원격 · {dest}")
             }
         } else {
-            status_bar_connection_copy(has_error, self.is_standalone_server).to_string()
+            status_bar_connection_copy(has_error).to_owned()
         };
         let working_count = self.total_working_count();
 
@@ -19751,27 +19820,29 @@ fn build_status_bar_element(
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::legacy::PX7))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .size(px(space::legacy::PX6_5))
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T10_5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_secondary))
-                                .whitespace_nowrap()
-                                .child(status_copy),
-                        ),
-                )
+                .when(!status_copy.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::legacy::PX7))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .size(px(space::legacy::PX6_5))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_secondary))
+                                    .whitespace_nowrap()
+                                    .child(status_copy),
+                            ),
+                    )
+                })
                 .child(meters_strip)
                 .child(refresh_btn)
                 .child(active_usage_btn),
@@ -19925,11 +19996,24 @@ fn resolve_context_label(
     }
 }
 
-fn status_bar_connection_copy(has_error: bool, _is_standalone: bool) -> &'static str {
+fn status_bar_connection_copy(has_error: bool) -> &'static str {
     if has_error {
         "다시 연결 중…"
     } else {
-        "연결됨"
+        ""
+    }
+}
+
+fn status_bar_height(
+    has_notice: bool,
+    confirm_count: usize,
+    working_count: usize,
+    has_meters: bool,
+) -> f32 {
+    if has_notice || confirm_count > 0 || working_count > 0 || has_meters {
+        STATUS_BAR_HEIGHT_PX
+    } else {
+        0.
     }
 }
 
@@ -20736,7 +20820,9 @@ impl Render for DeskApp {
 
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
-        let subscriptions = if rail_width > 0. {
+        let models_open = self.center_mode == CenterMode::Settings
+            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
+        let subscriptions = if rail_width > 0. || models_open {
             subscription_rail::groups(
                 &self.provider_accounts_state,
                 &mut meters,
@@ -20749,7 +20835,20 @@ impl Render for DeskApp {
             Vec::new()
         };
         let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
+        let footer_height = status_bar_height(
+            self.server_error.is_some()
+                || !self.surface_state.connection.connected
+                || self.connection_mode.is_remote()
+                || self.bots_estop
+                || self.surface_state.show_quarantine_banner()
+                || self.surface_state.show_boot_hold_banner()
+                || self.refreshing_usage,
+            confirm_count,
+            self.total_working_count(),
+            !meters.is_empty(),
+        );
         if self.root_modal_open()
+            || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || self
                 .open_subscription
                 .as_ref()
@@ -20760,7 +20859,7 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.open_subscription.take().is_some() {
+                if event.keystroke.key == "escape" && this.dismiss_subscription(window) {
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -20768,9 +20867,23 @@ impl Render for DeskApp {
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
-                    && this.starter_surface_visible(cx)
                     && !this.root_modal_open()
                 {
+                    if this.open_subscription.is_some() {
+                        this.subscription_focus.cycle(window, tab_mods.shift);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let models = this.center_mode == CenterMode::Settings
+                        && this.settings_page == SettingsPage::Native(SettingsTab::Models)
+                        && this.settings_focus.contains_focused(window, cx)
+                        && this.settings_pane.read(cx).active_field.is_none();
+                    if !models
+                        && !this.starter_surface_visible(cx)
+                        && !this.subscription_focus.rail_focused(window)
+                    {
+                        return;
+                    }
                     if event.keystroke.modifiers.shift {
                         window.focus_prev();
                     } else {
@@ -20914,7 +21027,25 @@ impl Render for DeskApp {
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .child(div().min_h_0().flex_1().child(self.task_pane.clone()))
+                                .child(div().min_h_0().flex_1().child(
+                                    if self.center_mode == CenterMode::Settings {
+                                        let navigation =
+                                            self.render_settings_navigation(palette, cx);
+                                        self.task_pane.update(cx, |pane, cx| {
+                                            pane.render_sidebar(
+                                                window,
+                                                cx,
+                                                Some((
+                                                    navigation,
+                                                    self.settings_navigation_scroll.clone(),
+                                                )),
+                                            )
+                                            .into_any_element()
+                                        })
+                                    } else {
+                                        self.task_pane.clone().into_any_element()
+                                    },
+                                ))
                                 .when(!subscriptions.is_empty(), |column| {
                                     column.child(self.subscription_strip(
                                         &subscriptions,
@@ -20927,10 +21058,19 @@ impl Render for DeskApp {
                     })
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette, confirm_count, viewport_width, meters, cx));
+            .when(footer_height > 0., |root| {
+                root.child(self.render_status_bar(
+                    palette,
+                    confirm_count,
+                    viewport_width,
+                    meters,
+                    cx,
+                ))
+            });
         if let Some(key) = &self.open_subscription {
             root = root.child(self.subscription_popup(
                 key.selected(&subscriptions, visible),
+                footer_height,
                 palette,
                 window,
                 cx,
@@ -21036,7 +21176,7 @@ impl Render for DeskApp {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(STATUS_BAR_HEIGHT_PX + space::S3U))
+                    .bottom(px(footer_height + space::S3U))
                     .right(px(space::S4U))
                     .child(render_failover_toast(
                         toast,
@@ -22097,12 +22237,25 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_and_diff_visibility_rules_match_adr0005_defaults() {
-        assert_eq!(status_bar_connection_copy(false, true), "연결됨");
-        assert_eq!(status_bar_connection_copy(false, false), "연결됨");
-        assert_eq!(status_bar_connection_copy(true, true), "다시 연결 중…");
-        assert_eq!(status_bar_connection_copy(true, false), "다시 연결 중…");
+    fn status_bar_releases_idle_space_and_preserves_actionable_states() {
+        assert_eq!(status_bar_connection_copy(false), "");
+        assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
+        assert_eq!(status_bar_height(false, 0, 0, false), 0.);
+        for (notice, inbox, working, meters) in [
+            (true, 0, 0, false),
+            (false, 1, 0, false),
+            (false, 0, 1, false),
+            (false, 0, 0, true),
+        ] {
+            assert_eq!(
+                status_bar_height(notice, inbox, working, meters),
+                STATUS_BAR_HEIGHT_PX
+            );
+        }
+    }
 
+    #[test]
+    fn diff_visibility_rules_match_adr0005_defaults() {
         assert!(should_show_diff_after_load(true, None, 0));
         assert!(should_show_diff_after_load(true, Some(false), 0));
         assert!(!should_show_diff_after_load(false, None, 0));

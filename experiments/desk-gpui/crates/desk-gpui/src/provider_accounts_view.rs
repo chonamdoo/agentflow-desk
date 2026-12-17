@@ -273,6 +273,7 @@ impl AccountFailoverSettings {
 
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
+    pub accounts_collapsed: bool,
     pub registry: ProviderRegistry,
     pub installed_providers: Vec<ProviderInfo>,
     pub disabled_providers: Vec<String>,
@@ -298,6 +299,7 @@ pub struct ProviderAccountsViewState {
 impl Default for ProviderAccountsViewState {
     fn default() -> Self {
         Self {
+            accounts_collapsed: false,
             registry: ProviderRegistry::default(),
             installed_providers: Vec::new(),
             disabled_providers: Vec::new(),
@@ -370,6 +372,16 @@ pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> Strin
 }
 
 impl ProviderAccountsViewState {
+    pub fn show_accounts(&self) -> bool {
+        !self.accounts_collapsed || self.account_feedback_visible()
+    }
+
+    pub fn account_feedback_visible(&self) -> bool {
+        self.error_message.is_some()
+            || self.login_command.is_some()
+            || self.probing_account_id.is_some()
+    }
+
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
@@ -2446,8 +2458,8 @@ fn render_provider_accounts_settings_observed_internal(
         .flex()
         .flex_col()
         .gap(px(space::S3_5U))
+        .when(state.show_accounts(), |d| d.child(accounts_card))
         .child(providers_card)
-        .child(accounts_card)
         .child(failover_card)
 }
 
@@ -2806,6 +2818,24 @@ mod tests {
             make("agy", "Antigravity", &["antigravity"]),
             make("gemini", "Gemini", &[]),
         ])
+    }
+
+    #[test]
+    fn subscription_rail_compact_management_keeps_errors_and_live_checks_visible() {
+        let mut state = ProviderAccountsViewState {
+            accounts_collapsed: true,
+            ..Default::default()
+        };
+        assert!(!state.show_accounts());
+        state.error_message = Some("failed".into());
+        assert!(state.show_accounts());
+        state.error_message = None;
+        state.probing_account_id = Some("probe".into());
+        assert!(state.show_accounts());
+        state.probing_account_id = None;
+        assert!(!state.show_accounts());
+        state.accounts_collapsed = false;
+        assert!(state.show_accounts());
     }
 
     #[test]
