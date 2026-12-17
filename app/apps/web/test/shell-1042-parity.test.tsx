@@ -64,6 +64,10 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
       withRouter: true,
     });
 
+    expect((await screen.findByTestId("sidebar-home")).closest("a")?.getAttribute("href")).toBe(
+      "/",
+    );
+    expect(screen.getByTestId("sidebar-inbox").closest("a")?.getAttribute("href")).toBe("/inbox");
     const schedulesIcon = await screen.findByTestId("sidebar-schedules");
     expect(schedulesIcon.closest("a")?.getAttribute("href")).toBe("/schedules");
     expect(screen.getByTestId("sidebar-tree-root").textContent).toContain("일정");

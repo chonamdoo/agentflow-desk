@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Home,
   Link2,
+  type LucideIcon,
   MessagesSquare,
   Search,
   Sparkles,
@@ -86,43 +87,24 @@ export function WorkspaceLinks({
 }) {
   const { t, lang } = useI18n();
   const work = lang === "ko" ? "작업 흐름" : "Workflows";
-  const entries = [
-    { to: "/", Icon: Home, label: t("nav.home"), id: "sidebar-home" },
-    { to: "/inbox", Icon: CheckCircle2, label: t("nav.inbox"), id: "sidebar-inbox" },
-    { to: "/channels", Icon: Link2, label: t("nav.channels") },
-    { to: "/settings", Icon: MessagesSquare, label: work, id: "sidebar-workflows" },
-    { to: "/schedules", Icon: Calendar, label: t("nav.schedules"), id: "sidebar-schedules" },
-    {
-      to: "/health-studio",
-      Icon: Sparkles,
-      label: t("nav.healthStudio"),
-      id: "sidebar-health-studio",
-    },
-  ] as const;
-  const query = filter.trim().normalize().toLowerCase();
-  return entries
-    .filter(({ label }) => label.normalize().toLowerCase().includes(query))
-    .map(({ to, Icon, label, ...rest }) => (
-      <NavRow
-        key={to}
-        href={to === "/settings" ? "/settings#af-workflow" : to}
-        link={
-          to === "/settings"
-            ? {
-                to: "/settings/$section",
-                params: { section: "general" },
-                hash: "af-workflow",
-                replace: settings,
-              }
-            : { to }
-        }
+  const shared = { query: filter.trim().normalize().toLowerCase(), settings };
+  return (
+    <>
+      <WorkspaceLink
+        {...shared}
+        to="/"
+        icon={Home}
+        label={t("nav.home")}
+        data-testid="sidebar-home"
+      />
+      <WorkspaceLink
+        {...shared}
+        to="/inbox"
+        icon={CheckCircle2}
+        label={t("nav.inbox")}
+        data-testid="sidebar-inbox"
       >
-        <Icon
-          className="size-[var(--sz-icon-md)] shrink-0 text-muted-foreground"
-          data-testid={!settings && "id" in rest ? rest.id : undefined}
-        />
-        <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
-        {to === "/inbox" && totalConfirmCount > 0 && (
+        {totalConfirmCount > 0 && (
           <span
             data-testid="sidebar-inbox-total-badge"
             className="flex h-[var(--lh-ui)] min-w-[var(--lh-ui)] shrink-0 items-center justify-center rounded-full bg-[var(--needs)] px-[var(--s1_5u)] font-mono text-[length:var(--t-3xs)] font-semibold text-[var(--action-ink)] tabular-nums"
@@ -130,6 +112,71 @@ export function WorkspaceLinks({
             {totalConfirmCount}
           </span>
         )}
-      </NavRow>
-    ));
+      </WorkspaceLink>
+      <WorkspaceLink {...shared} to="/channels" icon={Link2} label={t("nav.channels")} />
+      <WorkspaceLink
+        {...shared}
+        to="/settings"
+        icon={MessagesSquare}
+        label={work}
+        data-testid="sidebar-workflows"
+      />
+      <WorkspaceLink
+        {...shared}
+        to="/schedules"
+        icon={Calendar}
+        label={t("nav.schedules")}
+        data-testid="sidebar-schedules"
+      />
+      <WorkspaceLink
+        {...shared}
+        to="/health-studio"
+        icon={Sparkles}
+        label={t("nav.healthStudio")}
+        data-testid="sidebar-health-studio"
+      />
+    </>
+  );
+}
+
+function WorkspaceLink({
+  query,
+  settings,
+  to,
+  icon: Icon,
+  label,
+  "data-testid": testId,
+  children,
+}: {
+  query: string;
+  settings: boolean;
+  to: "/" | "/inbox" | "/channels" | "/settings" | "/schedules" | "/health-studio";
+  icon: LucideIcon;
+  label: string;
+  "data-testid"?: string;
+  children?: ReactNode;
+}) {
+  if (!label.normalize().toLowerCase().includes(query)) return null;
+  return (
+    <NavRow
+      href={to === "/settings" ? "/settings#af-workflow" : to}
+      link={
+        to === "/settings"
+          ? {
+              to: "/settings/$section",
+              params: { section: "general" },
+              hash: "af-workflow",
+              replace: settings,
+            }
+          : { to }
+      }
+    >
+      <Icon
+        className="size-[var(--sz-icon-md)] shrink-0 text-muted-foreground"
+        data-testid={settings ? undefined : testId}
+      />
+      <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
+      {children}
+    </NavRow>
+  );
 }
