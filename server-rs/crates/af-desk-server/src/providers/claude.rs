@@ -1686,7 +1686,13 @@ pub(crate) fn parse_claude_output(stdout: &str, result: Option<&Value>) -> Parse
                 } else {
                     &["result"]
                 };
-                keys.iter().find_map(|key| non_empty_trimmed(v.get(*key)))
+                keys.iter()
+                    .find_map(|key| non_empty_trimmed(v.get(*key)))
+                    .or_else(|| {
+                        v.get("structured_output")
+                            .filter(|out| out.is_object())
+                            .map(Value::to_string)
+                    })
             })
             .unwrap_or_default(),
         resume_token: result
