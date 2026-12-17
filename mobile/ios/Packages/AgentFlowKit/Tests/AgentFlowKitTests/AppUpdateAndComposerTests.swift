@@ -881,6 +881,42 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes() {
+        let maximumSide = AgentFlowComponentSize.composerButton - AgentFlowSpace.u2_5 * 2
+        for name in ["laptopcomputer", "stop.circle", "exclamationmark.circle", "line.3.horizontal", "plus", "arrow.up"] {
+            for size in [DynamicTypeSize.large, .accessibility5] {
+                let icon = ShellActionSymbol(name, size: AgentFlowComponentSize.composerButton)
+                    .environment(\.dynamicTypeSize, size)
+                let frame = NSHostingView(rootView: icon).fittingSize
+                XCTAssertEqual(frame.width, maximumSide, accuracy: 0.5, name)
+                XCTAssertEqual(frame.height, maximumSide, accuracy: 0.5, name)
+            }
+        }
+    }
+
+    @MainActor
+    func testCompactRoomPromptKeepsRunningModeAndPrioritizesOwnerQuestion() {
+        for (mode, title) in [(RoomSendMode.steer, "방향 추가"), (.stopAndSend, "중단 후 전송"), (.queue, "대기열 추가")] {
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: true, sendMode: mode), title)
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: true, isRunning: true, sendMode: mode), "답변 입력")
+            XCTAssertEqual(RoomDetailView.compactComposerPlaceholder(hasPendingAskOwner: false, isRunning: false, sendMode: mode), "메시지 입력")
+        }
+    }
+
+    func testComposerGrowsCompleteLinesWithinAvailableHeight() {
+        let standard = ComposerTextMetrics()
+        XCTAssertEqual(standard.lineCount, ComposerLayoutMetrics.visibleLines)
+        XCTAssertEqual(standard.lineHeight, ComposerLayoutMetrics.inputMinHeight)
+        for size in [AgentFlowTypeSize.title, AgentFlowTypeSize.display, AgentFlowComponentSize.controlLg] {
+            let enlarged = ComposerTextMetrics(size: size)
+            XCTAssertGreaterThan(enlarged.lineHeight, standard.lineHeight)
+            XCTAssertGreaterThanOrEqual(enlarged.lineCount, 1)
+            XCTAssertLessThanOrEqual(enlarged.lineHeight * CGFloat(enlarged.lineCount), ComposerLayoutMetrics.inputMaxHeight)
+            XCTAssertGreaterThan(enlarged.lineHeight * CGFloat(enlarged.lineCount + 1), ComposerLayoutMetrics.inputMaxHeight)
+        }
+    }
+
+    @MainActor
     func testCommonComposerActionRowKeepsSelectionByToolsAcrossWidths() throws {
         for theme in [ColorScheme.light, .dark] {
             for width in [CGFloat(240), 320, 390, 768] {

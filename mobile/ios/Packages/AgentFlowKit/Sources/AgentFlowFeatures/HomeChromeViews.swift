@@ -21,20 +21,19 @@ struct HomeTopChrome: View {
         HStack(spacing: AgentFlowSpace.u2) {
             Button(action: onOpenDrawer) {
                 ZStack(alignment: .topTrailing) {
-                    Image(systemName: "line.3.horizontal")
-                        .font(AgentFlowFont.ui.weight(.medium))
+                    ShellActionSymbol("line.3.horizontal", size: AgentFlowComponentSize.iconMd)
                         .foregroundStyle(palette.fg)
                         .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                         .contentShape(Rectangle())
                     if hasAttentionDot || estopActive {
                         Circle()
                             .fill(estopActive ? palette.failed : palette.needs)
-                            .frame(width: 8, height: 8)
+                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
                             .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
-                            .offset(x: -1, y: 1)
+                            .offset(x: -AgentFlowBorder.hairline, y: AgentFlowBorder.hairline)
                     }
                 }
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
                 .contentShape(Circle())
             }
             .buttonStyle(TactilePillButtonStyle())
@@ -72,7 +71,7 @@ struct HomeTopChrome: View {
             }
 
             Button(action: onTapPill) {
-                Image(systemName: estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
+                ShellActionSymbol(estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
                     .foregroundStyle(palette.fg)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     .background(palette.s2, in: Circle())

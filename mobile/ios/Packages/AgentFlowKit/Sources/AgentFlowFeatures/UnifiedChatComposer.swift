@@ -85,7 +85,7 @@ enum ComposerLayoutMetrics {
     static let minHeight = AgentFlowLayout.composerHeight
     static let radius = AgentFlowRadius.lg
     static let inputFontSize = AgentFlowTypeSize.body
-    static let inputMinHeight: CGFloat = 24
+    static let inputMinHeight = AgentFlowSpace.u6
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
@@ -96,25 +96,35 @@ enum ComposerLayoutMetrics {
     static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
 
+struct ComposerTextMetrics {
+    var size = ComposerLayoutMetrics.inputFontSize
+
+    var lineHeight: CGFloat {
+        ceil(ComposerLayoutMetrics.inputMinHeight * size / ComposerLayoutMetrics.inputFontSize)
+    }
+
+    var lineCount: Int {
+        min(ComposerLayoutMetrics.visibleLines, max(1, Int(ComposerLayoutMetrics.inputMaxHeight / lineHeight)))
+    }
+}
+
 private struct ComposerTypography: ViewModifier {
+    let metrics: ComposerTextMetrics
+
     func body(content: Content) -> some View {
         let field = content
-            .font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular))
+            .font(.system(size: metrics.size, weight: .regular))
             .padding(.horizontal, AgentFlowSpace.u1)
         if #available(iOS 26, macOS 26, *) {
-            field.lineHeight(.exact(points: ComposerLayoutMetrics.inputMinHeight))
+            field.lineHeight(.exact(points: metrics.lineHeight))
         } else {
-            field.modifier(ComposerFallbackTypography())
+            field.modifier(ComposerFallbackTypography(metrics: metrics))
         }
     }
 }
 
 struct ComposerFallbackTypography: ViewModifier {
-    #if os(macOS)
-    private static let naturalHeight = NSHostingView(
-        rootView: Text("Ag").font(.system(size: ComposerLayoutMetrics.inputFontSize, weight: .regular)).fixedSize()
-    ).fittingSize.height
-    #endif
+    var metrics = ComposerTextMetrics()
 
     private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
         leading / 2
@@ -122,11 +132,11 @@ struct ComposerFallbackTypography: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        let natural = UIFont.systemFont(ofSize: ComposerLayoutMetrics.inputFontSize).lineHeight
+        let natural = UIFont.systemFont(ofSize: metrics.size).lineHeight
         #else
-        let natural = Self.naturalHeight
+        let natural = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: metrics.size))
         #endif
-        let leading = max(0, ComposerLayoutMetrics.inputMinHeight - natural)
+        let leading = max(0, metrics.lineHeight - natural)
         content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
     }
 }
@@ -191,6 +201,9 @@ struct ComposerCandidateList: View {
 }
 
 struct UnifiedChatComposer: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var scaledInputSize = ComposerLayoutMetrics.inputFontSize
+    private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var voiceController = ComposerVoiceController()
@@ -211,6 +224,8 @@ struct UnifiedChatComposer: View {
     #endif
     @Binding var text: String
     let placeholder: String
+    let compactPlaceholder: String
+    private var prompt: String { dynamicTypeSize.isAccessibilitySize ? compactPlaceholder : placeholder }
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
@@ -240,6 +255,7 @@ struct UnifiedChatComposer: View {
     init(
         text: Binding<String>,
         placeholder: String,
+        compactPlaceholder: String = "메시지 입력",
         isSending: Bool,
         canSend: Bool,
         isInputDisabled: Bool = false,
@@ -268,6 +284,7 @@ struct UnifiedChatComposer: View {
     ) {
         self._text = text
         self.placeholder = placeholder
+        self.compactPlaceholder = compactPlaceholder
         self.isSending = isSending
         self.canSend = canSend
         self.isInputDisabled = isInputDisabled
@@ -562,7 +579,9 @@ struct UnifiedChatComposer: View {
     private func composerTextField(palette: AgentFlowPalette) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             SelectableComposerTextField(
+                textMetrics: textMetrics,
                 placeholder: placeholder,
+                prompt: prompt,
                 text: $text,
                 isFocused: isFocused,
                 isInputDisabled: isInputDisabled,
@@ -576,7 +595,7 @@ struct UnifiedChatComposer: View {
                 onSubmit: submitWithVoiceStop
             )
         } else {
-            TextField(placeholder, text: $text, prompt: Text(placeholder).foregroundColor(palette.fg3), axis: .vertical)
+            TextField(placeholder, text: $text, prompt: Text(prompt).foregroundColor(palette.fg3), axis: .vertical)
                 .textFieldStyle(.plain)
                 .focusEffectDisabled(true)
                 .focused(isFocused)
@@ -589,7 +608,7 @@ struct UnifiedChatComposer: View {
                     voiceController.handleManualEdit(updatedText: updated)
                 }
                 .composerDisabled(isInputDisabled)
-                .modifier(ComposerTypography())
+                .modifier(ComposerTypography(metrics: textMetrics))
                 .foregroundStyle(palette.fg)
                 .frame(
                     maxWidth: .infinity,
@@ -597,6 +616,7 @@ struct UnifiedChatComposer: View {
                     alignment: .topLeading
                 )
                 .clipped()
+                .accessibilityLabel(Text(placeholder))
                 .accessibilityIdentifier(textFieldIdentifier)
         }
     }
@@ -604,12 +624,12 @@ struct UnifiedChatComposer: View {
     @ViewBuilder
     private func composerInputField(palette: AgentFlowPalette) -> some View {
         Text(text.isEmpty ? " " : text)
-            .lineLimit(ComposerLayoutMetrics.visibleLines)
-            .modifier(ComposerTypography())
+            .lineLimit(textMetrics.lineCount)
+            .modifier(ComposerTypography(metrics: textMetrics))
             .frame(
                 maxWidth: .infinity,
-                minHeight: ComposerLayoutMetrics.inputMinHeight,
-                maxHeight: ComposerLayoutMetrics.inputMaxHeight,
+                minHeight: textMetrics.lineHeight,
+                maxHeight: textMetrics.lineHeight * CGFloat(textMetrics.lineCount),
                 alignment: .topLeading
             )
             .fixedSize(horizontal: false, vertical: true)
@@ -618,7 +638,6 @@ struct UnifiedChatComposer: View {
             .accessibilityHidden(true)
             .overlay(alignment: .topLeading) {
                 composerTextField(palette: palette)
-                    .padding(.horizontal, AgentFlowSpace.u1)
             }
             .background(
                 GeometryReader { proxy in
@@ -870,8 +889,7 @@ struct UnifiedChatComposer: View {
                 onStop()
             } label: {
                 ComposerCircleFace(fill: isDark ? palette.s2 : palette.action) {
-                    Image(systemName: "stop.fill")
-                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                    ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
                         .foregroundStyle(isDark ? palette.fg : palette.actionInk)
                 }
             }
@@ -896,8 +914,7 @@ struct UnifiedChatComposer: View {
                             .controlSize(.small)
                             .tint(canSend ? palette.actionInk : palette.fg3)
                     } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: AgentFlowComponentSize.iconLg, weight: .semibold))
+                        ShellActionSymbol("arrow.up", weight: .semibold)
                             .foregroundStyle(canSend ? palette.actionInk : palette.fg3)
                     }
                 }
@@ -1040,7 +1057,9 @@ struct UnifiedChatComposer: View {
 
 @available(iOS 18.0, macOS 15.0, *)
 private struct SelectableComposerTextField: View {
+    let textMetrics: ComposerTextMetrics
     let placeholder: String
+    let prompt: String
     @Binding var text: String
     var isFocused: FocusState<Bool>.Binding
     let isInputDisabled: Bool
@@ -1054,7 +1073,7 @@ private struct SelectableComposerTextField: View {
     @State private var appliedCursorToken: Int = 0
 
     var body: some View {
-        TextField(placeholder, text: $text, selection: $textSelection, prompt: Text(placeholder).foregroundColor(placeholderColor), axis: .vertical)
+        TextField(placeholder, text: $text, selection: $textSelection, prompt: Text(prompt).foregroundColor(placeholderColor), axis: .vertical)
             .textFieldStyle(.plain)
             .focusEffectDisabled(true)
             .focused(isFocused)
@@ -1077,7 +1096,7 @@ private struct SelectableComposerTextField: View {
                 textSelection = TextSelection(insertionPoint: text.endIndex)
             }
             .composerDisabled(isInputDisabled)
-            .modifier(ComposerTypography())
+            .modifier(ComposerTypography(metrics: textMetrics))
             .foregroundStyle(foregroundColor)
             .frame(
                 maxWidth: .infinity,
@@ -1085,6 +1104,7 @@ private struct SelectableComposerTextField: View {
                 alignment: .topLeading
             )
             .clipped()
+            .accessibilityLabel(Text(placeholder))
             .accessibilityIdentifier(textFieldIdentifier)
     }
 }
