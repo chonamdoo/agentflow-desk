@@ -341,6 +341,11 @@ public struct SettingsView: View {
                         clientOverride: recallClient
                     )
                 }
+                if page == .flow, let controls {
+                    WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
+                        controls.onSelectPage?(.connectors)
+                    }.id(DirectoryScope(connection.state))
+                }
                 if page == nil || page == .flow {
                     SettingsBrowseSectionView(
                         hasQa: onOpenQa != nil,

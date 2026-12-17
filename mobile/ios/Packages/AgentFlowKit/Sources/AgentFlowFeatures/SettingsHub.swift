@@ -235,8 +235,6 @@ struct PreferenceControls: View {
         case .bots:
             Button("봇 목록 열기") { router.botsPath.removeAll(); router.selectedTab = .bots }
             Button("봇 카탈로그") { router.push(.botCatalog) }
-        case .flow:
-            Button("예약 작업") { router.push(.schedules) }
         case .device:
             let installed = InstalledAppIdentity.current()
             Button {
@@ -251,7 +249,7 @@ struct PreferenceControls: View {
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("settings-device-app-updates")
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
-        case .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory:
+        case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory:
             EmptyView()
         }
     }
