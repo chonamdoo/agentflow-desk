@@ -140,6 +140,7 @@ final class FourTabShellLayoutTests: XCTestCase {
                 assertIntrinsicLayoutFitsWidth(
                     EvidenceListView(
                         board: board,
+                        selectedProjectId: .constant(nil),
                         projects: projects,
                         connection: connection,
                         qaPendingCount: unread,

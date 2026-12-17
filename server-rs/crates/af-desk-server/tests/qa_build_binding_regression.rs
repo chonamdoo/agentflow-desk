@@ -795,35 +795,65 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
     )
     .await;
 
+    let mut accepted = Vec::new();
     for (plat, expected_sha) in [("android", &expected_android), ("ios", &expected_ios)] {
         let (job, rid, lid, att) = claim_and_start_job(port, "node-c", plat).await;
         assert_eq!(rid, "req-ctrl-b");
         assert_eq!(job["expectedArtifactSha256"], *expected_sha);
-        let (st_rep, rep) = send_json(
-            port,
-            "POST",
-            &format!("/api/qa-node/jobs/{rid}/{plat}/{att}/report"),
-            Some(&json!({
-                "requestId": rid,
-                "platform": plat,
-                "attempt": att,
-                "leaseId": lid,
-                "nodeId": "node-c",
-                "deviceId": format!("node-c-{plat}"),
-                "verdict": "PASS",
-                "builtCommitSha": commit_b,
-                "checkoutSha": commit_b,
-                "artifactSha256": expected_sha,
-                "installedSha256": expected_sha,
-                "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
-                "requiredTestIds": ["smoke.launch", "smoke.sync"],
-                "tests": [
-                    { "id": "smoke.launch", "status": "PASS", "deviceId": format!("node-c-{plat}") },
-                    { "id": "smoke.sync", "status": "PASS", "deviceId": format!("node-c-{plat}") }
-                ]
-            })),
-        )
-        .await;
+        let path = format!("/api/qa-node/jobs/{rid}/{plat}/{att}/report");
+        let report = json!({
+            "afRun": "run-ctrl-b",
+            "requestId": rid,
+            "platform": plat,
+            "attempt": att,
+            "leaseId": lid,
+            "nodeId": "node-c",
+            "deviceId": format!("node-c-{plat}"),
+            "verdict": "PASS",
+            "builtCommitSha": commit_b,
+            "checkoutSha": commit_b,
+            "artifactSha256": expected_sha,
+            "installedSha256": expected_sha,
+            "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": format!("node-c-{plat}") },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": format!("node-c-{plat}") }
+            ]
+        });
+        let request_path = format!("/api/qa/requests/{rid}");
+        let (status, before) = send_json(port, "GET", &request_path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(find_attempt(&before, plat, att)["state"], "running");
+        for (field, value, status, code) in [
+            (
+                "nodeId",
+                "node-other",
+                StatusCode::FORBIDDEN,
+                "lease_owner_mismatch",
+            ),
+            (
+                "afRun",
+                "run-other",
+                StatusCode::CONFLICT,
+                "report_target_mismatch",
+            ),
+        ] {
+            let mut foreign = report.clone();
+            foreign[field] = json!(value);
+            for route in [path.as_str(), "/api/qa-node/report"] {
+                let (actual, error) = send_json(port, "POST", route, Some(&foreign)).await;
+                assert_eq!(actual, status, "{plat} {route} {field}: {error}");
+                assert_eq!(error["error"]["code"], code);
+                let (actual, after) = send_json(port, "GET", &request_path, None).await;
+                assert_eq!(actual, StatusCode::OK);
+                assert_eq!(
+                    before["attempts"], after["attempts"],
+                    "{plat} {route} {field}"
+                );
+            }
+        }
+        let (st_rep, rep) = send_json(port, "POST", &path, Some(&report)).await;
         assert_eq!(st_rep, StatusCode::OK);
         assert_eq!(rep["state"], "reported");
         assert_eq!(rep["verdict"], "PASS");
@@ -831,6 +861,7 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
         assert_eq!(rep["bindingChain"]["expectedArtifactSha256"], *expected_sha);
         assert_eq!(rep["isAfRunDone"], false);
         assert_eq!(rep["result"]["isAfRunDone"], false);
+        accepted.push((plat, att, report));
     }
 
     let (st_get, req_ctrl) = send_json(port, "GET", "/api/qa/requests/req-ctrl-b", None).await;
@@ -839,6 +870,28 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
     let summary = summary_from_http_request(&req_ctrl);
     assert_eq!(summary.overall.verdict, QaOverallVerdict::Pass);
     assert!(!summary.is_af_run_done);
+
+    for (plat, previous, mut report) in accepted {
+        let rerun_path = format!("/api/qa/requests/req-ctrl-b/jobs/{plat}/rerun");
+        let (status, _) = send_json(port, "POST", &rerun_path, Some(&json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, rid, lease, attempt) = claim_and_start_job(port, "node-c", plat).await;
+        assert_eq!(rid, "req-ctrl-b");
+        assert_eq!(attempt, previous + 1);
+        report["attempt"] = json!(attempt);
+        report["leaseId"] = json!(lease);
+        let path = format!("/api/qa-node/jobs/{rid}/{plat}/{attempt}/report");
+        let (status, blocked) = send_json(port, "POST", &path, Some(&report)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blocked["verdict"], "BLOCKED");
+        assert_eq!(blocked["reasonCode"], "binding_mismatch");
+        assert_eq!(blocked["bindingChain"]["matched"], false);
+
+        let (status, saved) = send_json(port, "GET", "/api/qa/requests/req-ctrl-b", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(find_attempt(&saved, plat, previous)["verdict"], "PASS");
+        assert_eq!(find_attempt(&saved, plat, attempt)["verdict"], "BLOCKED");
+    }
 
     state.db.as_ref().expect("db").close().expect("close db");
     task.abort();

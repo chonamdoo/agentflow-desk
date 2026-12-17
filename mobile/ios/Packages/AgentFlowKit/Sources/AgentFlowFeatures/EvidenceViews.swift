@@ -19,7 +19,9 @@ public struct EvidenceListView: View {
     private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
-    @State private var selectedProjectId: String?
+    @Binding private var selectedProjectId: String?
+    private let work: Bool
+    private let projectListWidth: CGFloat?
     @State private var page = ProjectPage.overview
     @State private var choosing = false
     @State private var searching = false
@@ -28,7 +30,9 @@ public struct EvidenceListView: View {
 
     public init(
         board: BoardStore,
-        workProjectId: String? = nil,
+        selectedProjectId: Binding<String?>,
+        work: Bool = false,
+        layout: AgentFlowTabLayout = .phone,
         projects: ProjectsStore? = nil,
         connection: ConnectionStore,
         qaPendingCount: Int = 0,
@@ -40,8 +44,10 @@ public struct EvidenceListView: View {
         onPair: @escaping () -> Void
     ) {
         self.board = board
-        _selectedProjectId = State(initialValue: workProjectId)
-        _page = State(initialValue: workProjectId == nil ? .overview : .tasks)
+        _selectedProjectId = selectedProjectId
+        self.work = work
+        projectListWidth = work ? nil : layout.projectListWidth
+        _page = State(initialValue: work ? .tasks : .overview)
         self.projects = projects
         self.connection = connection
         self.qaPendingCount = qaPendingCount
@@ -64,6 +70,53 @@ public struct EvidenceListView: View {
                 ? selected
                 : nil
         }
+        HStack(spacing: 0) {
+            if activeSelection == nil || projectListWidth != nil {
+                pane(selection: nil, projects: projectItems, runs: allRuns, palette: palette)
+                    .frame(width: projectListWidth)
+            }
+            if projectListWidth != nil {
+                Divider().overlay(palette.line)
+            }
+            if let activeSelection {
+                pane(selection: activeSelection, projects: projectItems, runs: allRuns, palette: palette)
+                    .id(activeSelection)
+            } else if projectListWidth != nil {
+                Color.clear
+            }
+        }
+        .screenBackground(palette)
+        #if os(iOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #endif
+        .sheet(isPresented: $choosing) {
+            if let projects {
+                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false, allowsAll: !work) { project in
+                    select(project)
+                }
+            }
+        }
+        .sheet(isPresented: $searching) {
+            if let projects, let onOpenSession {
+                TranscriptSearch(store: projects, connection: connection) { session, project in
+                    searching = false
+                    onOpenSession(session, project)
+                }
+            }
+        }
+        .onChange(of: DirectoryScope(connection.state)) { _, _ in
+            choosing = false
+            searching = false
+            searchQuery = ""
+        }
+    }
+
+    private func pane(
+        selection activeSelection: String?,
+        projects projectItems: [ProjectSummary],
+        runs allRuns: [BoardCard],
+        palette: AgentFlowPalette
+    ) -> some View {
         let selectedProject = activeSelection.flatMap { selected in
             projectItems.first { $0.id == selected }
         }
@@ -84,36 +137,42 @@ public struct EvidenceListView: View {
             }
         let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
-        VStack(spacing: 0) {
-            AgentFlowMobileHeader(
-                title: selectedProject?.name ?? "프로젝트 목록",
-                leading: {
-                    if activeSelection != nil {
-                        AgentFlowCircleIconButton(systemName: "arrow.left", accessibilityLabel: "전체 목록") {
-                            select(nil)
+        return VStack(spacing: 0) {
+            if projectListWidth == nil || activeSelection == nil {
+                AgentFlowMobileHeader(
+                    title: selectedProject?.name ?? "프로젝트 목록",
+                    leading: {
+                        if activeSelection != nil || work {
+                            AgentFlowCircleIconButton(
+                                systemName: "arrow.left",
+                                accessibilityLabel: work ? "뒤로" : "전체 목록",
+                                accessibilityIdentifier: "project-detail-back"
+                            ) {
+                                select(nil)
+                            }
+                        } else if projects != nil {
+                            AgentFlowCircleIconButton(
+                                systemName: "folder",
+                                accessibilityLabel: "프로젝트 선택 · \(projectItems.count)개"
+                            ) {
+                                choosing = true
+                            }
+                        } else {
+                            Color.clear.frame(width: 44, height: 44)
                         }
-                    } else if projects != nil {
-                        AgentFlowCircleIconButton(
-                            systemName: "folder",
-                            accessibilityLabel: "프로젝트 선택 · \(projectItems.count)개"
-                        ) {
-                            choosing = true
+                    },
+                    trailing: {
+                        if onOpenSession != nil, projects != nil {
+                            AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "전체 검색") {
+                                searching = true
+                            }
+                            .keyboardShortcut("k")
+                        } else {
+                            Color.clear.frame(width: 44, height: 44)
                         }
-                    } else {
-                        Color.clear.frame(width: 44, height: 44)
                     }
-                },
-                trailing: {
-                    if onOpenSession != nil, projects != nil {
-                        AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "전체 검색") {
-                            searching = true
-                        }
-                        .keyboardShortcut("k")
-                    } else {
-                        Color.clear.frame(width: 44, height: 44)
-                    }
-                }
-            )
+                )
+            }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if connection.state.activeProfile == nil {
@@ -124,7 +183,7 @@ public struct EvidenceListView: View {
                             action: onPair
                         )
                     } else {
-                        if let projError = projects?.state.errorMessage {
+                        if let projError = projects?.state.errorMessage, activeSelection == nil || projectListWidth == nil {
                             RefusalNoticeBanner(title: "프로젝트를 불러오지 못했습니다", detail: projError)
                         }
 
@@ -162,7 +221,7 @@ public struct EvidenceListView: View {
                             .onTapGesture { searchFocused = true }
                         }
 
-                        if projects != nil {
+                        if projects != nil, activeSelection == nil || projectListWidth == nil {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 if activeSelection != nil {
                                     Button { choosing = true } label: {
@@ -238,6 +297,7 @@ public struct EvidenceListView: View {
                                         onNewSession: onNewSession,
                                         page: $page
                                     )
+                                    .id(project.id)
                                 }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
@@ -296,7 +356,7 @@ public struct EvidenceListView: View {
                             }
                         }
 
-                        if page == .tasks && !issues.isEmpty {
+                        if activeSelection != nil && page == .tasks && !issues.isEmpty {
                             SectionHeading(text: "열린 이슈")
                             ForEach(issues) { issue in
                                 HStack(spacing: AgentFlowSpace.u3) {
@@ -343,34 +403,12 @@ public struct EvidenceListView: View {
                 projects?.send(.load)
             }
         }
-        .screenBackground(palette)
-        #if os(iOS)
-        .toolbar(.hidden, for: .navigationBar)
-        #endif
-        .sheet(isPresented: $choosing) {
-            if let projects {
-                ProjectChooser(store: projects, connection: connection, selected: activeSelection, home: false) { project in
-                    select(project)
-                }
-            }
-        }
-        .sheet(isPresented: $searching) {
-            if let projects, let onOpenSession {
-                TranscriptSearch(store: projects, connection: connection) { session, project in
-                    searching = false
-                    onOpenSession(session, project)
-                }
-            }
-        }
-        .onChange(of: connection.state.activeProfile?.id) { _, _ in select(nil) }
-        .onChange(of: projectItems) { _, items in
-            if let selectedProjectId, !items.contains(where: { $0.id == selectedProjectId }) { select(nil) }
-        }
     }
 
     private func select(_ project: ProjectSummary?) {
+        searchFocused = false
         selectedProjectId = project?.id
-        page = .overview
+        page = work ? .tasks : .overview
         if let project { projects?.send(.selectProject(project.id)) }
     }
 
@@ -386,6 +424,7 @@ public struct EvidenceListView: View {
                     if index > 0 {
                         AgentFlowGroupedRowDivider()
                     }
+                    let selected = projectListWidth != nil && project.id == selectedProjectId
                     Button { select(project) } label: {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: project.pinned == true ? "pin" : "folder")
@@ -421,6 +460,8 @@ public struct EvidenceListView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactileCardButtonStyle())
+                    .background(selected ? palette.tileBg : Color.clear)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("workspace-project-\(project.id)")
                 }
             }
