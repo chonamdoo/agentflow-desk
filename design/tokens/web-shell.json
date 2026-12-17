@@ -6,6 +6,10 @@
     "brandInset": 18,
     "logo": 30
   },
+  "mobileDrawer": {
+    "maxWidth": 300,
+    "viewportShare": 0.86
+  },
   "subscriptions": {
     "panelWidth": 352,
     "windowMinWidth": 136,

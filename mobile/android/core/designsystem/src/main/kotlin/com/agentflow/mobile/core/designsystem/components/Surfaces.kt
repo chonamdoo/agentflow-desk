@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
@@ -130,9 +132,6 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
 
 internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
     if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
-
-internal fun dockBottomPadding(navBarBottom: Dp): Dp =
-    navBarBottom.coerceAtLeast(AgentFlowDockMetrics.bottomInsetMin)
 
 @Composable
 fun BackHeader(
@@ -645,8 +644,7 @@ fun AgentFlowTabBar(
     val tokens = AgentFlowTokens.colors
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    val navBarBottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
-    val bottomGap = dockBottomPadding(navBarBottom)
+    val edges = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
     val showDock = visible && !imeVisible
 
     AnimatedVisibility(
@@ -662,12 +660,12 @@ fun AgentFlowTabBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
+                .windowInsetsPadding(edges.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
                 .padding(
                     start = AgentFlowDockMetrics.horizontalInset,
                     end = AgentFlowDockMetrics.horizontalInset,
                     top = 0.dp,
-                    bottom = bottomGap,
+                    bottom = AgentFlowDockMetrics.bottomGap,
                 ),
             contentAlignment = Alignment.Center,
         ) {

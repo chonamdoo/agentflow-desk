@@ -423,15 +423,15 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
 | `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
-| `factory_loop_model` | `3087e702f` | #1664 병합 대기 전 검증 조건 EVIDENCE 반영 |
+| `factory_loop_model` | `9b1b12025` | #1681 서명, PR, 기준 브랜치와 만료 검사 실패는 기존 EVIDENCE의 불일치 입력에 해당한다. CI 전이와 중단 순서는 유지한다. |
 | `failover_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 실행 중 계정 전환 유지 |
-| `resume_reseed_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 세션 복구 전이 유지 |
-| `stream_fanout_model` | `bfa3a9b51` | 방 종료 이후 진행 이벤트 억제를 기존 T2 및 종료 게이트에 대조 |
-| `session_failover_model` | `220d27386` | 동기화됨(#1439 `23aa2fa50` 같은 계정 `acceptEdits` 재시도 확인, 전이 변경 없음) |
-| `delegation_model` | `bfa3a9b51` | 바인딩 검사와 오류 변환 추가. 위임 경계 유지 |
-| `swarm_board_model` | `bfa3a9b51` | 오류 응답 변환 추가. 작업 할당 전이 유지 |
-| `policy_model` | `bfa3a9b51` | 실행 전 선택 거부와 오류 응답 추가. 정책 판정 유지 |
-| `project_materials_model` | `bfa3a9b51` | 바인딩 사전 검사 추가. 자료 처리 경로 유지 |
+| `resume_reseed_model` | `4abb62ac1` | #1687 메모리 유효성 함수의 공개 범위와 복원 API 시험 변경. 세션 재시드 전이는 유지한다. |
+| `stream_fanout_model` | `4abb62ac1` | #1687 메모리 함수의 공개 범위 변경. 이벤트 전달 경로는 유지한다. |
+| `session_failover_model` | `31888d57d` | #1685 사용률 값의 입력 형식 추가. 세션 전환 판정은 유지한다. |
+| `delegation_model` | `4abb62ac1` | #1687 메모리 복원 경로와 함수 공개 범위 변경. 위임 전이는 유지한다. |
+| `swarm_board_model` | `31888d57d` | #1685 사용률 입력 형식 추가. 슬롯과 임대 상태는 유지한다. |
+| `policy_model` | `31888d57d` | #1685 사용률 입력 형식 추가. 정책 판정 절차는 유지한다. |
+| `project_materials_model` | `4abb62ac1` | #1687 백업 메모리 복원 요청 추가. 프로젝트 자료 경로는 유지한다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

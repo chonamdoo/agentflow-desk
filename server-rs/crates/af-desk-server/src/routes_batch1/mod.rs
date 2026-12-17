@@ -53,6 +53,7 @@ pub async fn try_handle_batch1(
     method: &Method,
     decoded_path: &str,
     ctx: &Batch1Context<'_>,
+    setup: &crate::setup_status::SetupStatusCache,
 ) -> Option<Response<Full<Bytes>>> {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return None;
@@ -79,7 +80,7 @@ pub async fn try_handle_batch1(
         return inbox_search::handle(trimmed, ctx).await;
     }
     if trimmed.starts_with("/usage/") {
-        return usage::handle(trimmed, ctx).await;
+        return usage::handle(trimmed, ctx, setup).await;
     }
     if trimmed == "/decision-metrics/summary" {
         return decision_metrics::handle(trimmed, ctx).await;

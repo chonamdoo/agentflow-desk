@@ -81,11 +81,11 @@ class ShellAndApprovalsRealServerE2eTest {
                     "hasRecentTitle" to { hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") },
                     "hasStatusPill" to { hasTag("home-status-pill") },
                     "hasTargetPicker" to { hasTag("home-project-target-picker") },
-                    "hasPermissionMode" to { hasTag("home-composer-permission-mode") },
+                    "noDefaultPolicyBadge" to { !hasTag("home-composer-permission-mode") },
                 ),
             )
             composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
-            assertTrue("Default Home composer must show 서버 정책 before selecting read-only project", waitForNode("서버 정책", 10_000L))
+            composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
@@ -102,12 +102,6 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
-            composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
-            composeRule.waitForIdle()
-            assertTrue("Clearing the target must restore project selection and default policy", waitForCondition(10_000L) {
-                composeRule.onAllNodesWithContentDescription("프로젝트 선택").fetchSemanticsNodes().isNotEmpty() && hasAnyNodeWithText("서버 정책")
-            })
-
             composeRule.onNodeWithTag("home-composer-permission-mode").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
             assertTrue("Permission sheet must render real scope and policy", waitForNode("파일 변경 권한", 10_000L))
@@ -117,6 +111,13 @@ class ShellAndApprovalsRealServerE2eTest {
                 "Permission sheet must dismiss cleanly back to Home",
                 waitForCondition(10_000L) { !hasAnyNodeWithText("파일 변경 권한") },
             )
+
+            composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Clearing the target must restore project selection without a policy badge", waitForCondition(10_000L) {
+                composeRule.onAllNodesWithContentDescription("프로젝트 선택").fetchSemanticsNodes().isNotEmpty() &&
+                    !hasTag("home-composer-permission-mode") && !hasAnyNodeWithText("서버 정책")
+            })
 
             val composer = composeRule.onNodeWithTag("composer-input")
             postControl(ctrlUrl, "/__test_ctrl/mark_before_starter")

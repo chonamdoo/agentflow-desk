@@ -2716,9 +2716,13 @@ impl FactorySupervisor {
         root: PathBuf,
         repo: PathBuf,
         target: af_review_gate::readiness::Target,
+        signed: Option<super::signed_readiness::Observation>,
     ) -> Result<(), &'static str> {
         tokio::task::spawn_blocking(move || {
             use std::io::Read;
+            if let Some(obs) = signed {
+                return obs.check(&root, &repo, &target);
+            }
             let dir = af_review_gate::readiness::private_directory(&root, &repo)?;
             let path = target.path(&dir);
             let meta = path.symlink_metadata().map_err(|_| "missing_receipt")?;
@@ -2780,14 +2784,39 @@ impl FactorySupervisor {
         if status == CiStatus::Pending {
             return Ok(None);
         }
+        let scoped = self
+            .data_dir
+            .join("verified-projects")
+            .join(af_review_gate::sha256_hex(ctx.project_id.as_bytes()));
+        let enabled = match scoped.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            _ => true,
+        };
         if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace)
-            && let Some(root) = &self.evidence_root
+            && let Some(root) = if enabled {
+                Some(&scoped)
+            } else {
+                self.evidence_root.as_ref()
+            }
         {
             let check = match af_review_gate::readiness::Target::new(ctx.project_id, run, &head_sha)
             {
                 Ok(target) if pr_snap.head_sha == head_sha => {
-                    Self::check_readiness(root.clone(), ctx.project_ref.repo_path.clone(), target)
-                        .await
+                    Self::check_readiness(
+                        root.clone(),
+                        ctx.project_ref.repo_path.clone(),
+                        target,
+                        enabled.then(|| super::signed_readiness::Observation {
+                            repo: match ctx.gh_repo {
+                                GhRepoState::Ready(repo) => repo.to_string(),
+                                _ => String::new(),
+                            },
+                            pr: pr_number,
+                            base: pr_snap.base.clone(),
+                            now: ctx.now,
+                        }),
+                    )
+                    .await
                 }
                 _ => Err("invalid_target"),
             };
@@ -5034,6 +5063,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 99,
                 url: "https://github.com/acme/demo/pull/99".to_string(),
                 state: PrState::Closed,
@@ -5399,6 +5429,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 77,
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Open,
@@ -5422,6 +5453,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 77,
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Closed,
@@ -6901,6 +6933,7 @@ mod tests {
             h.gh.upsert_pr(
                 &h.repo_ref,
                 PrSnapshot {
+                    base: None,
                     number: num,
                     url: format!("https://github.com/acme/demo/pull/{num}"),
                     state: PrState::Open,
@@ -7053,6 +7086,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 601,
                 url: "https://github.com/acme/demo/pull/601".to_string(),
                 state: PrState::Merged,
@@ -7225,6 +7259,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 701,
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
@@ -7764,6 +7799,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 921,
                 url: "https://github.com/acme/demo/pull/921".to_string(),
                 state: PrState::Open,
@@ -8162,6 +8198,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 931,
                 url: "https://github.com/acme/demo/pull/931".to_string(),
                 state: PrState::Open,

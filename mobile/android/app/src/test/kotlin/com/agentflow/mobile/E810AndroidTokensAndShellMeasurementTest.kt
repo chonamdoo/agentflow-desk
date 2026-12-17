@@ -178,7 +178,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(0f, dock.left.value, 0.5f)
             assertEquals(360f, dock.right.value, 0.5f)
             assertEquals(740f, dock.bottom.value, 0.5f)
-            assertEquals(80f, dockH, 0.5f)
+            assertEquals(78f, dockH, 0.5f)
             assertEquals(320f / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
             assertTrue("dock tab height >= 54dp (actual=$tabHomeH)", tabHomeH >= 53.5f)
             assertTrue("no horizontal clipping", primaryBtn.right.value <= 360.5f && secondaryBtn.right.value <= 360.5f)
@@ -290,7 +290,7 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(74f, (header.bottom - header.top).value, 0.5f)
             assertEquals(390f, dock.right.value, 0.5f)
             assertEquals(844f, dock.bottom.value, 0.5f)
-            assertEquals(80f, (dock.bottom - dock.top).value, 0.5f)
+            assertEquals(78f, (dock.bottom - dock.top).value, 0.5f)
             assertEquals(350f / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
             assertEquals(54f, (tabHome.bottom - tabHome.top).value, 0.5f)
         }
