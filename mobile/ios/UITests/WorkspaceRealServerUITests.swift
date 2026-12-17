@@ -157,6 +157,13 @@ extension WorkspaceRealServerUITests {
         open("설정")
         open("MCP와 소셜 연결")
         open("연결 탐색")
+        let all = app.buttons["channel-filter-all"].firstMatch
+        let tools = app.buttons["channel-filter-tools"].firstMatch
+        tap(tools)
+        XCTAssertTrue(tools.isSelected)
+        XCTAssertFalse(all.isSelected)
+        tap(all)
+        XCTAssertTrue(all.isSelected)
         tap(app.buttons["승인 티켓"])
         tap(app.buttons["발급 미리보기"])
         let ticket = app.staticTexts["예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다."]

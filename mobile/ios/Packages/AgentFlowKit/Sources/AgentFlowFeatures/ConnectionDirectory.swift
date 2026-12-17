@@ -152,6 +152,15 @@ struct ChannelIndex {
         case tools = "MCP 도구"
         case mail = "메일 · 메신저"
         case social = "소셜"
+
+        var filterId: String {
+            switch self {
+            case .all: "channel-filter-all"
+            case .tools: "channel-filter-tools"
+            case .mail: "channel-filter-mail"
+            case .social: "channel-filter-social"
+            }
+        }
     }
 
     enum Status: String, CaseIterable {
@@ -381,19 +390,9 @@ private struct ChannelBrowser: View {
     @State private var tab = "탐색"
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: scheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2_5) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack {
-                        ForEach(["탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"], id: \.self) { title in
-                            Button(title) { tab = title }
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .foregroundStyle(tab == title ? palette.accent : palette.fg2)
-                                .accessibilityAddTraits(tab == title ? .isSelected : [])
-                        }
-                    }
-                }
+                if tab != "탐색" { sections }
                 switch tab {
                 case "페어링":
                     DirectoryLink(title: "기기 연결", detail: "데스크톱에서 생성한 QR 코드로 연결합니다.") { directory.showDevice(pairing: true) }
@@ -408,7 +407,9 @@ private struct ChannelBrowser: View {
                     }.id(scope)
                 default: search
                 }
-            }.padding(AgentFlowLayout.connectionCardInset)
+            }
+            .padding([.horizontal, .bottom], AgentFlowLayout.connectionCardInset)
+            .padding(.top, tab == "탐색" ? AgentFlowSpace.u0_5 + AgentFlowBorder.hairline : AgentFlowLayout.connectionCardInset)
         }
         .scrollDismissesKeyboard(.interactively)
         .screenBackground(AgentFlowPalette.resolved(for: scheme))
@@ -427,29 +428,58 @@ private struct ChannelBrowser: View {
         .task(id: revision) { await load() }
     }
 
+    private var sections: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                ForEach(["탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"], id: \.self) { title in
+                    Button(title) { tab = title }
+                        .frame(minHeight: AgentFlowComponentSize.composerButton)
+                        .foregroundStyle(tab == title ? palette.accent : palette.fg2)
+                        .accessibilityAddTraits(tab == title ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private var searchControls: some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+            sections
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text("연결 탐색").font(.headline).fixedSize()
+                    Spacer()
+                    browseActions.fixedSize()
+                }
+                VStack(alignment: .leading) {
+                    Text("연결 탐색").font(.headline)
+                    browseActions
+                }
+            }
+            HStack {
+                WorkspaceSearchField(text: $filters.query, prompt: "이름 또는 설명 검색") {}
+                picker("정렬", $filters.order)
+            }
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1) {
+                ForEach(ChannelIndex.Group.allCases, id: \.self) { group in
+                    FilterChip(title: group.rawValue, isSelected: group == filters.group) {
+                        filters.group = group
+                    }
+                    .accessibilityIdentifier(group.filterId)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                picker("상태", $filters.status)
+                picker("출처", $filters.source)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     @ViewBuilder private var search: some View {
         let entries = filters.filter(rows)
-        ViewThatFits(in: .horizontal) {
-            HStack {
-                Text("연결 탐색").font(.headline).fixedSize()
-                Spacer()
-                browseActions.fixedSize()
-            }
-            VStack(alignment: .leading) {
-                Text("연결 탐색").font(.headline)
-                browseActions
-            }
-        }
-        HStack {
-            WorkspaceSearchField(text: $filters.query, prompt: "이름 또는 설명 검색") {}
-            picker("정렬", $filters.order)
-        }
-        AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-            picker("종류", $filters.group)
-            picker("상태", $filters.status)
-            picker("출처", $filters.source)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        searchControls
         if loading { ProgressView("연결 목록 확인 중") }
         ForEach(errors, id: \.self) { message in
             RefusalNoticeBanner(title: message, detail: "연결과 권한을 확인한 뒤 새로 고침을 누르세요.")
@@ -495,7 +525,7 @@ private struct ChannelBrowser: View {
     private func picker<T: CaseIterable & Hashable & RawRepresentable>(_ title: String, _ value: Binding<T>) -> some View where T.RawValue == String {
         Picker(title, selection: value) {
             ForEach(Array(T.allCases), id: \.self) { option in Text(option.rawValue).tag(option) }
-        }.pickerStyle(.menu).frame(minHeight: AgentFlowComponentSize.controlMd)
+        }.pickerStyle(.menu).frame(minHeight: AgentFlowComponentSize.composerButton)
     }
 
     private func load() async {
