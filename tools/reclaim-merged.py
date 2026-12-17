@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,31 +14,54 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LEDGER = Path.home() / ".agentflow-evidence" / "reclaim"
 DEFAULT_TRASH = Path.home() / ".Trash"
 DEFAULT_TMP_ROOTS = ("/private/tmp",)
-PROTECTED_PARTS = (".codex-attachments",)
-PROTECTED_SUFFIXES = ("server-rs/target",)
+PR_LIMIT = 5000
+ALIASES = (("/tmp", "/private/tmp"), ("/var", "/private/var"))
+PROTECTED_PART = ".codex-attachments"
+PROTECTED_PAIR = ("server-rs", "target")
 EVIDENCE_GLOBS = ("*.log", "*.jsonl", "*receipt*", "*evidence*")
+SECRET_GLOBS = (".env", ".env.*", "local.properties", "*.pem", "*.key", "*.p12", "*.keystore")
 EVIDENCE_SKIP_DIRS = {"target", "node_modules", ".build", "build", ".gradle", "dist", ".git"}
 EVIDENCE_CAP_BYTES = 200 * 1024 * 1024
-FINISHED = {"MERGED", "CLOSED"}
+PR_FIELDS = "number,state,headRefName,headRefOid,mergeCommit,closingIssuesReferences,title,isCrossRepository"
+
+
+class ProbeError(RuntimeError):
+    pass
 
 
 def git(args, cwd, check=True):
-    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    done = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
     if check and done.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)}: {done.stderr.strip()}")
+        raise RuntimeError(f"git {' '.join(args)}: {done.stderr.decode(errors='replace').strip()}")
     return done
 
 
+def canon(path):
+    text = os.path.normpath(str(path))
+    for short, full in ALIASES:
+        if text == short or text.startswith(short + "/"):
+            text = full + text[len(short):]
+    return text
+
+
+def real(path):
+    return canon(os.path.realpath(str(path)))
+
+
+def under(child, parent):
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
 def worktrees(repo):
-    out = git(["worktree", "list", "--porcelain"], repo).stdout
+    out = git(["worktree", "list", "--porcelain", "-z"], repo).stdout.decode()
     items, cur = [], {}
-    for line in out.splitlines() + [""]:
-        if not line:
+    for field in out.split("\0"):
+        if not field:
             if cur:
                 items.append(cur)
             cur = {}
             continue
-        key, _, value = line.partition(" ")
+        key, _, value = field.partition(" ")
         if key == "worktree":
             cur["path"] = value
         elif key == "HEAD":
@@ -46,63 +70,65 @@ def worktrees(repo):
             cur["branch"] = value.removeprefix("refs/heads/")
         elif key in ("detached", "locked", "prunable", "bare"):
             cur[key] = value or True
+    if cur:
+        items.append(cur)
     return items
 
 
 def gh_prs(repo):
-    fields = "number,state,headRefName,headRefOid,mergeCommit,closingIssuesReferences,title"
     out = subprocess.run(
-        ["gh", "pr", "list", "--state", "all", "--limit", "2000", "--json", fields],
+        ["gh", "pr", "list", "--state", "all", "--limit", str(PR_LIMIT), "--json", PR_FIELDS],
         cwd=repo, capture_output=True, text=True, check=True,
     ).stdout
     return json.loads(out)
 
 
-def index_prs(prs):
-    by_branch = {}
-    for pr in prs:
-        by_branch.setdefault(pr["headRefName"], []).append(pr)
-    for items in by_branch.values():
-        items.sort(key=lambda p: p["number"], reverse=True)
-    return by_branch
+def gh_issue_state(repo):
+    cache = {}
+
+    def state(number):
+        if number not in cache:
+            done = subprocess.run(["gh", "issue", "view", str(number), "--json", "state"],
+                                  cwd=repo, capture_output=True, text=True)
+            cache[number] = json.loads(done.stdout)["state"] if done.returncode == 0 else "UNKNOWN"
+        return cache[number]
+
+    return state
 
 
-def pr_issues(pr):
-    found = {pr["number"]}
-    for ref in pr.get("closingIssuesReferences") or []:
-        if ref.get("number"):
-            found.add(ref["number"])
-    for num in re.findall(r"#(\d+)", pr.get("title") or ""):
-        found.add(int(num))
-    return found
-
-
-def processes_using():
-    seen = []
-    done = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
+def probe_processes():
+    names = []
+    done = subprocess.run(["lsof", "-n", "-Fn"], capture_output=True, text=True)
+    if done.returncode != 0 or not done.stdout:
+        raise ProbeError(f"lsof rc={done.returncode}")
+    names.extend(line[1:] for line in done.stdout.splitlines() if line.startswith("n/"))
+    done = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True)
+    if done.returncode != 0 or not done.stdout:
+        raise ProbeError(f"ps rc={done.returncode}")
     for line in done.stdout.splitlines():
-        if line.startswith("n"):
-            seen.append(line[1:])
-    done = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True)
-    seen.extend(done.stdout.splitlines())
-    return seen
+        names.extend(command_paths(line))
+    return names
 
 
-def in_use(path, seen):
-    real = os.path.realpath(path)
-    needles = {path.rstrip("/") + "/", real.rstrip("/") + "/"}
-    for entry in seen:
-        probe = entry.rstrip("/") + "/"
-        if any(n in probe for n in needles):
-            return True
-    return False
+def command_paths(line):
+    try:
+        tokens = shlex.split(line)
+    except ValueError:
+        tokens = line.split()
+    return [piece for token in tokens for piece in token.split("=") if piece.startswith("/")]
+
+
+def in_use(path, names):
+    target = real(path)
+    raw = canon(path)
+    return any(under(canon(n), target) or under(canon(n), raw) for n in names)
 
 
 def protected(path):
-    text = str(path).rstrip("/")
-    return any(part in Path(text).parts for part in PROTECTED_PARTS) or any(
-        text.endswith(suffix) for suffix in PROTECTED_SUFFIXES
-    )
+    parts = Path(real(path)).parts
+    if PROTECTED_PART in parts:
+        return True
+    return any(parts[i:i + 2] == PROTECTED_PAIR for i in range(len(parts) - 1))
 
 
 def size_kb(path):
@@ -114,12 +140,32 @@ def size_kb(path):
 
 
 def free_kb(path):
-    stat = shutil.disk_usage(path)
-    return stat.free // 1024
+    return shutil.disk_usage(path).free // 1024
+
+
+def index_prs(prs, limit):
+    if len(prs) >= limit:
+        raise RuntimeError(f"gh pr list returned {len(prs)} rows, limit {limit}: refusing a truncated list")
+    by_branch = {}
+    for pr in prs:
+        if pr.get("isCrossRepository"):
+            continue
+        by_branch.setdefault(pr["headRefName"], []).append(pr)
+    for items in by_branch.values():
+        items.sort(key=lambda p: p["number"], reverse=True)
+    return by_branch
+
+
+def closing_issues(pr):
+    return {ref["number"] for ref in pr.get("closingIssuesReferences") or [] if ref.get("number")}
+
+
+def mentioned(pr):
+    return {pr["number"]} | closing_issues(pr) | {int(n) for n in re.findall(r"#(\d+)", pr.get("title") or "")}
 
 
 def contains(repo, ancestor, tip, pr_number, fetch):
-    if not tip:
+    if not tip or not ancestor:
         return False
     if ancestor == tip:
         return True
@@ -128,42 +174,73 @@ def contains(repo, ancestor, tip, pr_number, fetch):
     return git(["merge-base", "--is-ancestor", ancestor, tip], repo, check=False).returncode == 0
 
 
-def evidence_files(path):
-    done = git(["status", "--porcelain", "--ignored", "--untracked-files=all"], path, check=False)
+def safe_file(full, root):
+    return full.is_file() and under(real(full), real(root))
+
+
+def ignored_files(path):
+    done = git(["status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=all"], path, check=False)
+    if done.returncode != 0:
+        return None
+    files = []
+    for entry in done.stdout.decode(errors="surrogateescape").split("\0"):
+        if entry.startswith("!! "):
+            files.append(entry[3:])
+    return files
+
+
+def pick(rel_paths, root, globs):
     picked = []
-    for line in done.stdout.splitlines():
-        if not line.startswith("!! "):
-            continue
-        rel = line[3:]
+    for rel in rel_paths:
         parts = Path(rel).parts
-        if any(part in EVIDENCE_SKIP_DIRS for part in parts):
+        if not parts or any(part in EVIDENCE_SKIP_DIRS for part in parts):
             continue
-        name = parts[-1] if parts else rel
-        full = Path(path) / rel
-        if full.is_file() and any(fnmatch.fnmatch(name, g) for g in EVIDENCE_GLOBS):
+        if any(fnmatch.fnmatch(parts[-1], g) for g in globs) and safe_file(Path(root) / rel, root):
             picked.append(rel)
     return picked
 
 
+def walk_files(root):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in EVIDENCE_SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            found.append(os.path.relpath(os.path.join(dirpath, name), root))
+    return found
+
+
+def tmp_evidence(path):
+    p = Path(path)
+    if p.is_symlink():
+        return []
+    if p.is_file():
+        return [""] if any(fnmatch.fnmatch(p.name, g) for g in EVIDENCE_GLOBS) else []
+    return pick(walk_files(path), path, EVIDENCE_GLOBS)
+
+
 def judge(entry, ctx):
     path = entry["path"]
+    rpath = real(path)
     row = {"kind": "worktree", "path": path, "branch": entry.get("branch"), "local_head": entry.get("head")}
-    if path == ctx["main"] or os.path.realpath(path) == ctx["self"]:
-        return {**row, "decision": "keep", "reason": "current-or-main"}
+    if any(under(guard, rpath) for guard in ctx["guards"]):
+        return {**row, "decision": "keep", "reason": "current-repo-or-cwd"}
     if entry.get("locked"):
         return {**row, "decision": "keep", "reason": "locked"}
     if protected(path):
         return {**row, "decision": "keep", "reason": "protected-path"}
     if not os.path.isdir(path):
         return {**row, "decision": "keep", "reason": "missing-run-git-worktree-prune"}
+    if any(other != rpath and under(other, rpath) for other in ctx["tree_paths"]):
+        return {**row, "decision": "keep", "reason": "contains-worktree"}
     branch = entry.get("branch")
     if not branch:
         return {**row, "decision": "keep", "reason": "detached-no-pr"}
     prs = ctx["by_branch"].get(branch, [])
     if not prs:
         return {**row, "decision": "keep", "reason": "no-pr"}
-    if any(p["state"] == "OPEN" for p in prs):
-        return {**row, "decision": "keep", "reason": "open-pr", "pr": next(p["number"] for p in prs if p["state"] == "OPEN")}
+    opened = [p for p in prs if p["state"] == "OPEN"]
+    if opened:
+        return {**row, "decision": "keep", "reason": "open-pr", "pr": opened[0]["number"]}
     pr = prs[0]
     row.update({
         "pr": pr["number"], "state": pr["state"], "pr_head": pr["headRefOid"],
@@ -171,68 +248,127 @@ def judge(entry, ctx):
     })
     if ctx["only"] and pr["number"] not in ctx["only"]:
         return {**row, "decision": "keep", "reason": "not-selected"}
-    if pr["state"] not in FINISHED:
+    if pr["state"] not in ctx["states"]:
         return {**row, "decision": "keep", "reason": f"state-{pr['state'].lower()}"}
-    dirty = git(["status", "--porcelain", "--untracked-files=all"], path, check=False)
+    dirty = git(["status", "--porcelain", "-z", "--untracked-files=all"], path, check=False)
     if dirty.returncode != 0:
         return {**row, "decision": "keep", "reason": "git-status-failed"}
-    changes = [line for line in dirty.stdout.splitlines() if line]
+    changes = [e for e in dirty.stdout.split(b"\0") if e]
     if changes:
         return {**row, "decision": "keep", "reason": f"dirty-{len(changes)}"}
     if not contains(ctx["repo"], entry.get("head"), pr["headRefOid"], pr["number"], ctx["fetch"]):
         return {**row, "decision": "keep", "reason": "local-commits-not-in-pr"}
-    if in_use(path, ctx["seen"]):
+    if ctx["names"] is None:
+        return {**row, "decision": "keep", "reason": "probe-failed"}
+    if in_use(path, ctx["names"]):
         return {**row, "decision": "keep", "reason": "in-use"}
-    return {**row, "decision": "reclaim", "reason": "finished-clean-unused", "evidence": evidence_files(path)}
+    ignored = ignored_files(path)
+    if ignored is None:
+        return {**row, "decision": "keep", "reason": "evidence-scan-failed"}
+    return {**row, "decision": "reclaim", "reason": "finished-clean-unused",
+            "evidence": pick(ignored, path, EVIDENCE_GLOBS), "ignored_secrets": pick(ignored, path, SECRET_GLOBS)}
 
 
-def tmp_rows(ctx, finished_prs):
-    rows = []
-    open_issues = set()
-    for items in ctx["by_branch"].values():
+def judge_tmp(child, ctx):
+    match = re.match(r"^af-(\d+)(?:[-._].*)?$", child.name)
+    if not match:
+        return None
+    num = int(match.group(1))
+    owner = ctx["tmp_owners"].get(num)
+    if not owner:
+        return None
+    row = {"kind": "tmp", "path": str(child), "pr": owner["number"], "state": owner["state"],
+           "merge_sha": (owner.get("mergeCommit") or {}).get("oid"), "pr_head": owner["headRefOid"]}
+    rchild = real(child)
+    if child.name.endswith(".lock"):
+        return {**row, "decision": "keep", "reason": "lock-file"}
+    if protected(child):
+        return {**row, "decision": "keep", "reason": "protected-path"}
+    if any(under(t, rchild) or under(rchild, t) for t in ctx["tree_paths"]):
+        return {**row, "decision": "keep", "reason": "registered-worktree"}
+    if any(under(guard, rchild) for guard in ctx["guards"]):
+        return {**row, "decision": "keep", "reason": "current-repo-or-cwd"}
+    if num in ctx["open_mentions"]:
+        return {**row, "decision": "keep", "reason": "issue-has-open-pr"}
+    if num != owner["number"] and ctx["issue_state"](num) != "CLOSED":
+        return {**row, "decision": "keep", "reason": "issue-not-closed"}
+    if ctx["names"] is None:
+        return {**row, "decision": "keep", "reason": "probe-failed"}
+    if in_use(child, ctx["names"]):
+        return {**row, "decision": "keep", "reason": "in-use"}
+    return {**row, "decision": "reclaim", "reason": "merged-owner-unused", "evidence": tmp_evidence(child)}
+
+
+def build_ctx(args, repo, fetch_prs, probe, issue_state):
+    trees = worktrees(repo)
+    prs = fetch_prs()
+    by_branch = index_prs(prs, PR_LIMIT)
+    states = {"MERGED", "CLOSED"} if args.include_closed else {"MERGED"}
+    only = set(args.pr)
+    try:
+        names = probe()
+    except (ProbeError, OSError):
+        names = None
+    guards = {real(repo), real(os.getcwd())} | ({real(trees[0]["path"])} if trees else set())
+    open_mentions, tmp_owners = set(), {}
+    for items in by_branch.values():
         for pr in items:
             if pr["state"] == "OPEN":
-                open_issues |= pr_issues(pr)
-    owners = {}
-    for pr in finished_prs:
-        if pr["state"] != "MERGED":
-            continue
-        for num in pr_issues(pr):
-            owners.setdefault(num, pr)
+                open_mentions |= mentioned(pr)
+            elif pr["state"] == "MERGED" and (not only or pr["number"] in only):
+                for num in {pr["number"]} | closing_issues(pr):
+                    tmp_owners.setdefault(num, pr)
+    return {
+        "repo": repo, "trees": trees, "tree_paths": [real(t["path"]) for t in trees],
+        "by_branch": by_branch, "only": only, "states": states, "fetch": not args.no_fetch,
+        "names": names, "guards": guards, "open_mentions": open_mentions, "tmp_owners": tmp_owners,
+        "issue_state": issue_state,
+        "tmp_roots": args.tmp_root if args.tmp_root is not None else list(DEFAULT_TMP_ROOTS),
+    }
+
+
+def plan(ctx):
+    rows = []
+    for entry in ctx["trees"]:
+        rows.append(judge(entry, ctx))
     for root in ctx["tmp_roots"]:
         base = Path(root)
         if not base.is_dir():
             continue
         for child in sorted(base.iterdir()):
-            match = re.match(r"^af-(\d+)(?:[-._].*)?$", child.name)
-            if not match:
-                continue
-            num = int(match.group(1))
-            if num not in owners:
-                continue
-            pr = owners[num]
-            row = {"kind": "tmp", "path": str(child), "pr": pr["number"], "state": pr["state"],
-                   "merge_sha": (pr.get("mergeCommit") or {}).get("oid"), "pr_head": pr["headRefOid"]}
-            if child.name.endswith(".lock"):
-                rows.append({**row, "decision": "keep", "reason": "lock-file"})
-            elif num in open_issues:
-                rows.append({**row, "decision": "keep", "reason": "issue-has-open-pr"})
-            elif in_use(str(child), ctx["seen"]):
-                rows.append({**row, "decision": "keep", "reason": "in-use"})
-            else:
-                rows.append({**row, "decision": "reclaim", "reason": "merged-owner-unused", "evidence": []})
+            row = judge_tmp(child, ctx)
+            if row:
+                rows.append(row)
     return rows
 
 
-def preserve(row, repo_path, record_dir):
+def recheck(row, args, repo, fetch_prs, probe, issue_state):
+    ctx = build_ctx(args, repo, fetch_prs, probe, issue_state)
+    if row["kind"] == "worktree":
+        entry = next((t for t in ctx["trees"] if real(t["path"]) == real(row["path"])), None)
+        if entry is None or entry.get("head") != row["local_head"]:
+            return "changed-before-move"
+        fresh = judge(entry, ctx)
+    else:
+        fresh = judge_tmp(Path(row["path"]), ctx)
+    if not fresh or fresh["decision"] != "reclaim":
+        return f"changed-before-move:{fresh['reason'] if fresh else 'unowned'}"
+    return None
+
+
+def preserve(row, idx, record_dir):
     files = row.get("evidence") or []
-    total = sum((Path(repo_path) / f).stat().st_size for f in files)
+    root = Path(row["path"])
+    sources = [root / rel if rel else root for rel in files]
+    total = sum(s.stat().st_size for s in sources)
     if total > EVIDENCE_CAP_BYTES:
         return f"evidence-over-cap-{total}"
-    for rel in files:
-        dest = record_dir / "evidence" / Path(repo_path).name / rel
+    slot = record_dir / "evidence" / f"{idx:03d}-{root.name}"
+    for rel, src in zip(files, sources):
+        dest = slot / (rel or root.name)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(Path(repo_path) / rel, dest)
+        shutil.copy2(src, dest, follow_symlinks=False)
+    row["evidence_dir"] = str(slot)
     return None
 
 
@@ -247,24 +383,33 @@ def move_to_trash(path, bucket):
     return str(dest)
 
 
+def append(journal, event, row):
+    with open(journal, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": event, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), **row}, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def render(rows, free_before, free_after, applied):
-    lines = ["|종류|PR|상태|병합 SHA|경로|크기 KiB|결정|이유|", "|---|---|---|---|---|---:|---|---|"]
+    lines = ["|종류|PR|상태|병합 SHA|경로|크기 KiB|결정|이유|무시된 비밀 파일|",
+             "|---|---|---|---|---|---:|---|---|---:|"]
     for r in rows:
         sha = (r.get("merge_sha") or "")[:10]
         lines.append(
             f"|{r['kind']}|{r.get('pr', '')}|{r.get('state', '')}|`{sha}`|`{r['path']}`|"
-            f"{r.get('size_kb', '')}|{r['decision']}|{r['reason']}|"
+            f"{r.get('size_kb', '')}|{r['decision']}|{r['reason']}|{len(r.get('ignored_secrets') or [])}|"
         )
     lines.append("")
     lines.append(f"여유 공간 KiB: 전 {free_before} · 후 {free_after} · 적용 {'예' if applied else '아니요(계획만)'}")
     return "\n".join(lines)
 
 
-def run(argv=None, prs=None, seen=None):
+def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
     parser = argparse.ArgumentParser(prog="reclaim-merged.py")
     parser.add_argument("--repo", default=str(ROOT))
     parser.add_argument("--pr", type=int, action="append", default=[])
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--include-closed", action="store_true")
     parser.add_argument("--ledger", default=os.environ.get("AF_RECLAIM_LEDGER", str(DEFAULT_LEDGER)))
     parser.add_argument("--trash", default=str(DEFAULT_TRASH))
     parser.add_argument("--tmp-root", action="append", default=None)
@@ -272,20 +417,17 @@ def run(argv=None, prs=None, seen=None):
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    repo = git(["rev-parse", "--show-toplevel"], args.repo).stdout.strip()
-    common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repo).stdout.strip()
-    trees = worktrees(repo)
-    main = trees[0]["path"] if trees else repo
-    prs = gh_prs(repo) if prs is None else prs
-    ctx = {
-        "repo": repo, "main": main, "self": os.path.realpath(os.getcwd()),
-        "by_branch": index_prs(prs), "only": set(args.pr), "fetch": not args.no_fetch,
-        "seen": processes_using() if seen is None else seen,
-        "tmp_roots": args.tmp_root if args.tmp_root is not None else list(DEFAULT_TMP_ROOTS),
-    }
-    rows = [judge(entry, ctx) for entry in trees]
-    finished = [p for p in prs if p["state"] in FINISHED and (not ctx["only"] or p["number"] in ctx["only"])]
-    rows.extend(tmp_rows(ctx, finished))
+    repo = git(["rev-parse", "--show-toplevel"], args.repo).stdout.decode().strip()
+    fetch_prs = fetch_prs or (lambda: gh_prs(repo))
+    probe = probe or probe_processes
+    issue_state = issue_state or gh_issue_state(repo)
+    mover = mover or move_to_trash
+    try:
+        ctx = build_ctx(args, repo, fetch_prs, probe, issue_state)
+    except RuntimeError as err:
+        print(f"reclaim-merged: {err}", file=sys.stderr)
+        return 2
+    rows = plan(ctx)
     for r in rows:
         if r["decision"] == "reclaim":
             r["size_kb"] = size_kb(r["path"])
@@ -296,21 +438,32 @@ def run(argv=None, prs=None, seen=None):
     if args.apply:
         bucket = Path(args.trash) / f"af-reclaim-{stamp}"
         record_dir.mkdir(parents=True, exist_ok=True)
-        for r in rows:
+        journal = record_dir / "record.jsonl"
+        for idx, r in enumerate(rows):
             if r["decision"] != "reclaim":
                 continue
-            blocked = preserve(r, r["path"], record_dir) if r["kind"] == "worktree" else None
+            try:
+                changed = recheck(r, args, repo, fetch_prs, probe, issue_state)
+            except RuntimeError as err:
+                changed = f"recheck-failed:{err}"
+            if changed:
+                r.update({"decision": "keep", "reason": changed})
+                append(journal, "skipped", r)
+                continue
+            blocked = preserve(r, idx, record_dir)
             if blocked:
                 r.update({"decision": "keep", "reason": blocked})
+                append(journal, "skipped", r)
                 continue
-            r["trash_path"] = move_to_trash(r["path"], bucket)
+            append(journal, "before-move", r)
+            r["trash_path"] = mover(r["path"], bucket)
             r["decision"] = "trashed"
-        git(["worktree", "prune"], repo, check=False)
+            if r["kind"] == "worktree":
+                git(["worktree", "remove", "--force", r["path"]], repo, check=False)
+            append(journal, "moved", r)
     free_after = free_kb(repo)
-    summary = {
-        "time": stamp, "repo": repo, "git_common_dir": common, "applied": args.apply,
-        "free_kb_before": free_before, "free_kb_after": free_after, "rows": rows,
-    }
+    summary = {"time": stamp, "repo": repo, "applied": args.apply,
+               "free_kb_before": free_before, "free_kb_after": free_after, "rows": rows}
     if args.apply:
         (record_dir / "record.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
         (record_dir / "record.md").write_text(render(rows, free_before, free_after, True) + "\n")

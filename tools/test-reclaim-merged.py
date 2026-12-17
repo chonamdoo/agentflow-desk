@@ -9,18 +9,20 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("reclaim-merged.py")
-RUN = runpy.run_path(str(SCRIPT))["run"]
+API = runpy.run_path(str(SCRIPT))
+RUN = API["run"]
 
 
 def sh(args, cwd):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-class Reclaim(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         base = Path(os.path.realpath(self.temp.name))
+        self.base = base
         self.repo = base / "repo"
         self.trees = base / "trees"
         self.trash = base / "trash"
@@ -31,56 +33,87 @@ class Reclaim(unittest.TestCase):
         sh(["git", "init", "-q", "-b", "main"], self.repo)
         sh(["git", "config", "user.email", "t@example.invalid"], self.repo)
         sh(["git", "config", "user.name", "t"], self.repo)
-        (self.repo / ".gitignore").write_text("*.log\ntarget/\n")
+        (self.repo / ".gitignore").write_text("*.log\ntarget/\n.env\n")
         (self.repo / "a.txt").write_text("a\n")
         sh(["git", "add", "."], self.repo)
         sh(["git", "commit", "-qm", "init"], self.repo)
         self.prs = []
-        self.seen = []
+        self.names = []
+        self.issues = {}
+        self.probe_error = False
+        self.fetches = 0
+        self.after_first_fetch = None
         self.cwd = os.getcwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, self.cwd)
 
-    def tree(self, name, state, number, title=""):
-        path = self.trees / name
+    def tree(self, name, state, number, title="", where=None, closes=(), fork=False):
+        path = (where or self.trees) / name
         sh(["git", "worktree", "add", "-q", "-b", name, str(path)], self.repo)
         (path / f"{name}.txt").write_text(name)
         sh(["git", "add", "."], path)
         sh(["git", "commit", "-qm", name], path)
         head = sh(["git", "rev-parse", "HEAD"], path)
         if state:
-            self.prs.append({
-                "number": number, "state": state, "headRefName": name, "headRefOid": head,
-                "mergeCommit": {"oid": "f" * 40} if state == "MERGED" else None,
-                "closingIssuesReferences": [], "title": title,
-            })
+            self.pr(number, state, name, head, title=title, closes=closes, fork=fork)
         return path
 
-    def run_tool(self, *extra):
-        args = ["--repo", str(self.repo), "--trash", str(self.trash), "--ledger", str(self.ledger),
+    def pr(self, number, state, branch, head, title="", closes=(), fork=False):
+        self.prs.append({
+            "number": number, "state": state, "headRefName": branch, "headRefOid": head,
+            "mergeCommit": {"oid": "f" * 40} if state == "MERGED" else None,
+            "closingIssuesReferences": [{"number": n} for n in closes], "title": title,
+            "isCrossRepository": fork,
+        })
+
+    def fetch(self):
+        self.fetches += 1
+        if self.fetches > 1 and self.after_first_fetch:
+            self.after_first_fetch()
+        return [dict(p) for p in self.prs]
+
+    def probe(self):
+        if self.probe_error:
+            raise API["ProbeError"]("lsof rc=1")
+        return list(self.names)
+
+    def run_tool(self, *extra, repo=None, mover=None, rc=0):
+        args = ["--repo", str(repo or self.repo), "--trash", str(self.trash), "--ledger", str(self.ledger),
                 "--tmp-root", str(self.tmp), "--no-fetch", "--json", *extra]
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(RUN(args, prs=self.prs, seen=self.seen), 0)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = RUN(args, fetch_prs=self.fetch, probe=self.probe,
+                       issue_state=lambda n: self.issues.get(n, "OPEN"), mover=mover)
+        self.assertEqual(code, rc, err.getvalue())
+        if rc:
+            return None, err.getvalue()
         data = json.loads(out.getvalue())
         return {r["path"]: r for r in data["rows"]}, data
 
+
+class Apply(Base):
     def test_merged_clean_tree_goes_to_trash_with_evidence_and_record(self):
         path = self.tree("done", "MERGED", 10)
         (path / "run.log").write_text("evidence\n")
+        (path / "검증 결과.log").write_text("한글\n")
+        (path / ".env").write_text("X=1\n")
         (path / "target").mkdir()
         (path / "target" / "big.log").write_text("cache\n")
         rows, data = self.run_tool("--apply")
         row = rows[str(path)]
         self.assertEqual((row["decision"], row["reason"]), ("trashed", "finished-clean-unused"))
-        self.assertEqual(row["evidence"], ["run.log"])
+        self.assertEqual(sorted(row["evidence"]), ["run.log", "검증 결과.log"])
+        self.assertEqual(row["ignored_secrets"], [".env"])
         self.assertFalse(path.exists())
         self.assertTrue(Path(row["trash_path"]).is_dir())
+        slot = Path(row["evidence_dir"])
+        self.assertEqual((slot / "검증 결과.log").read_text(), "한글\n")
+        self.assertFalse((slot / "target").exists())
         record = self.ledger / data["time"]
-        self.assertEqual((record / "evidence" / "done" / "run.log").read_text(), "evidence\n")
-        self.assertFalse((record / "evidence" / "done" / "target").exists())
+        events = [json.loads(line)["event"] for line in (record / "record.jsonl").read_text().splitlines()]
+        self.assertEqual(events, ["before-move", "moved"])
         saved = json.loads((record / "record.json").read_text())
-        self.assertEqual(saved["rows"][1]["merge_sha"], "f" * 40)
+        self.assertEqual([r["merge_sha"] for r in saved["rows"] if r["path"] == str(path)], ["f" * 40])
         self.assertIn("done", sh(["git", "branch", "--list", "done"], self.repo))
         self.assertNotIn(str(path), sh(["git", "worktree", "list"], self.repo))
 
@@ -92,27 +125,40 @@ class Reclaim(unittest.TestCase):
         self.assertFalse(self.trash.exists())
         self.assertFalse(self.ledger.exists())
 
-    def test_unsafe_trees_are_kept_with_reasons(self):
-        dirty = self.tree("dirty", "MERGED", 20)
-        (dirty / "new.txt").write_text("x")
-        opened = self.tree("opened", "OPEN", 21)
-        ahead = self.tree("ahead", "CLOSED", 22)
-        (ahead / "more.txt").write_text("y")
-        sh(["git", "add", "."], ahead)
-        sh(["git", "commit", "-qm", "more"], ahead)
-        busy = self.tree("busy", "MERGED", 23)
-        self.seen.append(str(busy / "target" / "debug" / "af-desk-server"))
-        orphan = self.tree("orphan", None, 0)
+    def test_ledger_is_written_before_the_move(self):
+        path = self.tree("crash", "MERGED", 12)
+
+        def broken(_path, _bucket):
+            raise OSError("disk gone")
+
+        with self.assertRaises(OSError):
+            self.run_tool("--apply", mover=broken)
+        journals = list(self.ledger.glob("*/record.jsonl"))
+        self.assertEqual(len(journals), 1)
+        line = json.loads(journals[0].read_text().splitlines()[0])
+        self.assertEqual((line["event"], line["path"]), ("before-move", str(path)))
+
+    def test_state_change_before_move_keeps_tree(self):
+        path = self.tree("race", "MERGED", 13)
+
+        def reopen():
+            self.prs[0]["state"] = "OPEN"
+
+        self.after_first_fetch = reopen
         rows, _ = self.run_tool("--apply")
-        self.assertEqual(rows[str(dirty)]["reason"], "dirty-1")
-        self.assertEqual(rows[str(opened)]["reason"], "open-pr")
-        self.assertEqual(rows[str(ahead)]["reason"], "local-commits-not-in-pr")
-        self.assertEqual(rows[str(busy)]["reason"], "in-use")
-        self.assertEqual(rows[str(orphan)]["reason"], "no-pr")
-        self.assertEqual(rows[str(self.repo)]["reason"], "current-or-main")
-        for path in (dirty, opened, ahead, busy, orphan, self.repo):
-            self.assertTrue(path.exists())
-            self.assertEqual(rows[str(path)]["decision"], "keep")
+        self.assertEqual(rows[str(path)]["reason"], "changed-before-move:open-pr")
+        self.assertTrue(path.exists())
+
+    def test_new_use_before_move_keeps_tree(self):
+        path = self.tree("late", "MERGED", 14)
+
+        def busy():
+            self.names.append(str(path / "x.lock"))
+
+        self.after_first_fetch = busy
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "changed-before-move:in-use")
+        self.assertTrue(path.exists())
 
     def test_pr_filter_limits_scope(self):
         first = self.tree("first", "MERGED", 30)
@@ -122,38 +168,227 @@ class Reclaim(unittest.TestCase):
         self.assertTrue(first.exists())
         self.assertFalse(second.exists())
 
-    def test_tmp_entries_follow_merged_owner_only(self):
-        self.tree("owner", "MERGED", 40, title="feat: x (#884) (#40)")
-        self.tree("other", "OPEN", 41, title="feat: y (#885)")
+    def test_same_basename_evidence_does_not_collide(self):
+        a = self.trees / "a"
+        b = self.trees / "b"
+        a.mkdir()
+        b.mkdir()
+        one = self.tree("same", "MERGED", 15, where=a)
+        sh(["git", "branch", "-m", "same", "same-a"], one)
+        self.prs[-1]["headRefName"] = "same-a"
+        two = self.tree("same", "MERGED", 16, where=b)
+        (one / "r.log").write_text("one\n")
+        (two / "r.log").write_text("two\n")
+        rows, _ = self.run_tool("--apply")
+        texts = sorted((Path(rows[str(p)]["evidence_dir"]) / "r.log").read_text() for p in (one, two))
+        self.assertEqual(texts, ["one\n", "two\n"])
+
+
+class Refusals(Base):
+    def test_dirty_tree_is_kept(self):
+        path = self.tree("dirty", "MERGED", 20)
+        (path / "new.txt").write_text("x")
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "dirty-1")
+        self.assertTrue(path.exists())
+
+    def test_open_pr_is_kept(self):
+        path = self.tree("opened", "OPEN", 21)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "open-pr")
+
+    def test_local_commits_not_in_pr_are_kept(self):
+        path = self.tree("ahead", "MERGED", 22)
+        (path / "more.txt").write_text("y")
+        sh(["git", "add", "."], path)
+        sh(["git", "commit", "-qm", "more"], path)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "local-commits-not-in-pr")
+        self.assertTrue(path.exists())
+
+    def test_no_pr_and_main_are_kept(self):
+        orphan = self.tree("orphan", None, 0)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(orphan)]["reason"], "no-pr")
+        self.assertEqual(rows[str(self.repo)]["reason"], "current-repo-or-cwd")
+
+    def test_locked_tree_is_kept(self):
+        path = self.tree("locked", "MERGED", 23)
+        sh(["git", "worktree", "lock", str(path)], self.repo)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "locked")
+        self.assertTrue(path.exists())
+
+    def test_closed_unmerged_needs_flag(self):
+        path = self.tree("closed", "CLOSED", 24)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "state-closed")
+        self.assertTrue(path.exists())
+        rows, _ = self.run_tool("--apply", "--include-closed")
+        self.assertEqual(rows[str(path)]["decision"], "trashed")
+
+    def test_fork_pr_does_not_own_branch(self):
+        path = self.tree("forked", "MERGED", 25, fork=True)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "no-pr")
+        self.assertTrue(path.exists())
+
+    def test_truncated_pr_list_fails(self):
+        self.tree("many", "MERGED", 26)
+        self.prs.extend({**self.prs[0], "number": 1000 + i, "headRefName": f"x{i}"} for i in range(API["PR_LIMIT"]))
+        _, err = self.run_tool("--apply", rc=2)
+        self.assertIn("truncated", err)
+
+    def test_protected_path_is_kept(self):
+        holder = self.trees / ".codex-attachments"
+        holder.mkdir()
+        path = self.tree("attached", "MERGED", 27, where=holder)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "protected-path")
+        self.assertTrue(path.exists())
+
+    def test_tree_holding_another_tree_is_kept(self):
+        outer = self.tree("outer", "MERGED", 28)
+        inner = self.tree("inner", None, 0, where=outer)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(outer)]["reason"], "contains-worktree")
+        self.assertTrue(inner.exists())
+
+    def test_repo_argument_tree_is_kept(self):
+        path = self.tree("selfrepo", "MERGED", 29)
+        rows, _ = self.run_tool("--apply", repo=path)
+        self.assertEqual(rows[str(path)]["reason"], "current-repo-or-cwd")
+        self.assertTrue(path.exists())
+
+    def test_cwd_subfolder_tree_is_kept(self):
+        path = self.tree("selfcwd", "MERGED", 32)
+        sub = path / "sub"
+        sub.mkdir()
+        (sub / "keep.txt").write_text("k")
+        sh(["git", "add", "."], path)
+        sh(["git", "commit", "-qm", "sub"], path)
+        self.prs[-1]["headRefOid"] = sh(["git", "rev-parse", "HEAD"], path)
+        os.chdir(sub)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "current-repo-or-cwd")
+        self.assertTrue(path.exists())
+
+    def test_command_argument_marks_use(self):
+        path = self.tree("busyarg", "MERGED", 33)
+        self.names.append(str(path))
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "in-use")
+        self.assertTrue(path.exists())
+
+    def test_probe_failure_keeps_everything(self):
+        path = self.tree("blind", "MERGED", 34)
+        self.probe_error = True
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["reason"], "probe-failed")
+        self.assertTrue(path.exists())
+
+    def test_symlinked_evidence_is_not_followed(self):
+        path = self.tree("linky", "MERGED", 35)
+        secret = self.base / "outside.log"
+        secret.write_text("outside\n")
+        (path / "leak.log").symlink_to(secret)
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(path)]["evidence"], [])
+
+
+class Probes(unittest.TestCase):
+    def test_path_boundaries_and_tmp_alias(self):
+        in_use = API["in_use"]
+        self.assertTrue(in_use("/private/tmp/af-1-x", ["/tmp/af-1-x/server.sock"]))
+        self.assertTrue(in_use("/tmp/af-1-x", ["/private/tmp/af-1-x"]))
+        self.assertFalse(in_use("/private/tmp/af-1-x", ["/private/tmp/af-1-xy/file"]))
+
+    def test_ps_tokens_split_on_spaces_and_equals(self):
+        names = API["command_paths"]("codex exec -C /w/t --json --root=/w/u '/w/with space/x'")
+        self.assertIn("/w/with space/x", names)
+        self.assertTrue(API["in_use"]("/w/t", names))
+        self.assertTrue(API["in_use"]("/w/u", names))
+
+    def test_protected_covers_subpaths_and_symlinks(self):
+        protected = API["protected"]
+        self.assertTrue(protected("/x/agentflow-desk/server-rs/target"))
+        self.assertTrue(protected("/x/agentflow-desk/server-rs/target/debug"))
+        self.assertTrue(protected("/x/.codex-attachments/abc"))
+        self.assertFalse(protected("/x/.codex/worktrees/abc"))
+        with tempfile.TemporaryDirectory() as tmp:
+            holder = Path(tmp) / ".codex-attachments" / "a"
+            holder.mkdir(parents=True)
+            link = Path(tmp) / "plain"
+            link.symlink_to(holder)
+            self.assertTrue(protected(str(link)))
+
+
+class TmpEntries(Base):
+    def test_closed_issue_owner_moves_with_evidence(self):
+        self.tree("owner", "MERGED", 40, closes=(884,))
+        self.issues[884] = "CLOSED"
         owned = self.tmp / "af-884-build"
         owned.mkdir()
-        lock = self.tmp / "af-884.lock"
-        lock.write_text("")
-        shared = self.tmp / "af-885-build"
-        shared.mkdir()
-        self.prs.append({"number": 42, "state": "MERGED", "headRefName": "gone", "headRefOid": "0" * 40,
-                         "mergeCommit": {"oid": "e" * 40}, "closingIssuesReferences": [{"number": 885}],
-                         "title": ""})
-        busy = self.tmp / "af-40-server"
-        busy.mkdir()
-        self.seen.append(str(busy))
-        stranger = self.tmp / "af-999-x"
-        stranger.mkdir()
+        (owned / "run.log").write_text("tmp evidence\n")
+        own_pr = self.tmp / "af-40-run.log"
+        own_pr.write_text("pr log\n")
         rows, _ = self.run_tool("--apply")
         self.assertEqual(rows[str(owned)]["decision"], "trashed")
+        self.assertEqual((Path(rows[str(owned)]["evidence_dir"]) / "run.log").read_text(), "tmp evidence\n")
+        self.assertEqual((Path(rows[str(own_pr)]["evidence_dir"]) / own_pr.name).read_text(), "pr log\n")
         self.assertFalse(owned.exists())
+
+    def test_open_issue_is_kept(self):
+        self.tree("owner", "MERGED", 41, closes=(885,))
+        held = self.tmp / "af-885-build"
+        held.mkdir()
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(held)]["reason"], "issue-not-closed")
+        self.assertTrue(held.exists())
+
+    def test_title_mention_is_not_ownership(self):
+        self.tree("owner", "MERGED", 42, title="docs: epic (#886)")
+        self.issues[886] = "CLOSED"
+        stray = self.tmp / "af-886-x"
+        stray.mkdir()
+        rows, _ = self.run_tool("--apply")
+        self.assertNotIn(str(stray), rows)
+        self.assertTrue(stray.exists())
+
+    def test_registered_worktree_under_tmp_is_kept(self):
+        path = self.tree("af-43-wt", "MERGED", 43, where=self.tmp)
+        (path / "dirt.txt").write_text("x")
+        _, data = self.run_tool("--apply")
+        mine = {r["kind"]: r for r in data["rows"] if r["path"] == str(path)}
+        self.assertEqual(mine["worktree"]["reason"], "dirty-1")
+        self.assertEqual((mine["tmp"]["decision"], mine["tmp"]["reason"]), ("keep", "registered-worktree"))
+        self.assertTrue(path.exists())
+
+    def test_tmp_guards_keep_lock_open_pr_and_busy(self):
+        self.tree("owner", "MERGED", 44, closes=(887, 888))
+        self.issues.update({887: "CLOSED", 888: "CLOSED"})
+        self.tree("other", "OPEN", 45, title="feat: y (#888)")
+        lock = self.tmp / "af-887.lock"
+        lock.write_text("")
+        shared = self.tmp / "af-888-build"
+        shared.mkdir()
+        busy = self.tmp / "af-44-server"
+        busy.mkdir()
+        self.names.append(str(busy / "sock"))
+        rows, _ = self.run_tool("--apply")
         self.assertEqual(rows[str(lock)]["reason"], "lock-file")
         self.assertEqual(rows[str(shared)]["reason"], "issue-has-open-pr")
         self.assertEqual(rows[str(busy)]["reason"], "in-use")
-        self.assertNotIn(str(stranger), rows)
-        for path in (lock, shared, busy, stranger):
+        for path in (lock, shared, busy):
             self.assertTrue(path.exists())
 
-    def test_protected_paths_are_never_candidates(self):
-        protected = runpy.run_path(str(SCRIPT))["protected"]
-        self.assertTrue(protected("/x/agentflow-desk/server-rs/target"))
-        self.assertTrue(protected("/x/.codex-attachments/abc"))
-        self.assertFalse(protected("/x/.codex/worktrees/abc"))
+    def test_tmp_probe_failure_keeps(self):
+        self.tree("owner", "MERGED", 46)
+        held = self.tmp / "af-46-x"
+        held.mkdir()
+        self.probe_error = True
+        rows, _ = self.run_tool("--apply")
+        self.assertEqual(rows[str(held)]["reason"], "probe-failed")
 
 
 if __name__ == "__main__":
