@@ -1,3 +1,6 @@
+#[path = "abort_model/subagent.rs"]
+mod subagent;
+
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
@@ -4406,6 +4409,8 @@ fn main() -> ExitCode {
     allok &= main15(tr);
     println!();
     allok &= main16(tr);
+    println!();
+    allok &= subagent::check(tr);
     println!();
     println!(
         "결과: {}",
