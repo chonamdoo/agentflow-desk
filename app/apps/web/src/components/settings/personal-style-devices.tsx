@@ -26,6 +26,7 @@ function AccessList({ initialStatus }: { initialStatus: NetworkStatus }) {
   const [rows, setRows] = useState<AccessSession["rows"]>([]);
   const [pending, setPending] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [partial, setPartial] = useState(false);
   const [failed, setFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const session = useRef<AccessSession | null>(null);
@@ -41,6 +42,7 @@ function AccessList({ initialStatus }: { initialStatus: NetworkStatus }) {
     void read()
       .then((current) => {
         if (controller.signal.aborted) return;
+        setPartial(current.partial);
         setFailed(false);
         setPending(false);
         session.current = current;
@@ -49,7 +51,8 @@ function AccessList({ initialStatus }: { initialStatus: NetworkStatus }) {
       .catch((error) => {
         if (controller.signal.aborted) return;
         setPending(false);
-        if (error instanceof StyleSessionEnded) setFailed(false);
+        setPartial(false);
+        setFailed(!(error instanceof StyleSessionEnded));
         setRows([]);
       });
     return () => {
@@ -68,6 +71,7 @@ function AccessList({ initialStatus }: { initialStatus: NetworkStatus }) {
       setRows(await current.change(id, allowed));
       session.current = current;
     } catch (error) {
+      setPartial(false);
       if (error instanceof StyleSessionEnded || error instanceof StyleUnavailable) setRows([]);
       setFailed(!(error instanceof StyleSessionEnded));
     } finally {
@@ -75,17 +79,20 @@ function AccessList({ initialStatus }: { initialStatus: NetworkStatus }) {
     }
   }
 
-  if (!rows.length && !failed) return null;
+  if (!rows.length && !failed && !partial) return null;
   return (
     <SettingsSection
       title={t("settings.personalStyle.devices")}
       description={t("settings.personalStyle.devicesHelp")}
     >
-      {failed && (
+      {(failed || partial) && (
         <StyleRetry
           reason="accessFailed"
           pending={pending}
           retry={() => {
+            session.current = null;
+            setConfirm(null);
+            setRows([]);
             setPending(true);
             setReload((n) => n + 1);
           }}

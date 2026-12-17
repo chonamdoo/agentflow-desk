@@ -13,8 +13,8 @@ import retrofit2.http.Tag
 data class ReplyStyleIdentity(val accountId: String, val deviceId: String) {
     val valid: Boolean get() = identifier.matches(accountId) && identifier.matches(deviceId)
 
-    private companion object {
-        val identifier = Regex("[A-Za-z0-9._:-]{1,128}")
+    companion object {
+        private val identifier = Regex("[A-Za-z0-9._:-]{1,128}")
     }
 }
 

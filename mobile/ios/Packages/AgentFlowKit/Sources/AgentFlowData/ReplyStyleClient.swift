@@ -79,7 +79,9 @@ extension WorkspaceClient {
             return try await verifiedReplyStyle(action)
         } catch let failure as ReplyStyleFailure {
             throw failure
-        } catch DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused, is CancellationError {
+        } catch let cancellation as CancellationError {
+            throw cancellation
+        } catch DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused {
             throw ReplyStyleFailure.denied
         } catch {
             throw ReplyStyleFailure.retry

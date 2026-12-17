@@ -8,6 +8,7 @@ import {
   openPersonalDevices,
   openPersonalStyle,
   personalStyleDevices,
+  StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
 import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
@@ -400,4 +401,67 @@ it("keeps other devices available when one linked device has disappeared", async
     new AbortController().signal,
   );
   expect(result.rows).toEqual([{ device: mobile, allowed: true }]);
+});
+
+it.each(["offline", "unavailable"])(
+  "recovers a partial device list on the initial request (%s)",
+  async (failure) => {
+    const status = { ...local, devices: [mobile, { ...mobile, id: "mobile-2", label: "Other" }] };
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }));
+    if (failure === "offline") request.mockRejectedValueOnce(new Error("offline"));
+    else request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    request
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json({ allowed: false }))
+      .mockResolvedValueOnce(Response.json(context));
+    setup(true, status);
+    const retry = await screen.findByText("Check access again");
+    expect(!!screen.queryByText("Remove example access")).toBe(failure === "offline");
+    fireEvent.click(retry);
+    await screen.findByText("Allow example access");
+    expect(screen.getByText("Remove example access")).toBeTruthy();
+    expect(screen.queryByText("Check access again")).toBeNull();
+    expect(request.mock.calls.filter(([, opts]) => opts?.method === "PUT")).toHaveLength(0);
+  },
+);
+
+it.each([401, 403])(
+  "discards the whole access session when a single device loses authorization (%i)",
+  async (code) => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json(context))
+      .mockResolvedValueOnce(Response.json({ allowed: true }))
+      .mockResolvedValueOnce(Response.json({}, { status: code }))
+      .mockResolvedValueOnce(Response.json(context));
+    const status = { ...local, devices: [mobile, { ...mobile, id: "mobile-2", label: "Other" }] };
+    await expect(
+      openPersonalDevices(status, async () => status, new AbortController().signal),
+    ).rejects.toBeInstanceOf(StyleSessionEnded);
+  },
+);
+
+it("keeps a second device when the first disappears during a permission change", async () => {
+  const status = { ...local, devices: [mobile, { ...mobile, id: "gone" }] };
+  const request = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({ allowed: true }))
+    .mockResolvedValueOnce(Response.json({ allowed: false }))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({ allowed: false }))
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(Response.json({}, { status: 404 }))
+    .mockResolvedValueOnce(Response.json(context));
+  const session = await openPersonalDevices(
+    status,
+    async () => status,
+    new AbortController().signal,
+  );
+  expect(await session.change("gone", true)).toEqual([{ device: mobile, allowed: true }]);
+  expect(request.mock.calls.filter(([, opts]) => opts?.method === "PUT")).toHaveLength(1);
 });

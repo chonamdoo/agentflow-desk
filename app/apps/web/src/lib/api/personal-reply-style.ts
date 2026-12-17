@@ -22,6 +22,7 @@ export type PersonalStyleChange =
 export class StyleChangeRejected extends Error {}
 export class StyleSessionEnded extends Error {}
 export class StyleUnavailable extends Error {}
+class DeviceMissing extends StyleSessionEnded {}
 
 async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
@@ -54,7 +55,7 @@ async function openPersonalContext(signal: AbortSignal) {
     checkSession();
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) throw new StyleSessionEnded();
-      if (res.status === 404 && path.startsWith("devices/")) throw new StyleSessionEnded();
+      if (res.status === 404 && path.startsWith("devices/")) throw new DeviceMissing();
       if (res.status === 503) throw new StyleUnavailable();
       if (
         path === "style/examples" &&
@@ -158,14 +159,20 @@ export async function openPersonalDevices(
       .filter((d) => d.id !== context.deviceId)
       .map(async (device) => ({ device, allowed: await check(device.id) })),
   );
-  await verify();
+  let partial = false;
+  let unavailable = false;
   for (const result of access) {
-    if (result.status === "rejected" && !(result.reason instanceof StyleSessionEnded))
-      throw result.reason;
+    if (result.status === "fulfilled" || result.reason instanceof DeviceMissing) continue;
+    if (result.reason instanceof StyleSessionEnded) throw result.reason;
+    if (result.reason instanceof StyleUnavailable) unavailable = true;
+    partial = true;
   }
+  await verify();
+  if (unavailable) throw new StyleUnavailable();
   const rows = access.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
   return {
     rows,
+    partial,
     async change(id: string, allowed: boolean) {
       const previous = rows.find((item) => item.device.id === id);
       if (!previous || previous.allowed === allowed) throw new Error("Invalid access request");
@@ -177,15 +184,23 @@ export async function openPersonalDevices(
         active.platform !== previous.device.platform
       )
         throw new StyleSessionEnded("Device unavailable");
-      if ((await check(id)) !== previous.allowed) throw new Error("Permission changed");
-      await verify();
-      if (Date.parse(active.expiresAt) <= Date.now()) throw new StyleSessionEnded("Device expired");
-      const next = PersonalStyleAccess.parse(
-        await request(path(id), "PUT", { accountId: context.accountId, allowed }),
-      );
-      if (next.allowed !== allowed) throw new Error("Access change failed");
-      await verify();
-      previous.allowed = next.allowed;
+      try {
+        if ((await check(id)) !== previous.allowed) throw new Error("Permission changed");
+        await verify();
+        if (Date.parse(active.expiresAt) <= Date.now())
+          throw new StyleSessionEnded("Device expired");
+        const next = PersonalStyleAccess.parse(
+          await request(path(id), "PUT", { accountId: context.accountId, allowed }),
+        );
+        if (next.allowed !== allowed) throw new Error("Access change failed");
+        await verify();
+        previous.allowed = next.allowed;
+      } catch (error) {
+        if (!(error instanceof DeviceMissing)) throw error;
+        await verify();
+        const index = rows.indexOf(previous);
+        if (index >= 0) rows.splice(index, 1);
+      }
       return rows.map((row) => ({ ...row }));
     },
   };

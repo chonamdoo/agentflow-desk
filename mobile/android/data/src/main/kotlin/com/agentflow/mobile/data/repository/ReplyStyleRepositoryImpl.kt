@@ -86,7 +86,9 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             return ReplyStyleResult.Ready(object : ReplyStyleSession {
                 override val count = style.examples.size
                 override suspend fun save(text: String) = access(host, binding, identity) { account ->
-                    canSave(text) && api.save(binding, SaveReplyStyleExample(account, text.trim())).verified(saving = true).example.accountId == account
+                    if (!canSave(text)) throw ReplyStyleFailure(ReplyStyleResult.Rejected)
+                    api.save(binding, SaveReplyStyleExample(account, text.trim()))
+                        .verified(saving = true).example.accountId == account
                 }
                 override suspend fun revoke() = access(host, binding, identity) { account ->
                     if (!api.revoke(binding, ReplyStyleAccount(account)).verified().revoked) throw IOException()
