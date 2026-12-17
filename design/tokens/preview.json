@@ -1,5 +1,14 @@
 {
   "mobilePreviewWebColors": ["bg", "sunk", "s1", "s2", "s3", "fg", "fg2", "fg3", "fg4", "line", "action", "action_ink", "ring", "tile_bg", "tile_fg", "running", "done", "merged", "agent_1", "agent_2", "agent_3", "agent_4", "agent_5", "agent_6", "agent_7"],
+  "galleryTail": [
+    "brand", "brandInk", "brandHover", "brandPressed", "mint", "mintSoft",
+    "mintInk", "navy", "canvas", "sidebar", "stroke", "outline",
+    "soft", "hover", "quiet", "selected", "selectedInk", "chat",
+    "success", "switchOff", "stage_0", "stage_1", "stage_2", "stage_3",
+    "stage_4", "stage_5", "stage_6", "stage_7", "stage_8", "warning",
+    "warningSoft", "danger", "dangerSoft", "type_message", "line_message", "r_button",
+    "dur_enter", "dur_exit"
+  ],
   "galleryColors": {
     "web": {
       "light": { "line2": "#a3a8b1", "needs": "oklch(0.575 0.14 62)", "failed": "oklch(0.55 0.21 27)", "refusal": "oklch(0.5 0.05 250)" },

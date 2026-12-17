@@ -75,7 +75,13 @@ function themeTokens(platform, theme) {
     if (id in tokens) throw new Error("Duplicate theme token " + id);
     tokens[id] = value;
   }
-  return tokens;
+  const tail = new Set(preview.galleryTail);
+  if (tail.size !== preview.galleryTail.length) throw new Error("Duplicate gallery token");
+  const first = Object.keys(tokens).filter(id => !tail.has(id));
+  return Object.fromEntries([...first, ...tail].map(id => {
+    if (!Object.hasOwn(tokens, id)) throw new Error("Unknown gallery token " + id);
+    return [id, tokens[id]];
+  }));
 }
 
 const tokens = {};

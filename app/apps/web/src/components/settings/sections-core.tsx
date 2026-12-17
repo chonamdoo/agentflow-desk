@@ -448,7 +448,6 @@ export function ProviderSettings() {
         })}
       </SettingsSection>
       <SettingsSection title={ko ? "자동 전환" : "Automatic switching"}>
-        {" "}
         <SettingRow
           label={
             ko
