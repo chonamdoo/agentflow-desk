@@ -2427,7 +2427,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 47. 개인 대화 말투 제안 Phase 1 — 직접 예문 MVP 서버 계약 (`#1082` 선택지 (가))
 
-이 절은 `#1082`의 Phase 1 범위만 정한다. 서버가 허용된 신호만 집계하고, 규칙으로 제안 여부를 정하고, 한 기기에만 표시 권리를 주고, 사용자가 직접 입력한 예문만 저장한다. 화면 설계는 `#1401`이 다룬다.
+이 절은 `#1082`의 직접 예문 범위와 `#1748`의 서버 완성 신호를 정한다. 서버가 허용된 신호만 집계하고, 규칙으로 제안 여부를 정하고, 한 기기에만 표시 권리를 주고, 사용자가 직접 입력한 예문만 저장한다. 화면 설계는 `#1401`이 다룬다.
 
 ### 47.1 범위와 Phase 2 이연
 
@@ -2439,7 +2439,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 1. 표지는 §28의 `personal_assist.reply_style`(`CapabilityId::PersonalAssistReplyStyle`)이다. 기본 `disabled`이면 모든 `/api/personal-assist/**` 요청은 작업 없이 `503 capability_unavailable`(`reason: "disabled"`)이다. 핸들러도 같은 표지를 다시 확인한다.
 2. 표지가 `available`이어도 소유자 행위자(`desktop_owner:*`, `ssh_attach:*`)만 쓸 수 있다. 그 밖의 행위자(`mobile:*`, 봇, QA 노드 등)는 `403 owner_required`다.
-3. 판정 순서: 표지(503) → 소유자(403) → 본문 형식(400) → 값 검증(422) → 상태 충돌(404·409·410).
+3. 판정 순서는 표지(503) → 행위자(403) → 폐기한 신고 경로(405) → 본문 형식(400) → 값 검증(422) → 상태 충돌(404·409·410).
 
 ### 47.3 HTTP 엔드포인트
 
@@ -2447,7 +2447,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 | 메서드·경로 | 요청 | 성공 응답 | 오류 |
 |---|---|---|---|
-| `POST /api/personal-assist/signals` | `{accountId, requestId, taskKind:"personal_reply", outcome:"succeeded"\|"failed"\|"cancelled"}` | `200 {recorded, duplicate}` | `422 unsupported_task_kind`, `422 invalid_outcome` |
+| `POST /api/personal-assist/signals` | 폐기. 본문을 읽지 않는다 | 없음 | §47.2 검사 후 `405 method_not_allowed`. 신호·표시 권리 변경 0건 |
 | `POST /api/personal-assist/suggestions/evaluate` | `{accountId, deviceId, requestId}` | `200 {decision:"show", reused, suggestion}` 또는 `200 {decision:"none", reason}` | — |
 | `POST /api/personal-assist/suggestions/:id/shown` | `{deviceId}` | `200 {suggestion}` | `404 suggestion_not_found`, `409 suggestion_claimed_by_other_device`, `409 suggestion_closed`, `410 suggestion_expired` |
 | `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed`, `410 suggestion_expired` |
@@ -2465,13 +2465,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 47.4 신호와 제안 규칙
 
-1. **신호.** `(accountId, requestId)`당 한 행이다. 같은 키의 재수신은 `recorded:false, duplicate:true`이며 아무것도 바꾸지 않는다. 완성 시각은 서버 수신 시각이다. 원문은 받지 않는다.
-2. **집계.** 서버 시각 `now` 기준 `(now-7일, now]`에 완성한 같은 계정의 서로 다른 `succeeded` 요청 수다. 실패·취소·중복·다른 계정은 세지 않는다.
+1. **서버 신호.** 서버가 허용된 개인 대화의 기본 답장 초안 생성 작업을 시작할 때 계정과 작업 종류를 확정하고 불투명한 `requestId`를 부여한다. 재시도와 실행기 전환도 같은 키를 쓴다. 요청 본문이나 응답 문구로 작업 종류를 추정하지 않는다.
+   - 기본 초안의 최종 결과를 저장할 때 표지·권한·계정·작업 연결을 다시 확인한다. 불명확하면 기록하지 않는다. 성공한 초안은 `succeeded`, 최종 실패는 `failed`, 최종 취소는 `cancelled`를 기록한다. 중간 응답, 재시도 중 오류, 일반·그룹 대화, 일정, 말투 적용, 발송과 이벤트 재생은 제외한다.
+   - 서버가 결과를 확정한 시각과 신호를 받은 시각을 구분한다. 신호에 원문을 담지 않는다. 기본 초안 저장을 취소하면 신호도 남기지 않는다. 신호 저장만 실패하면 초안은 유지하고 제안을 생략한다. 초안을 다시 생성하거나 신호를 사후 보충하지 않는다.
+   - `(accountId, requestId)`당 한 행이다. 같은 키의 재수신은 내부 결과 `recorded:false, duplicate:true`이며 결과·시각을 바꾸지 않는다.
+2. **집계.** 같은 계정의 서로 다른 `personal_reply` 성공 중 §47.7의 수신 기록이 있고 `now - 7일 < completed_at_ms <= received_at_ms <= now`인 요청만 센다. 지연 도착한 신호로 과거 판정을 고치지 않는다.
 3. **판정 순서**(한 트랜잭션, `reason` 값):
    1. 같은 `(accountId, reply_style, requestId)`에 이미 권리가 있으면, 같은 기기이고 열린 상태(`shown` 또는 만료 전 `reserved`)일 때만 같은 `suggestion`을 `reused:true`로 돌려준다. 그 밖은 `already_claimed`다.
    2. 끄기 상태이면 `opted_out`.
    3. 저장된 예문이 하나라도 있으면 `style_exists`.
-   4. 기준 요청이 그 계정의 `succeeded` 신호가 아니면 `unknown_request`.
+   4. 기준 요청이 위 집계에 포함되지 않으면 `unknown_request`.
    5. `now < snoozedUntilMs`이거나 기준 요청 완성 시각이 `dismissedAtMs` 이하이면 `cooldown`.
    6. 집계가 3 미만이면 `insufficient_signals`.
    7. 같은 계정에서 `claimedAtMs > now-24시간`인 권리 중 `shownAtMs`가 있거나 만료 전 `reserved`인 것이 있으면 `daily_cap`.
@@ -2500,11 +2503,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 테이블 | 키·제약 |
 |---|---|
 | `personal_assist_signals` | PK `(account_id, request_id)`, `task_kind IN ('personal_reply')`, `outcome IN ('succeeded','failed','cancelled')` |
+| `personal_assist_server_receipts` | 기본 키 `(account_id, request_id)`는 `personal_assist_signals`의 같은 키를 참조한다. `received_at_ms INTEGER NOT NULL` |
 | `personal_assist_feature_prefs` | PK `(account_id, feature)`, `feature IN ('reply_style')`, `opted_out IN (0,1)` |
 | `personal_assist_exposures` | PK `suggestion_id`, UNIQUE `(account_id, feature, request_id)`, `status IN ('reserved','shown','dismissed','opted_out','invalidated')`, `evidence_count >= 0`, `lease_expires_at_ms > claimed_at_ms` |
 | `personal_assist_style_examples` | PK `example_id`, `length(text) BETWEEN 1 AND 1000` |
 
+서버는 신호를 새로 넣을 때만 같은 트랜잭션에서 수신 기록을 추가한다. 두 행은 함께 저장하거나 함께 취소한다. 기존 신고에 수신 기록을 소급해 붙이지 않는다. 전환 시 수신 기록이 없는 요청의 열린 표시 권리만 첫 판정 전에 `invalidated`로 바꾼다. 예문·선호·표시 이력은 보존한다.
+
 ### 47.8 검증
+
+- #1748은 [실제 초안 생성과 전환 시험](notes/issue-1748-server-reply-signal-proposal.md)의 §5를 적용한다. 계정 A의 성공 2건과 재시작·재수신, 계정 B의 성공 1건에서는 카드 0장이다. A의 새 성공 1건 뒤 두 기기 중 하나에만 1장을 표시한다. 직접 신고는 잘못된 본문도 503·403·405 순서로 검사하며 집계하지 않는다. 시험용 HTTP 신고 경로를 두지 않는다.
 
 - `af-desk-db` 단위 시험: 7일 경계, 24시간 상한, 7일 재노출 금지, 끄기 유지, 순차·동시(별도 연결 2개) 표시 권리, 예문 상한과 철회 뒤 0행, 제어 문자·비밀값 거부 뒤 0행, 만료 예약 `feedback` 거부와 상한 미사용.
 - `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 비소유자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회, `422 style_example_invalid_char`, `400 secret_detected`, 만료 예약 `feedback`의 `410`, `GET /style`의 공백 제거된 `accountId`. CI Stage 8은 `routes_personal_assist::tests::` 필터로 이 시험을 돈다.
@@ -2513,6 +2521,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-17 · #1748
+
+§47에서 클라이언트 신고가 제안 횟수를 늘리지 않도록 서버가 확정한 기본 초안의 수신 기록을 요구한다. 영향 범위는 af-desk-db, af-desk-server이다.
 
 ### 2026-12-17, 설계 변경 (§47 개인 대화 말투 제안 Phase 1 직접 예문 MVP와 §28 `personal_assist.reply_style` 표지, `#1082` 선택지 (가))
 
