@@ -84,6 +84,7 @@ data class RoomMessage(
     val contentRevision: Long? = null,
     val durationMs: Long? = null,
     val seqOrder: Int? = null,
+    val heldClientMessageId: String? = null,
 ) {
     val isUser: Boolean
         get() = senderRole.equals("user", ignoreCase = true) || senderRole.equals("owner", ignoreCase = true)

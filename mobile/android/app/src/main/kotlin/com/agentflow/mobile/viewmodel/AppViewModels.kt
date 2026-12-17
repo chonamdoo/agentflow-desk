@@ -1,5 +1,6 @@
 package com.agentflow.mobile.viewmodel
 
+import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
@@ -2502,8 +2503,8 @@ class BriefingViewModel internal constructor(
         }
     }
 
-    suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): String? =
-        quickInstruction.recentProjectMaterialKind(host, projectId).getOrNull()
+    suspend fun recentProjectMaterial(host: HostProfile, projectId: String): RecentProjectMaterial? =
+        quickInstruction.recentProjectMaterial(host, projectId).getOrNull()
 
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): RecentSessionLogin? =
         quickInstruction.recentSessionLogin(host, session).getOrNull()

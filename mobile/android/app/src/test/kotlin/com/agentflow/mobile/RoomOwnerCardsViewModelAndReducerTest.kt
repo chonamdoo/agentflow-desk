@@ -40,6 +40,7 @@ import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
+import com.agentflow.mobile.domain.repository.HeldExecutionState
 import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.domain.repository.RoomSubmission
@@ -93,6 +94,54 @@ class RoomOwnerCardsViewModelAndReducerTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun heldExecutionRequiresAnExplicitResumeAndIgnoresDuplicateTaps() = runTest(mainDispatcher) {
+        val calls = mutableListOf<String?>()
+        val room = RoomSummary(
+            roomId = "r", name = "방", mode = "coordinator", memberCount = 2, turnSeq = 1, maxHops = 6,
+            chainStatus = "idle", state = "IDLE",
+            messages = listOf(RoomMessage("m", "r", senderRole = "user", heldClientMessageId = "c")),
+        )
+        val repo = object : TestRoomRepository {
+            override suspend fun getRoom(roomId: String) = Result.success(room)
+            override suspend fun checkHeldExecution(
+                context: RoomDeliveryContext,
+                id: String,
+                resumeToken: String?,
+            ): Result<HeldExecutionState> {
+                assertEquals("c", id)
+                calls.add(resumeToken)
+                return Result.success(if (resumeToken == null) HeldExecutionState.Resumable("ticket") else HeldExecutionState.Accepted)
+            }
+            override suspend fun listRooms() = Result.success(listOf(room))
+            override suspend fun createRoom(name: String, botIds: List<String>, mode: String, maxHops: Int?, coordinatorBotId: String?, starterPrompt: String?) = error("createRoom")
+            override suspend fun updateRoom(roomId: String, name: String?, botIds: List<String>?, mode: String?, maxHops: Int?, coordinatorBotId: String?) = error("updateRoom")
+            override suspend fun submit(context: RoomDeliveryContext, submission: RoomSubmission) = error("submit")
+            override suspend fun stopRoom(roomId: String, reason: String?) = error("stopRoom")
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("r")
+        runCurrent()
+        val context = requireNotNull(vm.state.value.delivery)
+        vm.checkExecution(context, "c", true)
+        vm.checkExecution(context, "other", false)
+        runCurrent()
+        assertTrue(calls.isEmpty())
+        repeat(2) { vm.checkExecution(context, "c", false) }
+        runCurrent()
+        assertEquals(listOf<String?>(null), calls)
+        repeat(2) { vm.checkExecution(context, "c", true) }
+        runCurrent()
+        vm.checkExecution(context, "c", true)
+        vm.checkExecution(context, "c", false)
+        runCurrent()
+        assertEquals(listOf(null, "ticket"), calls)
+        assertEquals(HeldExecutionState.Accepted, vm.state.value.heldExecutions["c"])
+        vm.resetConnection()
+        assertTrue(vm.state.value.heldExecutions.isEmpty())
     }
 
     @Test

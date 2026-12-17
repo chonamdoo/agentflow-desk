@@ -304,6 +304,11 @@ public struct RoomMemberDetailDTO: Decodable, Sendable {
 }
 
 public struct RoomMessageDTO: Decodable, Sendable {
+    private struct ExecutionHold: Decodable {
+        let reason: String
+        let clientMessageId: String
+    }
+    public let heldClientMessageId: String?
     public let messageId: String
     public let roomId: String?
     public let senderRole: String
@@ -327,6 +332,7 @@ public struct RoomMessageDTO: Decodable, Sendable {
     public let requestId: String?
 
     private enum CodingKeys: String, CodingKey {
+        case executionHold
         case messageId
         case msgId
         case roomId
@@ -358,6 +364,11 @@ public struct RoomMessageDTO: Decodable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let hold = try? container.decode(ExecutionHold.self, forKey: .executionHold)
+        self.heldClientMessageId = hold.flatMap {
+            $0.reason == "sender_corrected" && !$0.clientMessageId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? $0.clientMessageId : nil
+        }
         let resolvedId = try container.decodeIfPresent(String.self, forKey: .messageId)
             ?? container.decodeIfPresent(String.self, forKey: .msgId)
             ?? UUID().uuidString
@@ -1245,7 +1256,8 @@ enum SurfaceMapper {
             toolEvents: DtoMapper.mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
             createdAt: dto.createdAt?.date,
             contentRevision: dto.contentRevision,
-            durationMs: dto.durationMs
+            durationMs: dto.durationMs,
+            heldClientMessageId: dto.heldClientMessageId
         )
     }
 

@@ -373,7 +373,7 @@ class ProjectSessionsSyncTest {
         val hosts = FakeHostRepo("mobile:standard")
         val host = requireNotNull(hosts.activeProfile.value)
         val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
-        var item = ProjectMaterialKindDto("project", "code")
+        var item = ProjectMaterialKindDto("project", "code", "변경 기록")
         var responseProject = "project"
         var replaceBinding = false
         val api = object : StubApiService() {
@@ -385,7 +385,8 @@ class ProjectSessionsSyncTest {
             }
         }
         val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
-        suspend fun readKind() = repo.recentProjectMaterialKind(host, "project").getOrThrow()
+        suspend fun readKind() = repo.recentProjectMaterial(host, "project").getOrThrow()?.kind
+        assertEquals("변경 기록", repo.recentProjectMaterial(host, "project").getOrThrow()?.title)
         assertEquals("code", readKind())
         responseProject = "other"
         assertNull(readKind())

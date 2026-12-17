@@ -463,6 +463,10 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomHoldResult(
+        crate::bots_pane::room_execution_hold::Request,
+        Option<desk_protocol::rooms::RoomExecutionStatus>,
+    ),
     RoomDelivery {
         generation: u64,
         room_id: String,
@@ -938,6 +942,7 @@ impl BackendMsg {
                 | Self::BotMessagesPageLoaded { .. }
                 | Self::RoomsLoaded(_)
                 | Self::RoomDetailLoaded(_)
+                | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
@@ -8657,6 +8662,28 @@ impl BackendController {
                     result: res,
                 })
                 .await;
+        });
+    }
+
+    pub(crate) fn check_room_execution(&self, req: crate::bots_pane::room_execution_hold::Request) {
+        let generation = req.session.generation;
+        let client = self.client_for_view(generation);
+        let tx = self.scoped_tx(generation);
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) if tx.current() => {
+                    req.session
+                        .check_execution(
+                            &client,
+                            &req.room_id,
+                            &req.client_id,
+                            req.resume.as_deref(),
+                        )
+                        .await
+                }
+                _ => None,
+            };
+            let _ = tx.send(BackendMsg::RoomHoldResult(req, result)).await;
         });
     }
 

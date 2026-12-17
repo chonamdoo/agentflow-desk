@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import com.agentflow.mobile.domain.repository.HeldExecutionState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -119,6 +120,7 @@ import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitExecution
 import com.agentflow.mobile.core.model.RoomCardEvidenceState
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.domain.repository.RoomDeliveryContext
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardOption
@@ -195,6 +197,7 @@ fun RoomThreadScreen(
     onAttachmentError: (String) -> Unit = {},
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
+    onCheckExecution: ((RoomDeliveryContext, String, Boolean) -> Unit)? = null,
     onRetryDelivery: (PendingRoomDelivery) -> Unit,
     onDiscardDelivery: (PendingRoomDelivery) -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit = {},
@@ -509,6 +512,14 @@ fun RoomThreadScreen(
                             null
                         },
                     )
+                    val id = message.heldClientMessageId
+                    val context = state.delivery
+                    if (id != null && context != null && context.roomId == message.roomId && room.roomId == context.roomId) {
+                        HeldExecutionCard(
+                            status = state.heldExecutions[id],
+                            enabled = canMutate && canStartDelivery && !state.isLoading && !state.isSending && onCheckExecution != null,
+                        ) { resume -> onCheckExecution?.invoke(context, id, resume) }
+                    }
                 }
             }
             if (state.isSending) {
@@ -1875,5 +1886,21 @@ private fun RoomEditorSheetBody(
             enabled = canSubmit,
             modifier = Modifier.fillMaxWidth(),
         )
+    }
+}
+
+@Composable
+private fun HeldExecutionCard(status: HeldExecutionState?, enabled: Boolean, request: (Boolean) -> Unit) {
+    if (status is HeldExecutionState.Accepted) return
+    DsCard(modifier = Modifier.fillMaxWidth()) {
+        Text("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.")
+        if (status is HeldExecutionState.Unknown) Text("상태를 확인할 수 없어요. 다시 확인해 주세요.")
+        if (status is HeldExecutionState.Waiting) Text("접수 대기 중이에요.")
+        if (status is HeldExecutionState.Checking) {
+            Text("상태 확인 중")
+        } else {
+            val resume = status is HeldExecutionState.Resumable
+            SecondaryActionButton(if (resume) "다시 실행" else "상태 확인", { request(resume) }, enabled = enabled)
+        }
     }
 }

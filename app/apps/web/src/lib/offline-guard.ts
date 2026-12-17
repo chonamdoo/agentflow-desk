@@ -1,4 +1,5 @@
 import type { UiLanguage } from "@codeden/contracts";
+import { useSyncExternalStore } from "react";
 import { ApiRequestError } from "@/lib/api/http";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
@@ -9,6 +10,21 @@ function isBrowserOffline(): boolean {
 
 export function isClientDisconnected(): boolean {
   return isBrowserOffline() || useConnectionStore.getState().disconnected;
+}
+
+function subscribeConnectivity(notify: () => void) {
+  const unsubscribe = useConnectionStore.subscribe(notify);
+  window.addEventListener("online", notify);
+  window.addEventListener("offline", notify);
+  return () => {
+    unsubscribe();
+    window.removeEventListener("online", notify);
+    window.removeEventListener("offline", notify);
+  };
+}
+
+export function useClientDisconnected(): boolean {
+  return useSyncExternalStore(subscribeConnectivity, isClientDisconnected, isClientDisconnected);
 }
 
 export function offlineActionErrorMessage(lang?: UiLanguage): string {

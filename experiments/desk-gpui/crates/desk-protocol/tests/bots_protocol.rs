@@ -1812,3 +1812,44 @@ fn workflow_steps_response_decodes_server_canonical_trace_and_handoff_fields() {
         Some("배포를 승인할까요?")
     );
 }
+
+#[tokio::test]
+async fn held_message_checks_status_before_resuming_without_reposting_content() {
+    use desk_protocol::rooms::RoomExecutionStatus;
+    let state = Arc::new(Mutex::new(MockBotsServerState::default()));
+    let client = make_client(&spawn_mock_bots_server(state.clone()).await, TEST_TOKEN);
+    state.lock().await.force_status =
+        Some((200, json!({"status":"resumable","resumeToken":"once"})));
+    let RoomExecutionStatus::Resumable(token) = client
+        .room_execution_status("room", "scope", "client", None)
+        .await
+        .unwrap()
+    else {
+        panic!("missing explicit resume option")
+    };
+    assert_eq!(state.lock().await.requests.len(), 1);
+    state.lock().await.force_status = Some((200, json!({"status":"accepted"})));
+    assert!(matches!(
+        client
+            .room_execution_status("room", "scope", "client", Some(&token))
+            .await
+            .unwrap(),
+        RoomExecutionStatus::Accepted
+    ));
+    let guard = state.lock().await;
+    assert_eq!(guard.requests.len(), 2);
+    let check = &guard.requests[0];
+    assert_eq!(check.method, "POST");
+    assert_eq!(check.target, "/api/bots/rooms/room/delivery-status");
+    assert_eq!(
+        check.body,
+        Some(json!({"clientMessageId":"client","roomSendScope":"scope"}))
+    );
+    let resume = &guard.requests[1];
+    assert_eq!(resume.method, "POST");
+    assert_eq!(resume.target, "/api/bots/rooms/room/resume-delivery");
+    assert_eq!(
+        resume.body,
+        Some(json!({"clientMessageId":"client","roomSendScope":"scope","resumeToken":"once"}))
+    );
+}

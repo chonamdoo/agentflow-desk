@@ -103,6 +103,8 @@ impl RoomMemberRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomMessage {
+    #[serde(skip)]
+    pub held_client_message_id: Option<String>,
     pub message_id: String,
     pub room_id: String,
     pub sender_bot_id: Option<String>,
@@ -132,6 +134,8 @@ pub struct RoomMessage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RoomMessageWire {
+    #[serde(default)]
+    execution_hold: Value,
     #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
@@ -223,7 +227,16 @@ impl<'de> Deserialize<'de> for RoomMessage {
         } else {
             raw.tool_calls
         };
+        let held_client_message_id = raw.execution_hold["clientMessageId"]
+            .as_str()
+            .filter(|id| {
+                raw.execution_hold["reason"] == "sender_corrected"
+                    && !id.trim().is_empty()
+                    && id.len() <= 256
+            })
+            .map(str::to_owned);
         Ok(Self {
+            held_client_message_id,
             message_id,
             room_id: raw.room_id,
             sender_bot_id,
@@ -1445,6 +1458,27 @@ fn validate_room_id(room_id: &str) -> Result<&str, DeskError> {
     validate_path_segment(room_id, "room_id")
 }
 
+#[derive(PartialEq, Eq)]
+pub enum RoomExecutionStatus {
+    Accepted,
+    Resumable(String),
+    Pending,
+}
+
+impl RoomExecutionStatus {
+    fn parse(value: Value) -> Result<Self, DeskError> {
+        match value["status"].as_str() {
+            Some("accepted") => Ok(Self::Accepted),
+            Some("resumable") => value["resumeToken"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| Self::Resumable(s.to_owned()))
+                .ok_or_else(|| DeskError::Protocol("실행 정보가 누락됐어요.".into())),
+            _ => Ok(Self::Pending),
+        }
+    }
+}
+
 impl DeskClient {
     fn build_room_url(
         &self,
@@ -1607,6 +1641,41 @@ impl DeskClient {
         }
         detail.room.room_send_scope = Some(room_send_scope.to_owned());
         Ok(detail)
+    }
+
+    pub async fn room_execution_status(
+        &self,
+        room_id: &str,
+        scope: &str,
+        client_message_id: &str,
+        resume_token: Option<&str>,
+    ) -> Result<RoomExecutionStatus, DeskError> {
+        if scope.trim().is_empty()
+            || room_id.trim().is_empty()
+            || client_message_id.trim().is_empty()
+            || client_message_id.len() > 256
+            || resume_token.is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(DeskError::InvalidConfig(
+                "그룹 실행 정보가 없습니다.".into(),
+            ));
+        }
+        let mut body =
+            serde_json::json!({"roomSendScope":scope, "clientMessageId":client_message_id});
+        let action = if let Some(token) = resume_token {
+            body["resumeToken"] = Value::String(token.to_owned());
+            "resume-delivery"
+        } else {
+            "delivery-status"
+        };
+        let url = self.build_room_url("api/bots/rooms", Some(room_id), &[action])?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| DeskError::Transport(e.to_string()))?;
+        RoomExecutionStatus::parse(decode_json_response(response).await?)
     }
 
     /// Calls `POST /api/rooms/:roomId/advance`.
@@ -2597,5 +2666,53 @@ mod tests {
         assert_eq!(detail.messages[0].duration_ms, Some(20));
         assert_eq!(detail.messages[1].duration_ms, Some(45));
         assert_eq!(detail.messages[2].duration_ms, Some(77));
+    }
+}
+
+#[cfg(test)]
+mod held_message_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_sender_correction_can_show_the_execution_action() {
+        for (reason, id, expected) in [
+            ("sender_corrected", "m", Some("m")),
+            ("sender_corrected", " ", None),
+            ("other", "m", None),
+        ] {
+            let msg: RoomMessage = serde_json::from_value(json!({
+                "executionHold":{"reason":reason, "clientMessageId":id}
+            }))
+            .unwrap();
+            assert_eq!(msg.held_client_message_id.as_deref(), expected);
+            assert!(
+                serde_json::to_value(msg)
+                    .unwrap()
+                    .get("executionHold")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn resume_requires_both_status_and_a_nonempty_token() {
+        for token in [json!(null), json!(""), json!(" ")] {
+            assert!(
+                RoomExecutionStatus::parse(json!({"status":"resumable","resumeToken":token}))
+                    .is_err()
+            );
+        }
+        assert!(
+            matches!(RoomExecutionStatus::parse(json!({"status":"resumable","resumeToken":"t"})), Ok(RoomExecutionStatus::Resumable(t)) if t=="t")
+        );
+        assert!(matches!(
+            RoomExecutionStatus::parse(json!({"status":"reserved","resumeToken":"t"})),
+            Ok(RoomExecutionStatus::Pending)
+        ));
+        assert!(matches!(
+            RoomExecutionStatus::parse(json!({"status":"accepted"})),
+            Ok(RoomExecutionStatus::Accepted)
+        ));
     }
 }

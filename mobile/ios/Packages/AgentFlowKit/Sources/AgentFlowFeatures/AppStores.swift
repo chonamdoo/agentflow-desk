@@ -780,6 +780,16 @@ public final class AppStores {
                         materialRef: materialRef
                     )
                     await finish(delivery, request: request)
+                case .requestExecution(let context, let id, let request, let token):
+                    guard await current(context) else { return }
+                    let result: HeldExecutionState
+                    do {
+                        result = try await roomRepo.checkHeldExecution(context, id: id, resumeToken: token)
+                    } catch {
+                        result = .unknown
+                    }
+                    guard await current(context) else { return }
+                    dispatch(.executionChecked(context, id, request, result))
                 case .retryDelivery(let context, let record):
                     await finish(context, retry: record)
                 case .discardDelivery(let context, let record):

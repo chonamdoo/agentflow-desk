@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.domain.repository.HeldExecutionState
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.RoomCardActionKind
@@ -145,6 +146,40 @@ class RoomRepositoryImpl @Inject constructor(
     }
 
     override fun isCurrentDelivery(context: RoomDeliveryContext): Boolean = runCatching { key(context) }.isSuccess
+
+    override suspend fun checkHeldExecution(
+        context: RoomDeliveryContext,
+        id: String,
+        resumeToken: String?,
+    ): Result<HeldExecutionState> = runCatching {
+        val (host, endpoint) = endpoint()
+        if (!MobileScope.isMobileOwner(host.scope) ||
+            RoomDeliveryKey(host, endpoint, context.roomId, context.scope).context != context
+        ) throw HostNotConnectedException()
+        val body = mapOf("roomSendScope" to context.scope, "clientMessageId" to id)
+        val response = if (resumeToken == null) {
+            api.roomDeliveryStatus(context.roomId, body, endpoint.binding)
+        } else {
+            require(resumeToken.isNotBlank())
+            api.resumeRoomDelivery(context.roomId, body + ("resumeToken" to resumeToken), endpoint.binding)
+        }
+        if (response.code() == 401) {
+            expireIfCurrent(host, endpoint)
+            throw UnauthorizedSessionException()
+        }
+        if (!response.isSuccessful || registry.snapshot() !== endpoint || !isCurrentDelivery(context)) {
+            return@runCatching HeldExecutionState.Unknown
+        }
+        val reply = response.body()
+        fun field(name: String) = (reply?.get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
+        when (field("status")) {
+            "accepted" -> HeldExecutionState.Accepted
+            "reserved" -> HeldExecutionState.Waiting
+            "resumable" -> field("resumeToken")?.takeIf { resumeToken == null && it.isNotBlank() }
+                ?.let { HeldExecutionState.Resumable(it) } ?: HeldExecutionState.Unknown
+            else -> HeldExecutionState.Unknown
+        }
+    }
 
     override suspend fun openThread(roomId: String): Result<RoomThreadSnapshot> = runCatching {
         val (host, endpoint) = endpoint()

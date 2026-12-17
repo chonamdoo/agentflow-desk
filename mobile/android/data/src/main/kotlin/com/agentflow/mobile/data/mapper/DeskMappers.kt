@@ -590,6 +590,8 @@ object DeskMappers {
         val resolvedTurnSeq = (dto.turnSeq ?: 0).takeIf { it != 0 } ?: (dto.seqOrder ?: 0)
         return RoomMessage(
             messageId = dto.messageId.ifBlank { dto.msgId },
+            heldClientMessageId = dto.executionHold?.takeIf { it.reason == "sender_corrected" }
+                ?.clientMessageId?.takeIf { it.isNotBlank() },
             roomId = dto.roomId.ifBlank { fallbackRoomId },
             senderRole = normalizedRole,
             senderBotId = resolvedBotId,

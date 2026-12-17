@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.domain.repository.RecentProjectMaterial
 import android.content.Context
 import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.ApprovalOutcome
@@ -224,7 +225,7 @@ class QuickInstructionRepositoryImpl @Inject constructor(
     private val registry: ActiveHostRegistry,
 ) : QuickInstructionRepository {
 
-    override suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): Result<String?> = runSuspendCatching {
+    override suspend fun recentProjectMaterial(host: HostProfile, projectId: String): Result<RecentProjectMaterial?> = runSuspendCatching {
         val endpoint = registry.snapshot() ?: return@runSuspendCatching null
         if (hostRepository.activeProfile.value != host || endpoint.isRevoked ||
             endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs || endpoint.baseUrl != host.baseUrl
@@ -233,7 +234,9 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         if (!response.isSuccessful || registry.snapshot() !== endpoint || endpoint.isRevoked ||
             hostRepository.activeProfile.value != host
         ) return@runSuspendCatching null
-        response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()?.takeIf { it.projectId == projectId }?.kind
+        response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()
+            ?.takeIf { it.projectId == projectId }
+            ?.let { RecentProjectMaterial(it.kind, it.title) }
     }
 
     override suspend fun recentSessionLogin(

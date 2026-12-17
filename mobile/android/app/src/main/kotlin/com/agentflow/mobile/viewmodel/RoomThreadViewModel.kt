@@ -1,5 +1,6 @@
 package com.agentflow.mobile.viewmodel
 
+import com.agentflow.mobile.domain.repository.HeldExecutionState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -122,7 +123,11 @@ class RoomThreadViewModel @Inject constructor(
                     val pageFailure = pageResult.exceptionOrNull()
                     val transientPageFailure = pageFailure != null && pageFailure !is UnsupportedOperationException
                     mutableState.value = RoomThreadReducer.loaded(
-                        state = clean.copy(delivery = context, pending = if (clean.isSending) clean.pending else thread.pending),
+                        state = clean.copy(
+                            delivery = context,
+                            pending = if (clean.isSending) clean.pending else thread.pending,
+                            heldExecutions = if (clean.delivery == context) clean.heldExecutions else kotlinx.collections.immutable.persistentMapOf(),
+                        ),
                         room = thread.room,
                         initialPage = pageResult.getOrNull(),
                         pageLoadFailed = transientPageFailure,
@@ -300,6 +305,27 @@ class RoomThreadViewModel @Inject constructor(
         val effectivePrompt = explicitPrompt
             ?: current.composerInput.trim().ifBlank { "계속 진행해 주세요." }
         deliver(RoomSubmission(effectivePrompt, null, resume = true), consumeText = usedComposerDraft)
+    }
+
+    fun checkExecution(context: RoomDeliveryContext, id: String, resume: Boolean) {
+        val state = mutableState.value
+        if (state.delivery != context || context.roomId != state.roomId || state.isLoading || state.isSending ||
+            state.pending != null || state.room?.messages?.none { it.roomId == context.roomId && it.heldClientMessageId == id } != false
+        ) return
+        val prior = state.heldExecutions[id]
+        if (prior is HeldExecutionState.Checking || prior is HeldExecutionState.Accepted ||
+            resume != (prior is HeldExecutionState.Resumable)
+        ) return
+        val checking = HeldExecutionState.Checking()
+        val token = (prior as? HeldExecutionState.Resumable)?.token
+        mutableState.value = state.copy(heldExecutions = state.heldExecutions.toPersistentMap().putting(id, checking))
+        viewModelScope.launch {
+            val result = roomRepository.checkHeldExecution(context, id, token).getOrDefault(HeldExecutionState.Unknown)
+            val latest = mutableState.value
+            if (latest.delivery != context || latest.heldExecutions[id] !== checking) return@launch
+            val status = if (roomRepository.isCurrentDelivery(context)) result else HeldExecutionState.Unknown
+            mutableState.value = latest.copy(heldExecutions = latest.heldExecutions.toPersistentMap().putting(id, status))
+        }
     }
 
     fun retryDelivery(record: PendingRoomDelivery) {

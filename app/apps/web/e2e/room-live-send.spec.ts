@@ -416,6 +416,7 @@ for (const width of [390, 1440]) {
     "estopped",
     "signed-out",
     "offline",
+    "reconnect-draft",
     "cloned-tab",
     "cancel-no-resurrect",
     "delivery-status",
@@ -493,6 +494,61 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           members,
         });
         await page.setViewportSize({ width, height: 900 });
+        if (mode === "reconnect-draft") {
+          await page.goto(server.launchUrl);
+          await page.goto(`${server.url}/bots?room=check-send`);
+          const input = page.getByTestId("room-composer-input");
+          await input.fill("재연결 테스트 결과를 정리해 줘.");
+          await page.getByTestId("room-reply-target-pill").click();
+          await page.getByTestId("room-reply-option-bot-beta-bot").click();
+          await page.getByTestId("room-file-input").setInputFiles({
+            name: "재연결.txt",
+            mimeType: "text/plain",
+            buffer: Buffer.from("draft"),
+          });
+          const file = page.getByText("재연결.txt", { exact: true });
+          await expect(file).toBeVisible();
+          const posts: unknown[] = [];
+          page.on("request", (req) => {
+            if (req.method() === "POST" && req.url().endsWith(`/${room}/messages`)) {
+              posts.push(req.postDataJSON());
+            }
+          });
+          await page.context().setOffline(true);
+          const reconnect = page.getByRole("button", { name: "다시 연결", exact: true });
+          await expect(reconnect).toBeVisible();
+          await expect(page.getByText("오프라인 · 초안 보관 중")).toBeVisible();
+          if (width === 1440) {
+            await expect(page.getByTestId("ambient-connection-menu")).toContainText("오프라인");
+          }
+          await reconnect.click();
+          await expect(reconnect).toBeEnabled();
+          await expect(input).toHaveValue("재연결 테스트 결과를 정리해 줘.");
+          await expect(file).toBeVisible();
+          const box = await page.getByTestId("room-composer-form").boundingBox();
+          const action = await reconnect.boundingBox();
+          if (!box || !action) throw new Error("Missing reconnect or draft");
+          expect(action.x + action.width).toBeLessThanOrEqual(box.x + box.width + 1);
+          expect(action.height).toBeGreaterThanOrEqual(44);
+          await page.screenshot({ path: info.outputPath("offline-draft.png") });
+          await page.context().setOffline(false);
+          await expect(reconnect).toHaveCount(0);
+          await expect(file).toBeVisible();
+          expect(posts).toEqual([]);
+          await page.getByTestId("room-composer-submit-btn").click();
+          await expect.poll(() => existsSync(marker)).toBe(true);
+          writeFileSync(`${marker}.release`, "ok");
+          await expect(input).toHaveValue("");
+          await expect(file).toHaveCount(0);
+          expect(posts).toMatchObject([
+            {
+              content: "재연결 테스트 결과를 정리해 줘.",
+              replyTarget: { mode: "bot", botId: members[1] },
+              attachments: [{ name: "재연결.txt" }],
+            },
+          ]);
+          return;
+        }
         if (mode === "cancel-no-resurrect") {
           await page.goto(server.launchUrl);
           await page.goto(`${server.url}/bots?room=check-send`);

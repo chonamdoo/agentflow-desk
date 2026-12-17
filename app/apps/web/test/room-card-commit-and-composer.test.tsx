@@ -16,6 +16,7 @@ import {
   checkRoomDelivery,
   commitRoomCard,
   fetchBotRoomDetail,
+  normalizeRoomMessageRow,
   postBotRoomMessage,
   postStopBotRoom,
 } from "@/components/bots/bots-api";
@@ -1164,6 +1165,98 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     await expect(
       checkRoomDelivery("room", "1".repeat(64), "2".repeat(32), new AbortController().signal),
     ).rejects.toThrow();
+  });
+
+  it("checks sender corrections without replaying the message and resumes only with the confirmed token", async () => {
+    const send = vi.fn();
+    const refresh = vi.fn();
+    const client = createMockClient();
+    const clientMessageId = "a".repeat(32);
+    const roomSendScope = "b".repeat(64);
+    const hold = { reason: "sender_corrected", clientMessageId };
+    for (const invalid of [
+      { ...hold, reason: "unknown" },
+      { ...hold, clientMessageId: "" },
+      { ...hold, resumeToken: "untrusted" },
+    ]) {
+      expect(normalizeRoomMessageRow({ executionHold: invalid }).executionHold).toBeUndefined();
+    }
+    const message = normalizeRoomMessageRow({
+      roomId: "hold-room",
+      messageId: "held",
+      senderRole: "user",
+      content: "보류한 메시지",
+      executionHold: hold,
+    });
+    const view = (scope?: string) => (
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "hold-room",
+              roomSendScope: scope,
+              name: "모임",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              messages: [message],
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="hold-room"
+          onSendRoomMessage={send}
+          onRefreshRoom={refresh}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>
+    );
+    const { rerender } = render(view());
+    expect(screen.queryByText("상태 확인")).toBeNull();
+    rerender(view(roomSendScope));
+    await screen.findByText("보낸 사람 정보를 확인된 계정으로 수정해 자동 실행을 보류했어요.");
+    const check = () => screen.findByText("상태 확인");
+    const late = Promise.withResolvers<Response>();
+    const api = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(jsonResponse({ status: "unknown" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "reserved" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: "confirmed" }))
+      .mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
+    fireEvent.click(await check());
+    rerender(view("c".repeat(64)));
+    await act(async () =>
+      late.resolve(jsonResponse({ status: "resumable", resumeToken: "stale" })),
+    );
+    expect(screen.queryByText("다시 실행")).toBeNull();
+    rerender(view(roomSendScope));
+    for (const reason of [/아직 실행 여부/, /실행을 준비/]) {
+      fireEvent.click(await check());
+      await screen.findByText(reason);
+      expect(screen.queryByText("다시 실행")).toBeNull();
+    }
+    fireEvent.click(await check());
+    const resume = await screen.findByText("다시 실행");
+    expect(api).toHaveBeenCalledTimes(4);
+    for (const [url, options] of api.mock.calls) {
+      expect(String(url)).toMatch(/hold-room\/delivery-status$/);
+      expect(JSON.parse(String(options?.body))).toEqual({ roomSendScope, clientMessageId });
+    }
+    fireEvent.click(resume);
+    fireEvent.click(resume);
+    await screen.findByText("실행 요청을 접수했어요.");
+    expect(api).toHaveBeenCalledTimes(5);
+    const [url, options] = api.mock.calls[4] ?? [];
+    expect(String(url)).toMatch(/hold-room\/resume-delivery$/);
+    expect(JSON.parse(String(options?.body))).toEqual({
+      roomSendScope,
+      clientMessageId,
+      resumeToken: "confirmed",
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledWith("hold-room");
   });
 
   it("resumes only after confirmation, rechecks after failure, and ignores late scope responses", async () => {
