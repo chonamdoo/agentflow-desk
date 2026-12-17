@@ -256,7 +256,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         try await loadRoom(roomId: roomId).room
     }
 
-    public func loadRoom(roomId: String) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
+    public func loadRoom(
+        roomId: String, isCompletionRefresh: Bool = false
+    ) async throws -> (room: RoomSummary, delivery: RoomDeliveryContext?) {
         let (profile, token) = try await profileStore.roomCredentials()
         let encodedRoom = try encodedSegment(roomId, field: "roomId")
         let dto: RoomEnvelopeDTO = try await apiClient.get(
@@ -265,12 +267,38 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         guard dto.room.roomId == roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+        var room = SurfaceMapper.room(dto.room)
+        if let detail = dto.room.replyProgress, detail.matches(room.activeChainId),
+           let chain = try? encodedSegment(detail.chainId, field: "chainId") {
+            let pinned: RoomReplyEnvelope?
+            do {
+                pinned = try await apiClient.get(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/rooms/\(encodedRoom)/chains/\(chain)/reply-progress",
+                    bearerToken: token
+                )
+            } catch DomainError.unauthorized {
+                throw DomainError.unauthorized
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as DomainError {
+                if isCompletionRefresh, case .transportFailure = error { throw error }
+                pinned = nil
+            } catch {
+                pinned = nil
+            }
+            if pinned?.chainId == detail.chainId, let evidence = pinned?.replyProgress,
+               evidence.matches(detail.chainId) {
+                room.replyProgress = evidence
+            }
+        }
+        try Task.checkCancellation()
         let current = try await profileStore.roomCredentials()
         guard current.profile == profile, current.token == token else { throw DomainError.noActiveProfile }
         let delivery = try dto.room.roomSendScope.map {
             try RoomDeliveryKey(profile: profile, token: token, roomId: roomId, scope: $0).context
         }
-        return (SurfaceMapper.room(dto.room), delivery)
+        return (room, delivery)
     }
 
     private func deliveryKey(_ context: RoomDeliveryContext) async throws -> RoomDeliveryKey {
@@ -2307,4 +2335,9 @@ public extension Container {
             )
         }.singleton
     }
+}
+
+private struct RoomReplyEnvelope: Decodable, Sendable {
+    let chainId: String
+    let replyProgress: RoomReplyProgress?
 }

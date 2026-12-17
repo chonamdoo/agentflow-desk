@@ -2724,6 +2724,8 @@ pub struct BotsPane {
     qa_requests: Vec<QaRequest>,
     rooms: Vec<RoomSummary>,
     room_details: HashMap<String, RoomDetail>,
+    reply_revision: u64,
+    reply_progress: Option<desk_protocol::rooms::RoomReplyProgress>,
     archived_room_ids: HashSet<String>,
     room_progress_by_room: HashMap<String, HashMap<String, RoomLiveSpeakerState>>,
     room_members_editor_open: bool,
@@ -2923,6 +2925,8 @@ impl BotsPane {
             qa_requests: Vec::new(),
             rooms: Vec::new(),
             room_details: HashMap::new(),
+            reply_revision: 0,
+            reply_progress: None,
             archived_room_ids: HashSet::new(),
             room_progress_by_room: HashMap::new(),
             room_members_editor_open: false,
@@ -3589,6 +3593,7 @@ impl BotsPane {
     }
 
     pub fn reset_chat_streams(&mut self) {
+        self.invalidate_reply_progress();
         self.chat_resynced_at = Some(Instant::now());
         self.last_delta_seq_by_msg.clear();
         self.stream_cleaners_by_msg.clear();
@@ -5321,6 +5326,7 @@ impl BotsPane {
         let out = mutate(&mut self.selection, &mut self.bots);
         if self.composer_owner() != previous {
             self.clear_hold_actions();
+            self.invalidate_reply_progress();
             self.page_viewer = None;
         }
         if self.composer.is_composing() && self.composer_owner() != previous {
@@ -6597,7 +6603,37 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn invalidate_reply_progress(&mut self) -> u64 {
+        self.reply_progress = None;
+        self.reply_revision = self.reply_revision.wrapping_add(1);
+        self.reply_revision
+    }
+
+    pub(crate) fn accept_reply_progress(
+        &mut self,
+        room_id: &str,
+        revision: u64,
+        progress: Option<desk_protocol::rooms::RoomReplyProgress>,
+    ) -> bool {
+        if revision != self.reply_revision || self.active_room_id() != Some(room_id) {
+            return false;
+        }
+        self.reply_progress = progress;
+        true
+    }
+
+    fn replies_for(&self, room: &RoomSummary) -> Option<&desk_protocol::rooms::RoomReplyProgress> {
+        self.reply_progress.as_ref().filter(|progress| {
+            self.active_room_id() == Some(room.room_id.as_str())
+                && room
+                    .active_chain_id
+                    .as_ref()
+                    .is_none_or(|chain| chain == &progress.chain_id)
+        })
+    }
+
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_reply_progress();
         self.composer_tools_open = false;
         self.usage = Default::default();
         self.context_panel_for = None;
@@ -13042,6 +13078,31 @@ impl BotsPane {
             .child(status_pill(palette, "⇄", mode_label, StatusTone::Idle))
             .child(status_pill(palette, "•", progress_label, room_status_tone));
 
+        if let Some(progress) = self.replies_for(room) {
+            let title = if progress.complete {
+                "답장 완료"
+            } else {
+                "답장"
+            };
+            let label = format!("{title} {}/{}", progress.confirmed(), progress.pairs.len());
+            let badge = status_pill(palette, "↩", label, StatusTone::Idle);
+            header_badges = header_badges.child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first()
+                                && let Ok(mut map) = probe.lock()
+                            {
+                                map.insert("bots-room-replies", *bounds);
+                            }
+                        })
+                    })
+                    .child(badge),
+            );
+        }
+
         if room.is_halted_loop() || room.is_halted_budget() {
             header_badges = header_badges.child(status_pill(
                 palette,
@@ -13669,6 +13730,8 @@ impl BotsPane {
                             };
                             let row_content = div()
                                 .w_full()
+                                .flex()
+                                .flex_col()
                                 .when_some(
                                     probe_key.and_then(|key| {
                                         pane.layout_probe.clone().map(|probe| (key, probe))
@@ -13683,7 +13746,35 @@ impl BotsPane {
                                         })
                                     },
                                 )
-                                .child(room_card);
+                                .child(room_card)
+                                .children(
+                                    pane.replies_for(active_room)
+                                        .into_iter()
+                                        .flat_map(|progress| &progress.pairs)
+                                        .filter(|pair| pair.origin_message_id == msg.message_id)
+                                        .map(|pair| {
+                                            let name = pane
+                                                .bot_display_name(&pair.recipient_id)
+                                                .unwrap_or_else(|| pair.recipient_id.clone());
+                                            let mut parts = vec![name.as_str()];
+                                            if pair.executed {
+                                                parts.push("실행 확인");
+                                            }
+                                            if pair.handed_off {
+                                                parts.push("인계 확인");
+                                            }
+                                            parts.push(if pair.reply_message_id.is_some() {
+                                                "답장 확인"
+                                            } else {
+                                                "답장 미확인"
+                                            });
+                                            div()
+                                                .w_full()
+                                                .text_size(px(type_scale::legacy::T12))
+                                                .text_color(rgb(row_palette.fg2))
+                                                .child(parts.join(" · "))
+                                        }),
+                                );
                             return centered_bots_feed_row(row_content.into_any_element())
                                 .py(px(space::S1_5U))
                                 .into_any_element();

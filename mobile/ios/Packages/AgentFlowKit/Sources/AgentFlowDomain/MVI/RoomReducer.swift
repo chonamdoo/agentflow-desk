@@ -285,6 +285,17 @@ public enum RoomDetailEffect: Sendable, Equatable {
     case patchRoom(roomId: String, name: String?, botIds: [String], mode: String?)
 }
 
+extension RoomDetailState {
+    public func acceptsCompletedUsage(_ snapshot: RoomSummary) -> Bool {
+        guard roomId == snapshot.id, let room, room.id == snapshot.id, room.isCompleted,
+              snapshot.isCompleted, room.turnSeq == snapshot.turnSeq else { return false }
+        if let current = room.replyChainId, let incoming = snapshot.replyChainId, current != incoming {
+            return false
+        }
+        return snapshot.activeChainId == nil || snapshot.activeChainId == room.replyChainId
+    }
+}
+
 public struct RoomDetailReducer: MviReducer {
     public init() {}
 
@@ -297,6 +308,7 @@ public struct RoomDetailReducer: MviReducer {
         case .resetForConnectionChange:
             return ReduceResult(state: RoomDetailState())
         case .open(let roomId):
+            next.room?.replyProgress = nil
             let previousRoomId = next.roomId
             let switchingRoom = previousRoomId != roomId
             if switchingRoom {
@@ -348,6 +360,7 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .refresh:
+            next.room?.replyProgress = nil
             guard let roomId = next.roomId else { return ReduceResult(state: next) }
             next.isLoading = true
             next.deepDrill = false
@@ -355,7 +368,9 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .completedUsageLoaded(let snapshot):
-            guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
+            guard next.acceptsCompletedUsage(snapshot) else { return ReduceResult(state: next) }
+            let chain = next.room?.replyChainId
+            next.room?.replyProgress = snapshot.replyProgress.flatMap { $0.matches(chain) ? $0 : nil }
             next.room?.refreshCompletedUsage(from: snapshot)
             return ReduceResult(state: next)
 
@@ -446,6 +461,7 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isLoading = false
+            next.room?.replyProgress = nil
             next.errorMessage = message
             return ReduceResult(state: next)
 
@@ -1200,14 +1216,27 @@ public struct RoomDetailReducer: MviReducer {
                 if let sequence, sequence < room.turnSeq {
                     return ReduceResult(state: next)
                 }
-                if let chainId, let current = room.activeChainId, chainId != current,
+                if let chainId, let current = room.replyChainId, chainId != current,
                    (sequence ?? room.turnSeq) <= room.turnSeq {
                     return ReduceResult(state: next)
                 }
             }
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
-            if case .roomCompleted = event, next.room?.isCompleted == true {
+            switch event {
+            case .roomMessage, .roomUpdated:
+                next.room?.replyProgress = nil
+                return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])
+            case .roomCompleted:
+                next.room?.replyProgress = nil
+                if next.isLoading || next.room?.isCompleted != true {
+                    return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])
+                }
                 return ReduceResult(state: next, effects: [.fetchCompletedUsage(roomId: currentRoomId)])
+            default: break
+            }
+            if case .resync = event {
+                next.isLoading = true
+                return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])
             }
             if case .roomHalted = event {
                 next.isLoading = true
@@ -1233,6 +1262,8 @@ public struct RoomDetailReducer: MviReducer {
         to state: inout RoomDetailState
     ) {
         switch event {
+        case .resync:
+            state.room?.replyProgress = nil
         case .roomMessage(_, let chainId, let nextState, let turnSeq, let message):
             if let existing = state.room {
                 state.room = existing.appendingMessage(

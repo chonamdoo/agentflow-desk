@@ -143,7 +143,7 @@ async fn finished_room(
         &server.url,
         &server.token,
         &format!("/api/rooms/{}/messages", room.room_id),
-        &serde_json::json!({ "content": prompt }),
+        &serde_json::json!({ "content": prompt, "replyTarget":{"mode":"all"} }),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -248,7 +248,7 @@ fn verify_room(
 pub fn run() {
     let server = start_server();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let (bot, done, failed) = rt.block_on(async {
+    let (bot, done, failed, progress) = rt.block_on(async {
         let client = DeskClient::new(
             DeskConfig::new(server.url.clone(), server.token.clone()).expect("DeskConfig"),
         )
@@ -281,7 +281,26 @@ pub fn run() {
             "ROOM_META_FAIL 정리해 주세요",
         )
         .await;
-        (bot, done, failed)
+        let (_, progress) = client
+            .get_room_with_progress(&done.room.room_id)
+            .await
+            .expect("read progress");
+        let progress = progress.expect("the server must confirm the reply");
+        let pair = &progress.pairs[0];
+        assert_eq!((progress.confirmed(), progress.pairs.len()), (1, 1));
+        assert_eq!(pair.recipient_id, bot.bot_id);
+        assert!(
+            done.messages
+                .iter()
+                .any(|m| m.message_id == pair.origin_message_id && m.is_user_sender())
+        );
+        assert!(
+            done.messages
+                .iter()
+                .any(|m| Some(&m.message_id) == pair.reply_message_id.as_ref()
+                    && !m.is_user_sender())
+        );
+        (bot, done, failed, progress)
     });
     println!("REAL_SERVER_READY|url={}|bot_id={}", server.url, bot.bot_id);
     let server_slot = std::cell::RefCell::new(Some(server));
@@ -312,9 +331,44 @@ pub fn run() {
         let mut failures = Vec::new();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let win: AnyWindowHandle = window.expect("open GPUI window").into();
-            let drawn = draw_room(win, &pane, &probe, &done, cx);
+            draw_room(win, &pane, &probe, &done, cx);
+            let revision = pane.update(cx, |pane, cx| {
+                let stale = pane.invalidate_reply_progress();
+                let revision = pane.invalidate_reply_progress();
+                assert!(!pane.accept_reply_progress(
+                    &done.room.room_id,
+                    stale,
+                    Some(progress.clone())
+                ));
+                assert!(pane.accept_reply_progress(
+                    &done.room.room_id,
+                    revision,
+                    Some(progress.clone())
+                ));
+                cx.notify();
+                revision
+            });
+            win.update(cx, |_, window, cx| window.draw(cx).clear())
+                .expect("draw progress");
+            let drawn = probe.lock().expect("read progress probe").clone();
+            let badge = drawn.get("bots-room-replies").expect("reply count badge");
+            assert!(badge.size.width > px(0.) && badge.size.height > px(0.));
+            println!(
+                "REPLY_PROGRESS_MEASURE|confirmed={}|total={}|badge={:?}",
+                progress.confirmed(),
+                progress.pairs.len(),
+                badge
+            );
             verify_room("done", &done, ("done", None), &drawn, &mut failures);
             let drawn = draw_room(win, &pane, &probe, &failed, cx);
+            assert!(!drawn.contains_key("bots-room-replies"));
+            pane.update(cx, |pane, _| {
+                assert!(!pane.accept_reply_progress(
+                    &done.room.room_id,
+                    revision,
+                    Some(progress.clone())
+                ));
+            });
             verify_room(
                 "failed",
                 &failed,

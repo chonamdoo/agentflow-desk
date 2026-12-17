@@ -44,6 +44,40 @@ class RoomOwnerCardsAndParityTest {
     private val json = Json { ignoreUnknownKeys = true }
 
     @Test
+    fun replyProgressRequiresAnAuthorizedReadOfTheSameChain() = runTest {
+        val evidence = """{"chainId":"c","complete":true,"pairs":[{"originMessageId":"q","recipientId":"b","executed":true,"handedOff":false,"replyMessageId":"a"}]}"""
+        val requests = mutableListOf<Pair<String, String>>()
+        val api = object : StubApiService() {
+            override suspend fun getRoom(roomId: String, binding: HostBinding): Response<JsonObject> {
+                val base = """{"roomId":"$roomId","name":"readable","activeChainId":"c","replyProgress":$evidence}"""
+                return Response.success(json.parseToJsonElement(base).jsonObject)
+            }
+
+            override suspend fun getRoomReplyProgress(roomId: String, chainId: String, binding: HostBinding): Response<JsonObject> {
+                requests += roomId to chainId
+                val body = when (roomId) {
+                    "denied" -> return Response.error(404, "{}".toResponseBody("application/json".toMediaType()))
+                    "other" -> """{"chainId":"other","replyProgress":$evidence}"""
+                    "missing" -> """{"chainId":"c"}"""
+                    else -> """{"chainId":"c","replyProgress":$evidence}"""
+                }
+                return Response.success(json.parseToJsonElement(body).jsonObject)
+            }
+        }
+        val realtime = object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+        val repo = directory.roomRepository(FakeHostRepository(), api, realtime)
+        val ids = listOf("ok", "denied", "other", "missing")
+        for (id in ids) {
+            val room = repo.openThread(id).getOrThrow().room
+            assertEquals("readable", room.name)
+            assertEquals(if (id == "ok") "답장 완료 1/1" else null, room.replyProgress?.label)
+        }
+        assertEquals(ids.map { it to "c" }, requests)
+    }
+
+    @Test
     fun decodesOwnerCardsTokenBudgetAndBackwardCompatibleLegacyPayload() {
         val fullPayload = json.parseToJsonElement(
             """

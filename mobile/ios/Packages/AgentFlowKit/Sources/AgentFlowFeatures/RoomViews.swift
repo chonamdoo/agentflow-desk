@@ -516,6 +516,11 @@ public struct RoomDetailView: View {
                         && (room.starterPrompt?.isEmpty ?? true)
                     if !isIdleStarterRoom {
                         roomHeaderCard(room, palette: palette)
+                        if let progress = room.replyProgress {
+                            Text(progress.label)
+                                .font(AgentFlowFont.xxxs)
+                                .foregroundStyle(palette.fg2)
+                        }
                     }
 
                     let now = Date()
@@ -636,6 +641,14 @@ public struct RoomDetailView: View {
                             }
                             ForEach(room.messages) { message in
                                 messageCard(message, room: room, palette: palette)
+                                if let progress = room.replyProgress {
+                                    ForEach(progress.pairs.filter { $0.originMessageId == message.messageId }, id: \.recipientId) { pair in
+                                        let name = candidates.first { $0.botId == pair.recipientId }?.displayName ?? pair.recipientId
+                                        Text(pair.label(name: name))
+                                            .font(AgentFlowFont.xxxs)
+                                            .foregroundStyle(palette.fg2)
+                                    }
+                                }
                                 if let id = message.heldClientMessageId, let context = state.delivery,
                                    context.roomId == message.roomId, context.roomId == room.id,
                                    state.heldExecutions[id] != .accepted {

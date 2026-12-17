@@ -512,6 +512,13 @@ fun RoomThreadScreen(
                             null
                         },
                     )
+                    room.replyProgress?.pairs?.forEach { pair ->
+                        if (pair.originMessageId == message.messageId) {
+                            val name = memberBots.firstOrNull { it.botId == pair.recipientId }?.displayName
+                                ?: botsById[pair.recipientId]?.displayName ?: pair.recipientId
+                            Text(pair.label(name), style = MaterialTheme.typography.labelSmall, color = tokens.fg2)
+                        }
+                    }
                     val id = message.heldClientMessageId
                     val context = state.delivery
                     if (id != null && context != null && context.roomId == message.roomId && room.roomId == context.roomId) {
@@ -749,6 +756,9 @@ private fun RoomHeaderSection(
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             ScreenTitle(room.name)
+            room.replyProgress?.let { progress ->
+                Text(progress.label, style = MaterialTheme.typography.labelSmall, color = tokens.fg2)
+            }
             Text(
                 text = room.detailLine,
                 style = MaterialTheme.typography.bodyMedium,

@@ -7196,6 +7196,18 @@ impl DeskApp {
         }
     }
 
+    fn read_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        if self.bots_pane.read(cx).active_room_id() == Some(room_id.as_str()) {
+            let revision = self.bots_pane.update(cx, |pane, cx| {
+                cx.notify();
+                pane.invalidate_reply_progress()
+            });
+            self.backend.read_room(room_id, Some(revision));
+        } else {
+            self.backend.load_room(room_id);
+        }
+    }
+
     pub(crate) fn handle_backend_msg(
         &mut self,
         msg: BackendMsg,
@@ -7636,7 +7648,7 @@ impl DeskApp {
                             if let Some(active_rid) =
                                 self.bots_pane.read(cx).active_room_id().map(str::to_string)
                             {
-                                self.backend.load_room(active_rid);
+                                self.read_room(active_rid, cx);
                             }
                         }
                     }
@@ -8010,7 +8022,7 @@ impl DeskApp {
                     self.backend.refresh_bots();
                     self.backend.refresh_rooms(None);
                     if let Some(room_id) = active_room {
-                        self.backend.load_room(room_id);
+                        self.read_room(room_id, cx);
                     } else if let Some(bot_id) = self.active_bot_id.clone() {
                         self.backend.load_bot_scope(bot_id);
                     }
@@ -9950,7 +9962,7 @@ impl DeskApp {
                 }
                 self.ensure_connections_hydrated(false);
                 self.ensure_qa_hydrated(None, None);
-                self.backend.load_room(room_id);
+                self.read_room(room_id, cx);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
             }
@@ -9997,7 +10009,7 @@ impl DeskApp {
                     .bots_pane
                     .update(cx, |pane, cx| pane.finish_hold(req, result, cx))
                 {
-                    self.backend.load_room(room_id);
+                    self.read_room(room_id, cx);
                 }
             }
             BackendMsg::RoomDelivery {
@@ -10012,7 +10024,7 @@ impl DeskApp {
                         self.bots_pane
                             .update(cx, |pane, _| pane.retire_room_send(&room_id, &scope));
                         if self.bots_pane.read(cx).active_room_id() == Some(room_id.as_str()) {
-                            self.backend.load_room(room_id);
+                            self.read_room(room_id, cx);
                         }
                     }
                     return;
@@ -10034,6 +10046,21 @@ impl DeskApp {
                     );
                 }
                 cx.notify();
+            }
+            BackendMsg::RoomRead {
+                room_id,
+                revision,
+                result,
+            } => {
+                let (detail, progress) = match result {
+                    Ok((detail, progress)) => (Ok(detail), progress),
+                    Err(error) => (Err(error), None),
+                };
+                if self.bots_pane.update(cx, |pane, _| {
+                    pane.accept_reply_progress(&room_id, revision, progress)
+                }) {
+                    self.handle_backend_msg(BackendMsg::RoomDetailLoaded(detail), session_slot, cx);
+                }
             }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
@@ -10337,7 +10364,7 @@ impl DeskApp {
                             pane.set_room_detail(detail, cx);
                             pane.select_room(Some(room_id.clone()), cx);
                         });
-                        self.backend.load_room(room_id);
+                        self.read_room(room_id, cx);
                         self.sync_sidebar_selection(cx);
                     }
                     Err(err) => {
@@ -10389,7 +10416,9 @@ impl DeskApp {
                 turn_seq,
                 message,
             } => {
-                let needs_reload = message.is_none()
+                let needs_reload = self.bots_pane.read(cx).active_room_id()
+                    == Some(room_id.as_str())
+                    || message.is_none()
                     || self
                         .bots_pane
                         .read(cx)
@@ -10423,7 +10452,7 @@ impl DeskApp {
                     });
                 }
                 if needs_reload {
-                    self.backend.load_room(room_id);
+                    self.read_room(room_id, cx);
                 }
                 cx.notify();
             }
@@ -10451,6 +10480,8 @@ impl DeskApp {
                     && matches!(
                         event_type.as_str(),
                         "room.completed"
+                            | "room.updated"
+                            | "room.chain_completed"
                             | "room.halted_loop"
                             | "room.halted"
                             | "room.halted_budget"
@@ -10498,7 +10529,7 @@ impl DeskApp {
                 if !was_known && !room_archived {
                     self.backend.refresh_rooms(None);
                 } else if should_reload_active && !room_archived {
-                    self.backend.load_room(room_id);
+                    self.read_room(room_id, cx);
                 }
                 cx.notify();
             }

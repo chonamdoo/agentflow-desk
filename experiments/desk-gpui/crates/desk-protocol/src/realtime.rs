@@ -1292,9 +1292,17 @@ fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice>
                 message: parsed_message.map(Box::new),
             })
         }
-        "room.updated" | "room.completed" | "room.halted" | "room.halted_loop"
-        | "room.halted_budget" | "room.created" | "room.archived" | "room.card_created"
-        | "room.card_updated" | "room.card_settled" => {
+        "room.updated"
+        | "room.completed"
+        | "room.chain_completed"
+        | "room.halted"
+        | "room.halted_loop"
+        | "room.halted_budget"
+        | "room.created"
+        | "room.archived"
+        | "room.card_created"
+        | "room.card_updated"
+        | "room.card_settled" => {
             let room_id = extract_non_empty_str(payload, &["roomId", "room_id"])?;
             let state = extract_non_empty_str(payload, &["state"]).or_else(|| match event_type {
                 "room.completed" => Some("COMPLETED".to_string()),

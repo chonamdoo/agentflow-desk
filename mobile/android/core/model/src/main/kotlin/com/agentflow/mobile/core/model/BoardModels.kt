@@ -129,6 +129,7 @@ data class RoomSummary(
     val ownerCards: List<RoomOwnerCard> = emptyList(),
     val workspacePath: String? = null,
     val workspaceLabel: String? = null,
+    val replyProgress: RoomReplyProgress? = null,
 ) {
     val effectiveMemberCount: Int
         get() = when {

@@ -25,6 +25,9 @@ import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
 import com.agentflow.mobile.core.network.dto.RoomReplyTargetDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
+import com.agentflow.mobile.core.model.RoomReplyProgress
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
@@ -204,7 +207,21 @@ class RoomRepositoryImpl @Inject constructor(
         val key = scope?.let { RoomDeliveryKey(host, endpoint, roomId, it) }
         val pending = key?.let { outbox.pending(it) }
         if (registry.snapshot() !== endpoint || hostRepository.activeProfile.value?.id != host.id) throw HostNotConnectedException()
-        RoomThreadSnapshot(room, key?.context, pending)
+        val detail = body["room"] as? JsonObject ?: body
+        val progress = detail.progressFor(room.activeChainId)?.let { expected ->
+            val pinned = runSuspendCatching {
+                api.getRoomReplyProgress(roomId, expected.chainId, endpoint.binding)
+            }.getOrNull()
+            if (pinned?.code() == 401) {
+                expireIfCurrent(host, endpoint)
+                throw UnauthorizedSessionException()
+            }
+            pinned?.takeIf { it.isSuccessful }?.body()?.takeIf {
+                it["chainId"] == JsonPrimitive(expected.chainId)
+            }?.progressFor(expected.chainId)
+        }
+        if (registry.snapshot() !== endpoint || hostRepository.activeProfile.value?.id != host.id) throw HostNotConnectedException()
+        RoomThreadSnapshot(room.copy(replyProgress = progress), key?.context, pending)
     }
 
     override suspend fun listRoomMessagesPage(
@@ -546,4 +563,9 @@ class RoomRepositoryImpl @Inject constructor(
             "현재 응답 중인 봇이 아니어서 멈출 수 없습니다."
         else -> serverMessage?.takeIf { it.isNotBlank() } ?: fallback
     }
+}
+
+internal fun JsonObject.progressFor(chain: String?): RoomReplyProgress? {
+    val value = get("replyProgress") ?: return null
+    return runCatching { Json.decodeFromJsonElement<RoomReplyProgress>(value) }.getOrNull()?.takeIf { it.matches(chain) }
 }
