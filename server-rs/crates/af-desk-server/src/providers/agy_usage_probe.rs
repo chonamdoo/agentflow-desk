@@ -705,46 +705,56 @@ impl HostAgyObservation {
     }
 }
 
+pub(crate) fn host_usage_for_limits(
+    data_dir: &Path,
+    setup: &crate::setup_status::SetupStatusCache,
+) -> Option<HostAgyObservation> {
+    let observation = setup.host_agy_usage()?;
+    if is_class_b_off()
+        || af_desk_db::is_provider_disabled("agy", &af_desk_db::read_disabled_providers(data_dir))
+    {
+        return None;
+    }
+    let now = Utc::now();
+    if crate::provider_secrets_store::read_probes_map(data_dir)
+        .iter()
+        .any(|(account, probe)| {
+            is_legacy_agy_alias(account)
+                && (probe
+                    .login_expires_at
+                    .as_deref()
+                    .is_some_and(|at| !DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > now))
+                    || (!probe.probe_ok() && probe.last_checked_at >= observation.observed_at))
+        })
+    {
+        return None;
+    }
+    Some(observation)
+}
+
 pub(crate) fn append_host_usage(
     limits: &mut af_desk_db::RateLimitsResponse,
     db: &af_desk_db::DeskDb,
-    data_dir: &Path,
-    setup: &crate::setup_status::SetupStatusCache,
+    observation: HostAgyObservation,
 ) {
-    let Some(HostAgyObservation {
+    let HostAgyObservation {
         observed_at,
         outcome: AgyUsageProbeOutcome::LoggedIn { windows },
         ..
-    }) = setup.host_agy_usage()
+    } = observation
     else {
         return;
     };
     let provider = "agy";
     let id = "default:agy";
-    if is_class_b_off()
-        || af_desk_db::is_provider_disabled(
-            provider,
-            &af_desk_db::read_disabled_providers(data_dir),
-        )
-        || !matches!(
-            db.get_provider_account(id),
-            Err(af_desk_db::DbError::NotFound { .. })
-        )
-    {
+    if !matches!(
+        db.get_provider_account(id),
+        Err(af_desk_db::DbError::NotFound { .. })
+    ) {
         return;
     }
     let now = Utc::now();
     let passed = |at: &str| !DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > now);
-    if crate::provider_secrets_store::read_probes_map(data_dir)
-        .iter()
-        .any(|(account, probe)| {
-            is_legacy_agy_alias(account)
-                && (probe.login_expires_at.as_deref().is_some_and(passed)
-                    || (!probe.probe_ok() && probe.last_checked_at >= observed_at))
-        })
-    {
-        return;
-    }
     for window in windows {
         if window.resets_at.as_deref().is_some_and(passed)
             || limits.windows.iter().any(|w| {

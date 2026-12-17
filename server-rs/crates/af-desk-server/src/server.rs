@@ -637,7 +637,6 @@ impl ServerState {
         }
         let mut batch2_inner = Batch2State::default();
         batch2_inner.provider_update = Arc::clone(&provider_update);
-        batch2_inner.setup_status_cache = Arc::clone(&host_state.setup_status_cache);
         let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
@@ -3854,7 +3853,14 @@ async fn dispatch_authenticated(
                 |token| state.batch2_state.verify_cds_token(token),
             ),
         };
-        if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
+        if let Some(resp) = try_handle_batch1(
+            &parts.method,
+            &decoded_path,
+            &batch1_ctx,
+            &state.batch2_state.setup_status_cache,
+        )
+        .await
+        {
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,

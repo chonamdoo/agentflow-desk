@@ -433,7 +433,7 @@ pub async fn probe_agy_setup_for_account(
         &usage_run.stdout,
         &usage_run.stderr,
     );
-    if account.is_none() {
+    if account.is_none() && matches!(outcome, AgyUsageProbeOutcome::LoggedIn { .. }) {
         let _ = env
             .host_agy_usage
             .set(super::agy_usage_probe::HostAgyObservation {

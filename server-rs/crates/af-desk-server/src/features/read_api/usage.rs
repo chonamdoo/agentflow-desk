@@ -11,7 +11,11 @@ use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::json_response_opts;
 
-pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
+pub async fn handle(
+    path: &str,
+    ctx: &Batch1Context<'_>,
+    setup: &crate::setup_status::SetupStatusCache,
+) -> Option<Response<Full<Bytes>>> {
     if path == "/usage/report" {
         let q = parse_query_map(ctx.raw_query);
         let tz_offset = match parse_tz_offset_query(&q) {
@@ -180,16 +184,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/usage/limits" {
-        let setup = ctx.host_state.setup_status_cache.clone();
-        let data_dir = ctx.data_dir.to_owned();
+        let observation =
+            crate::providers::agy_usage_probe::host_usage_for_limits(ctx.data_dir, setup);
         let res = run_db(ctx.db, move |db| {
             let mut limits = db.usage_limits()?;
-            crate::providers::agy_usage_probe::append_host_usage(
-                &mut limits,
-                db,
-                &data_dir,
-                &setup,
-            );
+            if let Some(observation) = observation {
+                crate::providers::agy_usage_probe::append_host_usage(&mut limits, db, observation);
+            }
             Ok(limits)
         })
         .await;

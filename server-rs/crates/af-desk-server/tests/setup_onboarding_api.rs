@@ -670,6 +670,21 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
     }
     assert_eq!(fs::read_to_string(&calls).expect("calls"), "hit\n");
     let state = server.state();
+    state
+        .batch2_state
+        .setup_status_cache
+        .invalidate_provider("codex");
+    assert_eq!(
+        http_req(port, Method::GET, "/api/setup/status", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http_req(port, Method::GET, usage, None).await.1["windows"],
+        json!(first)
+    );
+    assert_eq!(fs::read_to_string(&calls).expect("calls"), "hit\n");
     for (body, logged_in) in [
         (r#"{"loggedIn":false}"#, json!(false)),
         ("invalid", Value::Null),
@@ -692,6 +707,10 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
     }
     drop(state);
     fs::write(&reply, result.to_string()).expect("reply");
+    let (_, recovered) = http_req(port, Method::GET, setup, None).await;
+    assert_eq!(find_check(&recovered, "agy")["loggedIn"], true);
+    let (_, limits) = http_req(port, Method::GET, usage, None).await;
+    assert_eq!(limits["windows"].as_array().expect("windows").len(), 2);
     server.set_test_setup_probe_env(Some(env), Some(Duration::ZERO));
     assert_eq!(
         http_req(port, Method::GET, setup, None).await.0,
@@ -712,7 +731,7 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
     );
     assert_eq!(
         fs::read_to_string(&calls).expect("calls").lines().count(),
-        4
+        5
     );
     server.shutdown().await;
     fs::remove_dir_all(root).expect("cleanup");

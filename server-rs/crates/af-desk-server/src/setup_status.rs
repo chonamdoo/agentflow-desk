@@ -327,11 +327,9 @@ impl SetupStatusCache {
             (env, previous, fresh_since, guard.stale_providers.clone())
         };
 
-        env.agy_usage_probe_enabled &= refresh
-            && !af_desk_db::is_provider_disabled(
-                "agy",
-                &af_desk_db::read_disabled_providers(data_dir),
-            );
+        let agy_disabled =
+            af_desk_db::is_provider_disabled("agy", &af_desk_db::read_disabled_providers(data_dir));
+        env.agy_usage_probe_enabled &= refresh && !agy_disabled;
         env.host_agy_usage.take();
         env.previous_agy_usage = self.host_agy_usage();
         if !refresh
@@ -345,6 +343,9 @@ impl SetupStatusCache {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if agy_disabled {
+                guard.host_agy_usage = None;
+            }
             guard.cached = Some((cached_at, status.clone()));
             guard.stale_providers.retain(|entry| !stale.contains(entry));
             return status;
@@ -357,10 +358,13 @@ impl SetupStatusCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.cached = Some((Instant::now(), status.clone()));
         guard.stale_providers.retain(|entry| !stale.contains(entry));
-        if !guard
-            .stale_providers
-            .iter()
-            .any(|(p, _)| *p == SupportedProvider::Agy)
+        if agy_disabled {
+            guard.host_agy_usage = None;
+        } else if env.agy_usage_probe_enabled
+            && !guard
+                .stale_providers
+                .iter()
+                .any(|(p, _)| *p == SupportedProvider::Agy)
         {
             guard.host_agy_usage = env.host_agy_usage.take();
         }
