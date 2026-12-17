@@ -1,0 +1,18 @@
+label,class,x_pt,y_pt,width_pt,height_pt,font_prefix,size,weight,leading,gap,margin,padding
+설정,,22,413,227,29.390625,"-apple-system, ""system-ui"", Pretend",21px,700,29.4px,normal,0px 10px 14px,0px
+개인 설정,,12,522.390625,247,18,"-apple-system, ""system-ui"", Pretend",12px,600,18px,normal,0px 0px 8px,0px 11px
+일반,xb setlink flat,12,550.390625,247,43,"-apple-system, ""system-ui"", Pretend",14px,540,18.9px,12px,2px 0px,4px 12px
+일반,,64,562.4375,182,18.890625,"-apple-system, ""system-ui"", Pretend",14px,540,18.9px,normal,0px 0px 0px 8px,0px
+모델 · 계정,xb setlink flat,12,739.390625,247,43,"-apple-system, ""system-ui"", Pretend",14px,680,18.9px,12px,2px 0px,4px 12px
+모델 · 계정,,64,751.4375,182,18.890625,"-apple-system, ""system-ui"", Pretend",14px,680,18.9px,normal,0px 0px 0px 8px,0px
+모델 · 계정,,466,96,780,37.796875,"-apple-system, ""system-ui"", ""Apple ",27px,700,37.8px,normal,0px,0px
+"기본 모델, 프로바이더와 계정 전환",,466,139.796875,780,23.09375,"-apple-system, ""system-ui"", ""Apple ",14px,400,23.1px,normal,6px 0px 0px,0px
+역할별 기본 모델,,466,191.890625,780,21.6875,"-apple-system, ""system-ui"", ""Apple ",14px,640,21.7px,normal,29px 0px 0px,0px
+총괄,,466,232.578125,25.296875,18,"-apple-system, ""system-ui"", ""Apple ",15px,565,23.25px,normal,0px,0px
+홈에서 여러 프로젝트의 요청을 조율합니다.,,466,256.828125,637,20.796875,"-apple-system, ""system-ui"", ""Apple ",13px,400,20.8px,normal,3px 0px 0px,0px
+프로젝트 매니저,,466,314.625,91.984375,18,"-apple-system, ""system-ui"", ""Apple ",15px,565,23.25px,normal,0px,0px
+계정,,466,406.671875,780,21.6875,"-apple-system, ""system-ui"", ""Apple ",14px,640,21.7px,normal,29px 0px 0px,0px
+이미지와 보조 모델,,466,577.40625,108.09375,18,"-apple-system, ""system-ui"", ""Apple ",15px,565,23.25px,normal,0px,0px
+생성 및 요약에 사용할 모델,,466,601.65625,689.25,20.796875,"-apple-system, ""system-ui"", ""Apple ",13px,400,20.8px,normal,3px 0px 0px,0px
+계정 관리,,466,659.453125,54.046875,18,"-apple-system, ""system-ui"", ""Apple ",15px,565,23.25px,normal,0px,0px
+설치된 프로바이더,,466,751.5,780,21.6875,"-apple-system, ""system-ui"", ""Apple ",14px,640,21.7px,normal,29px 0px 0px,0px
