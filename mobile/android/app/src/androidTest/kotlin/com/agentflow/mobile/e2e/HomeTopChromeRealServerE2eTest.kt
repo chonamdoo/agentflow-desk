@@ -2,8 +2,13 @@ package com.agentflow.mobile.e2e
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
 import android.util.Log
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -31,6 +36,13 @@ import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
+import com.agentflow.mobile.isSystemNightMode
+import com.agentflow.mobile.prefs.DisplayMode
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -46,10 +58,11 @@ class HomeTopChromeRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        composeRule.withRealServerMainActivity(launchIntent) {
+        composeRule.withRealServerMainActivity(launchIntent) { activity ->
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
+            assertWindowEdges(activity, drawer = false)
             composeRule.onNodeWithTag("home-status-pill")
                 .assertIsDisplayed()
                 .assertTouchWidthIsEqualTo(48.dp)
@@ -66,10 +79,40 @@ class HomeTopChromeRealServerE2eTest {
                 .assertIsDisplayed()
                 .assertTouchWidthIsEqualTo(48.dp)
                 .assertTouchHeightIsEqualTo(48.dp)
+            assertWindowEdges(activity, drawer = true)
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertDoesNotExist()
             composeRule.onRoot().performKeyInput { pressKey(Key.Escape) }
             waitForContentDescription("빠른 메뉴 열기", timeoutMs = 5_000L)
             composeRule.onNodeWithContentDescription("메뉴 닫기").assertDoesNotExist()
+            assertWindowEdges(activity, drawer = false)
+        }
+    }
+
+    private fun assertWindowEdges(activity: MainActivity, drawer: Boolean) {
+        val result = ArrayBlockingQueue<Int>(1)
+        val dark = when (activity.devicePrefs.state.value.displayMode) {
+            DisplayMode.SYSTEM -> isSystemNightMode(activity.resources.configuration)
+            DisplayMode.LIGHT -> false
+            DisplayMode.DARK -> true
+        }
+        val colors = (if (dark) AgentFlowDarkColors else AgentFlowLightColors).mobileShell()
+        val frame = composeRule.runOnIdle {
+            val view = activity.window.decorView
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            PixelCopy.request(activity.window, bitmap, { result.offer(it) }, Handler(Looper.getMainLooper()))
+            bitmap
+        }
+        assertEquals(PixelCopy.SUCCESS, result.poll(5, TimeUnit.SECONDS))
+        try {
+            val left = frame.width / 16
+            val right = frame.width - left - 1
+            for (y in listOf(0, frame.height - 1)) {
+                val expected = if (drawer) colors.menuBackground else colors.bg
+                assertEquals("Left edge at row $y", expected.toArgb(), frame.getPixel(left, y))
+                assertEquals("Right edge at row $y", colors.bg.toArgb(), frame.getPixel(right, y))
+            }
+        } finally {
+            frame.recycle()
         }
     }
 
