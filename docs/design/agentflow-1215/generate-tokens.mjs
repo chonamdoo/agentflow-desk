@@ -122,10 +122,16 @@ function swiftColor(theme, name, key) {
   const rgb = Buffer.from(value.slice(1), "hex");
   return swiftRGBA(theme + name, [...rgb, 255]);
 }
+function mobileSize(key) {
+  const size = mobileShell[key];
+  if (!Number.isFinite(size) || size <= 0) throw new Error("Invalid mobile shell dimension " + key);
+  return measurements(size);
+}
+for (const key of ["startCardHeight", "androidComposerHeight", "androidComposerControlInset"]) {
+  mobileSize(key);
+}
 function swiftSize(key) {
-  const size = measurements(mobileShell[key]);
-  if (mobileShell[key] <= 0) throw new Error("Invalid mobile shell dimension " + key);
-  return "    static let " + key + ": CGFloat = " + size;
+  return "    static let " + key + ": CGFloat = " + mobileSize(key);
 }
 const swiftShell = [
   "import CoreGraphics", "", "enum GeneratedAgentFlowShell {",

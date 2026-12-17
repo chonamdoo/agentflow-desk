@@ -20,5 +20,7 @@
   "drawerShadowAlphaByte": 34,
   "drawerShadowRed": 6,
   "drawerShadowGreen": 23,
-  "drawerShadowBlue": 49
+  "drawerShadowBlue": 49,
+  "androidComposerHeight": 118,
+  "androidComposerControlInset": 9
 }

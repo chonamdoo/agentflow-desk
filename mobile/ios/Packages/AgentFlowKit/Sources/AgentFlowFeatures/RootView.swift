@@ -182,7 +182,7 @@ public struct RootView: View {
                 ) { router.selectedTab = $0 }
             }
         }
-        .background((router.selectedTab == .home ? palette.homeCanvas : palette.bg).ignoresSafeArea())
+        .screenBackground(palette, surface: router.selectedTab == .home ? palette.homeCanvas : palette.bg, regions: .all)
         .onChange(of: router.selectedTab) { _, tab in
             if tab != .projects { workProjectId = nil }
         }

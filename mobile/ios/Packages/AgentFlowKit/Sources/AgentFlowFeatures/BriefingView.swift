@@ -164,7 +164,7 @@ public struct BriefingView: View {
                 }
             }
         }
-        .background(palette.homeCanvas.ignoresSafeArea())
+        .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
                 title: isConnected && projects != nil ? state.selectedProjectName ?? "프로젝트 선택" : "AgentFlow",

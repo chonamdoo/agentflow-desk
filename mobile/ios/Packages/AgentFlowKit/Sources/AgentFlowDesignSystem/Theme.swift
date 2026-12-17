@@ -1,5 +1,10 @@
 import AgentFlowDomain
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 private extension Color {
     init(shellRGBA bytes: (UInt8, UInt8, UInt8, UInt8)) {
@@ -320,6 +325,21 @@ public enum AgentFlowBrandMetrics {
 }
 
 public enum AgentFlowFont {
+    @MainActor
+    public static func startHeading(width: CGFloat, scaledTitle: CGFloat) -> (font: Font, lineHeight: CGFloat, lineSpacing: CGFloat) {
+        let scale = scaledTitle / AgentFlowTypeSize.title
+        let size = AgentFlowLayout.startHeadingSize(width: width) * scale
+        let lineHeight = AgentFlowLayout.startHeadingLineHeight(width: width) * scale
+        #if canImport(UIKit)
+        let nativeHeight = UIFont.systemFont(ofSize: size, weight: .bold).lineHeight
+        #elseif canImport(AppKit)
+        let nativeHeight = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: size, weight: .bold))
+        #else
+        let nativeHeight = size
+        #endif
+        return (.system(size: size, weight: .bold), lineHeight, max(0, lineHeight - nativeHeight))
+    }
+
     public static let hero = Font.system(size: GeneratedAgentFlowTypeSize.hero, weight: .bold)
     public static let display = Font.system(size: GeneratedAgentFlowTypeSize.display, weight: .bold)
     public static let h2 = Font.system(size: GeneratedAgentFlowTypeSize.h2, weight: .bold)

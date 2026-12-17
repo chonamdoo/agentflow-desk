@@ -106,8 +106,8 @@ struct NavRowLabel: View {
 }
 
 extension View {
-    func screenBackground(_ palette: AgentFlowPalette) -> some View {
-        background(palette.bg.ignoresSafeArea(.container))
+    func screenBackground(_ palette: AgentFlowPalette, surface: Color? = nil, regions: SafeAreaRegions = .container) -> some View {
+        background((surface ?? palette.bg).ignoresSafeArea(regions))
     }
 }
 

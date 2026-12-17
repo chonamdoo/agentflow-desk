@@ -70,6 +70,17 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 768), 26)
     }
 
+    @MainActor
+    func testStartHeadingScalesAfterClampingAtBothViewportLimits() {
+        for width in [CGFloat(320), 390, 768] {
+            let base = AgentFlowFont.startHeading(width: width, scaledTitle: AgentFlowTypeSize.title)
+            let enlarged = AgentFlowFont.startHeading(width: width, scaledTitle: AgentFlowTypeSize.title * 2)
+            XCTAssertNotEqual(base.font, enlarged.font)
+            XCTAssertGreaterThanOrEqual(enlarged.lineSpacing, 0)
+            XCTAssertEqual(enlarged.lineHeight, base.lineHeight * 2, accuracy: 0.01)
+        }
+    }
+
     func testE810RadiusAndLayoutShellConstants() {
         XCTAssertEqual(AgentFlowRadius.xs, 8)
         XCTAssertEqual(AgentFlowRadius.sm, 10)

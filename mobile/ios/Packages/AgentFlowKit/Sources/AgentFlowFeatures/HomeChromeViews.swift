@@ -105,6 +105,7 @@ struct HomeTopChrome: View {
 }
 
 struct HomeStartSection: View {
+    @ScaledMetric(relativeTo: .title) private var scaledTitle = AgentFlowTypeSize.title
     @Environment(\.colorScheme) private var colorScheme
     let items: [HomeStarterItem]
     let showStarters: Bool
@@ -120,6 +121,7 @@ struct HomeStartSection: View {
         let isDark = colorScheme == .dark
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
 
+        let heading = AgentFlowFont.startHeading(width: width, scaledTitle: scaledTitle)
         let emblem = compactHeight ? AgentFlowComponentSize.avatarMd : AgentFlowComponentSize.controlLg
         VStack(spacing: compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u4) {
             VStack(spacing: compactHeight ? AgentFlowSpace.u1 : AgentFlowSpace.u2) {
@@ -127,8 +129,9 @@ struct HomeStartSection: View {
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
-                    .font(.system(size: AgentFlowLayout.startHeadingSize(width: width), weight: .bold))
-                    .frame(minHeight: AgentFlowLayout.startHeadingLineHeight(width: width))
+                    .font(heading.font)
+                    .lineSpacing(heading.lineSpacing)
+                    .frame(minHeight: heading.lineHeight)
                     .foregroundStyle(palette.fg)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
