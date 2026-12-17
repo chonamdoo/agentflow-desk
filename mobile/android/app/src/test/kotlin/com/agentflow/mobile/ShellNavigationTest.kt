@@ -3,11 +3,14 @@ package com.agentflow.mobile
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -35,6 +38,7 @@ import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
@@ -202,6 +206,34 @@ class ShellNavigationTest {
     }
 
     @Test
+    @Config(qualifiers = "sw720dp-w760dp-h740dp-xhdpi")
+    fun tabletDetailOnlyKeepsTabsWhenBothProjectPanesFit() {
+        val width = mutableStateOf(720.dp)
+        val route = mutableStateOf<AppDestination>(AppDestination.Projects())
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ShellScreen(
+                    state = shellUiState(route.value, 0, projectDetail = true),
+                    onAction = {},
+                    snackbarHostState = remember { SnackbarHostState() },
+                    modifier = Modifier.width(width.value),
+                ) { split ->
+                    Box(Modifier.testTag(if (split) "split" else "detail"))
+                }
+            }
+        }
+        compose.onNodeWithTag("split").assertExists()
+        compose.onAllNodes(isSelectable()).assertCountEquals(4)
+        compose.runOnIdle { width.value = 719.dp }
+        compose.onNodeWithTag("detail").assertExists()
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle { route.value = AppDestination.Bots }
+        compose.onNode(isSelectable() and hasText("봇")).assertIsSelected()
+        compose.runOnIdle { route.value = AppDestination.Settings() }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+    }
+
+    @Test
     fun dockKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
 
     @Test
@@ -241,6 +273,31 @@ class ShellNavigationTest {
         val target = compose.onNode(isSelectable() and hasText("프로젝트"))
         target.assertIsDisplayed().performClick()
         target.assertIsSelected()
+        for (tool in listOf(
+            AppDestination.Schedules,
+            AppDestination.Projects(ProjectStart.NEW_CHAT),
+            AppDestination.Projects(ProjectStart.TASK),
+            AppDestination.Projects(ProjectStart.CHANGES),
+        )) {
+            compose.runOnIdle { stack.dispatchShell(ShellAction.Open(tool)) }
+            compose.onAllNodes(isSelectable()).assertCountEquals(0)
+            compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
+            target.assertIsDisplayed().assertIsSelected()
+        }
+        compose.runOnIdle {
+            stack.dispatchShell(ShellAction.Open(AppDestination.Settings()))
+            stack.dispatchShell(ShellAction.Open(AppDestination.Projects(ProjectStart.MANAGE)))
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        restore.emulateSavedInstanceStateRestore()
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle {
+            stack.dispatchShell(ShellAction.Back)
+            assertEquals(AppDestination.Settings(), stack.last())
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
+        target.assertIsDisplayed().assertIsSelected()
         if (tablet) {
             compose.onNodeWithText("봇").performClick().assertIsSelected().performClick()
         } else {

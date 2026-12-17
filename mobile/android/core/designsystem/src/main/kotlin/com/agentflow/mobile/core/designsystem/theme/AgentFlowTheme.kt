@@ -161,6 +161,11 @@ object AgentFlowDrawerMetrics {
     val footerInset = AgentFlowSpacing.s3u
 }
 
+object AgentFlowProjectMetrics {
+    val splitMinWidth = BuildConfig.MOBILE_PROJECT_SPLIT_MIN_WIDTH.dp
+    val listWidth = BuildConfig.MOBILE_PROJECT_LIST_WIDTH.dp
+}
+
 object AgentFlowDockMetrics {
     val tabletMinWidth = BuildConfig.MOBILE_TABLET_MIN_WIDTH.dp
     val horizontalInset = BuildConfig.MOBILE_TAB_HORIZONTAL_INSET.dp
