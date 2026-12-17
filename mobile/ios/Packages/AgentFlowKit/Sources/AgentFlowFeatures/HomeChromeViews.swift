@@ -140,7 +140,7 @@ struct HomeStartSection: View {
                 if let onOpenBots {
                     Button(action: onOpenBots) {
                         HStack(spacing: AgentFlowSpace.u1_5) {
-                            Label("내 봇과 그룹", systemImage: "bubble.left.and.bubble.right")
+                            Label(AppTab.bots.navigationTitle, systemImage: "bubble.left.and.bubble.right")
                             Image(systemName: "chevron.right").accessibilityHidden(true)
                         }
                         .font(AgentFlowFont.ui)

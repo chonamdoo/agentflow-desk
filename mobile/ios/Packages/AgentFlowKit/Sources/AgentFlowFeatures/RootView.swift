@@ -21,9 +21,15 @@ public struct RootView: View {
     }
 
     public var body: some View {
+        GeometryReader { geometry in
+            shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
+        }
+    }
+
+    private func shell(layout: AgentFlowTabLayout) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             Group {
                 switch router.selectedTab {
                 case .home:
@@ -178,6 +184,7 @@ public struct RootView: View {
             ) {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
+                    layout: layout,
                     confirmationsBadgeCount: stores.board.state.titleCount
                 ) { router.selectedTab = $0 }
             }

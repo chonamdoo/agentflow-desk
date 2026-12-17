@@ -382,7 +382,7 @@ public enum HomeComposerStateHelper {
         return [
             HomeComposerQuickAction(
                 id: "home-tool-bots",
-                title: "내 봇과 그룹",
+                title: AppTab.bots.navigationTitle,
                 systemImage: "bubble.left.and.bubble.right",
                 destination: .openBots
             ),
@@ -489,7 +489,7 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             ),
             HomeQuickAccessItem(
                 id: .bots,
-                title: "내 봇과 그룹",
+                title: AppTab.bots.navigationTitle,
                 subtitle: "봇과 그룹 대화 열기",
                 systemImage: "bubble.left.and.bubble.right"
             ),

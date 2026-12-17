@@ -89,7 +89,7 @@ enum ComposerLayoutMetrics {
     static let visibleLines = 4
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget = AgentFlowComponentSize.composerButton
-    static let toolInset = AgentFlowSpace.u2 + AgentFlowBorder.hairline
+    static let toolInset = AgentFlowSpace.u2_5
     static let modelLabelMinWidth = buttonTouchTarget * 6
     static let effortPickerMinWidth = buttonTouchTarget * 9
     static let buttonTextGap: CGFloat = 10
@@ -771,7 +771,7 @@ struct UnifiedChatComposer: View {
                 ) { selectTool(.voice) }
                 .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
             }
-            if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
+            if (allowsFiles || canUseVoice) && (!shortcuts.isEmpty || !extraActions.isEmpty || !roomTools.isEmpty || allowsRecall || usageSource != nil) {
                 toolDivider(palette)
             }
             ForEach(roomTools) { tool in
@@ -800,6 +800,7 @@ struct UnifiedChatComposer: View {
                 }
                 HStack(alignment: .top, spacing: AgentFlowSpace.u3) {
                     Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: AgentFlowComponentSize.iconMd, weight: .medium))
                         .frame(width: AgentFlowComponentSize.iconLg)
                         .accessibilityHidden(true)
                     MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)

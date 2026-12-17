@@ -17,10 +17,19 @@ final class MobileDesignTests: XCTestCase {
     func testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone() {
         let phone: [AppTab] = [.home, .confirmations, .projects]
         let tablet = phone + [.bots]
-        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: false, width: 844), phone)
-        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 600), tablet)
-        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 599), phone)
-        XCTAssertEqual(AgentFlowTabBar.destinations(isTablet: true, width: 1024), tablet)
+        let landscape = AgentFlowTabLayout(isTablet: false, width: 844)
+        let compact = AgentFlowTabLayout(isTablet: true, width: 599)
+        let regular = AgentFlowTabLayout(isTablet: true, width: 600)
+        let wide = AgentFlowTabLayout(isTablet: true, width: 1024)
+        XCTAssertEqual(landscape.destinations, phone)
+        XCTAssertEqual(compact.destinations, phone)
+        XCTAssertEqual(regular.destinations, tablet)
+        XCTAssertEqual(wide.destinations, tablet)
+        XCTAssertEqual(regular.destinations.map(\.navigationTitle), ["홈", "확인", "프로젝트", "내 봇과 그룹"])
+        let resizing = [regular, compact, wide]
+        XCTAssertEqual(resizing.map { $0.selectedTab(for: .bots) }, [.bots, .home, .bots])
+        XCTAssertEqual(landscape.selectedTab(for: .bots), .home)
+        XCTAssertEqual(wide.selectedTab(for: .projects), .projects)
     }
 
     func testSvgPathParserHandlesLinesCurvesArcsAndClose() {

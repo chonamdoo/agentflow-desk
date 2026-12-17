@@ -370,23 +370,33 @@ public struct ResultButton: View {
     }
 }
 
-public struct AgentFlowTabBar: View {
-    public static let items: [AppTab] = [.home, .confirmations, .projects]
+public struct AgentFlowTabLayout: Equatable, Sendable {
+    public static let phone = AgentFlowTabLayout(isTablet: false, width: .zero)
+    public let destinations: [AppTab]
 
-    public static func destinations(isTablet: Bool, width: CGFloat) -> [AppTab] {
-        isTablet && width >= AgentFlowLayout.tabletMinWidth ? items + [.bots] : items
+    public init(isTablet: Bool, width: CGFloat) {
+        let primary: [AppTab] = [.home, .confirmations, .projects]
+        destinations = isTablet && width >= AgentFlowLayout.tabletMinWidth ? primary + [.bots] : primary
     }
 
-    private var isTablet: Bool {
+    @MainActor
+    public init(windowWidth: CGFloat) {
         #if os(iOS)
-        UIDevice.current.userInterfaceIdiom == .pad
+        self.init(isTablet: UIDevice.current.userInterfaceIdiom == .pad, width: windowWidth)
         #else
-        false
+        self = .phone
         #endif
     }
 
-    @State private var availableWidth: CGFloat = 0
+    public func selectedTab(for route: AppTab) -> AppTab {
+        destinations.contains(route) ? route : .home
+    }
+}
 
+public struct AgentFlowTabBar: View {
+    public static let items = AgentFlowTabLayout.phone.destinations
+
+    private let layout: AgentFlowTabLayout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let selection: AppTab
@@ -395,10 +405,12 @@ public struct AgentFlowTabBar: View {
 
     public init(
         selection: AppTab,
+        layout: AgentFlowTabLayout = .phone,
         confirmationsBadgeCount: Int = 0,
         onSelect: @escaping (AppTab) -> Void
     ) {
-        self.selection = selection
+        self.layout = layout
+        self.selection = layout.selectedTab(for: selection)
         self.confirmationsBadgeCount = confirmationsBadgeCount
         self.onSelect = onSelect
     }
@@ -411,8 +423,8 @@ public struct AgentFlowTabBar: View {
         let shadowY = AgentFlowElevation.lift1.shadowY()
 
         HStack(spacing: AgentFlowLayout.tabBarItemGap) {
-            ForEach(Self.destinations(isTablet: isTablet, width: availableWidth), id: \.self) { tab in
-                let title = tab == .bots ? "내 봇과 그룹" : tab.title
+            ForEach(layout.destinations, id: \.self) { tab in
+                let title = tab.navigationTitle
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
@@ -470,7 +482,6 @@ public struct AgentFlowTabBar: View {
         .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)
         .padding(.top, AgentFlowLayout.tabBarTopPadding)
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
     }
 }
 
