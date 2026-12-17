@@ -32,6 +32,41 @@ extension MobileSubscription.Amount {
     }
 }
 
+struct SubscriptionRailState {
+    struct Request: Equatable {
+        let profile: RemoteHostProfile
+        let selected: String?
+        let phase: ScenePhase
+        let retry: Int
+    }
+
+    enum Reading {
+        case loading, failed, unsupported
+        case loaded([MobileSubscription], Date)
+    }
+
+    private var request: Request?
+    private var reading: Reading = .loading
+
+    func current(for key: Request) -> Reading {
+        key.phase == .active && key == request ? reading : .loading
+    }
+
+    mutating func begin(_ key: Request, now: Date) {
+        if case let .loaded(rows, _) = current(for: key) {
+            reading = .loaded(rows, now)
+        } else {
+            reading = .loading
+        }
+        request = key
+    }
+
+    mutating func finish(_ result: Reading, for key: Request) {
+        guard key.phase == .active, key == request else { return }
+        reading = result
+    }
+}
+
 private struct SubscriptionRail: View {
     let profile: RemoteHostProfile
     let selected: String?
@@ -40,13 +75,12 @@ private struct SubscriptionRail: View {
     @State private var reportPending = false
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var colorScheme
-    @State private var reading: Reading = .loading
+    @State private var state = SubscriptionRailState()
     @State private var detail: Detail?
     @State private var retry = 0
 
-    private enum Reading {
-        case loading, failed, unsupported
-        case loaded([MobileSubscription])
+    private var request: SubscriptionRailState.Request {
+        SubscriptionRailState.Request(profile: profile, selected: selected, phase: phase, retry: retry)
     }
 
     private struct Detail: Identifiable {
@@ -56,28 +90,33 @@ private struct SubscriptionRail: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let key = request
         VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             if !compact {
                 Text("계정과 사용량").font(AgentFlowFont.ui.weight(.semibold))
             }
-            content { services in
+            content { services, now in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         ForEach(services) { service in
                             let multiple = services.contains { $0.provider == service.provider && $0.id != service.id }
-                            quotaButton(service, showAccount: !compact || multiple, palette: palette)
+                            quotaButton(service, now: now, showAccount: !compact || multiple, palette: palette)
                         }
                     }
                 }
             }
         }
         .foregroundStyle(palette.fg)
-        .onChange(of: phase) { _, newPhase in
-            if newPhase != .active { reading = .loading }
+        .onChange(of: key) { old, new in
+            if new.phase != .active { state = SubscriptionRailState() }
+            if old.profile != new.profile || old.selected != new.selected {
+                reportPending = false
+                detail = nil
+            }
         }
-        .task(id: phase == .active ? retry : nil) {
-            guard phase == .active else { return }
-            await refresh()
+        .task(id: key) {
+            guard key.phase == .active else { return }
+            await refresh(key)
         }
         .sheet(item: $detail, onDismiss: {
             if reportPending {
@@ -86,10 +125,10 @@ private struct SubscriptionRail: View {
             }
         }) { item in
             NavigationStack {
-                content { services in
+                content { services, now in
                     if let service = services.first(where: { $0.id == item.id }) {
                         List {
-                            accountSection(service)
+                            accountSection(service, now: now)
                             if onReport != nil {
                                 Button("전체 사용량 리포트") {
                                     reportPending = true
@@ -113,8 +152,8 @@ private struct SubscriptionRail: View {
     }
 
     @ViewBuilder
-    private func content<Content: View>(@ViewBuilder loaded: ([MobileSubscription]) -> Content) -> some View {
-        switch reading {
+    private func content<Content: View>(@ViewBuilder loaded: @escaping ([MobileSubscription], Date) -> Content) -> some View {
+        switch state.current(for: request) {
         case .loading:
             ProgressView().accessibilityLabel("구독 잔량 확인 중")
         case .failed:
@@ -125,40 +164,43 @@ private struct SubscriptionRail: View {
             }
         case .unsupported:
             Text("구독 요약 미지원").font(AgentFlowFont.xxs)
-        case .loaded(let services):
+        case .loaded(let services, let now):
             if services.isEmpty {
                 Text("등록된 계정 없음").font(AgentFlowFont.xxs)
             } else {
-                loaded(services)
+                let resets = services.compactMap(\.reset).filter { $0 > now }.sorted()
+                TimelineView(.explicit([now] + resets)) { tick in
+                    loaded(services, max(tick.date, Date()))
+                }
             }
         }
     }
 
-    private func refresh() async {
+    private func refresh(_ key: SubscriptionRailState.Request) async {
         let repository = LiveAccountFailoverRepository(
             apiClient: Container.shared.apiClient(), profileStore: Container.shared.remoteProfileStore()
         )
         do {
             while !Task.isCancelled {
-                reading = .loading
-                let page = try await repository.subscriptions(for: profile)
+                state.begin(key, now: Date())
+                let page = try await repository.subscriptions(for: key.profile)
                 try Task.checkCancellation()
                 let now = Date()
-                guard let snapshot = try page.readings(selected: selected, now: now) else {
-                    reading = .unsupported
+                guard let snapshot = try page.readings(selected: key.selected, now: now) else {
+                    state.finish(.unsupported, for: key)
                     return
                 }
-                reading = .loaded(snapshot.rows)
+                state.finish(.loaded(snapshot.rows, now), for: key)
                 try await Task.sleep(for: .seconds(snapshot.refreshAfter))
             }
         } catch {
-            if !Task.isCancelled { reading = .failed }
+            if !Task.isCancelled { state.finish(.failed, for: key) }
         }
     }
 
-    private func accountSection(_ service: MobileSubscription) -> some View {
+    private func accountSection(_ service: MobileSubscription, now: Date) -> some View {
         Section(service.label) {
-            LabeledContent("잔량", value: service.amount(at: Date()).label)
+            LabeledContent("잔량", value: service.amount(at: now).label)
             if let period = service.windowId {
                 let periodLabel = switch period.lowercased() {
                 case "5h", "5hour", "five_hour": "5시간"
@@ -167,7 +209,7 @@ private struct SubscriptionRail: View {
                 }
                 LabeledContent("한도 기준", value: periodLabel)
             }
-            if let reset = service.reset, reset > Date() {
+            if let reset = service.reset, reset > now {
                 LabeledContent("초기화", value: reset.formatted(date: .abbreviated, time: .shortened))
             }
             if let observed = service.observed {
@@ -176,8 +218,8 @@ private struct SubscriptionRail: View {
         }
     }
 
-    private func quotaButton(_ service: MobileSubscription, showAccount: Bool, palette: AgentFlowPalette) -> some View {
-        let amount = service.amount(at: Date())
+    private func quotaButton(_ service: MobileSubscription, now: Date, showAccount: Bool, palette: AgentFlowPalette) -> some View {
+        let amount = service.amount(at: now)
         return Button {
             detail = Detail(id: service.id, title: service.title)
         } label: {
@@ -208,6 +250,6 @@ private struct SubscriptionRail: View {
         .buttonStyle(.plain)
         .accessibilityLabel(service.label + " 구독 사용량 보기")
         .accessibilityValue(amount.label)
-        .accessibilityIdentifier("subscription-" + service.provider)
+        .accessibilityIdentifier("subscription-" + service.provider + ":" + service.accountId)
     }
 }

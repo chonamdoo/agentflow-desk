@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,6 +66,13 @@ internal fun SubscriptionLinks(actions: MobileMenuActions, dismiss: () -> Unit) 
     }
 }
 
+private data class SubscriptionKey(val provider: String, val accountId: String)
+
+private val SubscriptionLimit.identity get() = SubscriptionKey(provider, accountId)
+
+private val SubscriptionLimit.label: String?
+    get() = accountLabel?.takeIf { it.isNotBlank() } ?: "기본 연결".takeIf { source == "host" }
+
 internal fun SubscriptionLimit.remainingLabel(): String = when (state) {
     "expired" -> "만료"
     "unmetered" -> "미집계"
@@ -83,7 +91,7 @@ internal fun SubscriptionStrip(
 ) {
     val colors = AgentFlowTokens.colors
     val rows = (state as? Loadable.Loaded)?.value.orEmpty()
-    var selected by remember(rows) { mutableStateOf<SubscriptionLimit?>(null) }
+    var selected by remember { mutableStateOf<SubscriptionKey?>(null) }
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (state is Loadable.Failed) {
             TextButton(onClick = onRetry, modifier = Modifier.weight(1f)) {
@@ -102,11 +110,11 @@ internal fun SubscriptionStrip(
             LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 items(rows) { row ->
                     val multiple = counts.getValue(row.provider) > 1
-                    val label = row.accountLabel?.takeIf { multiple && it.isNotBlank() }
+                    val label = row.label?.takeIf { multiple || row.source == "host" }
                     Column(
                         Modifier.heightIn(min = AgentFlowComponentSize.controlMd)
                             .widthIn(min = AgentFlowComponentSize.composerButton, max = AgentFlowComponentSize.controlMd * 3)
-                            .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") { selected = row },
+                            .clickable(role = Role.Button, onClickLabel = "구독 사용량 보기") { selected = row.identity },
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Text(
@@ -138,14 +146,19 @@ internal fun SubscriptionStrip(
         }
         TextButton(onClick = onReport) { Text("내 사용량", color = colors.fg2) }
     }
-    val row = selected ?: return
+    val selection = selected ?: return
+    val row = rows.firstOrNull { it.identity == selection }
+    if (row == null) {
+        SideEffect { selected = null }
+        return
+    }
     AgentFlowModalBottomSheet(onDismissRequest = { selected = null }) {
         Column(
             Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(AgentFlowSpacing.s4u),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             SheetHeaderBar(row.displayName) { selected = null }
-            row.accountLabel?.takeIf { it.isNotBlank() }?.let { Text(it, color = colors.fg2) }
+            row.label?.let { Text(it, color = colors.fg2) }
             Text(row.remainingLabel(), color = colors.fg)
             val now = System.currentTimeMillis()
             row.resetsAtEpochMs?.takeIf { it > now }?.let { Text(UiFormat.resetsLabel(now, it), color = colors.fg2) }

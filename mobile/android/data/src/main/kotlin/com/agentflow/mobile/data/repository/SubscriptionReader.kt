@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -39,6 +40,24 @@ internal class SubscriptionReader(
     private var cached: Snapshot? = null
 
     fun observe(host: HostProfile): Flow<Loadable<List<SubscriptionLimit>?>> = channelFlow {
+        snapshots(host).collectLatest { state ->
+            val entries = (state as? Loadable.Loaded)?.value
+            if (entries == null) {
+                send(state)
+                return@collectLatest
+            }
+            while (true) {
+                val at = now()
+                val rows = entries.map { it.atTime(at) }
+                send(Loadable.Loaded(rows))
+                val reset = rows.asSequence().filter { it.state == "available" }
+                    .mapNotNull { it.resetsAtEpochMs }.minOrNull() ?: return@collectLatest
+                delay(reset - at)
+            }
+        }
+    }.distinctUntilChanged()
+
+    private fun snapshots(host: HostProfile): Flow<Loadable<List<SubscriptionLimit>?>> = channelFlow {
         val invalidations = callbackFlow {
             val unsubscribe = registry.addInvalidationListener { trySend(Unit) }
             trySend(Unit)
@@ -48,8 +67,8 @@ internal class SubscriptionReader(
             fun current() = endpoint != null && !endpoint.isRevoked && registry.snapshot() === endpoint &&
                 endpoint.hostId == host.id && endpoint.baseUrl == host.baseUrl &&
                 endpoint.pairedAtEpochMs == host.pairedAtEpochMs && hosts.activeProfile.value == host
+            send(Loadable.Loading)
             while (true) {
-                send(Loadable.Loading)
                 if (endpoint == null || !current()) {
                     send(Loadable.Idle)
                     return@collectLatest
@@ -86,6 +105,13 @@ internal class SubscriptionReader(
             }
         }
     }
+
+    private fun SubscriptionLimit.atTime(at: Long): SubscriptionLimit =
+        if (state == "available" && resetsAtEpochMs?.let { it <= at } == true) {
+            copy(state = "expired", remainingPercent = null)
+        } else {
+            this
+        }
 
     private suspend fun read(host: HostProfile, endpoint: ActiveHostEndpoint): Snapshot? {
         val response = api.getUsageLimits(endpoint.binding)

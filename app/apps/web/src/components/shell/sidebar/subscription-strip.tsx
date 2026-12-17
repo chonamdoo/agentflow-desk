@@ -90,7 +90,7 @@ function summaryServices(
   for (const entry of data.summary?.entries ?? []) {
     const { provider, accountId, displayName } = entry;
     const service: Service = services.get(provider) ?? { provider, displayName, accounts: [] };
-    const expired = entry.resetsAt !== null && Date.parse(entry.resetsAt) <= now;
+    const expired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
     const windows =
       entry.state === "available" && !expired
         ? data.windows.filter(
@@ -401,6 +401,7 @@ export function SubscriptionStrip({ activeId }: { activeId?: string | null }) {
   const limits = useRateLimits();
   const fallback = useProviderAccountsList({ enabled: !!limits.data && !limits.data.summary });
   const { t } = useI18n();
+  if (fallback.data?.isBOff) return null;
   if (limits.isError || (!limits.data?.summary && fallback.isError)) {
     return (
       <Link className="text-xs text-fg3" to="/reports">
@@ -415,7 +416,7 @@ export function SubscriptionStrip({ activeId }: { activeId?: string | null }) {
     ) : null;
   }
   const data = fallback.data;
-  if (!data || data.isBOff) return null;
+  if (!data) return null;
   const items = data.accounts.filter(
     ({ account, status }) =>
       account.enabled &&

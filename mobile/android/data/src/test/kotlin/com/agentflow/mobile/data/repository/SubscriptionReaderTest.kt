@@ -9,7 +9,9 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.mvi.Loadable
 import java.time.Instant
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -29,11 +31,13 @@ class SubscriptionReaderTest {
     }
     private val row = SubscriptionLimitDto("future", "account", "Future", source = "account", state = "available", remainingPercent = 0)
     private var requestCount = 0
+    private var refreshDelay = 0L
     private var rows = listOf(row)
     private val api = object : StubApiService() {
         override suspend fun getUsageLimits(binding: HostBinding?): Response<RateLimitsDto> {
             assertTrue(binding != null && binding === registry.snapshot()?.binding)
             requestCount++
+            if (requestCount > 1) delay(refreshDelay)
             return Response.success(RateLimitsDto(summary = SubscriptionSummaryDto(60, rows)))
         }
     }
@@ -107,14 +111,41 @@ class SubscriptionReaderTest {
     @Test
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun openDrawerRefreshesAtResetAndNeverReusesExpiredPercentage() = runTest {
-        rows = listOf(row.copy(resetsAt = Instant.ofEpochMilli(3000).toString()))
+        rows = listOf(
+            row.copy(resetsAt = Instant.ofEpochMilli(3000).toString()),
+            row.copy(accountId = "other", remainingPercent = 60, resetsAt = Instant.ofEpochMilli(3500).toString()),
+        )
         val reader = SubscriptionReader(hosts, api, registry) { testScheduler.currentTime }
-        val values = reader.observe(profile).take(4).toList()
+        refreshDelay = 900L
+        val emittedAt = mutableListOf<Long>()
+        val values = reader.observe(profile).onEach {
+            emittedAt.add(testScheduler.currentTime)
+            if (it is Loadable.Loaded) rows = listOf(row.copy(remainingPercent = 80))
+        }.take(5).toList()
+        assertEquals(listOf(0L, 0L, 3000L, 3500L, 3900L), emittedAt)
+        assertEquals(Loadable.Loading, values[0])
+        val amounts = values.drop(1).map { state ->
+            requireNotNull((state as Loadable.Loaded).value).map { it.remainingPercent }
+        }
+        assertEquals(listOf(listOf(0, 60), listOf(null, 60), listOf(null, null), listOf(80)), amounts)
+        assertEquals("expired", (values[2] as Loadable.Loaded).value?.first()?.state)
+        assertEquals(2, requestCount)
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun periodicRefreshNeverEmptiesRowsAndHostSwitchClearsThemImmediately() = runTest {
+        val reader = SubscriptionReader(hosts, api, registry) { testScheduler.currentTime }
+        val values = reader.observe(profile).onEach {
+            if (it is Loadable.Loaded && requestCount == 1) rows = listOf(row.copy(remainingPercent = 48))
+            if (it is Loadable.Loaded && requestCount == 2) registry.update(profile.baseUrl, "b", "other")
+        }.take(5).toList()
         assertEquals(Loadable.Loading, values[0])
         assertEquals(0, (values[1] as Loadable.Loaded).value?.single()?.remainingPercent)
-        assertEquals(Loadable.Loading, values[2])
-        assertEquals("expired", (values[3] as Loadable.Loaded).value?.single()?.state)
-        assertEquals(3000L, testScheduler.currentTime)
+        assertEquals(48, (values[2] as Loadable.Loaded).value?.single()?.remainingPercent)
+        assertEquals(Loadable.Loading, values[3])
+        assertEquals(Loadable.Idle, values[4])
+        assertEquals(60000L, testScheduler.currentTime)
         assertEquals(2, requestCount)
     }
 }

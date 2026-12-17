@@ -36,7 +36,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerUsage
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.SubscriptionLimit
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
@@ -49,6 +51,8 @@ import com.agentflow.mobile.ui.components.ComposerContextButton
 import com.agentflow.mobile.ui.components.ComposerUsageScope
 import com.agentflow.mobile.ui.components.ComposerUsageSource
 import com.agentflow.mobile.ui.components.ComposerUsageState
+import com.agentflow.mobile.ui.components.MobileMenuActions
+import com.agentflow.mobile.ui.components.SubscriptionLinks
 import com.agentflow.mobile.ui.components.SubscriptionStrip
 import com.agentflow.mobile.ui.components.remainingLabel
 import com.agentflow.mobile.ui.components.LocalComposerUsage
@@ -64,6 +68,7 @@ import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -158,6 +163,34 @@ class UnifiedChatComposerReplySpecTest {
         }
         assertEquals("갱신 필요", row.copy(state = "stale").remainingLabel())
         assertEquals("미집계", row.copy(state = "unmetered").remainingLabel())
+    }
+
+    @Test
+    fun drawerRetainsTheSelectedAccountOnRefreshAndForgetsItOnHostChange() {
+        val host = HostProfile("one", "A", "http://127.0.0.1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
+        var active by mutableStateOf(host)
+        val account = SubscriptionLimit("future", "a", "Future", null, "account", "available", 23, null, null, null)
+        val local = account.copy(accountId = "default", source = "host", accountLabel = " ")
+        val rows = MutableStateFlow(Loadable.Loaded(listOf(local, account)))
+        val other = MutableStateFlow(Loadable.Loaded(listOf(local.copy(remainingPercent = 91))))
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}) {
+                    if (it == host) rows else other
+                }) {}
+            }
+        }
+        composeRule.onNodeWithText("Future · 기본 연결").performClick()
+        composeRule.onNodeWithText("기본 연결").assertIsDisplayed()
+        composeRule.runOnIdle {
+            rows.value = Loadable.Loaded(listOf(account, local.copy(accountLabel = "Studio", remainingPercent = 63)))
+        }
+        composeRule.onNodeWithText("Studio").assertIsDisplayed()
+        composeRule.onNodeWithText("전체 사용량 리포트").assertIsDisplayed()
+        composeRule.runOnIdle { active = host.copy(id = "two", pairedAtEpochMs = 9) }
+        composeRule.onNodeWithText("전체 사용량 리포트").assertDoesNotExist()
+        composeRule.onNodeWithText("91% 남음").assertIsDisplayed()
+        composeRule.onNodeWithText("63% 남음").assertDoesNotExist()
     }
 
     @Test

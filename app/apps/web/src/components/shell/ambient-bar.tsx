@@ -426,7 +426,7 @@ function summarizeProviderQuotas(
       if (
         entry.state !== "available" ||
         entry.remainingPercent === null ||
-        (entry.resetsAt !== null && Date.parse(entry.resetsAt) <= now)
+        (entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now))
       )
         return [];
       const w = windows.find(
