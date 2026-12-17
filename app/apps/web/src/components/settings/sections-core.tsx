@@ -343,6 +343,7 @@ export function ProviderSettings() {
         <div className="set-model">
           <ModelPicker
             providers={enabledProviders}
+            triggerVariant="field"
             align="end"
             placeholder={ko ? "기본 모델" : "Auto"}
             value={
@@ -354,7 +355,7 @@ export function ProviderSettings() {
             footer={(close) => (
               <>
                 {role !== "agent" && (
-                  <p className="text-xs text-muted-foreground px-[var(--s2u)]">
+                  <p className="t-2xs ink3 px-[var(--s2u)]">
                     {ko
                       ? "프로바이더를 바꾸면 다음 메시지부터 새 대화가 시작됩니다."
                       : "Changing providers starts a new conversation with your next message."}
@@ -390,7 +391,7 @@ export function ProviderSettings() {
       >
         {roles.filter((item) => item.role !== "agent").map(roleRow)}
       </SettingsSection>
-      <ProviderAccountsSettings>
+      <ProviderAccountsSettings disabledProviders={disabledSet}>
         <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
           {providers.map((p) => {
             const availability = providerAvailability(p.id, checks);

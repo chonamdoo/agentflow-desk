@@ -131,12 +131,7 @@ function ModelSettingsRow() {
       {utility ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
-            >
+            <Button type="button" variant="field" size="sm">
               {t("settings.providers.modelSettings")}
             </Button>
           </DropdownMenuTrigger>
@@ -155,12 +150,7 @@ function ModelSettingsRow() {
           </DropdownMenuContent>
         </DropdownMenu>
       ) : (
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="pointer-coarse:min-h-[var(--sz-control-lg)]"
-        >
+        <Button asChild variant="field" size="sm">
           <Link to="/settings/$section" params={{ section: "images" }} replace>
             {t("settings.providers.modelSettings")}
           </Link>
@@ -170,12 +160,21 @@ function ModelSettingsRow() {
   );
 }
 
-function PriorityAccount({ items }: { items: ProviderAccountWithStatus[] }) {
+function PriorityAccount({
+  items,
+  disabledProviders,
+}: {
+  items: ProviderAccountWithStatus[];
+  disabledProviders?: ReadonlySet<string>;
+}) {
   const { lang } = useI18n();
   const first = items
     .filter(
       ({ account, status }) =>
-        account.enabled && !account.archivedAt && account.id === status.accountId,
+        account.enabled &&
+        !account.archivedAt &&
+        !disabledProviders?.has(account.providerKind) &&
+        account.id === status.accountId,
     )
     .sort((a, b) => a.account.priority - b.account.priority)[0];
   if (!first) return null;
@@ -196,14 +195,20 @@ function PriorityAccount({ items }: { items: ProviderAccountWithStatus[] }) {
           : "Highest priority in the account list."
       }
     >
-      <span className="inline-flex rounded-[var(--r-sm)] border border-line bg-s1 px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]">
+      <span className="inline-flex rounded-[var(--r-sm)] border border-line bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]">
         {method}
       </span>
     </SettingRow>
   );
 }
 
-export function ProviderAccountsSettings({ children }: { children?: ReactNode }) {
+export function ProviderAccountsSettings({
+  children,
+  disabledProviders,
+}: {
+  children?: ReactNode;
+  disabledProviders?: ReadonlySet<string>;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
   const { data, isLoading, isError } = useProviderAccountsList();
@@ -284,7 +289,9 @@ export function ProviderAccountsSettings({ children }: { children?: ReactNode })
   return (
     <div data-testid="provider-accounts-section">
       <SettingsSection rows title="계정">
-        {!isBOff && !isError && <PriorityAccount items={accounts} />}
+        {!isBOff && !isError && (
+          <PriorityAccount items={accounts} disabledProviders={disabledProviders} />
+        )}
         <SubscriptionStrip bundle />
         <ModelSettingsRow />
         <SettingRow
@@ -301,12 +308,12 @@ export function ProviderAccountsSettings({ children }: { children?: ReactNode })
             className="flex items-center flex-wrap gap-[var(--s2u)]"
             data-testid="settings-account-actions"
           >
-            <Button asChild variant="outline" size="sm">
+            <Button asChild variant="field" size="sm">
               <Link to="/reports">내 사용량</Link>
             </Button>
             <Button
               type="button"
-              variant="outline"
+              variant="field"
               size="sm"
               data-testid="add-provider-account-btn"
               onClick={() => setAddOpen(true)}
@@ -331,7 +338,10 @@ export function ProviderAccountsSettings({ children }: { children?: ReactNode })
           ) : accounts.length === 0 ? (
             <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
           ) : (
-            <ul className="divide-y divide-line" data-testid="provider-accounts-list">
+            <ul
+              className="divide-y divide-[var(--line-subtle)]"
+              data-testid="provider-accounts-list"
+            >
               {accounts.map((item, idx) => {
                 const { account, status } = item;
                 const quota = isBOff

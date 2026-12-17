@@ -38,7 +38,9 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
 export function SidebarFilter({
   filter,
   setFilter,
+  label,
 }: {
+  label?: string;
   filter: string;
   setFilter: (value: string) => void;
 }) {
@@ -50,7 +52,7 @@ export function SidebarFilter({
         type="button"
         data-testid="sidebar-search-btn"
         onClick={(event) => openPalette(true, event.currentTarget)}
-        className="grid size-[var(--shell-filter-control)] shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s2)] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
+        className="grid size-[var(--shell-filter-control)] shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s1)] focus-visible:ring-2 focus-visible:ring-[var(--ring)] max-md:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
         aria-label={t("nav.search")}
         title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
       >
@@ -60,8 +62,8 @@ export function SidebarFilter({
         type="search"
         data-testid="sidebar-filter-input"
         className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
-        aria-label={t("nav.filterProjects")}
-        placeholder={t("nav.filterProjects")}
+        aria-label={label ?? t("nav.filterProjects")}
+        placeholder={label ?? t("nav.filterProjects")}
         value={filter}
         onChange={(event) => setFilter(event.target.value)}
       />

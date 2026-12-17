@@ -146,10 +146,14 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       await page.keyboard.press("Escape");
       await expect(opener).toBeFocused();
     }
-    await rail.getByTestId("sidebar-filter-input").fill("일정");
+    await expect(rail.locator(".set-footer [aria-current=location]")).toHaveText("설정");
+    await rail.getByRole("searchbox", { name: "작업 공간 링크 필터" }).fill("일정");
     await expect(links.getByRole("link")).toHaveCount(1);
     await expect(links.getByRole("link")).toHaveAttribute("href", "/schedules");
     await page.setViewportSize({ width: 820, height: 460 });
+    await page.reload();
+    await expect(summary).toBeInViewport();
+    await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
     await rail.locator('[data-section="about"]').click();
     await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
     await rail.getByTestId("settings-exit-btn").click();

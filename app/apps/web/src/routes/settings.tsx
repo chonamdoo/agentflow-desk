@@ -29,7 +29,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { type ReactNode, useCallback, useState } from "react";
+import { type CSSProperties, type ReactNode, useCallback, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -432,7 +432,7 @@ function SettingsWorkspaceNav() {
   return (
     <>
       <SidebarBrand />
-      <SidebarFilter filter={filter} setFilter={setFilter} />
+      <SidebarFilter filter={filter} setFilter={setFilter} label={t("nav.filterLinks")} />
       <nav className="set-links" aria-label={t("nav.navigation")}>
         <WorkspaceLinks filter={filter} settings />
       </nav>
@@ -450,10 +450,11 @@ function SettingsFooter() {
           to="/settings/$section"
           params={{ section: "general" }}
           replace
+          aria-current="location"
           className="set-row min-w-0 flex-1 bg-[var(--tile-bg)]! text-[var(--tile-fg)]!"
         >
-          <Settings className="size-[var(--sz-icon-md)]" />
-          {t("settings.title")}
+          <Settings className="size-[var(--sz-icon-md)] shrink-0" />
+          <span className="min-w-0 truncate">{t("settings.title")}</span>
         </Link>
         <Button
           asChild
@@ -503,9 +504,14 @@ export function SettingsPage({ section }: { section: string }) {
   const { t } = useI18n();
   const width = resolveSidebarWidth(null, useWindowWidth());
   const scrollActiveNavIntoView = useCallback((node: HTMLElement | null) => {
-    if (node && typeof node.scrollIntoView === "function") {
-      node.scrollIntoView({ block: "nearest" });
-    }
+    if (!node || typeof node.scrollIntoView !== "function") return;
+    const reveal = () => node.scrollIntoView({ block: "nearest" });
+    reveal();
+    const rail = node.closest(".set-rail-content");
+    if (!rail || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(rail);
+    return () => observer.disconnect();
   }, []);
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
@@ -535,7 +541,7 @@ export function SettingsPage({ section }: { section: string }) {
     <div className="set min-h-0 flex-1" data-testid="settings-shell">
       <aside
         aria-label={t("settings.sectionNav")}
-        style={{ ...sidebarPalette, width }}
+        style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
         className="set-rail hidden md:flex"
         data-testid="settings-rail"
       >
@@ -582,7 +588,7 @@ export function SettingsPage({ section }: { section: string }) {
                     return (
                       <Link
                         key={s.id}
-                        ref={current && group.id === "system" ? scrollActiveNavIntoView : undefined}
+                        ref={current ? scrollActiveNavIntoView : undefined}
                         to="/settings/$section"
                         params={{ section: s.id }}
                         replace

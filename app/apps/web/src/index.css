@@ -175,6 +175,7 @@
   --accent-foreground: var(--fg);
   --destructive: var(--failed);
   --border: var(--line);
+  --line-subtle: color-mix(in srgb, var(--fg3) 18%, transparent);
   --input: var(--line-2);
 
   --chart-1: var(--ember);
@@ -1731,6 +1732,11 @@
     gap: 0;
     min-block-size: 0;
     background: var(--bg);
+  }
+  @media (min-width: 48rem) {
+    .set-rail {
+      width: var(--set-rail-width);
+    }
   }
   .set-rail {
     background: var(--shell-sidebar-light);
@@ -3783,7 +3789,7 @@
   .set-list .set-option {
     min-height: calc(var(--sz-control-lg) + var(--shell-nav-height));
     padding: var(--s4u) 0;
-    border-bottom: var(--border-hairline) solid var(--line);
+    border-bottom: var(--border-hairline) solid var(--line-subtle);
   }
   .set-list .set-option > div {
     max-width: 100%;
@@ -3802,38 +3808,25 @@
   .set-list .set-model {
     max-width: 100%;
   }
-  .set-list .set-model button {
-    width: 100%;
-    min-width: calc(var(--sz-control-lg) * 3 - var(--s2u));
-    min-height: calc(var(--sz-control-sm) + var(--s3u));
-    gap: var(--s3u);
-    justify-content: space-between;
-    font-size: var(--t-body);
-    padding-inline: var(--s3u);
-    border: var(--border-hairline) solid var(--line);
-    background: var(--s1);
-    border-radius: var(--r-md);
-  }
-  .set-list .set-model button:hover {
-    background: var(--s2);
-  }
-  .set-list .set-model button > svg:last-child {
-    width: var(--sz-icon-md);
-    height: var(--sz-icon-md);
-    opacity: 1;
-  }
-  .set-list .set-model button > svg[data-model-meta] {
-    display: none;
-  }
-  .set-list [data-variant="outline"] {
+  .button-field {
     min-height: calc(var(--sz-control-sm) + var(--s2u));
     font-size: var(--t-ui);
     border-color: var(--line);
-    box-shadow: none;
+    background-color: var(--s1);
+  }
+  .model-field {
+    width: 100%;
+    min-width: calc(var(--sz-control-lg) * 3 - var(--s2u));
+    min-height: var(--sz-composer-compact-button);
+    gap: var(--s3u);
+    justify-content: space-between;
+    font-size: var(--t-body);
+    font-weight: 400;
+    padding-inline: var(--s3u);
+    border-radius: var(--r-md);
   }
   @media (pointer: coarse) {
-    .set-list .set-model button,
-    .set-list [data-variant="outline"],
+    .button-field,
     .set-list .set-rows > button,
     .set-exit,
     .set-footer .set-row {

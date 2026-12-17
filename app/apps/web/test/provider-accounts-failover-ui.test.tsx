@@ -202,7 +202,16 @@ describe("Provider accounts & quota failover Web UI", () => {
     const mixed = factory("다른 상태", 2);
     mixed.status.accountId = "A";
     archived.account.archivedAt = archived.account.createdAt;
-    const accounts = [disabled, archived, mixed, factory("후순위", 4), factory("우선순위", 3)];
+    const blocked = factory("제외한 프로바이더", 0);
+    blocked.account.providerKind = "codex";
+    const accounts = [
+      disabled,
+      archived,
+      mixed,
+      blocked,
+      factory("후순위", 4),
+      factory("우선순위", 3),
+    ];
     const client = createMockClient();
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
@@ -216,12 +225,13 @@ describe("Provider accounts & quota failover Web UI", () => {
             },
           }}
         >
-          <ProviderAccountsSettings />
+          <ProviderAccountsSettings disabledProviders={new Set(["codex"])} />
         </ClientProvider>
       </QueryClientProvider>,
     );
     expect(await screen.findByText("Claude · 우선순위")).toBeTruthy();
     expect(screen.queryByText("Claude · 다른 상태")).toBeNull();
+    expect(screen.queryByText("Codex · 제외한 프로바이더")).toBeNull();
     expect(
       screen.getByTestId("provider-accounts-list").firstElementChild?.getAttribute("data-testid"),
     ).toBe("provider-account-row-비활성");

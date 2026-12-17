@@ -73,6 +73,7 @@ export interface ModelPickerProps {
   /** Open with the model picker shortcut (one picker per screen should set this). */
   shortcut?: boolean;
   align?: "start" | "end";
+  triggerVariant?: "ghost" | "field";
 }
 
 const valueKey = (v: ModelChoice | null) =>
@@ -98,6 +99,7 @@ export function ModelPicker({
   footer,
   shortcut: listen,
   align = "start",
+  triggerVariant,
 }: ModelPickerProps) {
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
@@ -302,6 +304,7 @@ export function ModelPicker({
     <Popover open={open} onOpenChange={openPicker}>
       <PopoverTrigger asChild disabled={disabled}>
         <PickerTrigger
+          triggerVariant={triggerVariant}
           providerId={shown?.provider ?? null}
           accountLabel={selectedAccount?.account.label ?? (accountId ? "계정 확인 필요" : null)}
           provider={provider}
