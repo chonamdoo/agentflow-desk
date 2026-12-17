@@ -5,6 +5,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -38,6 +39,7 @@ import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.PairingStep
 import com.agentflow.mobile.domain.mvi.PendingPairingConfirmation
 import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.ui.components.MobileMenuDrawer
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.HomeStatusPillAction
@@ -59,6 +61,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h740dp-xxhdpi")
@@ -108,6 +111,33 @@ class AndroidE2eDefectFixesTest {
         onRevokeCurrentDevice = {},
         onRegisterBiometric = {},
     )
+
+    @Test
+    @Config(sdk = [28, 34, 35])
+    fun drawerWindowKeepsBothSystemBarsTransparentWhenThemeChanges() {
+        val night = mutableStateOf(false)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = night.value) {
+                MobileMenuDrawer(onDismiss = {}, onSettings = {}, title = {}) {}
+            }
+        }
+        for (dark in listOf(false, true, false)) {
+            composeRule.runOnIdle { night.value = dark }
+            composeRule.runOnIdle {
+                val window = requireNotNull(ShadowDialog.getLatestDialog().window)
+                val bars = WindowCompat.getInsetsController(window, window.decorView)
+                assertEquals(0f, window.attributes.dimAmount)
+                assertEquals(android.graphics.Color.TRANSPARENT, window.statusBarColor)
+                assertEquals(android.graphics.Color.TRANSPARENT, window.navigationBarColor)
+                assertEquals(!dark, bars.isAppearanceLightStatusBars)
+                assertEquals(!dark, bars.isAppearanceLightNavigationBars)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    assertFalse(window.isStatusBarContrastEnforced)
+                    assertFalse(window.isNavigationBarContrastEnforced)
+                }
+            }
+        }
+    }
 
     @Test
     fun statusBarIconsSyncImmediatelyForLightAndDarkModes() {

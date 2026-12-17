@@ -8,7 +8,8 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,17 +32,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import com.agentflow.mobile.syncSystemBarAppearance
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -60,19 +68,34 @@ internal fun MobileMenuDrawer(
 ) {
     val colors = AgentFlowTokens.colors
     val actions = LocalMobileMenu.current
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val view = LocalView.current
+        val window = (view.parent as? DialogWindowProvider)?.window
+        DisposableEffect(window, colors.isDark) {
+            if (window != null) {
+                WindowCompat.enableEdgeToEdge(window)
+                window.setDimAmount(0f)
+                syncSystemBarAppearance(window, view, colors.isDark)
+            }
+            onDispose {}
+        }
         val drawer = rememberDrawerState(DrawerValue.Open)
         LaunchedEffect(drawer.currentValue) {
             if (drawer.isClosed) onDismiss()
         }
         ModalNavigationDrawer(
             drawerState = drawer,
+            scrimColor = Color.Black.copy(alpha = AgentFlowOpacity.SCRIM),
             drawerContent = {
                 ModalDrawerSheet(
                     modifier = Modifier.padding(end = AgentFlowSpacing.s7u + AgentFlowSpacing.s2u)
-                        .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight().imePadding(),
+                        .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight(),
+                    windowInsets = WindowInsets.safeDrawing,
                     drawerShape = RoundedCornerShape(topEnd = AgentFlowLegacySpacing.dp22, bottomEnd = AgentFlowLegacySpacing.dp22),
-                    drawerContainerColor = colors.s1,
+                    drawerContainerColor = colors.bg,
                 ) {
                     Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
