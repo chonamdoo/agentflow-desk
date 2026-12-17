@@ -132,9 +132,11 @@ extension WorkspaceRealServerUITests {
         let app = XCUIApplication()
         app.launch()
 
-        func tap(_ element: XCUIElement) {
+        func tap(_ element: XCUIElement, towardTop: Bool = false) {
             XCTAssertTrue(element.waitForExistence(timeout: 10))
-            if !element.isHittable { app.swipeUp() }
+            for _ in 0..<3 where !element.isHittable {
+                if towardTop { app.swipeDown() } else { app.swipeUp() }
+            }
             XCTAssertTrue(element.isHittable)
             element.tap()
         }
@@ -160,24 +162,26 @@ extension WorkspaceRealServerUITests {
         XCTAssertTrue(ticket.waitForExistence(timeout: 4))
         capture("ticketMade")
         tap(app.buttons["예시 티켓 폐기"])
-        XCTAssertFalse(ticket.exists)
+        XCTAssertTrue(ticket.waitForNonExistence(timeout: 3))
 
         tap(app.buttons["외부 수신"])
         let check = app.buttons["허용 여부 확인"]
         XCTAssertTrue(check.waitForExistence(timeout: 8))
         XCTAssertFalse(check.isEnabled)
-        for (id, value) in [("channel-sender", "operator"), ("channel-id", "chat-1"), ("channel-message", "/board")] {
-            let field = app.descendants(matching: .any)[id].firstMatch
-            tap(field)
-            field.typeText(value)
-        }
+        let fields = app.descendants(matching: .any)
+        let sender = fields["channel-sender"].firstMatch
+        tap(sender)
+        sender.typeText("operator\n")
+        fields["channel-id"].firstMatch.typeText("chat-1\n")
+        fields["channel-message"].firstMatch.typeText("/board")
+        if app.keyboards.firstMatch.exists { tap(app.buttons["입력 완료"]) }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         XCTAssertTrue(check.isEnabled)
         tap(check)
         XCTAssertTrue(app.staticTexts["확인 불가 · 신뢰하는 발신자 정보는 데스크톱에서 확인하세요."].waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         capture("webhook")
-        if !app.buttons["연결 찾기"].isHittable { app.swipeDown() }
-        tap(app.buttons["연결 찾기"])
+        tap(app.buttons["연결 찾기"], towardTop: true)
         open("Gmail")
         XCTAssertTrue(app.staticTexts["Gmail · 미연결"].waitForExistence(timeout: 5))
         tap(app.buttons["연결 관리 미리보기"])

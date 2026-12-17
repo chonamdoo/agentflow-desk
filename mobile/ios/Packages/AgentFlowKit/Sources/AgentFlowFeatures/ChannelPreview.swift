@@ -75,7 +75,7 @@ private struct PreviewField<Content: View>: View {
             content()
                 .font(.subheadline)
                 .textFieldStyle(.plain)
-                .autocorrectionDisabled()
+                .urlInputTraits()
                 .padding(.horizontal, AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
                 .background(palette.bg, in: shape)
@@ -154,16 +154,21 @@ struct ChannelManagementPreview: View {
             Divider()
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack {
-                    Image(systemName: "envelope").frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton).agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.sm)
+                    Image(systemName: "link")
+                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.sm)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text(verbatim: account.kindDisplayKo).font(.headline)
-                        Text(verbatim: account.label).font(.footnote).foregroundStyle(.secondary)
+                        Text(verbatim: account.accountLabel ?? account.label).font(.footnote).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
                     }
                     Spacer()
                     Text("예시 연결").font(.footnote.weight(.semibold))
                 }
                 if confirming {
-                    PreviewNotice(text: "이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 다른 연결은 유지됩니다. 예시이므로 실제 계정에는 영향이 없습니다.")
+                    PreviewNotice(text: account.state.lowercased() == "connected"
+                        ? "해제하면 이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 이 예시는 실제 계정에 영향을 주지 않습니다."
+                        : "현재 활성 연결이 아닙니다. 연결된 계정을 해제하면 봇이 해당 도구를 쓸 수 없습니다. 여기서는 예시만 닫습니다.")
                     Button { preview.cancelDisconnect() } label: {
                         Label("관리로 돌아가기", systemImage: "arrow.left").frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                     }
@@ -173,9 +178,13 @@ struct ChannelManagementPreview: View {
                 Divider()
                 HStack {
                     Spacer()
-                    Button("취소") {
+                    Button {
                         if confirming { preview.cancelDisconnect() } else { dismiss() }
-                    }.frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                    } label: {
+                        Text("취소")
+                            .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                            .contentShape(Rectangle())
+                    }
                     if confirming {
                         Button("예시 연결 해제") {
                             preview.finishDisconnect()
@@ -192,7 +201,7 @@ struct ChannelManagementPreview: View {
 
     private var management: some View {
         Group {
-            Text(verbatim: account.transportLabelKo).font(.footnote).foregroundStyle(.secondary)
+            Text("실제 계정 · \(account.stateLabelKo)").font(.footnote).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
             PreviewPicker(title: "사용할 프로젝트", selection: $preview.project, options: [("", "홈")] + projects.map { ($0.id, $0.name) })
             PreviewPicker(title: "사용할 봇", selection: $preview.bot, options: [("", "연결 안 함")] + bots.map { ($0.id, $0.displayName) })
             PreviewNotice(text: "외부 메시지는 따로 읽고 발송 전 소유자 승인이 필요합니다.")
@@ -200,17 +209,22 @@ struct ChannelManagementPreview: View {
                 Text(verbatim: account.transportLabelKo)
             }
             HStack {
-                Button("연결 테스트 안내") { testing.toggle() }.buttonStyle(.bordered)
+                Button("연결 테스트 안내") { testing.toggle() }.buttonStyle(.bordered).controlSize(.large)
                 Spacer()
-                Button("연결 해제") { preview.requestDisconnect() }
-            }.frame(minHeight: AgentFlowComponentSize.composerButton)
+                Button { preview.requestDisconnect() } label: {
+                    Text("연결 해제")
+                        .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
+                }
+            }
             if testing { Text("실제 연결 테스트는 데스크톱에서 진행하세요.").font(.footnote) }
-            Text("예시 연결입니다. 실제 계정에는 영향이 없습니다.").font(.footnote).foregroundStyle(.secondary)
+            Text("예시 연결입니다. 실제 계정에는 영향이 없습니다.").font(.footnote).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
         }
     }
 }
 
 struct TicketPreview: View {
+    @Environment(\.colorScheme) private var scheme
     @State private var preview = ChannelPreview()
 
     var body: some View {
@@ -218,7 +232,7 @@ struct TicketPreview: View {
             HStack {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text("채널 ActionTicket").font(.subheadline.weight(.semibold))
-                    Text("지정한 발신자가 한 번 사용할 수 있습니다.").font(.caption).foregroundStyle(.secondary)
+                    Text("지정한 발신자가 한 번 사용할 수 있습니다.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
                 }
                 Spacer()
                 Button(preview.ticketVisible ? "예시 티켓 폐기" : "발급 미리보기") { preview.ticketVisible.toggle() }
@@ -233,6 +247,7 @@ struct TicketPreview: View {
 }
 
 struct InboundPreview: View {
+    @Environment(\.colorScheme) private var scheme
     let scope: DirectoryScope
     let channels: [ChannelIndex.Entry]
     let find: () -> Void
@@ -245,7 +260,7 @@ struct InboundPreview: View {
             HStack {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Text("웹훅 주소와 서명").font(.footnote.weight(.semibold))
-                    Text("주소와 서명은 데스크톱에서 확인하세요.").font(.caption).foregroundStyle(.secondary)
+                    Text("주소와 서명은 데스크톱에서 확인하세요.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
                 }
                 Spacer()
                 Button("연결 찾기", action: find).buttonStyle(.bordered).controlSize(.large)
@@ -253,7 +268,8 @@ struct InboundPreview: View {
             Divider()
             if let current {
                 PreviewPicker(title: "채널", selection: Binding(get: { current.id }, set: { selected = $0 }), options: channels.map {
-                    ($0.id, $0.source == .desk ? "\($0.name) · \($0.detail)" : "\($0.name) · 예시")
+                    let label = $0.detail.hasPrefix($0.name + " · ") ? $0.detail : "\($0.name) · \($0.detail)"
+                    return ($0.id, $0.source == .desk ? label : "\($0.name) · 예시")
                 })
                 MessagePreview().id(ChannelPreviewScope(directory: scope, channel: current.id))
             } else {
@@ -266,32 +282,46 @@ struct InboundPreview: View {
 }
 
 private struct MessagePreview: View {
+    @Environment(\.colorScheme) private var scheme
     @State private var preview = ChannelPreview()
-    @FocusState private var focused: Bool
+    private enum Field: Hashable { case sender, channel, message }
+    @FocusState private var focused: Field?
 
     var body: some View {
         Group {
             PreviewField(title: "발신자 ID") {
-                TextField("발신자 ID", text: $preview.input.sender).focused($focused)
+                TextField("발신자 ID", text: $preview.input.sender).focused($focused, equals: .sender)
                     .accessibilityIdentifier("channel-sender")
+                    .submitLabel(.next)
+                    .onSubmit { focused = .channel }
             }
             PreviewField(title: "채널 ID") {
-                TextField("채널 ID", text: $preview.input.channel).focused($focused)
+                TextField("채널 ID", text: $preview.input.channel).focused($focused, equals: .channel)
                     .accessibilityIdentifier("channel-id")
+                    .submitLabel(.next)
+                    .onSubmit { focused = .message }
             }
             PreviewField(title: "수신 메시지") {
                 TextField("수신 메시지", text: $preview.input.message, axis: .vertical)
-                    .lineLimit(3...6).focused($focused)
+                    .lineLimit(3...6).focused($focused, equals: .message)
                     .accessibilityIdentifier("channel-message")
+                    #if os(iOS)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Spacer()
+                            Button("입력 완료") { focused = nil }
+                        }
+                    }
+                    #endif
             }
             HStack {
                 Button("메시지 미리보기") {
-                    focused = false
+                    focused = nil
                     preview.preview(.message)
                 }.buttonStyle(.bordered)
                 Spacer()
                 Button("허용 여부 확인") {
-                    focused = false
+                    focused = nil
                     preview.preview(.unverified)
                 }.buttonStyle(.borderedProminent)
             }
@@ -302,7 +332,7 @@ private struct MessagePreview: View {
             case .unverified:
                 PreviewNotice(text: "확인 불가 · 신뢰하는 발신자 정보는 데스크톱에서 확인하세요.")
             case nil:
-                Text("이 기기의 미리보기입니다. 전송하지 않습니다.").font(.caption).foregroundStyle(.secondary)
+                Text("이 기기의 미리보기입니다. 전송하지 않습니다.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
             }
         }
     }

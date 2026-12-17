@@ -312,12 +312,12 @@ private struct ChannelBrowser: View {
                 case "기기 상태":
                     DirectoryLink(title: "기기와 업데이트", detail: "현재 연결과 등록 기기 확인") { directory.showDevice(pairing: false) }
                 case "승인 티켓":
-                    TicketPreview()
+                    TicketPreview().id(scope)
                 case "외부 수신":
                     InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) {
                         filters = .management
                         tab = "탐색"
-                    }
+                    }.id(scope)
                 default: search
                 }
             }.padding(AgentFlowSpace.u4)
@@ -365,7 +365,7 @@ private struct ChannelBrowser: View {
         }
         ForEach(entries) { item in
             NavigationLink {
-                ChannelDetails(entry: item, projects: directory.projects, bots: directory.bots)
+                ChannelDetails(scope: scope, entry: item, projects: directory.projects, bots: directory.bots)
             } label: {
                 NavRowLabel(title: item.name, subtitle: "\(item.category.rawValue) · \(item.detail)").agentFlowCard()
             }.buttonStyle(TactileCardButtonStyle())
@@ -420,6 +420,7 @@ private struct ChannelBrowser: View {
 }
 
 private struct ChannelDetails: View {
+    let scope: DirectoryScope
     let entry: ChannelIndex.Entry
     let projects: [ProjectSummary]
     let bots: [BotSummary]
@@ -468,7 +469,7 @@ private struct ChannelDetails: View {
                 Button("연결 관리 미리보기") { showManagement = true }
                     .mobileDrawer(isPresented: $showManagement, onDismiss: {}) {
                         ChannelManagementPreview(account: item, projects: projects, bots: bots)
-                            .id(entry.id)
+                            .id(ChannelPreviewScope(directory: scope, channel: entry.id))
                     }
                 if entry.status == .issue || item.lastError != nil {
                     Section("연결 복구") {
