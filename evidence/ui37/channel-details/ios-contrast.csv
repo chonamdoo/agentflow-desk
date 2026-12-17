@@ -1,0 +1,7 @@
+screenshot,bounding_box,surface,surface_pixels,label,label_pixels,contrast
+iOS-base-connManage-light.png,"(779, 1929, 1056, 1999)",#2A58AE,16256,#FFFFFF,1588,6.762
+iOS-base-connManage-dark.png,"(779, 1929, 1056, 1999)",#95BCFF,16256,#12151A,1588,9.509
+iOS-base-connOff-light.png,"(764, 1568, 1046, 1631)",#2A58AE,16446,#FFFFFF,652,6.762
+iOS-base-connOff-dark.png,"(764, 1568, 1046, 1631)",#95BCFF,16446,#12151A,652,9.509
+iOS-base-webhook-light.png,"(773, 1932, 1056, 2027)",#2A58AE,23688,#FFFFFF,1672,6.762
+iOS-base-webhook-dark.png,"(773, 1932, 1056, 2027)",#95BCFF,23688,#12151A,1672,9.509
