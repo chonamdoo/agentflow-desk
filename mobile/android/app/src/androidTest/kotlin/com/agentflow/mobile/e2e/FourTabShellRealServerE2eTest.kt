@@ -4,12 +4,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import android.view.KeyEvent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -101,6 +103,7 @@ class FourTabShellRealServerE2eTest {
             composeRule.waitForIdle()
             val confirmTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             composeRule.onAllNodesWithContentDescription("설정").assertCountEquals(1)
+            verifyChannelJourney()
             Log.i("FourTabShellE2E", "CONFIRM_TOPBAR h=${(confirmTopBar.bottom - confirmTopBar.top).value}")
             assertTrue("Confirm top bar height >= 62dp", (confirmTopBar.bottom - confirmTopBar.top).value >= 61.5f)
 
@@ -182,6 +185,41 @@ class FourTabShellRealServerE2eTest {
         composeRule.onNodeWithContentDescription("설정").performClick()
         openDetails()
         close()
+    }
+
+    private fun openSettingsPage(label: String) {
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
+        composeRule.onNodeWithText(label).performScrollTo().performClick()
+    }
+
+    private fun leaveSettingsIndex() {
+        composeRule.onNodeWithContentDescription("설정 찾기").assertIsDisplayed()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        composeRule.waitUntil(10_000L) {
+            composeRule.onAllNodesWithContentDescription("설정").fetchSemanticsNodes().size == 1
+        }
+    }
+
+    private fun verifyChannelJourney() {
+        openSettingsPage("연결 · 채널")
+        composeRule.onNodeWithText("연결 탐색").performScrollTo().performClick()
+        composeRule.onNodeWithText("승인 티켓").performScrollTo().performClick()
+        val preview = "예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다."
+        composeRule.onNodeWithText("발급 미리보기").performScrollTo().performClick()
+        composeRule.onNodeWithText(preview).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("예시 티켓 폐기").performScrollTo().performClick()
+        composeRule.onNodeWithText("발급 미리보기").assertIsDisplayed()
+        composeRule.onNodeWithText(preview).assertDoesNotExist()
+        composeRule.onNodeWithText("외부 수신").performScrollTo().performClick()
+        composeRule.onNodeWithText("웹훅 및 테스트").performScrollTo().assertIsDisplayed()
+        composeRule.waitUntil(10_000L) {
+            hasAnyText("선택한 채널에 웹훅 연결이 없습니다.") ||
+                composeRule.onAllNodesWithText("서명 확인은 데스크톱에서 진행하세요.", substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("연결 · 채널").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("설정").assertIsDisplayed().performClick()
+        leaveSettingsIndex()
     }
 
     private fun hasAnyText(text: String): Boolean =
