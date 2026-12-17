@@ -69,9 +69,10 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
         onViewportMode={setMode}
       />
       <BrowserTabs sessionId={sessionId} browser={browser} />
-      {browser.engine === "runner" && activeId && (
+      {browser.engine === "runner" && activeId && channel && (
         <VisualDecisionPanel
-          key={JSON.stringify([sessionId, activeId])}
+          key={`${sessionId.length}:${sessionId}${activeId}`}
+          viewer={channel}
           sessionId={sessionId}
           tabId={activeId}
           blocked={browser.connection !== "open" || browser.dialogs.length > 0}

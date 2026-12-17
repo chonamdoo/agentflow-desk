@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { serverOrigin, useClient } from "@/lib/api";
+import type { BrowserChannel } from "@/lib/api/feature-apis";
 import { useI18n } from "@/lib/i18n";
 import { decisionBots, decisionModels, runVisualDecision } from "./visual-decision";
 
@@ -13,7 +14,9 @@ export function VisualDecisionPanel({
   sessionId,
   tabId,
   blocked,
+  viewer,
 }: {
+  viewer: BrowserChannel;
   sessionId: string;
   tabId: string;
   blocked: boolean;
@@ -31,9 +34,6 @@ export function VisualDecisionPanel({
   const bindPanel = useCallback((panel: HTMLDivElement | null) => {
     if (!panel) current.current?.abort();
   }, []);
-  const stopWaiting = useCallback((node: HTMLSpanElement | null) => {
-    if (node) current.current?.abort();
-  }, []);
   const bots = useQuery({
     queryKey: ["decision-bots"],
     queryFn: ({ signal }) => decisionBots(serverOrigin, signal),
@@ -49,7 +49,7 @@ export function VisualDecisionPanel({
     refetchOnWindowFocus: false,
   });
   const key = (m: { accountId: string; model: string; provider: string }) =>
-    JSON.stringify([m.provider, m.accountId, m.model]);
+    [m.provider, m.accountId, m.model].map(encodeURIComponent).join("/");
   const selected = models.data?.find((m) => key(m) === modelId);
   const busy = phase !== "idle";
   const canRun =
@@ -59,6 +59,12 @@ export function VisualDecisionPanel({
     const controller = new AbortController();
     current.current = controller;
     let applying = false;
+    const offConnection = viewer.onConnection((state) => {
+      if (!applying && state !== "open") controller.abort();
+    });
+    const offMessage = viewer.onMessage((message) => {
+      if (!applying && message.type === "dialogs" && message.dialogs.length > 0) controller.abort();
+    });
     setPhase("waiting");
     setStatus(ko ? "모델 응답 대기 중" : "Waiting for the model");
     try {
@@ -123,6 +129,8 @@ export function VisualDecisionPanel({
         );
       else setStatus(ko ? "판단 실패 · 입력 없음" : "Decision failed · no input");
     } finally {
+      offConnection();
+      offMessage();
       current.current = null;
       setPhase("idle");
     }
@@ -248,11 +256,7 @@ export function VisualDecisionPanel({
             )}
           </div>
           <div className="flex h-9 items-center gap-2">
-            <span
-              ref={blocked && phase === "waiting" ? stopWaiting : undefined}
-              role="status"
-              className="min-w-0 flex-1 text-muted-foreground"
-            >
+            <span role="status" className="min-w-0 flex-1 text-muted-foreground">
               {status}
             </span>
             {busy ? (
