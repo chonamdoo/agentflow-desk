@@ -12,12 +12,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { glassDialogStyle, shellMetrics } from "@/lib/shell-metrics";
+import { useResolvedTheme } from "@/stores/theme";
 
 export interface ActionSheetDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly title: string;
   readonly description?: string;
+  readonly glass?: boolean;
   readonly testId?: string;
   readonly ariaLabel?: string;
   readonly returnFocusTo?: RefObject<HTMLElement | null>;
@@ -32,6 +35,7 @@ export function ActionSheetDialog({
   onOpenChange,
   title,
   description,
+  glass = false,
   testId,
   ariaLabel,
   returnFocusTo,
@@ -40,6 +44,7 @@ export function ActionSheetDialog({
   bodyClassName,
   children,
 }: ActionSheetDialogProps) {
+  const theme = useResolvedTheme();
   const wasOpenRef = useRef(false);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const capturedTriggerRef = useRef<HTMLElement | null>(null);
@@ -84,6 +89,10 @@ export function ActionSheetDialog({
       <DialogContent
         showCloseButton={false}
         data-testid={testId}
+        style={glass ? glassDialogStyle(theme) : undefined}
+        overlayStyle={
+          glass ? { backgroundColor: shellMetrics.glassDialog.scrim[theme] } : undefined
+        }
         data-sheet-width="590"
         aria-label={ariaLabel}
         {...(description ? {} : { "aria-describedby": undefined })}

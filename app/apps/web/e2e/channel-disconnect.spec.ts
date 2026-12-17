@@ -55,11 +55,13 @@ test("S-06: disconnect only the reviewed connector after explicit confirmation",
     const slack = page.getByTestId("connector-disconnect-btn-slack");
     await gmail.click();
     await expect(dialog).toContainText(mail);
+    await expect(dialog.getByTestId("disconnect-brand")).toHaveJSProperty("naturalWidth", 43);
     await page.getByTestId("connector-disconnect-cancel").click();
     await expect(dialog).toBeHidden();
     await expect(gmail).toBeFocused();
     await slack.click();
     await expect(dialog).toContainText("Slack");
+    await expect(dialog.getByTestId("disconnect-brand")).toHaveJSProperty("naturalWidth", 43);
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
     await expect(slack).toBeFocused();
