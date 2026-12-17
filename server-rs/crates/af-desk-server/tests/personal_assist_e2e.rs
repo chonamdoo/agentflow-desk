@@ -14,7 +14,8 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "personal-assist-1082-e2e-token-0123456789abcdef";
 
-const TABLES: [&str; 4] = [
+const TABLES: [&str; 5] = [
+    "personal_assist_install_owner",
     "personal_assist_signals",
     "personal_assist_feature_prefs",
     "personal_assist_exposures",
@@ -101,6 +102,17 @@ async fn request(port: u16, method: &Method, path: &str, body: &Value) -> (Statu
 
 fn journey() -> Vec<(Method, &'static str, Value)> {
     vec![
+        (Method::GET, "/api/personal-assist/context", Value::Null),
+        (
+            Method::GET,
+            "/api/personal-assist/devices/phone/access",
+            Value::Null,
+        ),
+        (
+            Method::PUT,
+            "/api/personal-assist/devices/phone/access",
+            json!({"accountId":"acct-a","allowed":true}),
+        ),
         (
             Method::POST,
             "/api/personal-assist/signals",

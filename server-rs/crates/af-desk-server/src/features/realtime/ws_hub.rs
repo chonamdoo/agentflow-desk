@@ -138,6 +138,11 @@ impl TerminalProgressGate {
     }
 }
 
+pub struct SocketContext {
+    pub data_dir: Option<PathBuf>,
+    pub personal: Option<crate::personal_access::PersonalSocket>,
+}
+
 pub async fn serve_socket(
     path: String,
     upgraded: Upgraded,
@@ -145,11 +150,12 @@ pub async fn serve_socket(
     realtime: Arc<Batch4State>,
     server_version: String,
     raw_query: Option<String>,
-    data_dir: Option<PathBuf>,
+    socket: SocketContext,
 ) {
+    let SocketContext { data_dir, personal } = socket;
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
-        "/ws" => run_main_ws(&mut ws, db, realtime, server_version).await,
+        "/ws" => run_main_ws(&mut ws, db, realtime, server_version, personal).await,
         "/ws/pty" => {
             super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
         }
@@ -282,6 +288,7 @@ async fn run_main_ws(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
+    mut personal: Option<crate::personal_access::PersonalSocket>,
 ) {
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
@@ -312,6 +319,31 @@ async fn run_main_ws(
 
     loop {
         tokio::select! {
+            private = crate::personal_access::PersonalSocket::receive(&mut personal) => {
+                use futures_util::Sink;
+                use std::pin::Pin;
+                let (Some(socket), Some(notice)) = (personal.as_ref(), private) else {
+                    break;
+                };
+                if std::future::poll_fn(|cx| Pin::new(&mut *ws).poll_ready(cx)).await.is_err() {
+                    break;
+                }
+                let result = socket.deliver(&db, notice, |kind| {
+                    let frame = json!({
+                        "type":"events",
+                        "events":[{
+                            "seq":cursor_seq.max(0), "type":kind, "payload":{},
+                            "sessionId":null, "ts":chrono::Utc::now().timestamp_millis()
+                        }]
+                    });
+                    Pin::new(&mut *ws).start_send(Message::Text(frame.to_string().into()))
+                });
+                if let Some(result) = result
+                    && (result.is_err() || ws.flush().await.is_err())
+                {
+                    break;
+                }
+            }
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
