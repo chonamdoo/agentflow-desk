@@ -2474,6 +2474,8 @@ pub fn link_incident_cohort(
 mod tests {
     use super::*;
 
+    mod interventions;
+
     fn sample_retro_json(recommendations: Value) -> Value {
         json!({
             "format": "af-retro/1",
