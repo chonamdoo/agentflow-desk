@@ -48,7 +48,7 @@ import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
 import com.agentflow.mobile.navigation.ensureShellRoot
-import com.agentflow.mobile.navigation.settingsCloseFor
+import com.agentflow.mobile.navigation.rememberSettingsCloseFor
 import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
@@ -861,7 +861,7 @@ fun AgentFlowAppShell(
                         onOpenBot = { botId -> push(AppDestination.BotThread(botId)) },
                         onBack = ::pop,
                         onDeleteBot = botCatalogViewModel::deleteBot,
-                        onCloseSettings = backStack.settingsCloseFor(AppDestination.BotCatalog),
+                        onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.BotCatalog),
                     )
                 }
                 entry<AppDestination.Schedules> {
@@ -920,7 +920,7 @@ fun AgentFlowAppShell(
                         onUpdateTargetRef = healthStudioViewModel::updateTargetRef,
                         onUpdateAffectedRoute = healthStudioViewModel::updateAffectedRoute,
                         onSubmitReproPlan = healthStudioViewModel::submitReproPlan,
-                        onCloseSettings = backStack.settingsCloseFor(AppDestination.HealthStudio),
+                        onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.HealthStudio),
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onBack = ::pop,
                     )
@@ -1203,20 +1203,20 @@ fun AgentFlowAppShell(
                 }
                 entry<AppDestination.Reference> { key ->
                     val counts = BoardProjection.ongoingCounts(visibleBoardCards)
-                    ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop, onCloseSettings = backStack.settingsCloseFor(key))
+                    ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(key))
                 }
-                entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop, onCloseSettings = backStack.settingsCloseFor(AppDestination.Scope)) }
+                entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Scope)) }
                 entry<AppDestination.Usage> {
                     LaunchedEffect(activeHost) { usageViewModel.load() }
                     key(activeHost?.id) {
-                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.settingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
+                        UsageScreen(usageState, nowMs, usageViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Usage), onBudget = if (activeHost != null && allowEdit) {
                             { limit -> workspace.apply(activeHost, com.agentflow.mobile.domain.repository.WorkspaceEdit.DailyAlert(limit)) }
                         } else null)
                     }
                 }
                 entry<AppDestination.Incidents> {
                     LaunchedEffect(Unit) { incidentsViewModel.load() }
-                    IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop, onCloseSettings = backStack.settingsCloseFor(AppDestination.Incidents))
+                    IncidentsScreen(incidentsState, incidentsViewModel::load, ::pop, onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.Incidents))
                 }
                 entry<AppDestination.QaList> {
                     LaunchedEffect(connected) {

@@ -182,6 +182,11 @@ class FourTabShellRealServerE2eTest {
         composeRule.onNodeWithContentDescription("설정").performClick()
         openDetails()
         close()
+        composeRule.onNodeWithContentDescription("설정").performClick()
+        composeRule.onNodeWithText("권한 · 프로젝트").performScrollTo().performClick()
+        composeRule.onNodeWithText("권한 범위").performScrollTo().performClick()
+        assertLayer()
+        close()
     }
 
     private fun hasAnyText(text: String): Boolean =
