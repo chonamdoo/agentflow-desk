@@ -2428,6 +2428,8 @@ pub struct DeskApp {
     pending_global_search_focus: bool,
     search_return_focus: Option<FocusHandle>,
     settings_page: SettingsPage,
+    settings_single_column: bool,
+    settings_detail_open: bool,
     review_outcomes: review_outcomes::ReviewOutcomes,
     settings_navigation_scroll: ScrollHandle,
     project_overview: Option<(String, ProjectDetail)>,
@@ -5238,6 +5240,8 @@ impl DeskApp {
             pending_global_search_focus: false,
             search_return_focus: None,
             settings_page: SettingsPage::Native(SettingsTab::General),
+            settings_single_column: false,
+            settings_detail_open: false,
             review_outcomes: Default::default(),
             settings_navigation_scroll: ScrollHandle::new(),
             project_overview: None,
@@ -6868,6 +6872,7 @@ impl DeskApp {
         self.provider_accounts_state.accounts_collapsed =
             page == SettingsPage::Native(SettingsTab::Models);
         self.settings_page = page;
+        self.settings_detail_open = true;
         self.settings_scroll.set_offset(Point::default());
         self.pending_settings_focus = true;
         self.settings_pane.update(cx, |pane, cx| {
@@ -6880,6 +6885,22 @@ impl DeskApp {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn show_settings_index(&self) -> bool {
+        self.center_mode == CenterMode::Settings
+            && self.settings_single_column
+            && !self.settings_detail_open
+    }
+
+    fn back_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_single_column && self.settings_detail_open {
+            self.settings_detail_open = false;
+            self.pending_settings_focus = true;
+            cx.notify();
+        } else {
+            self.switch_session_submode(self.last_workspace_mode, window, cx);
+        }
     }
 
     fn find_settings(&mut self, cx: &mut Context<Self>) {
@@ -6917,6 +6938,7 @@ impl DeskApp {
     ) {
         self.center_mode = CenterMode::Settings;
         self.choose_settings_page(SettingsPage::Native(target_tab.unwrap_or_default()), cx);
+        self.settings_detail_open = target_tab.is_some();
         self.ensure_mcp_marketplace_hydrated(true);
         self.ensure_connections_hydrated(true);
         self.backend.refresh_network_status();
@@ -15030,22 +15052,19 @@ impl DeskApp {
 
     fn workspace_rail_width(&self, viewport: f32) -> f32 {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
-        if matches!(
-            self.center_mode,
-            CenterMode::Home | CenterMode::Project | CenterMode::Settings
-        ) {
+        if self.center_mode == CenterMode::Settings {
+            if self.show_settings_index() || (self.show_sidebar && !self.settings_single_column) {
+                rail_width(viewport)
+            } else {
+                0.
+            }
+        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
             let visible = if viewport < DESKTOP_RAIL_MIN {
                 self.narrow_start_rail_expanded
             } else {
                 self.show_sidebar
             };
-            if !visible {
-                0.
-            } else if self.center_mode == CenterMode::Settings {
-                theme::SHELL_METRICS.sidebar.max_width
-            } else {
-                rail_width(viewport)
-            }
+            if !visible { 0. } else { rail_width(viewport) }
         } else if self.show_sidebar
             && self.center_mode == CenterMode::Bots
             && viewport >= DESKTOP_RAIL_MIN
@@ -15059,11 +15078,12 @@ impl DeskApp {
     }
 
     fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(
-            self.center_mode,
-            CenterMode::Home | CenterMode::Project | CenterMode::Settings
-        ) && f32::from(window.viewport_size().width)
-            < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
+        if self.center_mode == CenterMode::Settings && self.settings_single_column {
+            self.settings_detail_open = !self.settings_detail_open;
+            self.pending_settings_focus = true;
+        } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
+            && f32::from(window.viewport_size().width)
+                < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
         {
             self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
         } else {
@@ -18466,12 +18486,50 @@ impl DeskApp {
         nav
     }
 
+    fn settings_keyboard_scope(&self, panel: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        let show_index = self.show_settings_index();
+        panel
+            .track_focus(&self.settings_focus)
+            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                if this.show_global_search_modal
+                    || (!show_index && this.settings_pane.read(cx).active_field.is_some())
+                {
+                    return;
+                }
+                if e.keystroke.key == "escape" {
+                    if this.dismiss_subscription(window) {
+                        cx.notify();
+                    } else if !show_index && this.settings_pane.read(cx).app_update.guide_open {
+                        this.settings_pane
+                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else {
+                        this.back_from_settings(window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if e.keystroke.key == "f"
+                    && crate::theme::is_primary_shortcut_modifier(&e.keystroke.modifiers)
+                {
+                    this.find_settings(cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
     fn render_settings_body(
         &self,
         palette: &'static ThemePalette,
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        let body = self.settings_keyboard_scope(body, cx);
         let page = self.settings_page;
         let current = SettingsLink::current(page);
         let shared_header = current
@@ -18490,7 +18548,7 @@ impl DeskApp {
                 row.child(
                     ui_components::render_settings_button("settings-back", "돌아가기", palette)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_session_submode(this.last_workspace_mode, window, cx);
+                            this.back_from_settings(window, cx);
                         })),
                 )
             })
@@ -19356,39 +19414,7 @@ impl DeskApp {
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
 
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .track_focus(&self.settings_focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                if this.show_global_search_modal
-                    || this.settings_pane.read(cx).active_field.is_some()
-                {
-                    return;
-                }
-                if e.keystroke.key == "escape" {
-                    if this.dismiss_subscription(window) {
-                        cx.notify();
-                    } else if this.settings_pane.read(cx).app_update.guide_open {
-                        this.settings_pane
-                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
-                    } else {
-                        this.switch_session_submode(this.last_workspace_mode, window, cx);
-                    }
-                    cx.stop_propagation();
-                } else if e.keystroke.key == "f"
-                    && crate::theme::is_primary_shortcut_modifier(&e.keystroke.modifiers)
-                {
-                    this.find_settings(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .when(!shared_header, |body| body.child(heading))
+        body.when(!shared_header, |body| body.child(heading))
             .child(render_fill_column().child(scroll))
     }
 
@@ -19496,6 +19522,7 @@ impl DeskApp {
             }
             CenterMode::StudiosThink => render_fill_clip().child(self.studios_think_pane.clone()),
             CenterMode::AgentConfig => render_fill_clip().child(self.agent_config_pane.clone()),
+            CenterMode::Settings if self.show_settings_index() => render_fill_clip(),
             CenterMode::Settings => {
                 if self.settings_page == SettingsPage::ReviewOutcomes {
                     self.sync_review_outcomes(cx);
@@ -20703,6 +20730,8 @@ impl Render for DeskApp {
         let palette = ThemePalette::for_mode(self.theme_mode);
         let confirm_count = self.inbox_pane.read(cx).actionable_count();
         let viewport_width: f32 = window.viewport_size().width.into();
+        self.settings_single_column = viewport_width <= dim::legacy::D720
+            || f32::from(window.viewport_size().height) <= dim::legacy::D540;
 
         let mut workspace_col = div()
             .relative()
@@ -20713,7 +20742,9 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
+            .when(!self.show_settings_index(), |column| {
+                column.child(self.render_top_header(viewport_width, palette, confirm_count, cx))
+            });
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
             let backend = self.backend.clone();
@@ -20947,6 +20978,7 @@ impl Render for DeskApp {
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
         let models_open = self.center_mode == CenterMode::Settings
+            && !self.show_settings_index()
             && self.settings_page == SettingsPage::Native(SettingsTab::Models);
         let subscriptions = if rail_width > 0. || models_open {
             subscription_rail::groups(
@@ -21000,11 +21032,13 @@ impl Render for DeskApp {
                         cx.stop_propagation();
                         return;
                     }
-                    let models = this.center_mode == CenterMode::Settings
-                        && this.settings_page == SettingsPage::Native(SettingsTab::Models)
+                    let settings = this.center_mode == CenterMode::Settings
+                        && (this.settings_single_column
+                            || this.settings_page == SettingsPage::Native(SettingsTab::Models))
                         && this.settings_focus.contains_focused(window, cx)
-                        && this.settings_pane.read(cx).active_field.is_none();
-                    if !models
+                        && (this.show_settings_index()
+                            || this.settings_pane.read(cx).active_field.is_none());
+                    if !settings
                         && !this.starter_surface_visible(cx)
                         && !this.subscription_focus.rail_focused(window)
                     {
@@ -21144,42 +21178,33 @@ impl Render for DeskApp {
             .text_color(rgb(palette.fg))
             .child(
                 render_fill_row_clip()
-                    .when(self.workspace_rail_width(viewport_width) > 0., |d| {
+                    .when(rail_width > 0., |d| {
+                        let navigation = (self.center_mode == CenterMode::Settings).then(|| {
+                            (
+                                self.render_settings_navigation(palette, cx),
+                                self.settings_navigation_scroll.clone(),
+                            )
+                        });
+                        let strip = (!subscriptions.is_empty())
+                            .then(|| self.subscription_strip(&subscriptions, visible, palette, cx));
+                        let sidebar = if navigation.is_some() || strip.is_some() {
+                            self.task_pane.update(cx, |pane, cx| {
+                                pane.render_sidebar(window, cx, navigation, strip)
+                                    .into_any_element()
+                            })
+                        } else {
+                            self.task_pane.clone().into_any_element()
+                        };
                         d.child(
                             div()
-                                .w(px(self.workspace_rail_width(viewport_width)))
+                                .w(px(rail_width))
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().min_h_0().flex_1().child(
-                                    if self.center_mode == CenterMode::Settings {
-                                        let navigation =
-                                            self.render_settings_navigation(palette, cx);
-                                        self.task_pane.update(cx, |pane, cx| {
-                                            pane.render_sidebar(
-                                                window,
-                                                cx,
-                                                Some((
-                                                    navigation,
-                                                    self.settings_navigation_scroll.clone(),
-                                                )),
-                                            )
-                                            .into_any_element()
-                                        })
-                                    } else {
-                                        self.task_pane.clone().into_any_element()
-                                    },
-                                ))
-                                .when(!subscriptions.is_empty(), |column| {
-                                    column.child(self.subscription_strip(
-                                        &subscriptions,
-                                        visible,
-                                        palette,
-                                        cx,
-                                    ))
-                                }),
+                                .when(self.show_settings_index(), |panel| {
+                                    self.settings_keyboard_scope(panel, cx)
+                                })
+                                .child(sidebar),
                         )
                     })
                     .child(workspace_col),
@@ -21347,7 +21372,7 @@ impl Render for DeskApp {
             root = root.child(modal);
         }
 
-        if self.center_mode == CenterMode::Settings {
+        if self.center_mode == CenterMode::Settings && !self.show_settings_index() {
             let guide_state = self.settings_pane.read(cx);
             if guide_state.app_update.guide_open
                 && let Some(target_version) = guide_state.app_update.available_version()
