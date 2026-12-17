@@ -161,7 +161,16 @@ export function ComposerBox({
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
-  const [more, setMore] = useState(false);
+  const [expandedDraft, setExpandedDraft] = useState<string | null>(null);
+  const more = expandedDraft === draftKey;
+  const observeToggle = useCallback((button: HTMLButtonElement | null) => {
+    if (!button || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!button.getClientRects().length) setExpandedDraft(null);
+    });
+    observer.observe(button);
+    return () => observer.disconnect();
+  }, []);
   const [dragging, setDragging] = useState(false);
   // Toasts are lifted clear of the box (its Send, Stop and pickers) wherever they would cover it.
   useComposerBounds(box);
@@ -342,10 +351,11 @@ export function ComposerBox({
               type="button"
               variant="ghost"
               size="icon"
+              ref={more ? observeToggle : undefined}
               className="message-more"
               aria-label={t("thread.more")}
               aria-expanded={more}
-              onClick={() => setMore(!more)}
+              onClick={() => setExpandedDraft(more ? null : draftKey)}
             >
               <Ellipsis aria-hidden="true" />
             </Button>

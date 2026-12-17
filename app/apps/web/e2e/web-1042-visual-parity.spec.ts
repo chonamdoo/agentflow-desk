@@ -173,7 +173,6 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await more.click();
   await expect(permission).toBeVisible();
   await expect(frame.getByRole("button", { name: /^@ / })).toBeVisible();
-  await more.click();
   await expect(sessionInput).toHaveValue("/ 초안 @");
   const narrowGrip = await requireBox(panelGrip, "compressed resize grip");
   await page.mouse.move(narrowGrip.x + narrowGrip.width / 2, pointerY);
@@ -184,6 +183,11 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await expect(permission).toBeVisible();
   await expect(sessionInput).toHaveValue("/ 초안 @");
 
+  await page.setViewportSize({ width: 1024, height: 800 });
+  await expect(more).toBeVisible();
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await expect(permission).toBeHidden();
+  await expect(sessionInput).toHaveValue("/ 초안 @");
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
   const mobileTextarea = page.locator(".message-body").first();
