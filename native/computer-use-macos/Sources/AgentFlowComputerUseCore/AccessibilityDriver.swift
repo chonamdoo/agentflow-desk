@@ -1245,6 +1245,19 @@ extension AccessibilityDriver {
             throw HelperError(code: .notFound, message: "Target application is not running")
         }
         let pid = app.processIdentifier
+        func confirmedForeground() -> pid_t? {
+            guard let foreground = currentFrontmostPid(), foreground > 0, foreground != pid else { return nil }
+            let candidate = AXUIElementCreateApplication(foreground)
+            guard AXUIElementSetMessagingTimeout(candidate, 0.15) == .success,
+                  copyBoolAttribute(candidate, kAXFrontmostAttribute) == true else { return nil }
+            return foreground
+        }
+        let input = try BackgroundInputGuard(
+            target: pid, active: app.isActive, foreground: confirmedForeground(), pointer: CGEvent(source: nil)?.location
+        )
+        func inputUnchanged() -> Bool {
+            input.unchanged(active: app.isActive, foreground: confirmedForeground(), pointer: CGEvent(source: nil)?.location)
+        }
         let entry = try resolveRequestedWindowEntry(windowId: request.windowId, targetPid: pid, bundleId: bundleId)
         guard let root = matchingAXWindow(for: AXUIElementCreateApplication(pid), entry: entry) else {
             throw HelperError(code: .outOfScope, message: "Cannot identify the requested window")
@@ -1265,18 +1278,20 @@ extension AccessibilityDriver {
             throw HelperError(code: .outOfScope, message: "Button changed or is not enabled")
         }
         try ensureSessionUnlocked()
-        let foreground = try BackgroundButton.requireBackground(
-            target: pid, active: app.isActive, foreground: currentFrontmostPid()
-        )
+        guard inputUnchanged() else {
+            throw HelperError(code: .outOfScope, message: "Desktop changed before background press")
+        }
         let located = ProcessInfo.processInfo.systemUptime
         let performed = pressElement(button)
         let pressed = ProcessInfo.processInfo.systemUptime
+        var preserved = inputUnchanged()
         let baseline = VerificationSnapshot(targetValue: request.title)
         let changed = performed && PostActionVerifier.waitForChange(baseline: baseline) {
+            if !inputUnchanged() { preserved = false }
             guard let label = try? self.backgroundButtonTitle(button), !label.isEmpty else { return baseline }
             return VerificationSnapshot(targetValue: label)
         }
-        let verified = changed && !app.isActive && foreground == currentFrontmostPid()
+        let verified = changed && preserved && inputUnchanged()
         return BackgroundClickResult(
             performed: performed,
             verified: verified,
