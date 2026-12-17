@@ -576,6 +576,7 @@ public struct NewProjectSessionView: View {
     @State private var recallController = NewSessionRecallController()
     @State private var showRecallSearch = false
     @State private var browsingMaterials = false
+    @State private var materialBoundary: String?
     @FocusState private var composerFocused: Bool
     @AppStorage("newSession.showStarters") private var showStarters = true
 
@@ -706,6 +707,7 @@ public struct NewProjectSessionView: View {
                         showSuggestions: showStarters && !viewModel.isSending,
                         onBrowseMaterials: {
                             composerFocused = false
+                            materialBoundary = connectionBoundaryKey
                             browsingMaterials = true
                         },
                         onSuggest: { prompt in
@@ -830,11 +832,15 @@ public struct NewProjectSessionView: View {
             )
         }
         .sheet(isPresented: $browsingMaterials, onDismiss: {
-            if isConnected {
-                projectsStore?.send(.loadMaterials(projectId: projectId, query: nil))
-            }
+            defer { materialBoundary = nil }
+            guard isConnected, materialBoundary == connectionBoundaryKey,
+                  let projectsStore, projectsStore.state.serverCapabilities.supportsProjectsMaterials,
+                  projectsStore.state.projects.contains(where: { $0.id == projectId }) else { return }
+            projectsStore.send(.loadMaterials(projectId: projectId, query: nil))
         }) {
-            if let projectsStore, isConnected {
+            if let projectsStore, isConnected, materialBoundary == connectionBoundaryKey,
+               projectsStore.state.serverCapabilities.supportsProjectsMaterials,
+               projectsStore.state.projects.contains(where: { $0.id == projectId }) {
                 ProjectMaterialsBrowserSheet(
                     projectId: projectId,
                     projectName: projectName,

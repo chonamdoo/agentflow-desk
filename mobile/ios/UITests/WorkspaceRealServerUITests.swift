@@ -9,7 +9,7 @@ extension XCUIApplication {
         let drawer = buttons["home-drawer-button"]
         XCTAssertTrue(drawer.waitForExistence(timeout: 10))
         drawer.tap()
-        let bots = buttons["내 봇과 그룹"]
+        let bots = buttons["home-drawer-bots"]
         XCTAssertTrue(bots.waitForExistence(timeout: 5))
         bots.tap()
     }
@@ -53,7 +53,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
         capture("input-tools")
         close.tap()
         drawer.tap()
-        XCTAssertTrue(app.buttons["내 봇과 그룹"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["home-drawer-bots"].waitForExistence(timeout: 5))
         let closeDrawer = app.buttons["home-drawer-close"]
         XCTAssertTrue(closeDrawer.isHittable)
         XCTAssertTrue(app.buttons["내 사용량"].isHittable)
@@ -75,7 +75,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
 
         @MainActor func openVision() {
             app.launch()
-            let projects = app.buttons["프로젝트"].firstMatch
+            let projects = app.buttons["main-tab-projects"].firstMatch
             XCTAssertTrue(projects.waitForExistence(timeout: 15))
             projects.tap()
             let chooser = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '프로젝트 선택' OR label == '프로젝트 전환'")).firstMatch

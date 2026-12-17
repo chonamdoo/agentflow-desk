@@ -25,6 +25,7 @@ struct HomeTopChrome: View {
                         .font(AgentFlowFont.ui.weight(.medium))
                         .foregroundStyle(palette.fg)
                         .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                        .contentShape(Rectangle())
                     if hasAttentionDot || estopActive {
                         Circle()
                             .fill(estopActive ? palette.failed : palette.needs)
@@ -64,7 +65,7 @@ struct HomeTopChrome: View {
             }
 
             Button(action: onTapPill) {
-                Image(systemName: "laptopcomputer")
+                Image(systemName: estopActive ? "stop.circle" : pillState.tone == .needs ? "exclamationmark.circle" : "laptopcomputer")
                     .foregroundStyle(palette.fg)
                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                     .background(palette.s2, in: Circle())
@@ -795,19 +796,19 @@ struct HomeQuickAccessSheet: View {
                                     .keyboardShortcut("k")
                                 }
                             }
-                            ForEach(items.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
+                            ForEach(matchingItems.filter { HomeQuickAccessItem.navigation.contains($0.id) }) { item in
                                 entry(item, palette: palette)
                             }
                             Divider().padding(.vertical, AgentFlowSpace.u2)
                             SectionHeading(text: "작업 도구")
-                            ForEach(items.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
+                            ForEach(matchingItems.filter { HomeQuickAccessItem.tools.contains($0.id) }) { item in
                                 entry(item, palette: palette)
                             }
                             if expanded {
                                 WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
                                     if matches.count == 1, let match = matches.first { onTarget?(match) }
                                 }
-                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && (!query.isEmpty || !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id)) }) { item in
+                                ForEach(matchingItems.filter { ![.settings, .usage].contains($0.id) && !HomeQuickAccessItem.navigation.contains($0.id) && !HomeQuickAccessItem.tools.contains($0.id) }) { item in
                                     entry(item, palette: palette)
                                 }
                             }
@@ -859,7 +860,10 @@ struct HomeQuickAccessSheet: View {
                     if let settings = items.first(where: { $0.id == .settings }) {
                         HStack(spacing: AgentFlowSpace.u1) {
                             entry(settings, palette: palette)
-                            Button { expanded.toggle() } label: {
+                            Button {
+                                expanded.toggle()
+                                if !expanded { query = "" }
+                            } label: {
                                 Image(systemName: expanded ? "chevron.up" : "chevron.right")
                                     .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
                                     .contentShape(Rectangle())
@@ -916,6 +920,7 @@ struct HomeQuickAccessSheet: View {
             .frame(minHeight: AgentFlowComponentSize.composerButton)
             .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("home-drawer-\(item.id.rawValue)")
         .accessibilityHint(item.subtitle)
     }
 }

@@ -135,6 +135,7 @@ public struct RootView: View {
                             onOpenQa: { router.push(.qaList) },
                             onPair: { router.isPairingPresented = true }
                         )
+                        .id(workProjectId)
                         .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
@@ -178,11 +179,14 @@ public struct RootView: View {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     confirmationsBadgeCount: stores.board.state.titleCount
-                ) { tab in
-                    if tab != .projects { workProjectId = nil }
-                    router.selectedTab = tab
-                }
+                ) { router.selectedTab = $0 }
             }
+        }
+        .onChange(of: router.selectedTab) { _, tab in
+            if tab != .projects { workProjectId = nil }
+        }
+        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
+            workProjectId = nil
         }
         .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
             ComposerUsageSource(

@@ -84,11 +84,17 @@ struct ProjectStartPanel: View {
                 } else if state.materialsLoadingProjectIds.contains(projectId) {
                     ProgressView("최근 자료 불러오는 중")
                 } else if state.materialsErrorByProjectId[projectId] != nil {
-                    Button("최근 자료 다시 불러오기", action: reload)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    Button(action: reload) {
+                        Text("최근 자료 다시 불러오기")
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
                 } else {
-                    Button("자료 찾아보기", action: onBrowseMaterials)
-                        .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    Button(action: onBrowseMaterials) {
+                        Text("자료 찾아보기")
+                            .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
                 }
             }
             if showSuggestions {

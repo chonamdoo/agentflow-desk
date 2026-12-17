@@ -430,6 +430,7 @@ public struct BriefingView: View {
             guard isConnected, scenePhase == .active, let sessionId = state.sessionId, !sessionId.isEmpty else { return }
             await Self.runSyncLoop(sessionId: sessionId, store: orchestrator)
         }
+        .accessibilityHidden(quickAccessPresented)
         .mobileDrawer(isPresented: $quickAccessPresented, onDismiss: executePendingQuickAccess) {
             HomeQuickAccessSheet(
                 items: HomeQuickAccessItem.items(
@@ -534,7 +535,7 @@ public struct BriefingView: View {
                     HStack(spacing: AgentFlowSpace.u2) {
                         Label("내 봇과 그룹", systemImage: "bubble.left.and.bubble.right")
                         Spacer()
-                        Image(systemName: "chevron.right")
+                        Image(systemName: "chevron.right").accessibilityHidden(true)
                     }
                     .font(AgentFlowFont.ui.weight(.medium))
                     .frame(minHeight: AgentFlowComponentSize.composerButton)

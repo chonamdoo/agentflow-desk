@@ -36,7 +36,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertTrue(app.buttons["main-tab-home"].waitForExistence(timeout: 10))
         XCTAssertTrue(botText.waitForExistence(timeout: 10))
 
-        let homeTab = app.buttons["홈"].firstMatch
+        let homeTab = app.buttons["main-tab-home"].firstMatch
         XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
         homeTab.tap()
         let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
@@ -169,7 +169,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
         let sawSimulatorBiometricFallback = completePairingFlow(app)
         XCTAssertTrue(sawSimulatorBiometricFallback, "Simulator pairing must surface non-Secure-Enclave biometric fallback notice")
 
-        let homeTab = app.buttons["홈"].firstMatch
+        let homeTab = app.buttons["main-tab-home"].firstMatch
         XCTAssertTrue(homeTab.waitForExistence(timeout: 15))
         homeTab.tap()
 

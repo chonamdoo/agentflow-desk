@@ -500,7 +500,7 @@ public struct HomeQuickAccessItem: Identifiable, Sendable, Equatable {
             HomeQuickAccessItem(
                 id: .connections,
                 title: "연결 · 채널",
-                subtitle: "연결된 도구와 채널 관리",
+                subtitle: "연결된 도구와 채널 확인",
                 systemImage: "link"
             ),
             HomeQuickAccessItem(
