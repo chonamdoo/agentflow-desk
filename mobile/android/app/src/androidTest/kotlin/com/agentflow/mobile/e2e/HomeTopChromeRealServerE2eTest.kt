@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.PixelCopy
 import android.util.Log
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -37,12 +38,14 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDrawerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.isSystemNightMode
 import com.agentflow.mobile.prefs.DisplayMode
-import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -89,7 +92,7 @@ class HomeTopChromeRealServerE2eTest {
     }
 
     private fun assertWindowEdges(activity: MainActivity, drawer: Boolean) {
-        val result = ArrayBlockingQueue<Int>(1)
+        val result = CompletableFuture<Int>()
         val dark = when (activity.devicePrefs.state.value.displayMode) {
             DisplayMode.SYSTEM -> isSystemNightMode(activity.resources.configuration)
             DisplayMode.LIGHT -> false
@@ -99,20 +102,38 @@ class HomeTopChromeRealServerE2eTest {
         val frame = composeRule.runOnIdle {
             val view = activity.window.decorView
             val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
-            PixelCopy.request(activity.window, bitmap, { result.offer(it) }, Handler(Looper.getMainLooper()))
+            PixelCopy.request(activity.window, bitmap, { result.complete(it) }, Handler(Looper.getMainLooper()))
             bitmap
         }
-        assertEquals(PixelCopy.SUCCESS, result.poll(5, TimeUnit.SECONDS))
         try {
+            assertEquals(PixelCopy.SUCCESS, result.get(5, TimeUnit.SECONDS))
             val left = frame.width / 16
             val right = frame.width - left - 1
+            val shadow = AgentFlowDrawerMetrics.panelShadow
+            val inShadow = drawer && with(composeRule.density) {
+                val panel = AgentFlowDrawerMetrics.widthFor(frame.width.toDp())
+                right.toDp() <= panel + shadow.offset.x + shadow.radius * 2
+            }
+            val background = colors.bg.toArgb()
+            val shaded = shadow.color.compositeOver(colors.bg).toArgb()
+            assertEquals("Uniform right edge", frame.getPixel(right, 0), frame.getPixel(right, frame.height - 1))
             for (y in listOf(0, frame.height - 1)) {
                 val expected = if (drawer) colors.menuBackground else colors.bg
                 assertEquals("Left edge at row $y", expected.toArgb(), frame.getPixel(left, y))
-                assertEquals("Right edge at row $y", colors.bg.toArgb(), frame.getPixel(right, y))
+                val actual = frame.getPixel(right, y)
+                if (inShadow) {
+                    for (shift in listOf(0, 8, 16, 24)) {
+                        val from = (background ushr shift) and 255
+                        val to = (shaded ushr shift) and 255
+                        val channel = (actual ushr shift) and 255
+                        assertTrue("Shadow at row $y", channel in minOf(from, to)..maxOf(from, to))
+                    }
+                } else {
+                    assertEquals("Right edge at row $y", background, actual)
+                }
             }
         } finally {
-            frame.recycle()
+            result.whenComplete { _, _ -> frame.recycle() }
         }
     }
 
