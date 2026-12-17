@@ -473,7 +473,9 @@ class BriefingHomeGuideMeasurementTest {
 
         selectedProjectId = null
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("서버 정책").assertIsDisplayed()
+        composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed()
+        composeRule.onNodeWithText("서버 정책").assertDoesNotExist()
+        composeRule.onNodeWithTag("home-composer-permission-mode").assertDoesNotExist()
 
         activeScope = "mobile:readonly"
         composeRule.waitForIdle()

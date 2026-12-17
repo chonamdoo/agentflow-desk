@@ -1784,7 +1784,6 @@ private fun HomeComposerContextRow(
 ) {
     val tokens = AgentFlowTokens.colors
     var expanded by rememberSaveable { mutableStateOf(false) }
-    var showPermissionSheet by rememberSaveable { mutableStateOf(false) }
     val opener = remember { FocusRequester() }
     var restoreFocus by remember { mutableStateOf(false) }
     LaunchedEffect(expanded, disabled) {
@@ -1798,6 +1797,7 @@ private fun HomeComposerContextRow(
         writable = writable,
         selectedProject = selected,
     )
+    var showPermissionSheet by rememberSaveable(selectedProjectId, permissionMode) { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1873,33 +1873,35 @@ private fun HomeComposerContextRow(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .widthIn(min = AgentFlowSpacing.s8u)
-                .heightIn(min = AgentFlowSpacing.s8u)
-                .clip(RoundedCornerShape(AgentFlowRadius.md))
-                .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
-                    showPermissionSheet = true
-                }
-                .padding(horizontal = AgentFlowSpacing.s1u)
-                .testTag("home-composer-permission-mode"),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
-                tint = tokens.fg3,
-                modifier = Modifier.size(AgentFlowSpacing.s3_5u),
-            )
-            if (!permissionMode.isReadOnly) {
-                Text(
-                    text = permissionMode.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = tokens.fg3,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        if (permissionMode != null) {
+            Row(
+                modifier = Modifier
+                    .widthIn(min = AgentFlowSpacing.s8u)
+                    .heightIn(min = AgentFlowSpacing.s8u)
+                    .clip(RoundedCornerShape(AgentFlowRadius.md))
+                    .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
+                        showPermissionSheet = true
+                    }
+                    .padding(horizontal = AgentFlowSpacing.s1u)
+                    .testTag("home-composer-permission-mode"),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
+                    contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
+                    tint = tokens.fg3,
+                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                 )
+                if (!permissionMode.isReadOnly) {
+                    Text(
+                        text = permissionMode.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg3,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -1918,7 +1920,7 @@ private fun HomeComposerContextRow(
         }
     }
 
-    if (showPermissionSheet) {
+    if (showPermissionSheet && permissionMode != null) {
         AgentFlowModalBottomSheet(onDismissRequest = { showPermissionSheet = false }) {
             Column(
                 modifier = Modifier
