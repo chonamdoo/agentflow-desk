@@ -168,7 +168,7 @@ struct StarterSuggestionCard: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-            .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : AgentFlowComponentSize.controlLg, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : max(AgentFlowSpace.u9, AgentFlowComponentSize.controlLg), alignment: .leading)
             .background(containerShape.fill(supportingText == nil ? palette.s1 : palette.s2))
             .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(containerShape)
