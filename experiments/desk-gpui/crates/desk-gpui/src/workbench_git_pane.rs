@@ -575,19 +575,25 @@ impl WorkbenchGitPane {
     ) {
         let project_changed = self.project_id != project_id;
         let session_changed = self.session_id != session_id;
-        let client_became_ready = self.client.is_none() && client.is_some();
+        let connection_changed = match (&self.client, &client) {
+            (Some(old), Some(new)) => !old.gate().same_connection(new.gate()),
+            (None, None) => false,
+            _ => true,
+        };
         self.client = client;
         self.project_id = project_id;
         self.session_id = session_id;
         self.git_status = git_status;
-        if session_changed && !self.pty_connected {
-            self.terminal_buf.clear();
+        if session_changed || project_changed || connection_changed {
+            self.reset_terminal();
+            self.error_message = None;
+            self.status_message = None;
         }
         if project_changed {
             self.issues.clear();
             self.prs.clear();
             self.github_dirty = self.project_id.is_some();
-        } else if client_became_ready && self.project_id.is_some() {
+        } else if connection_changed && self.client.is_some() && self.project_id.is_some() {
             self.github_dirty = true;
         }
         cx.notify();
@@ -925,6 +931,20 @@ impl WorkbenchGitPane {
             }
         })
         .detach();
+    }
+
+    fn reset_terminal(&mut self) {
+        self.pty_gen = self.pty_gen.wrapping_add(1).max(1);
+        self.pty_client = None;
+        self.pty_connected = false;
+        self.pty_id = None;
+        self.pty_pid = None;
+        self.pty_direct_focus = false;
+        self.terminal_buf.clear();
+        self.terminal_line_composer = ComposerBuffer::new();
+        if self.active_field == Some(WbField::TerminalLine) {
+            self.active_field = None;
+        }
     }
 
     fn open_or_attach_pty(&mut self, force_new: bool, cx: &mut Context<Self>) {
@@ -2672,5 +2692,37 @@ mod tests {
                 }]
             );
         }
+    }
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+impl WorkbenchGitPane {
+    pub(crate) fn open_test_terminal(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(WorkbenchSectionTab::Terminal, cx);
+        self.open_or_attach_pty(true, cx);
+    }
+
+    pub(crate) fn test_terminal_connected(&self) -> bool {
+        self.pty_connected && self.pty_client.is_some()
+    }
+
+    pub(crate) fn send_test_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        set_composer(&mut self.terminal_line_composer, command);
+        self.send_terminal_command_line(cx);
+    }
+
+    pub(crate) fn assert_terminal_reset(&self) {
+        assert!(!self.pty_connected, "old terminal still connected");
+        assert!(self.pty_client.is_none());
+        assert!(self.pty_id.is_none());
+        assert!(self.pty_pid.is_none());
+        assert!(!self.pty_direct_focus);
+        assert!(self.terminal_line_composer.text().is_empty());
+        assert!(
+            self.terminal_buf
+                .visible_styled_lines(10)
+                .iter()
+                .all(|l| l.text.is_empty())
+        );
     }
 }

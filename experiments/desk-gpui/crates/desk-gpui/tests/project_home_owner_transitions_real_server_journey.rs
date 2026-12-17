@@ -27,6 +27,9 @@ use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectRequestUiState;
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
+#[path = "support/workbench_switch.rs"]
+mod workbench_switch;
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -698,6 +701,8 @@ pub fn run() {
             let server2_guard_exit = Arc::clone(&server2_guard);
             let tmp_guard_exit = Arc::clone(&tmp_guard);
             let root_flow = root.clone();
+            let base_url = base_url.clone();
+            let token = token.clone();
             let ui_tx_flow = ui_tx.clone();
             let backend_flow = Arc::clone(&backend);
             let client_flow = client.clone();
@@ -2792,7 +2797,6 @@ pub fn run() {
                     orch_turns_before + 1,
                     "ambiguous /pm directive must not create extra orchestrator turn"
                 );
-                narrow_backend.shutdown();
                 println!("NARROW_900X640_COMPOSER_AND_AMBIGUOUS_BANNER_VERIFIED");
 
                 let outage_generation = backend_flow.connection_generation();
@@ -2806,6 +2810,19 @@ pub fn run() {
                             && app.has_project(&project_id_flow)
                     }).expect("fresh server snapshot before outage")
                 }).await;
+                let workbench_root = root_flow.join("c35");
+                let (first, second) = workbench_switch::prepare(&workbench_root, &base_url, &token);
+                for window_app in [&app_entity, &narrow_app] {
+                    window_app.read_with(cx, |app, _| app.backend.refresh_snapshot()).unwrap();
+                    wait_for_ui(cx, window_app, "C35 worktrees", |cx| {
+                        window_app.read_with(cx, |app, _| {
+                            app.sessions_meta.contains_key(&first) && app.sessions_meta.contains_key(&second)
+                        }).unwrap()
+                    }).await;
+                }
+                workbench_switch::check(cx, &app_entity, any_win, &workbench_root, &first, &second).await;
+                workbench_switch::check_new_window(cx, &narrow_app, narrow_any_win, &second).await;
+                narrow_backend.shutdown();
                 ui_tx_flow.try_send(BackendMsg::SelectRoom(room_id.clone())).expect("select room for transport outage");
                 wait_for_ui(cx, &app_entity, "live sendable room before outage", |cx| app_entity.read_with(cx, |app,cx| {
                     let pane = app.bots_pane.read(cx);
