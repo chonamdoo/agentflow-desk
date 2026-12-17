@@ -107,11 +107,11 @@ public final class AppRouter {
     }
 
     func changeWorkProject(from id: String, to next: String?) {
-        guard homePath.last == .projectWork(projectId: id) else { return }
+        guard self[keyPath: selectedPath].last == .projectWork(projectId: id) else { return }
         if let next {
-            homePath[homePath.count - 1] = .projectWork(projectId: next)
+            replace(.projectWork(projectId: id), with: .projectWork(projectId: next))
         } else {
-            homePath.removeLast()
+            pop()
         }
     }
 

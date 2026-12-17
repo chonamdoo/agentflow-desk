@@ -5,15 +5,32 @@ import SwiftUI
 
 enum ProjectPage: String, CaseIterable {
     case overview = "개요"
-    case tasks = "작업과 PR"
+    case tasks = "이슈 · PR"
     case archive = "보관함"
     case environment = "새 세션 기본값"
     case github = "GitHub 연결"
-    case pm = "담당 PM"
+    case pm = "담당 봇"
     case vision = "프로젝트 비전"
+
+    static let tabs: [Self] = [.overview, .tasks, .pm]
+    static let tools: [Self] = [.archive, .environment, .github, .vision]
+
+    var tab: Self {
+        Self.tabs.contains(self) ? self : .overview
+    }
+}
+
+extension ProjectSummary {
+    func visibleManager(fallback: ProjectSessionSummary?) -> ProjectSessionSummary? {
+        func belongs(_ item: ProjectSessionSummary) -> Bool {
+            item.projectId == id && item.role == "pm" && !item.isArchived
+        }
+        return sessions.first(where: belongs) ?? fallback.flatMap { belongs($0) ? $0 : nil }
+    }
 }
 
 struct ProjectWorkspace: View {
+    @Environment(\.colorScheme) private var scheme
     let project: ProjectSummary
     let store: ProjectsStore
     let connection: ConnectionStore
@@ -22,6 +39,7 @@ struct ProjectWorkspace: View {
     let onNewSession: ((ProjectSummary) -> Void)?
     @Binding var page: ProjectPage
     @State private var action = WorkspaceAction()
+    @State private var managing = false
     @State private var name = ""
     @State private var editingName = false
     @State private var disconnecting = false
@@ -32,9 +50,46 @@ struct ProjectWorkspace: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                ForEach(ProjectPage.allCases, id: \.self) { item in
-                    FilterChip(title: item.rawValue, count: nil, isSelected: page == item) { page = item }
+            AgentFlowSegmentedTabs(ProjectPage.tabs, selected: page.tab, label: \.rawValue, identifier: { "project-\($0)" }) { item in
+                page = item
+                managing = false
+            }
+            if page == .overview {
+                HStack(spacing: AgentFlowSpace.u3) {
+                    pendingCount("열린 이슈")
+                    pendingCount("열린 PR")
+                }
+            }
+            if page.tab == .overview {
+                Button {
+                    managing.toggle()
+                    if !managing { page = .overview }
+                } label: {
+                    HStack {
+                        Text("프로젝트 관리").font(AgentFlowFont.ui.weight(.semibold))
+                        Spacer()
+                        Image(systemName: managing ? "chevron.up" : "chevron.down")
+                            .font(AgentFlowFont.xxs)
+                    }
+                    .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("project-manage")
+                .accessibilityValue(managing ? "펼침" : "접힘")
+                if managing {
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                        ForEach(ProjectPage.tools, id: \.self) { item in
+                            FilterChip(title: item.rawValue, isSelected: page == item) { page = item }
+                                .accessibilityIdentifier("project-\(item)")
+                        }
+                    }
+                    if page == .overview {
+                        projectActions
+                    } else {
+                        SectionHeading(text: page.rawValue)
+                    }
                 }
             }
             if !connection.state.canEditWorkspace {
@@ -44,16 +99,6 @@ struct ProjectWorkspace: View {
             if let failure = action.failure { RefusalNoticeBanner(title: "프로젝트를 확인하세요", detail: failure) { action.failure = nil } }
             switch page {
             case .overview:
-                HStack {
-                    Button { change(.pinned(project.pinned != true)) } label: {
-                        Label(project.pinned == true ? "고정 해제" : "고정", systemImage: project.pinned == true ? "pin.slash" : "pin")
-                    }
-                    Spacer()
-                    Button("이름 변경") { name = project.name; editingName = true }
-                }
-                .frame(minHeight: 44)
-                .disabled(!connection.state.canEditWorkspace || action.busy)
-                KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
                 if let onNewSession {
                     Button {
                         onNewSession(project)
@@ -63,36 +108,6 @@ struct ProjectWorkspace: View {
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
                     .accessibilityIdentifier("project-new-session-button")
-                }
-                ProjectWorkspaceTools(project: project, connection: connection)
-                    .id(project.id)
-                    .id(DirectoryScope(connection.state))
-                if store.state.serverCapabilities.supportsProjectsMaterials {
-                    Button {
-                        browsingMaterials = true
-                    } label: {
-                        NavRowLabel(
-                            title: "최근 자료 보기",
-                            subtitle: "허용된 프로젝트 폴더의 최근 문서·메모 미리보기"
-                        )
-                        .agentFlowCard()
-                    }
-                    .buttonStyle(TactileCardButtonStyle())
-                    .accessibilityIdentifier("project-overview-materials-button")
-                    .sheet(isPresented: $browsingMaterials) {
-                        ProjectMaterialsBrowserSheet(
-                            projectId: project.id,
-                            projectName: project.name,
-                            projects: store,
-                            canAttachForSend: store.state.serverCapabilities.supportsMaterialRefGuard
-                                && connection.state.canEditWorkspace,
-                            onAttachMaterial: onAttachMaterialToHome.map { handler in
-                                { draft in
-                                    handler(project, draft)
-                                }
-                            }
-                        )
-                    }
                 }
                 SectionHeading(text: "최근 대화")
             case .tasks:
@@ -127,7 +142,7 @@ struct ProjectWorkspace: View {
                         }
                 }
             case .pm:
-                if let session = project.sessions.first(where: { $0.role == "pm" }) ?? pm {
+                if let session = project.visibleManager(fallback: pm) {
                     KeyValueCard(rows: [("담당 PM", session.title), ("제공자", session.provider ?? "정보 없음"), ("모델", session.model ?? "정보 없음"), ("상태", session.statusLabelKo)])
                     Button("담당 PM과 대화 열기") { open?(session, project) }
                 } else {
@@ -145,6 +160,69 @@ struct ProjectWorkspace: View {
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .sheet(isPresented: $editingEnvironment) { EnvironmentEditor(project: project, store: store, connection: connection) }
+    }
+
+    private func pendingCount(_ title: String) -> some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            Text(title).font(AgentFlowFont.ui).foregroundStyle(palette.fg3)
+            Text("—").font(AgentFlowFont.display).foregroundStyle(palette.fg)
+        }
+        .padding(AgentFlowSpace.u4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue("미확인")
+    }
+
+    @ViewBuilder private var projectActions: some View {
+        if !project.path.isEmpty {
+            Text(project.path)
+                .font(AgentFlowFont.monoXxs)
+                .foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg3)
+                .textSelection(.enabled)
+        }
+        HStack {
+            Button { change(.pinned(project.pinned != true)) } label: {
+                Label(project.pinned == true ? "고정 해제" : "고정", systemImage: project.pinned == true ? "pin.slash" : "pin")
+            }
+            Spacer()
+            Button("이름 변경") { name = project.name; editingName = true }
+        }
+        .frame(minHeight: 44)
+        .disabled(!connection.state.canEditWorkspace || action.busy)
+        KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
+        ProjectWorkspaceTools(project: project, connection: connection)
+            .id(project.id)
+            .id(DirectoryScope(connection.state))
+        if store.state.serverCapabilities.supportsProjectsMaterials {
+            Button {
+                browsingMaterials = true
+            } label: {
+                NavRowLabel(
+                    title: "최근 자료 보기",
+                    subtitle: "허용된 프로젝트 폴더의 최근 문서·메모 미리보기"
+                )
+                .agentFlowCard()
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .accessibilityIdentifier("project-overview-materials-button")
+            .sheet(isPresented: $browsingMaterials) {
+                ProjectMaterialsBrowserSheet(
+                    projectId: project.id,
+                    projectName: project.name,
+                    projects: store,
+                    canAttachForSend: store.state.serverCapabilities.supportsMaterialRefGuard
+                        && connection.state.canEditWorkspace,
+                    onAttachMaterial: onAttachMaterialToHome.map { handler in
+                        { draft in
+                            handler(project, draft)
+                        }
+                    }
+                )
+            }
+        }
     }
 
     private func change(_ change: WorkspaceClient.ProjectChange) {

@@ -3,6 +3,37 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+struct WorkspaceMenuButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let hasAttentionDot: Bool
+    let estopActive: Bool
+    let onOpenDrawer: () -> Void
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        Button(action: onOpenDrawer) {
+            ZStack(alignment: .topTrailing) {
+                ShellActionSymbol("line.3.horizontal", size: AgentFlowComponentSize.iconMd)
+                    .foregroundStyle(palette.fg)
+                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .contentShape(Rectangle())
+                if hasAttentionDot || estopActive {
+                    Circle()
+                        .fill(estopActive ? palette.failed : palette.needs)
+                        .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
+                        .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
+                        .offset(x: -AgentFlowBorder.hairline, y: AgentFlowBorder.hairline)
+                }
+            }
+            .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
+            .contentShape(Circle())
+        }
+        .buttonStyle(TactilePillButtonStyle())
+        .accessibilityLabel("빠른 메뉴 열기")
+        .accessibilityIdentifier("home-drawer-button")
+    }
+}
+
 struct HomeTopChrome: View {
     @Environment(\.colorScheme) private var colorScheme
     var title: String = "AgentFlow"
@@ -19,26 +50,7 @@ struct HomeTopChrome: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let pillTint = palette.color(for: pillState.tone)
         HStack(spacing: AgentFlowSpace.u2) {
-            Button(action: onOpenDrawer) {
-                ZStack(alignment: .topTrailing) {
-                    ShellActionSymbol("line.3.horizontal", size: AgentFlowComponentSize.iconMd)
-                        .foregroundStyle(palette.fg)
-                        .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
-                        .contentShape(Rectangle())
-                    if hasAttentionDot || estopActive {
-                        Circle()
-                            .fill(estopActive ? palette.failed : palette.needs)
-                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
-                            .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
-                            .offset(x: -AgentFlowBorder.hairline, y: AgentFlowBorder.hairline)
-                    }
-                }
-                .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
-                .contentShape(Circle())
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel("빠른 메뉴 열기")
-            .accessibilityIdentifier("home-drawer-button")
+            WorkspaceMenuButton(hasAttentionDot: hasAttentionDot, estopActive: estopActive, onOpenDrawer: onOpenDrawer)
 
             if let onChooseProject, let projectFocus {
                 Button(action: onChooseProject) {

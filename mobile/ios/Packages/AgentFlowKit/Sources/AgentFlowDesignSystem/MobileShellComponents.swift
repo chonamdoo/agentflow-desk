@@ -99,6 +99,46 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
     }
 }
 
+public struct AgentFlowSegmentedTabs<Item: Hashable>: View {
+    @Environment(\.colorScheme) private var scheme
+    private let items: [Item]
+    private let selection: Item
+    private let label: (Item) -> String
+    private let identifier: (Item) -> String
+    private let select: (Item) -> Void
+
+    public init(_ items: [Item], selected: Item, label: @escaping (Item) -> String, identifier: @escaping (Item) -> String, select: @escaping (Item) -> Void) {
+        self.items = items
+        selection = selected
+        self.label = label
+        self.identifier = identifier
+        self.select = select
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
+        HStack(spacing: AgentFlowSpace.u1) {
+            ForEach(items, id: \.self) { item in
+                let active = selection == item
+                Button { select(item) } label: {
+                    Text(label(item))
+                        .font(AgentFlowFont.ui.weight(.semibold))
+                        .foregroundStyle(active ? palette.accentTintInk : palette.fg2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
+                        .background(active ? palette.accentTint : Color.clear, in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityIdentifier(identifier(item))
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(AgentFlowSpace.u1)
+        .background(palette.s1, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+    }
+}
+
 public struct AgentFlowGroupedBox<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let content: Content
