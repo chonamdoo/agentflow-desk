@@ -3567,14 +3567,10 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut roles_card = crate::ui_components::render_section_stack()
-            .when(spacious, |stack| stack.gap(px(space::S4U)))
-            .child(
-                div()
-                    .text_size(px(type_scale::BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.selected_ink())
-                    .child(title),
-            );
+            .when(spacious, |stack| stack.gap(px(0.0)))
+            .child(crate::ui_components::render_settings_section(
+                title, palette,
+            ));
         for (role, label, help) in roles {
             let def = self.settings.providers.role_defaults(role);
             let prov_label = if def.provider == "auto" {
@@ -3583,51 +3579,47 @@ impl SettingsPane {
                 def.provider.clone()
             };
             let model_label = def.model.clone().unwrap_or_else(|| "기본 모델".to_string());
-            roles_card = roles_card.child(
-                Self::render_setting_row(
-                    palette,
-                    label,
-                    Some(help.to_string()),
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S1_5U))
-                        .child(
-                            Self::render_action_button(
-                                format!("settings-role-prov-{role}"),
-                                format!("프로바이더: {prov_label}"),
-                                false,
-                                palette,
-                                move |this, _, cx| this.cycle_role_provider(role, cx),
-                                cx,
-                            )
-                            .tab_index(0)
-                            .focus(|style| style.border_color(palette.active_border())),
-                        )
-                        .when(def.provider != "auto", |d| {
-                            d.child(
-                                Self::render_action_button(
-                                    format!("settings-role-model-{role}"),
-                                    format!("모델: {model_label}"),
-                                    false,
-                                    palette,
-                                    move |this, _, cx| this.cycle_role_model(role, cx),
-                                    cx,
-                                )
-                                .tab_index(0)
-                                .focus(|style| style.border_color(palette.active_border())),
-                            )
-                        }),
+            let controls = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    Self::render_action_button(
+                        format!("settings-role-prov-{role}"),
+                        format!("프로바이더: {prov_label}"),
+                        false,
+                        palette,
+                        move |this, _, cx| this.cycle_role_provider(role, cx),
+                        cx,
+                    )
+                    .tab_index(0)
+                    .focus(|style| style.border_color(palette.active_border())),
                 )
-                .border_b_1()
-                .border_color(rgba(palette.line))
-                .pb(px(if spacious {
-                    crate::theme::workspace_content::SECTION_SPACE
-                } else {
-                    space::S3U
-                })),
-            );
+                .when(def.provider != "auto", |d| {
+                    d.child(
+                        Self::render_action_button(
+                            format!("settings-role-model-{role}"),
+                            format!("모델: {model_label}"),
+                            false,
+                            palette,
+                            move |this, _, cx| this.cycle_role_model(role, cx),
+                            cx,
+                        )
+                        .tab_index(0)
+                        .focus(|style| style.border_color(palette.active_border())),
+                    )
+                });
+            let row = if spacious {
+                crate::ui_components::render_settings_detail_row(label, help, palette)
+                    .child(controls.max_w_full())
+            } else {
+                Self::render_setting_row(palette, label, Some(help.to_string()), controls)
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .pb(px(space::S3U))
+            };
+            roles_card = roles_card.child(row);
         }
         roles_card
     }

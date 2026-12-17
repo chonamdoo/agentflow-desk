@@ -327,29 +327,8 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let button = |id, title| crate::ui_components::render_settings_button(id, title, palette);
-        let label = |title: &'static str, hint: String| {
-            crate::ui_components::render_fill_column_wide()
-                .gap(px(space::S1U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child(hint),
-                )
-        };
-        let row = || {
-            crate::ui_components::render_wrap_row_between()
-                .items_center()
-                .gap(px(space::S2U))
-                .py(px(space::S3U))
-                .border_b_1()
-                .border_color(rgba(palette.line))
+        let row = |title, hint: String| {
+            crate::ui_components::render_settings_detail_row(title, hint, palette)
         };
         let state = &self.provider_accounts_state;
         let tx = self.backend.ui_tx.clone();
@@ -358,71 +337,62 @@ impl DeskApp {
             .flex()
             .flex_col()
             .w_full()
-            .pb(px(space::S3U))
             .child(
-                row()
-                    .child(label(
-                        "이미지 보조 모델",
-                        "생성 및 요약에 사용할 모델".into(),
-                    ))
-                    .child(
-                        button("settings-image-model", "모델 설정").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.choose_settings_page(
-                                    super::SettingsPage::Native(
-                                        crate::settings_pane::SettingsTab::Media,
-                                    ),
-                                    cx,
-                                )
-                            },
-                        )),
-                    ),
+                row("이미지 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
+                    button("settings-image-model", "모델 설정").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.choose_settings_page(
+                                super::SettingsPage::Native(
+                                    crate::settings_pane::SettingsTab::Media,
+                                ),
+                                cx,
+                            )
+                        },
+                    )),
+                ),
             )
             .child(
-                row()
-                    .child(label(
-                        "계정 관리",
-                        format!("계정 {}개 · 사용량, 별칭과 자동 전환", state.accounts.len()),
-                    ))
-                    .child(
-                        render_wrap_row_between_fit()
-                            .justify_end()
-                            .when(!state.account_feedback_visible(), |d| {
-                                d.child(
-                                    button(
-                                        "account-list-toggle",
-                                        if details {
-                                            "목록 접기"
-                                        } else {
-                                            "계정 목록"
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            this.provider_accounts_state.accounts_collapsed =
-                                                !this.provider_accounts_state.accounts_collapsed;
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            })
-                            .child(button("account-usage", "내 사용량").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.switch_session_submode(CenterMode::Reports, window, cx);
-                                },
-                            )))
-                            .when(!details, |d| {
-                                d.child(button("settings-add-account-btn", "+ 계정 추가").on_click(
-                                    move |_, _, _| {
-                                        let _ = tx.try_send(
-                                            crate::backend::BackendMsg::OpenAddAccountModal(
-                                                generation,
-                                            ),
-                                        );
+                row(
+                    "계정 관리",
+                    format!("계정 {}개 · 사용량, 별칭과 자동 전환", state.accounts.len()),
+                )
+                .child(
+                    render_wrap_row_between_fit()
+                        .justify_end()
+                        .when(!state.account_feedback_visible(), |d| {
+                            d.child(
+                                button(
+                                    "account-list-toggle",
+                                    if details {
+                                        "목록 접기"
+                                    } else {
+                                        "계정 목록"
                                     },
-                                ))
-                            }),
-                    ),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.provider_accounts_state.accounts_collapsed =
+                                            !this.provider_accounts_state.accounts_collapsed;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .child(button("account-usage", "내 사용량").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.switch_session_submode(CenterMode::Reports, window, cx);
+                            },
+                        )))
+                        .when(!details, |d| {
+                            d.child(button("settings-add-account-btn", "+ 계정 추가").on_click(
+                                move |_, _, _| {
+                                    let _ = tx.try_send(
+                                        crate::backend::BackendMsg::OpenAddAccountModal(generation),
+                                    );
+                                },
+                            ))
+                        }),
+                ),
             )
     }
 

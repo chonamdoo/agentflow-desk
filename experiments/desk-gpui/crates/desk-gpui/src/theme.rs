@@ -9,6 +9,7 @@ use gpui::{
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShellMetrics {
     pub sidebar: SidebarMetrics,
+    pub settings: SettingsMetrics,
     pub header_height: f32,
     pub home_logo: f32,
     mac_header_height: f32,
@@ -21,6 +22,54 @@ pub(crate) struct ShellMetrics {
 pub(crate) struct SidebarMetrics {
     pub logo: f32,
     pub max_width: f32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettingsMetrics {
+    pub navigation_height: f32,
+    pub navigation_weight: f32,
+    pub selected_weight: f32,
+    pub section_weight: f32,
+    pub label_size: f32,
+    pub label_weight: f32,
+    pub text_leading: f32,
+    pub caption_leading: f32,
+    pub hint_size: f32,
+    pub hint_leading: f32,
+    pub hint_gap: f32,
+    pub row_inset: f32,
+    pub section_gap: f32,
+}
+
+impl SettingsMetrics {
+    pub fn navigation_hit(&self) -> f32 {
+        self.navigation_height.max(component_size::CONTROL_LG)
+    }
+
+    pub fn navigation_edge(&self) -> f32 {
+        border::HAIRLINE / 2.0
+    }
+
+    pub fn navigation_fill(&self) -> f32 {
+        self.navigation_height - border::HAIRLINE
+    }
+
+    pub fn section_height(&self) -> f32 {
+        (type_scale::BODY * self.text_leading).ceil()
+    }
+
+    pub fn section_inset(&self) -> f32 {
+        self.section_gap - space::S1U
+    }
+
+    pub fn label_height(&self) -> f32 {
+        self.label_size * self.text_leading
+    }
+
+    pub fn hint_height(&self) -> f32 {
+        self.hint_size * self.hint_leading
+    }
 }
 
 impl ShellMetrics {
@@ -464,8 +513,6 @@ pub mod workspace_content {
         pub inset: f32,
     }
 
-    pub const SECTION_SPACE: f32 = space::S6U + space::S0_5U;
-    pub const SECTION_TOP: f32 = space::S5U + space::S0_5U;
     pub const REPORT_HEADER_GAP: f32 = space::S4U + space::S0_5U;
 
     pub fn settings(shared_header: bool) -> Frame {
@@ -1195,6 +1242,15 @@ impl ThemePalette {
             ThemeMode::Dark => rgb(self.s1),
             ThemeMode::Light => rgb(self.s2),
         }
+    }
+
+    pub fn settings_outline(&self, color: Hsla) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(border::HAIRLINE),
+        }]
     }
 
     pub fn lift_1(&self) -> Vec<BoxShadow> {
@@ -2114,6 +2170,27 @@ mod tests {
             }
             assert_ne!(p.surface_elevated, p.surface_popover);
         }
+    }
+
+    #[test]
+    fn workspace_content_settings_separate_navigation_target_and_row_metrics() {
+        let metrics = &SHELL_METRICS.settings;
+        assert!(metrics.navigation_hit() >= component_size::CONTROL_LG);
+        assert_eq!(
+            metrics.navigation_fill() + border::HAIRLINE,
+            metrics.navigation_height
+        );
+        assert!(metrics.navigation_height < metrics.navigation_hit());
+        assert_eq!(
+            metrics.navigation_fill() + space::both_sides(metrics.navigation_edge()),
+            metrics.navigation_height
+        );
+        let room = metrics.navigation_fill() - component_size::ICON_LG;
+        assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
+        assert!(metrics.label_height() > metrics.hint_height());
+        let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
+        assert!(line >= component_size::CONTROL_LG);
+        assert!(metrics.selected_weight > metrics.navigation_weight);
     }
 
     #[test]

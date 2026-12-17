@@ -2328,19 +2328,13 @@ fn render_provider_accounts_settings_observed_internal(
 
     let mut providers_card = crate::ui_components::render_section_stack()
         .flex_shrink_0()
-        .pt(px(crate::theme::workspace_content::SECTION_TOP))
+        .pt(px(crate::theme::SHELL_METRICS.settings.section_inset()))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(space::legacy::PX3))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .child("설치된 프로바이더"),
-                )
+                .child(crate::ui_components::render_settings_section("설치된 프로바이더", palette))
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T11_5))
