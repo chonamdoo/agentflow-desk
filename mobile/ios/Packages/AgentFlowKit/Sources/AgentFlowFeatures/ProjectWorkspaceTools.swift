@@ -5,13 +5,30 @@ import SwiftUI
 
 @MainActor @Observable
 final class ProjectNotes {
+    struct Editor: Equatable {
+        let project: String
+        let scope: DirectoryScope
+        let generation: UUID
+    }
+
+    private var generation = UUID()
     private var scope: DirectoryScope?
     private var saved: [String: String] = [:]
 
     func select(_ next: DirectoryScope) {
         guard next != scope else { return }
+        generation = UUID()
         saved.removeAll()
         scope = next
+    }
+
+    func editor(for project: String, in source: DirectoryScope) -> Editor {
+        Editor(project: project, scope: source, generation: generation)
+    }
+
+    func save(_ text: String, from editor: Editor) {
+        guard editor.generation == generation else { return }
+        save(text, for: editor.project, in: editor.scope)
     }
 
     func value(for project: String, in source: DirectoryScope) -> String {
@@ -31,16 +48,23 @@ struct ProjectWorkspaceTools: View {
     @Environment(ProjectNotes.self) private var notes
     @State private var panel: Panel?
 
-    private enum Panel: String, Identifiable {
-        case note, inspection
-        var id: String { rawValue }
+    private enum Panel: Identifiable {
+        case note(ProjectNotes.Editor, String)
+        case inspection
+        var id: String {
+            switch self {
+            case .note: "note"
+            case .inspection: "inspection"
+            }
+        }
     }
 
     var body: some View {
         let scope = DirectoryScope(connection.state)
+        let editor = notes.editor(for: project.id, in: scope)
         let note = notes.value(for: project.id, in: scope)
         VStack(spacing: AgentFlowSpace.u2) {
-            Button { panel = .note } label: {
+            Button { panel = .note(editor, note) } label: {
                 NavRowLabel(title: "생각 정리", subtitle: note.isEmpty ? "이 프로젝트에서 잠시 사용할 메모" : "작성한 메모 이어서 보기")
             }
             .accessibilityIdentifier("project-local-note")
@@ -52,12 +76,15 @@ struct ProjectWorkspaceTools: View {
         }
         .buttonStyle(TactileCardButtonStyle())
         .agentFlowCard()
+        .onChange(of: editor) { _, _ in panel = nil }
         .sheet(item: $panel) { panel in
             switch panel {
-            case .note:
-                ProjectScratchpad(note: note, draft: note) { text in
-                    guard scope == DirectoryScope(connection.state) else { return }
-                    notes.save(text, for: project.id, in: scope)
+            case let .note(opened, initial):
+                if opened == editor {
+                    ProjectScratchpad(note: initial, draft: initial) { text in
+                        guard opened.scope == DirectoryScope(connection.state) else { return }
+                        notes.save(text, from: opened)
+                    }
                 }
             case .inspection:
                 ProjectSessionInspector(project: project, connection: connection)
@@ -75,7 +102,7 @@ private struct ProjectScratchpad: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text("화면을 이동해도 메모가 유지됩니다. 연결을 바꾸거나 앱을 종료하면 지워집니다.")
+                Text("화면을 이동해도 메모가 유지됩니다. 연결이 끊기거나 바뀌거나 앱을 종료하면 지워집니다.")
                     .font(.footnote)
                 TextEditor(text: $draft)
                     .accessibilityLabel("다음에 살펴볼 내용")
