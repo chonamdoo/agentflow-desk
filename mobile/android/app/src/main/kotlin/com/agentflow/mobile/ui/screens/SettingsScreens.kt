@@ -84,6 +84,7 @@ import java.time.LocalTime
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.core.model.FailoverNoticeCopy
 import com.agentflow.mobile.core.model.BotSummary
 
 @Composable
@@ -339,13 +340,43 @@ fun SettingsScreen(
             item { SettingsRow("기기 연결", subtitle = "연결한 뒤 작업 공간 설정을 확인하세요.", onClick = onOpenPairing) }
         }
         if (host != null && current == SettingsPage.MODELS) {
+            item { SectionLabel("역할별 기본 모델") }
+            item { SettingsRow("총괄", subtitle = "홈의 여러 프로젝트 요청을 조율합니다. 기본 모델은 데스크톱에서 설정하세요.", locked = true) }
+            item { SettingsRow("프로젝트 매니저", subtitle = "프로젝트별 새 세션 기본값", onClick = onProjects) }
+            item { SectionLabel("계정") }
+            val state = accountFailoverState()
+            val accounts = state.slices.flatMap { it.availableAccounts + it.backupAccounts }.distinctBy { it.provider to it.id }
+            when {
+                state.isLoading -> item { SettingsRow("계정을 불러오는 중") }
+                state.errorMessage != null -> item { SettingsRow("계정을 불러오지 못했습니다", subtitle = "다시 시도", onClick = onLoadAccountFailover) }
+                accounts.isEmpty() -> item { SettingsRow("표시할 계정이 없습니다") }
+                else -> accounts.forEach { profile ->
+                    item {
+                        SettingsRow(
+                            profile.provider.displayName + " · " + profile.displayLabel,
+                            subtitle = host.displayName + " · " + if (profile.enabled) FailoverNoticeCopy.quotaBadgeLabel(profile.remainingPercent, profile.isLimited) else "비활성",
+                            trailing = {
+                                if (profile.isSubscriptionCli) StatusPill("구독", tokens.fg2)
+                            },
+                        )
+                    }
+                }
+            }
             item {
-                SettingsRow("프로젝트별 새 세션 기본값", onClick = onProjects)
-                SettingsRow("역할별 기본 모델", locked = true)
-                SettingsRow("이미지와 보조 모델", onClick = { images = true })
+                SettingsRow("이미지와 보조 모델", subtitle = "생성 및 요약에 사용할 모델", onClick = { images = true })
+                SettingsRow("내 사용량", subtitle = "사용량과 구독 한도", onClick = onOpenUsage)
                 if (writable) SettingsRow("계정 추가", onClick = { account = true })
                 if (accountCreated) Text("비활성 프로필을 추가했습니다. 데스크톱에서 로그인을 완료하세요.")
             }
+            item { SectionLabel("설치된 프로바이더") }
+            val installed = effectiveUpdatesState.overview.providerCliTools.filter { it.installed }
+            if (installed.isEmpty()) item { SettingsRow("설치 정보 확인", subtitle = "기기 · 업데이트", onClick = { page = SettingsPage.DEVICES }) }
+            installed.forEach { cli ->
+                item {
+                    SettingsRow(cli.provider.displayName, subtitle = cli.currentVersion ?: "설치됨", onClick = { page = SettingsPage.DEVICES })
+                }
+            }
+            item { SectionLabel("계정 관리") }
             if (!writable) {
                 item { Text("읽기 전용") }
                 accountFailoverState().slices.forEach { slice ->
