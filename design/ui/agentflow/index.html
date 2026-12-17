@@ -4075,7 +4075,8 @@ function entryStyles(){
  }
  @container entry (max-width:490px){
   html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar{gap:3px!important}
-  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button:not(.send,.af-file,.modelToggle){padding-inline:5px!important}
+  html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > button:not(.send,.af-file,.modelToggle),
+  html body .spec .af-entry .af-bar > button.modelToggle{padding-inline:5px!important}
   html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-usage span,
   html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .modelToggle em{display:none}
   html body :is(#view,#root,.app,.spec,main,footer,.phone,.box,.composer-dock-inner,#app,section,article,div) .af-entry .af-bar > .af-usage{padding-inline:4px!important}

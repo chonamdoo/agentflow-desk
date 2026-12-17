@@ -62,15 +62,16 @@ function themeTokens(platform, theme) {
   const selected = defaults.line_height === undefined ? message.values.web : defaults;
   tokens.line_message = measurements(selected.line_height / selected.size);
   for (const [id, from] of Object.entries(preview.aliases)) {
-    const source = colors.tokens.find(color => color.id === from)?.[theme].web;
+    const source = colors.tokens.find(color => color.id === from)?.[theme]?.web;
     if (!source) throw new Error("Missing theme color " + from);
     tokens[id] = cssColor(source).replace(/^(#[a-f0-9]{6})ff$/i, "$1");
   }
-  tokens.line = tokens.stroke;
   for (const [id, value] of Object.entries(preview.galleryColors[platform]?.[theme] ?? {})) {
     if (!colors.tokens.some(color => color.id === id)) throw new Error("Unknown gallery color " + id);
     tokens[id] = cssColor(value);
   }
+  if (!tokens.stroke) throw new Error("Missing gallery stroke");
+  tokens.line = tokens.stroke;
   for (const [id, value] of Object.entries(preview[theme])) {
     if (id in tokens) throw new Error("Duplicate theme token " + id);
     tokens[id] = value;
@@ -95,7 +96,7 @@ const output = `window.afDesignTokens = ${JSON.stringify(tokens, null, 2)};`;
 const block = /^window\.afDesignTokens = \{[\s\S]*?^\};/gm;
 const matches = [...html.matchAll(block)];
 if (matches.length !== 1) throw new Error("Expected one shared theme block");
-const keySource = /^const keys=\(\)=>Object\.keys\(window\.afDesignTokens\[dev\.value\]\[theme\.value\]\).*$/gm;
+const keySource = /^const keys=\(\)=>Object\.keys\(window\.afDesignTokens\[dev\.value\]\[theme\.value\]\)(?:\.filter\(id=>id!=='border_focus'\))?$/gm;
 const visibleKeys = "const keys=()=>Object.keys(window.afDesignTokens[dev.value][theme.value]).filter(id=>id!=='border_focus')";
 if ([...html.matchAll(keySource)].length !== 1) throw new Error("Expected one gallery key list");
 const generated = html.replace(block, () => output).replace(keySource, () => visibleKeys);
