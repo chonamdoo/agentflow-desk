@@ -414,6 +414,11 @@ extension WorkspaceRealServerUITests {
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         capture("webhook")
         tap(app.buttons["연결 찾기"], towardTop: true)
+        let mail = app.buttons["channel-filter-mail"].firstMatch
+        XCTAssertTrue(mail.waitForExistence(timeout: 5))
+        XCTAssertTrue(mail.isSelected)
+        XCTAssertTrue(app.staticTexts["검색 결과 · 1"].waitForExistence(timeout: 5))
+        capture("channel-discovery")
         open("Gmail")
         XCTAssertTrue(app.staticTexts["Gmail · 미연결"].waitForExistence(timeout: 5))
         tap(app.buttons["연결 관리 미리보기"])
