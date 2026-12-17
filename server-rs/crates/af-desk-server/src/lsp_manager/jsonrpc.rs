@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 use super::LspError;
 use super::evidence::AdvertisedLspCapabilities;
+use super::install::LspLanguage;
 use super::path_guard::{CanonicalWorktreeRoot, path_to_file_uri};
 
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -254,6 +255,7 @@ pub struct DocumentPositionQuery<'a> {
 impl LspConnection {
     pub async fn handshake(
         worktree_root: CanonicalWorktreeRoot,
+        language: LspLanguage,
         stdin: ChildStdin,
         stdout: ChildStdout,
         init_timeout: Duration,
@@ -311,7 +313,7 @@ impl LspConnection {
         };
 
         let root_uri = conn.worktree_root.to_file_uri()?;
-        let init_params = json!({
+        let mut init_params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
             "workspaceFolders": [{
@@ -341,6 +343,18 @@ impl LspConnection {
                 }
             }
         });
+
+        if language == LspLanguage::Rust {
+            init_params["initializationOptions"] = json!({
+                "cargo": {
+                    "extraArgs": ["--frozen"],
+                    "buildScripts": { "enable": false }
+                },
+                "procMacro": { "enable": false },
+                "checkOnSave": false,
+                "diagnostics": { "experimental": { "enable": true } }
+            });
+        }
 
         let init_result = conn
             .send_request("initialize", init_params, init_timeout)
