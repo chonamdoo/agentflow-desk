@@ -1,0 +1,41 @@
+{
+  "refreshAfterSeconds": 60,
+  "entries": [
+    {
+      "provider": "codex",
+      "accountId": "demo-codex",
+      "displayName": "Codex",
+      "accountLabel": "Studio codex",
+      "source": "account",
+      "state": "available",
+      "remainingPercent": 37,
+      "observedAt": "2026-12-17T02:21:54.934835+00:00",
+      "resetsAt": null,
+      "windowId": "weekly"
+    },
+    {
+      "provider": "claude",
+      "accountId": "demo-claude",
+      "displayName": "Claude",
+      "accountLabel": "Studio claude",
+      "source": "account",
+      "state": "available",
+      "remainingPercent": 0,
+      "observedAt": "2026-12-17T02:21:54.934995+00:00",
+      "resetsAt": null,
+      "windowId": "weekly"
+    },
+    {
+      "provider": "agy",
+      "accountId": "demo-agy",
+      "displayName": "Antigravity",
+      "accountLabel": "Studio agy",
+      "source": "account",
+      "state": "unknown",
+      "remainingPercent": null,
+      "observedAt": null,
+      "resetsAt": null,
+      "windowId": null
+    }
+  ]
+}

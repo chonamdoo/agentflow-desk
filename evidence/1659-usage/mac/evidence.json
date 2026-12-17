@@ -1,0 +1,76 @@
+{
+  "platform": "Mac GPUI",
+  "method": "Hidden GPUI/Metal offscreen render, focus and app activation disabled. Separate capture build uses the product UI, programmatic opened service state, temporary loopback server, synthetic observations only. No input events or paid calls.",
+  "checks": [
+    "Codex weekly 37%, 5h 75%",
+    "Claude 0%",
+    "AGY unknown",
+    "Narrow 640pt status bar 37%, 0%, —"
+  ],
+  "screens": [
+    {
+      "file": "off-home-dark.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "dffb0bde21e7c07243d0e24ef36411fdbdb21f6ad2c78c107cfc9ecb9798668c"
+    },
+    {
+      "file": "off-home-light.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "cf6239422d05d3765619a0f31f2ac0e8223a8d44a37c5aff59a0179b55320477"
+    },
+    {
+      "file": "off-codex-dark.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "a146b048552b57f80c2fe04b3aa11fedf77a8c7d870082c319530e4a82108e92"
+    },
+    {
+      "file": "off-codex-light.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "fa1843ba05fa3d6d99d0faf7ad7c3c74a57da92da61ab05c0db07930543313db"
+    },
+    {
+      "file": "off-claude-dark.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "8050131787343bbc0a6c527e790cdae66651969b2ba77ba4af81a38fcc127d49"
+    },
+    {
+      "file": "off-agy-dark.png",
+      "size_pt": [
+        1440,
+        900
+      ],
+      "sha256": "dc8b7f9aa5b01a6604e10af35775d6602011f2c593dbb996db326cdeccc56b2b"
+    },
+    {
+      "file": "small-home-dark.png",
+      "size_pt": [
+        640,
+        640
+      ],
+      "sha256": "66a22d047d081170db6760dd3caba496d935b5e17c15b2ade8d1d3f47e499248"
+    },
+    {
+      "file": "small-home-light.png",
+      "size_pt": [
+        640,
+        640
+      ],
+      "sha256": "702e11f0c504dc394f309d234c0e82ecab813ec9f5c8802448a45191691822a0"
+    }
+  ]
+}
