@@ -73,6 +73,7 @@ export interface ModelPickerProps {
   /** Open with the model picker shortcut (one picker per screen should set this). */
   shortcut?: boolean;
   align?: "start" | "end";
+  triggerVariant?: "ghost" | "field";
 }
 
 const valueKey = (v: ModelChoice | null) =>
@@ -98,6 +99,7 @@ export function ModelPicker({
   footer,
   shortcut: listen,
   align = "start",
+  triggerVariant,
 }: ModelPickerProps) {
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
@@ -255,8 +257,11 @@ export function ModelPicker({
 
   // Ctrl/Cmd+Shift+Up/Down switch provider from anywhere in the popover.
   const onContentKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    const mod = e.ctrlKey || e.metaKey;
-    if (!mod || !e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+    if (
+      !matchesCombo(e.nativeEvent, "mod+shift+arrowup") &&
+      !matchesCombo(e.nativeEvent, "mod+shift+arrowdown")
+    )
+      return;
     const next = adjacentTab(tabs, tab?.id ?? "", e.key === "ArrowDown" ? 1 : -1);
     if (!next) return;
     e.preventDefault();
@@ -270,9 +275,9 @@ export function ModelPicker({
     if (!listen || disabled) return;
     const combo = shortcut("modelPicker").combo;
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (!matchesCombo(e, combo)) return;
+      if (e.defaultPrevented || !matchesCombo(e, combo)) return;
       e.preventDefault();
-      onShortcut();
+      if (!e.repeat) onShortcut();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -299,6 +304,7 @@ export function ModelPicker({
     <Popover open={open} onOpenChange={openPicker}>
       <PopoverTrigger asChild disabled={disabled}>
         <PickerTrigger
+          triggerVariant={triggerVariant}
           providerId={shown?.provider ?? null}
           accountLabel={selectedAccount?.account.label ?? (accountId ? "계정 확인 필요" : null)}
           provider={provider}

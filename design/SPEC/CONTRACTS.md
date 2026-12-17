@@ -1428,6 +1428,12 @@ gates:
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
   4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
   5. 모든 `routines`를 `paused`로 전환한다.
+- **철회 기억의 복원 미리보기와 소유자 항목별 복구 (`#1420` 선택지 (가), Phase 1 서버 전용).**
+  - **기본은 철회 유지.** 오프라인 복원(`restore_backup_offline`)은 허용 목록을 받지 않는다. 운영 `bot_memory_tombstones`를 모두 보존하고(`memoryTombstoneSanitization.preservedTombstones`) 철회된 기억은 0건 되살린다. 철회 해제는 아래 복구 동작 하나뿐이다.
+  - **미리보기 `POST /api/bots/backups/memory-restore/preview`.** 본문은 `fileName` 또는 `backupId` 하나다. 서버는 백업 파일을 읽기 전용으로 열고, 운영 DB의 묘비 중 운영 노트가 없고 봇이 있으며 백업에 노트가 있는 항목만 돌려준다. 응답은 `200 { items: [{ botId, noteId, backupRev, tombstoneRev, forgottenAt, status, provenance, titlePreview, bodyPreview, bodySha256 }], defaultAction: "keep_forgotten" }`다. `titlePreview`(80자)·`bodyPreview`(160자)는 비밀 가림(`af-redact`) 뒤 자른 값이며 원문 비밀을 싣지 않는다. 운영 DB와 백업 파일을 바꾸지 않는다.
+  - **항목별 복구 `POST /api/bots/backups/memory-restore/unforget`.** 본문은 `fileName` 또는 `backupId` 하나와 `items: [{ botId, noteId }]`(1–64개, 중복은 하나로 본다)다. 본문과 `items[]` 항목의 다른 필드는 `400 invalid_unforget_request`다. 한 `BEGIN IMMEDIATE` 트랜잭션에서 고른 항목마다 묘비를 지우고 백업 노트를 `rev = MAX(backupRev, tombstoneRev) + 1`로 넣고 `memory_generation`을 올리고 `bot.memory.changed`(`action: "unforget"`)를 남긴다. 고른 항목 중 하나라도 묘비·백업 노트가 없거나 운영 노트가 이미 있으면 `409 unforget_not_eligible`, 백업 노트가 저장 시 비밀 검사·길이 검사를 통과하지 못하면 `400 secret_detected` 등 저장 경로와 같은 코드, 활성 한도를 넘으면 `409 active_limit_exceeded`로 전체를 거절하고 0건을 바꾼다. 새 노트의 `body_sha256`은 백업 값을 쓰지 않고 `body`에서 다시 계산한다. 백업 파일은 `mode=ro&immutable=1`·`trusted_schema = OFF`로 열고, 열기·읽기 실패, `p4_bot_memory_notes`가 표(`table`)가 아님, 열 형식 오류, 운영 테이블 `CHECK` 제약·허용 값(`provenance`·`status`·0/1 값·`rev >= 1`)을 어긴 행은 미리보기와 복구 모두 `409 backup_memory_unreadable`로 거절하고 0건을 바꾼다. 응답은 `200 { restored: [{ botId, noteId, rev, clearedTombstoneRev, memoryGeneration }], keptForgotten }`다. `keptForgotten`은 커밋 뒤 운영 DB 전체에서 봇이 있고 같은 `(botId, noteId)` 운영 노트가 없는 `bot_memory_tombstones` 수다(미리보기 후보 집합과 같은 기준, 백업 존재 여부는 따지지 않는다).
+  - **복구 뒤.** 복구한 노트는 `/memory`, `/memory/pack`, 다음 턴 전달에 나타나고 서버 재시작 뒤에도 남는다. 고르지 않은 철회 노트는 그대로 묘비를 유지하며 같은 `noteId` 쓰기는 `409 note_forgotten`이다.
+  - **권한과 표지.** 두 경로는 §28 `bots.memory_restore_review` 표지 뒤에 있다. 표지가 `disabled`이면 `503 capability_unavailable`로 0건을 바꾼다. 표지를 통과해도 로컬 Desk 소유자 세션(`desktop_owner:`, `Local` 진입)만 허용한다. 모바일 표준·읽기 전용 토큰은 `403`, 철회·무효 토큰은 인증 단계의 `401`이며 모두 0건을 바꾼다. `host_mode`가 `Normal`이 아니면 기존 복원과 같은 `409`다.
 - **재해 복구 사본과 Desk 백업의 구분, 헤드리스 호스트 결속·모드·`adopt` (#135).**
   - **사본 두 가지의 구분.** (가) **재해 복구 사본**은 데이터 볼륨(`/data`: 저장소·원장·af 상태 뿌리·Desk home) 전체의 KMS 암호화 EBS 시점 스냅숏이며 `vault`·쿠키·WAL·설치 토큰이 모두 포함되므로 비밀이 든 사본으로 다룬다. (나) **Desk 백업**은 위 `<home>/agentflow.db`의 `VACUUM INTO` 스냅숏이며 기본값은 `vault`·쿠키·WAL을 제외한다.
   - **결속과 부팅 가드 모드.** 헤드리스 호스트(`headlessHost` 플래그)는 루트 볼륨의 `/var/lib/afdesk/binding.json`에 `{machineId, dataVolumeSerial}`을 저장하고, 부팅 가드가 `/data`를 읽기 전용으로 먼저 올린 뒤 `/run/afdesk/mode`(tmpfs, 부팅마다 비어 시작)에 모드를 정한다:
@@ -1621,10 +1627,15 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **claim 멱등성과 `started` ack 선행.** claim 응답이 유실돼 다시 claim하면 같은 임대를 돌려준다(세대 상한 없음). 시작 전 임대가 만료되면 `queued`로 돌아가고 옛 임대의 `started`는 거절한다. 노드는 **`started`의 ack를 받은 뒤에만** 저널에 시작 표지를 쓰고 기기를 건드린다(ack 유실 시 같은 임대로 재전송; 그 사이 만료돼 `unknown`이 됐고 저널에 시작 표지가 없으면 반납해 `queued`로 되돌린다).
 - **노드 저널의 배타 예약.** 기기를 건드리기 전에 `(request_id, platform, attempt)` 저널 항목을 배타(`O_EXCL`) 생성·`fsync`한다. 이미 있으면 기기를 다시 실행하지 않고 저널의 상태로 보고한다.
 - **시작 게이트 임대 확인과 상실.** 노드는 `started` ack 뒤에도 `app-qa`를 곧바로 실행하지 않고, 게이트 자식의 프로세스 신원을 `Gated` 저널에 적은 뒤 heartbeat로 임대가 살아 있는 `running` 상태(`ok = true`, `state = "running"`, `leaseExpiresInMs > 0`)인지 다시 확인한다. 확인이 통과하면 저널을 `Started`로 올린 뒤 게이트를 연다. 게이트 확인의 `409 stale_lease` 본문에 `error.cancelRequested = true`가 있으면(아래 "취소 요청된 attempt의 늦은 보고") 노드는 게이트 자식을 끝내고 기기를 반납한 뒤 저널을 `CancelAcking`으로 바꾸고 `cancel-ack`를 보낸다. 그 밖에 게이트 확인에서 `409 stale_lease`·`401`·`403`으로 임대를 잃으면 노드는 게이트 자식을 끝내고 기기를 반납한 뒤 저널을 `Completed(lease_lost)`로 닫고, 결과 보고(`BLOCKED(interrupted)` 포함)와 `cancel-ack`를 모두 보내지 않는다(`--once` 종료 코드 `7`). attempt는 서버에서 `unknown`으로 남아 사람의 다시 실행을 기다린다(모델 13 Q4·Q6, 변이 `qa_gate_loss_reports_interrupted`). `Completed(lease_lost)` 저널 쓰기가 디스크 오류로 실패해 `Gated`로 남더라도 재시작 회복은 곧바로 `BLOCKED(interrupted)`를 보내지 않고 heartbeat로 임대 생존을 먼저 확인해, 임대를 잃었으면 보고 없이 저널만 닫는다. 게이트 확인 전체 대기 시간은 임대 시간보다 짧은 상한(`min(lease_ttl_ms / 2, 15s)`)으로 제한하며, 상한 안에 확인하지 못하면 게이트를 열지 않고 `BLOCKED(infra_error, failedStep = "lease_check_unavailable")`를 보고한다.
-- **실행 중 만료와 늦은 보고.** 실행 중 임대가 만료되면 `unknown`으로 내리며 **자동으로 `queued`에 되돌리지 않는다**(모델 13 Q3). 임대가 만료된 뒤에 온 결과 보고는 `leaseId`가 같아도 `409 stale_lease`로 거절하고 기록하지 않는다(`running`에서 커밋 시점에 만료된 경우 포함, 모델 13 Q6). 예외는 노드 재시작 회복 하나다: 같은 임대이고 취소 요청이 없으며 증거가 없는 `BLOCKED(interrupted)`만 `unknown`에서 받아 `reported`로 기록한다. 결과 보고가 끝 거절(`409 stale_lease`·`attempt_cancelled`·`result_conflict`·`qa_request_not_active`, §27.7)을 받으면 노드는 저널을 닫는다(`report_terminal`). 증거 업로드 실패 뒤의 `BLOCKED` 보고나 재시작 회복 보고처럼 저널을 `Reporting`으로 남긴 경우에는 다음 복구 주기(`run_once`)나 재시작 뒤의 재전송이 끝 거절을 받을 때 즉시 닫고, 그 밖의 비일시 4xx(`408`·`429` 제외)는 3회 상한에 이르면 별도 결과(`report_rejected_4xx`)로 닫으며, 일시 오류(5xx·`408`·`429`·전송 오류)면 횟수를 올리지 않고 `Reporting`을 유지해 다시 보낸다(`server-rs/crates/af-qa-node/src/runner.rs:966`, `server-rs/crates/af-qa-node/src/runner.rs:487`, `server-rs/crates/af-qa-node/src/runner.rs:1167`). 취소 요청이 없는 attempt가 `409 stale_lease`로 거절되면 `unknown`으로 남는다(모델 13 Q4). 결과가 필요하면 사람이 다시 실행해 새 attempt를 만들고, 노드는 새 임대를 받아 다시 실행한다.
+- **실행 중 만료와 늦은 보고.** 실행 중 임대가 만료되면 `unknown`으로 내리며 **자동으로 `queued`에 되돌리지 않는다**(모델 13 Q3). 임대가 만료된 뒤에 온 결과 보고는 `leaseId`가 같아도 `409 stale_lease`로 거절하고 기록하지 않는다(`running`에서 커밋 시점에 만료된 경우 포함, 모델 13 Q6). 예외는 노드 재시작 회복 하나다: 같은 임대·같은 노드이고 취소 요청이 없으며 증거가 없는 `BLOCKED(interrupted)`만 `unknown`에서, 또는 커밋 시점에 만료된 `running`에서(아래 "노드 사망과 재시작") 받아 `reported`로 기록한다. 결과 보고가 끝 거절(`409 stale_lease`·`attempt_cancelled`·`result_conflict`·`qa_request_not_active`, §27.7)을 받으면 노드는 저널을 닫는다(`report_terminal`). 증거 업로드 실패 뒤의 `BLOCKED` 보고나 재시작 회복 보고처럼 저널을 `Reporting`으로 남긴 경우에는 다음 복구 주기(`run_once`)나 재시작 뒤의 재전송이 끝 거절을 받을 때 즉시 닫고, 그 밖의 비일시 4xx(`408`·`429` 제외)는 3회 상한에 이르면 별도 결과(`report_rejected_4xx`)로 닫으며, 일시 오류(5xx·`408`·`429`·전송 오류)면 횟수를 올리지 않고 `Reporting`을 유지해 다시 보낸다(`server-rs/crates/af-qa-node/src/runner.rs:966`, `server-rs/crates/af-qa-node/src/runner.rs:487`, `server-rs/crates/af-qa-node/src/runner.rs:1167`). 취소 요청이 없는 attempt가 `409 stale_lease`로 거절되면 `unknown`으로 남는다(모델 13 Q4). 결과가 필요하면 사람이 다시 실행해 새 attempt를 만들고, 노드는 새 임대를 받아 다시 실행한다.
 - **취소 요청된 attempt의 늦은 보고 (#1460).** 결과 보고나 lease heartbeat가 `409 stale_lease`를 받을 때, 서버는 다음을 모두 만족하면 오류 본문에 `error.cancelRequested = true`를 싣는다: attempt가 `unknown`이고, `stop_requested_at`이 있고, 보낸 `leaseId`가 attempt의 마지막 임대와 같고, `nodeId`가 그 임대의 노드와 같다. 아니면 이 필드를 싣지 않는다. 노드는 이 필드를 받으면 저널을 닫지 않고 `CancelAcking`으로 바꾼 뒤 같은 임대로 `cancel-ack`를 보낸다. 서버는 아래 경로 (3)에 따라 attempt를 `cancelled`로 바꾼다. 결과는 기록하지 않는다(Q6). 이 필드가 없는 `stale_lease`는 지금처럼 끝 거절이고 attempt는 `unknown`에 남는다(Q4). 모델 13의 가드 `stale_report_acks_cancel`이 이 전이를 맡고, 끄면 변이 `qa_stale_report_drops_cancel`(Q4)이 반례를 낸다.
 - **먼저 기록된 결과 우선.** 결과 보고의 `result_sha256`이 이미 기록된 값과 같으면 `200`(변화 없음), 다르면 `409`로 거절해 덮어쓰지 않는다(Q2).
-- **노드 사망과 재시작.** 노드 재시작 시 저널에 시작 표지만 있으면 남은 자식 프로세스 그룹을 끝내고 기기를 반납한 **뒤에** `BLOCKED(interrupted)`를 보고한다(Q3). 자동 재실행은 없으며 사람이 누를 때만 새 attempt를 만든다. 회복 보고도 결과 보고와 같이 ack·끝 거절·비일시 4xx 상한(3회)에 이를 때까지 저널에 남겨 다시 보낸다(모델 13 Q4, 변이 `qa_reject_recovery`, `server-rs/crates/af-qa-node/src/runner.rs:453`). 회복 보고가 아직 `running`인 attempt에 닿아 커밋 시점 만료로 `409 stale_lease`를 받으면, 만료 스윕이 attempt를 `unknown`으로 내리고 노드는 저널을 닫아 `reported`에 이르지 못한다(`server-rs/crates/af-desk-db/src/qa_nodes_leases.rs:902`). 이 만료 경계 경로는 이 판에서 정하지 않았으며 설계 변경 #1435에서 정한다.
+- **노드 사망과 재시작.** 노드 재시작 시 저널에 시작 표지만 있으면 남은 자식 프로세스 그룹을 끝내고 기기를 반납한 **뒤에** `BLOCKED(interrupted)`를 보고한다(Q3). 자동 재실행은 없으며 사람이 누를 때만 새 attempt를 만든다. 회복 보고도 결과 보고와 같이 ack·끝 거절·비일시 4xx 상한(3회)에 이를 때까지 저널에 남겨 다시 보낸다(모델 13 Q4, 변이 `qa_reject_recovery`, `server-rs/crates/af-qa-node/src/runner.rs:453`). **만료 경계의 회복 보고 (#1435).** 회복 보고가 만료 스윕 전에 아직 `running`인 attempt에 닿았고 트랜잭션 안의 만료 확인 시점에 임대가 만료됐으면(`lease_expires_mono_ms <= 확인 시각`, 스윕과 같은 경계), 서버는 한 트랜잭션 안에서 판정한다. 만료 확인은 두 번이다: 트랜잭션 첫머리의 커밋 시각과 `qa_attempts`를 쓰기 직전의 시각이며, 둘 중 어느 쪽에서 만료를 봐도 같은 판정을 한다. 판정 순서는 다음과 같다.
+  1. **신원 확인이 먼저다.** 다른 임대는 `409 stale_lease`, 다른 노드나 `nodeId` 없음은 `403 lease_owner_mismatch`로 거절한다. 이때 attempt를 `unknown`으로 내리지 않고 덮어쓰지도 않는다. attempt는 `running`, 임대는 `active`로 남고 `qa.result` 이벤트도 없다. 만료는 뒤의 스윕이 맡는다.
+  2. **같은 임대·같은 노드의 회복 보고.** 위 회복 예외의 조건(취소 요청 없음·증거 없음인 `BLOCKED(interrupted)`)을 모두 만족하면 attempt를 `unknown`으로 내리고 임대를 `expired`로 바꾼 뒤(스윕과 같은 `qa.result` `unknown` 이벤트) 회복 예외를 적용해 `reported`로 기록한다(`qa.result`는 `unknown` 다음 `BLOCKED`, 기록하면서 임대는 `completed`로 닫힌다).
+  3. **같은 임대·같은 노드의 그 밖의 보고.** 회복이 아닌 보고(`PASS`·`FAIL`·다른 사유의 `BLOCKED`·증거가 붙은 보고·`stop_requested_at`이 있는 보고)는 `409 stale_lease`다. 회복 보고라도 뒤의 커밋 검증에서 거절되면 같다. 두 경우 모두 트랜잭션 전체가 되돌려지고, 그 뒤 스윕이 만료된 임대의 attempt를 `unknown`으로 내린다. 취소 요청이 있으면 위 "취소 요청된 attempt의 늦은 보고"대로 `error.cancelRequested = true`를 싣는다.
+
+  노드는 바뀌지 않는다: `stale_lease`는 여전히 끝 거절이고, 회복은 재전송이나 비일시 4xx 상한(3회)에 기대지 않고 한 번에 `reported`에 닿는다. 모델 13의 가드 `expiry_boundary_atomic`이 이 전이를 맡고, 끄면 변이 `qa_expiry_boundary_rejects_recovery`(Q4)가, 회복이 아닌 결과까지 받으면 변이 `qa_expiry_boundary_accepts_any`(Q6)가 반례를 낸다(`server-rs/crates/af-desk-db/src/qa_nodes_leases.rs` `report_qa_attempt_with_evidence_impl`).
 - **"취소 완료(`cancelled`)"의 세 경로.** (1) `queued`면 즉시, (2) `leased`(시작 전 임대)면 임대를 회수해 즉시(`started`는 거절), (3) `running`·`unknown`이면 노드가 프로세스를 끝내고 기기를 반납한 뒤 확인했을 때만 `cancelled`로 바꾼다(그 전까지는 `취소 요청됨`).
 
 ### 27.6 증거 저장
@@ -1670,7 +1681,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - `projects.materials`(`CapabilityId::ProjectsMaterials`, B1, `#1194`, §46.1): 정적 라우트 게이트 `GET /api/projects/**/materials` 및 `GET /api/projects/**/materials/**`.
   - `sessions.material_ref_guard`(`CapabilityId::SessionsMaterialRefGuard`, B3, `#1194`, §46.2): 공용 기존 전송 경로 5종(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `POST /api/orchestration/home/project-request`, `POST /api/bots/:id/messages`, `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`) 핸들러 조건 게이트(`materialRef` 지정 시에만 `503 capability_unavailable`; `materialRef` 미지정 일반 전송은 무영향).
   - `bots.result_checklists`(`CapabilityId::BotsResultChecklists`, B2, `#1194`, §46.3): 정적 라우트 게이트 `GET /api/bots/**/result-checklists/**` 및 `PATCH /api/bots/**/result-checklists/**`.
+- **철회 기억 복구 표지 (`#1420` 선택지 (가), §26.4, `NotBuilt == 0` 래칫 준수).** `bots.memory_restore_review`(`CapabilityId::BotsMemoryRestoreReview`)는 정적 라우트 게이트 `POST /api/bots/backups/memory-restore/preview`와 `POST /api/bots/backups/memory-restore/unforget`을 닫는다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며, 소유자 설정 `settings.json`의 `bots.memoryRestoreReview`가 `true`일 때만 `available`이다. Phase 2 화면이 나오기 전까지 클라이언트는 이 표지로 화면을 가린다.
 - **직접 API 런타임 표지 (`#1386`, `#1394`, §26.6, `NotBuilt == 0` 래칫 준수).** 직접 API 런타임마다 표지 id 하나를 `CapabilityId`에 등록한다: `providers.anthropic_messages`(`anthropic-messages`), `providers.openai_responses`(`openai-responses`), `providers.google_generate_content`(`google-generate-content`). 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `routes: []`다. 해당 하네스의 바인딩 저장과 모델 호출 시작은 표지가 `available`일 때만 허용한다. 바인딩 저장은 §26.6의 저장 순서 (2)에서 `503 capability_unavailable`로 거절하고, 모델 호출 시작은 §30.2 순서 3에서 닫는다. 표지는 서버 구현과 검증이 끝나고 전용 키 파일이 OS 키체인 마스터 키로 열려 있을 때만 `available`이 되며 키체인에 접근할 수 없거나 전용 파일을 복호화할 수 없으면 `reason: "missing_dependency"`다(§26.6). 소유자 `httpEndpointHosts` 등록은 소유자 설정이므로 표지 조건이 아니고 미등록은 §26.6의 `409 direct_api_host_not_allowed`다. `items`에 이 표지 id가 없거나 모르는 런타임 id이면 "없음"으로 닫는다(클라이언트 규칙).
+- **개인 대화 말투 제안 표지 (`#1082` Phase 1 선택지 (가), §47, `NotBuilt == 0` 래칫 준수).** `personal_assist.reply_style`(`CapabilityId::PersonalAssistReplyStyle`)을 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `/api/personal-assist/**`(모든 메서드)다. 계약과 네 클라이언트 화면이 출시되기 전에는 자동 노출하지 않으므로 설정값으로 켜는 경로가 없다. `items`에 이 id가 없으면 클라이언트는 기존 초안만 유지한다.
 
 ---
 
@@ -2412,7 +2425,113 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 47. 개인 대화 말투 제안 Phase 1 — 직접 예문 MVP 서버 계약 (`#1082` 선택지 (가))
+
+이 절은 `#1082`의 Phase 1 범위만 정한다. 서버가 허용된 신호만 집계하고, 규칙으로 제안 여부를 정하고, 한 기기에만 표시 권리를 주고, 사용자가 직접 입력한 예문만 저장한다. 화면 설계는 `#1401`이 다룬다.
+
+### 47.1 범위와 Phase 2 이연
+
+- **포함:** 신호 기록, 규칙 기반 제안 판정, 24시간 전역 상한, 기능별 7일 재노출 금지, 단일 기기 표시 권리, 소유자 전용 직접 예문 저장·삭제·철회.
+- **Phase 2로 미룸:** 메일 보낸편지함 커넥터 범위(목록 조회·선택 본문 분석 동의), AI 선택과 무추천·규칙·AI A/B 비교 실험, 웹·Mac·Android·iOS 4플랫폼 UI.
+- **하지 않음:** 메일·주소록·키 입력·그룹 기록 수집, 원문 저장, 발송 API 호출, 모델 호출. 추천 카드에서 발송하지 않는다.
+
+### 47.2 기능 표지와 접근 권한
+
+1. 표지는 §28의 `personal_assist.reply_style`(`CapabilityId::PersonalAssistReplyStyle`)이다. 기본 `disabled`이면 모든 `/api/personal-assist/**` 요청은 작업 없이 `503 capability_unavailable`(`reason: "disabled"`)이다. 핸들러도 같은 표지를 다시 확인한다.
+2. 표지가 `available`이어도 소유자 행위자(`desktop_owner:*`, `ssh_attach:*`)만 쓸 수 있다. 그 밖의 행위자(`mobile:*`, 봇, QA 노드 등)는 `403 owner_required`다.
+3. 판정 순서: 표지(503) → 소유자(403) → 본문 형식(400) → 값 검증(422) → 상태 충돌(404·409·410).
+
+### 47.3 HTTP 엔드포인트
+
+모든 식별자(`accountId`, `requestId`, `deviceId`, `suggestionId`, `exampleId`)는 앞뒤 공백을 지운 뒤 1–128자 영숫자·`-`·`_`·`.`·`:`만 허용한다. 위반은 `422 invalid_<필드>_id`다. 본문이 JSON 객체가 아니거나, 필수 문자열이 없거나 문자열이 아니거나, 표에 없는 필드가 있으면 `400 invalid_request`이며 0건을 바꾼다. 시각은 모두 서버 기준 Unix 밀리초다.
+
+| 메서드·경로 | 요청 | 성공 응답 | 오류 |
+|---|---|---|---|
+| `POST /api/personal-assist/signals` | `{accountId, requestId, taskKind:"personal_reply", outcome:"succeeded"\|"failed"\|"cancelled"}` | `200 {recorded, duplicate}` | `422 unsupported_task_kind`, `422 invalid_outcome` |
+| `POST /api/personal-assist/suggestions/evaluate` | `{accountId, deviceId, requestId}` | `200 {decision:"show", reused, suggestion}` 또는 `200 {decision:"none", reason}` | — |
+| `POST /api/personal-assist/suggestions/:id/shown` | `{deviceId}` | `200 {suggestion}` | `404 suggestion_not_found`, `409 suggestion_claimed_by_other_device`, `409 suggestion_closed`, `410 suggestion_expired` |
+| `POST /api/personal-assist/suggestions/:id/feedback` | `{action:"dismiss"\|"opt_out"}` | `200 {preferences}` | `422 invalid_action`, `404 suggestion_not_found`, `409 suggestion_closed`, `410 suggestion_expired` |
+| `GET /api/personal-assist/preferences?accountId=` | — | `200 {preferences}` | — |
+| `POST /api/personal-assist/preferences/opt-in` | `{accountId}` | `200 {preferences}` | — |
+| `GET /api/personal-assist/style?accountId=` | — | `200 {accountId, styleActive, examples}` | — |
+| `POST /api/personal-assist/style/examples` | `{accountId, text}` | `201 {example}` | `422 style_example_invalid_char`, `422 style_example_empty`, `422 style_example_too_long`, `400 secret_detected`, `422 secret_inspection_indeterminate`, `422 style_example_limit_reached` |
+| `DELETE /api/personal-assist/style/examples/:exampleId?accountId=` | — | `200 {deleted:true}` | `404 style_example_not_found` |
+| `POST /api/personal-assist/style/revoke` | `{accountId}` | `200 {revoked:true, deletedCount}` | — |
+
+- `suggestion`: `{suggestionId, accountId, feature:"reply_style", requestId, deviceId, status, completedCount, windowDays:7, claimedAtMs, leaseExpiresAtMs, shownAtMs}`. 카드 문구의 횟수는 `completedCount`(실제 집계)만 쓴다.
+- `preferences`: `{accountId, feature:"reply_style", optedOut, snoozedUntilMs, dismissedAtMs}`.
+- `example`: `{exampleId, accountId, text, createdAtMs}`.
+- 없는 경로·메서드는 `405 method_not_allowed`다.
+
+### 47.4 신호와 제안 규칙
+
+1. **신호.** `(accountId, requestId)`당 한 행이다. 같은 키의 재수신은 `recorded:false, duplicate:true`이며 아무것도 바꾸지 않는다. 완성 시각은 서버 수신 시각이다. 원문은 받지 않는다.
+2. **집계.** 서버 시각 `now` 기준 `(now-7일, now]`에 완성한 같은 계정의 서로 다른 `succeeded` 요청 수다. 실패·취소·중복·다른 계정은 세지 않는다.
+3. **판정 순서**(한 트랜잭션, `reason` 값):
+   1. 같은 `(accountId, reply_style, requestId)`에 이미 권리가 있으면, 같은 기기이고 열린 상태(`shown` 또는 만료 전 `reserved`)일 때만 같은 `suggestion`을 `reused:true`로 돌려준다. 그 밖은 `already_claimed`다.
+   2. 끄기 상태이면 `opted_out`.
+   3. 저장된 예문이 하나라도 있으면 `style_exists`.
+   4. 기준 요청이 그 계정의 `succeeded` 신호가 아니면 `unknown_request`.
+   5. `now < snoozedUntilMs`이거나 기준 요청 완성 시각이 `dismissedAtMs` 이하이면 `cooldown`.
+   6. 집계가 3 미만이면 `insufficient_signals`.
+   7. 같은 계정에서 `claimedAtMs > now-24시간`인 권리 중 `shownAtMs`가 있거나 만료 전 `reserved`인 것이 있으면 `daily_cap`.
+   8. 위를 모두 통과하면 `reserved` 권리를 만들고 `show`를 돌려준다. 예약 만료는 10분이다.
+4. **전역 상한.** 계정당 24시간에 제안 카드 1장이다. 표시 없이 만료된 예약은 상한에 넣지 않지만, 그 기준 요청은 다시 제안하지 않는다. 표시 없이 만료된 예약에 보낸 `feedback`은 `410 suggestion_expired`이며 아무것도 바꾸지 않는다. 따라서 그 예약은 상한을 쓰지 않는다.
+5. **나중에(`dismiss`).** 7일(`snoozedUntilMs = now + 7일`) 동안 숨긴다. 그 뒤에도 `dismissedAtMs` 뒤에 완성한 새 요청에서만 다시 판정한다.
+6. **끄기(`opt_out`).** `POST …/preferences/opt-in`을 부를 때까지 유지한다.
+7. **무효화.** 피드백은 해당 카드를 닫는다. 예문 저장과 철회는 그 계정의 열린 카드(`reserved`·`shown`)를 모두 `invalidated`로 바꾼다. 닫힌 카드의 `shown`·`feedback`은 `409 suggestion_closed`다.
+
+### 47.5 단일 기기 표시 권리
+
+- 판정과 권리 생성은 SQLite `BEGIN IMMEDIATE` 한 트랜잭션에서 한다. `(account_id, feature, request_id)` 유일 제약이 함께 막는다. 따라서 두 기기가 동시에 같은 기준 요청을 판정해도 권리는 정확히 1개다. 늦은 기기는 `already_claimed`를 받는다.
+- 권리를 가진 기기만 `shown`을 기록할 수 있다. 다른 기기는 `409 suggestion_claimed_by_other_device`, 만료된 예약은 `410 suggestion_expired`다. 표시 없이 만료된 예약의 `feedback`도 `410 suggestion_expired`다.
+
+### 47.6 직접 예문 말투 저장
+
+- 사용자가 직접 입력한 예문만 저장한다. 메일·대화 원문을 읽어 채우지 않는다.
+- NUL(`\0`)과 C0·C1 제어 문자는 거부한다(`422 style_example_invalid_char`). 줄바꿈 `\n`, 탭 `\t`, 복귀 `\r`만 허용한다.
+- 비밀값(토큰·키 등) 검사를 통과해야 저장한다. 비밀값이 보이면 `400 secret_detected`, 검사를 끝내지 못하면 `422 secret_inspection_indeterminate`이다. 어느 거부든 0행을 쓴다.
+- 앞뒤 공백을 지운 뒤 1–1000자(유니코드 문자 수)다. 계정당 최대 10개다. 상한 검사와 삽입은 한 `BEGIN IMMEDIATE` 트랜잭션이다.
+- 계정 범위 밖 예문은 보이지 않고 지울 수도 없다(`404 style_example_not_found`).
+- `revoke`는 그 계정의 예문 행을 즉시 모두 지운다(남는 행 0). 그 뒤 조회는 `styleActive:false`, `examples:[]`이고 말투 주입용 예문 조회는 "없음"을 돌려준다. 그룹·봇 공통 지침으로 전파하지 않는다.
+
+### 47.7 SQLite 불변식 (추가 전용 스키마, 기존 테이블 변경 0)
+
+| 테이블 | 키·제약 |
+|---|---|
+| `personal_assist_signals` | PK `(account_id, request_id)`, `task_kind IN ('personal_reply')`, `outcome IN ('succeeded','failed','cancelled')` |
+| `personal_assist_feature_prefs` | PK `(account_id, feature)`, `feature IN ('reply_style')`, `opted_out IN (0,1)` |
+| `personal_assist_exposures` | PK `suggestion_id`, UNIQUE `(account_id, feature, request_id)`, `status IN ('reserved','shown','dismissed','opted_out','invalidated')`, `evidence_count >= 0`, `lease_expires_at_ms > claimed_at_ms` |
+| `personal_assist_style_examples` | PK `example_id`, `length(text) BETWEEN 1 AND 1000` |
+
+### 47.8 검증
+
+- `af-desk-db` 단위 시험: 7일 경계, 24시간 상한, 7일 재노출 금지, 끄기 유지, 순차·동시(별도 연결 2개) 표시 권리, 예문 상한과 철회 뒤 0행, 제어 문자·비밀값 거부 뒤 0행, 만료 예약 `feedback` 거부와 상한 미사용.
+- `af-desk-server` `--lib` 시험: 기본 `disabled`의 `503`, 비소유자 `403`, HTTP 경로의 상한·두 기기 권리·피드백·예문 저장과 철회, `422 style_example_invalid_char`, `400 secret_detected`, 만료 예약 `feedback`의 `410`, `GET /style`의 공백 제거된 `accountId`. CI Stage 8은 `routes_personal_assist::tests::` 필터로 이 시험을 돈다.
+- 실기기, 4플랫폼 화면, 실제 계정 재생은 이 절의 검증 범위가 아니다(`#1082` 남은 수락 항목).
+
+---
+
 ## 변경 기록
+
+### 2026-12-17, 설계 변경 (§47 개인 대화 말투 제안 Phase 1 직접 예문 MVP와 §28 `personal_assist.reply_style` 표지, `#1082` 선택지 (가))
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §47을 더했다: 신호 기록, 규칙 판정 순서, 계정당 24시간 1장, `dismiss` 7일·`opt_out` 유지, `BEGIN IMMEDIATE` 단일 기기 표시 권리, 직접 예문 저장(1–1000자, 최대 10개)과 철회 시 즉시 삭제, HTTP 10개 경로와 오류 코드, SQLite 4개 테이블 불변식. §28에 `personal_assist.reply_style`(기본 `disabled`, `/api/personal-assist/**`)을 더했다. 메일 보낸편지함 커넥터, AI A/B 실험, 4플랫폼 UI는 Phase 2로 미룬다 | 자동 노출 전에 빈도 제한·중복 노출 방지·철회를 서버 계약으로 먼저 고정하려고(`#1082` 선택지 (가)) | `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`, `app/apps/web` 생성 계약 |
+| 2 | §47.3·§47.6에 예문의 NUL·제어 문자 거부(`422 style_example_invalid_char`)와 비밀값 거부(`400 secret_detected`)를 더했다. §47.3·§47.4·§47.5에 표시 없이 만료된 예약의 `feedback`을 `410 suggestion_expired`로 거부하는 규칙을 더했다 | 예문은 말투 주입에 다시 쓰이므로 숨은 문자와 비밀값을 저장하지 않으려고. 만료 카드의 `feedback`이 24시간 상한을 쓰지 않게 하려고 | `af-desk-db`, `af-desk-server` |
+
+### 2026-12-17, 설계 변경 (§26.4 철회 기억 복원 미리보기·소유자 항목별 복구, §28 `bots.memory_restore_review`, `#1420` 선택지 (가))
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.4에 "철회 기억의 복원 미리보기와 소유자 항목별 복구"를 더했다. 오프라인 복원의 기본은 묘비 전부 보존·되살림 0건으로 그대로 둔다. 읽기 전용 미리보기 `POST /api/bots/backups/memory-restore/preview`(비밀 가림 미리보기, DB·백업 무변경)와 소유자 명시 허용 목록 복구 `POST /api/bots/backups/memory-restore/unforget`(한 트랜잭션, 고른 항목만 묘비 해제, 하나라도 부적격이면 전체 거절)을 정했다. §28에 표지 `bots.memory_restore_review`(기본 `disabled`, 설정 `bots.memoryRestoreReview`로만 열림)를 더했다 | 백업에 남은 철회 기억을 소유자가 보고 항목별로만 되살리게 하되, 기본 철회 유지와 소유자 전용 경계를 약하게 하지 않으려고(`#817` 후속). Phase 2 화면은 이 개정에 포함하지 않는다 | `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`, 생성 TS 계약 |
+
+### 2026-12-17, 설계 변경 (§27.5 만료 경계의 회복 보고를 한 트랜잭션으로 — 모델 13 `expiry_boundary_atomic`, `#1435` 선택지 (가))
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §27.5 "노드 사망과 재시작"에 "만료 경계의 회복 보고"를 더했다. 스윕 전 `running`에 닿은 회복 `BLOCKED(interrupted)`가 커밋 시점에 만료됐으면, 서버는 한 트랜잭션에서 `unknown`·`expired`로 내린 뒤 회복 예외를 적용해 `reported`로 기록한다. 회복이 아닌 보고는 그대로 `409 stale_lease`다. 만료 확인은 커밋 시각과 `qa_attempts` 쓰기 직전 시각 두 번이며 둘 다 같은 판정을 한다. 다른 임대·다른 노드·`nodeId` 없음은 만료 판정 전에 거절하고 attempt를 내리지 않는다. 모델 13을 먼저 고쳤다: 가드 `expiry_boundary_atomic`, 변이 `qa_expiry_boundary_rejects_recovery`(Q4)·`qa_expiry_boundary_accepts_any`(Q6) | 경계에서 `409 stale_lease`를 받은 노드가 저널을 닫아 attempt가 `unknown`에 남았다(Q4). 노드 변경 없이 서버만 고치는 선택지 (가) | `af-desk-db`(`qa_nodes_leases.rs`), `design/model`(`qa_lease_model`) |
 
 ### 2026-12-17, 설계 변경 (§27.5 취소 요청된 attempt의 늦은 보고 뒤 `cancel-ack` — 모델 13 `stale_report_acks_cancel`, `#1460`)
 

@@ -236,9 +236,7 @@ test("DS2 Web settings surfaces and shared spacing utilities follow :root --s*u 
 
   const readProviders = () =>
     page.evaluate(() => {
-      const header = document.querySelector(
-        '[data-testid="provider-accounts-section"] .card > div > div',
-      );
+      const header = document.querySelector('[data-testid="settings-account-actions"]');
       const row = document.querySelector('[data-testid="failover-chain-section"] .card > div');
       const headerCs = header ? getComputedStyle(header) : null;
       const rowCs = row ? getComputedStyle(row) : null;

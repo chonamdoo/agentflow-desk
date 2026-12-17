@@ -191,6 +191,8 @@ pub enum PrMergeable {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<(String, String)>,
     pub number: u64,
     pub url: String,
     pub state: PrState,

@@ -1481,3 +1481,220 @@ fn clipped_json_does_not_erase_prior_goal_across_compaction() {
         assert!(body.len() <= CONVERSATION_SUMMARY_MAX_BYTES);
     }
 }
+
+#[test]
+fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
+    let db = short_conversation_with_approval();
+    let load = || super::load_live_open_item_refs(&db, "bot-recent-open", "conv-short", 4).unwrap();
+    let old = load();
+    let keep = "Constraint: Keep key K because old saves depend on it";
+    let reject = "Constraint: Do not retry migration M because legacy readers fail";
+    let paired = |summary: &str| {
+        let entries = parse_structured_checkpoint(summary).constraints_and_decisions;
+        [keep, reject]
+            .iter()
+            .all(|pair| entries.iter().any(|entry| entry.contains(pair)))
+    };
+    let message = |seq, role: &str, content: &str| CompactionMessage {
+        seq,
+        role: role.to_owned(),
+        content: content.to_owned(),
+        tool_events: vec![],
+    };
+    let mut messages = vec![message(1, "user", keep), message(2, "user", reject)];
+    messages.push(message(
+        3,
+        "user",
+        "Constraint: 저장 키 확인용 password=private-sample-value",
+    ));
+    for (seq, role, kind, has_result) in [
+        (4, "assistant", "tool_use", false),
+        (5, "tool", "tool_result", true),
+    ] {
+        let mut item = message(seq, role, "이전 저장 키 검사");
+        item.tool_events.push(CompactionToolEvent {
+            call_id: Some("read_key".into()),
+            kind: kind.into(),
+            tool_name: "read_file".into(),
+            status: if has_result { "succeeded" } else { "pending" }.into(),
+            error_code: None,
+            file_location: None,
+            has_result,
+        });
+        messages.push(item);
+    }
+    assert_eq!(adjust_cutoff_for_tool_pair_boundary(&messages, 5), 4);
+    for seq in 6..100 {
+        messages.push(message(
+            seq,
+            "assistant",
+            &format!("기록 {seq} {}", "다음 작업 ".repeat(16)),
+        ));
+    }
+    let first = compact_structured_checkpoint(None, &messages, None, 8192).render_bounded(8192);
+    assert!(paired(&first));
+    assert!(first.contains("저장 키 확인용") && first.contains("[REDACTED"));
+    assert!(!first.contains("private-sample-value"));
+    assert!(!paired(
+        &first.replace(" because old saves depend on it", "")
+    ));
+    assert!(!paired(
+        &first
+            .replace("old saves depend on it", "TEMP_REASON")
+            .replace("legacy readers fail", "old saves depend on it")
+            .replace("TEMP_REASON", "legacy readers fail")
+    ));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE bot_approvals SET status='approved' WHERE approval_id='appr-recent-3'",[])?;
+        conn.execute("INSERT INTO bot_approvals (approval_id,bot_id,run_id,action_id,action_class,reversible,tainted,payload_sha256,policy_epoch,status,created_at,expires_at)
+            SELECT 'appr-new',bot_id,run_id,'act-new',action_class,reversible,tainted,payload_sha256,policy_epoch,'pending',1003,expires_at FROM bot_approvals WHERE approval_id='appr-recent-3'",[])?;
+        conn.execute("INSERT INTO bot_chat_messages (message_id,conversation_id,bot_id,seq,role,content,linked_approval_id,created_at)
+            VALUES ('sm-new','conv-short','bot-recent-open',3,'assistant','PRIVATE_BODY','appr-new',1003)",[])?;
+        Ok(())
+    }).unwrap();
+    let next = compact_structured_checkpoint(
+        Some(&first),
+        &[message(100, "assistant", "작업이 끝났습니다")],
+        None,
+        8192,
+    );
+    let second = next.render_bounded(8192);
+    assert!(paired(&second));
+    let fresh = load();
+    let check = |items: &[LiveOpenItemRef], summary: &str| {
+        let handoff = render_handoff_summary_block(items, summary);
+        handoff.contains("approval appr-new (msg #3): state=pending")
+            && handoff.contains("approval appr-recent-3 (msg #2): state=approved")
+            && handoff.matches("state=pending").count() == 1
+            && !handoff.contains("PRIVATE_BODY")
+    };
+    assert_eq!(old.len(), 1);
+    assert_eq!(fresh.len(), 2);
+    assert!(!check(&old, &first));
+    let mut stale = fresh.clone();
+    stale.extend(old);
+    assert!(!check(&stale, &second));
+    assert!(check(&fresh, &first));
+    assert!(check(&fresh, &second));
+    let inside_korean = second
+        .char_indices()
+        .find(|(_, c)| ('가'..='힣').contains(c))
+        .expect("Korean checkpoint text")
+        .0
+        + 1;
+    assert!(!second.is_char_boundary(inside_korean));
+    for limit in [0, 1, 127, 255, 511, inside_korean, 8192] {
+        let bounded = next.render_bounded(limit);
+        assert!(!bounded.contains("private-sample-value"));
+        assert!(bounded.len() <= limit);
+        assert!(inspect_text_clean(&bounded).is_ok());
+    }
+    eprintln!(
+        "bytes {} -> {} -> {}, K/old saves + !M/legacy readers, pending X -> Y, rejected missing/swapped/stale",
+        messages.iter().map(|m| m.content.len()).sum::<usize>(),
+        first.len(),
+        second.len()
+    );
+}
+
+#[test]
+fn recent_user_correction_survives_two_bounded_handoffs() {
+    let message = |seq, role: &str, content: &str| CompactionMessage {
+        seq,
+        role: role.to_owned(),
+        content: content.to_owned(),
+        tool_events: vec![],
+    };
+    let goal = "보고서의 표를 고쳐 줘";
+    let correction = "정정할게. 첫 표가 아니라 세 번째 표야";
+    let original = [
+        message(1, "user", goal),
+        message(
+            2,
+            "assistant",
+            "Decision: rewrite the first table with a detailed comparison of the previous and current results.",
+        ),
+    ];
+    let first = compact_structured_checkpoint(None, &original, None, 8192).render_bounded(8192);
+    assert!(first.contains("[decision #2]"));
+    let revised = [message(3, "user", correction)];
+    let full = compact_structured_checkpoint(Some(&first), &revised, None, 8192);
+    let budget = full.render_bounded(8192).len() - 1;
+    assert!(full.render_bounded(8192).contains(correction));
+    let second = compact_structured_checkpoint(Some(&first), &revised, None, budget);
+    let handoff = second.render_bounded(budget);
+    assert!(handoff.contains(correction), "{handoff}");
+    assert!(handoff.contains(goal));
+    assert!(handoff.contains("[decision #2]"));
+    assert_eq!(second, full);
+    assert!(handoff.len() <= budget);
+    let third = compact_structured_checkpoint(
+        Some(&handoff),
+        &[message(4, "assistant", "reading the working copy")],
+        None,
+        budget,
+    );
+    assert_eq!(third.watermark_seq, 4);
+    let last = third.render_bounded(budget);
+    assert_eq!(last.matches(correction).count(), 1);
+    assert!(last.contains(goal));
+    assert!(last.len() <= budget);
+}
+
+#[test]
+fn explicit_correction_has_priority_only_over_ordinary_notes() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.constraints_and_decisions.extend([
+        "[user #2] 기존 변경은 반드시 유지".to_string(),
+        "[decision #9] first draft".to_string(),
+        "[decision #11] updated after correction".to_string(),
+    ]);
+    cp.current_state_and_evidence.extend([
+        "[failure #4] failed to read input".to_string(),
+        "[user #10] 정정: 두 번째 표야".to_string(),
+    ]);
+    let budget = cp.render_raw(true).len();
+    let mut extra = cp.clone();
+    extra
+        .current_state_and_evidence
+        .push("[user #12] 좋아 진행해".to_string());
+    let handoff = extra.render_bounded(budget);
+    assert_eq!(super::parse_structured_checkpoint(&handoff), cp);
+    let tighter = cp.render_bounded(budget - 1);
+    assert!(!tighter.contains("[user #10]"));
+    assert!(tighter.contains("[failure #4]"));
+    assert_eq!(
+        super::parse_structured_checkpoint(&tighter).constraints_and_decisions,
+        cp.constraints_and_decisions
+    );
+}
+
+#[test]
+fn mere_acknowledgement_keeps_the_decision_and_its_reason() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.goal.push("[user #1] 보고서의 표를 고쳐 줘".to_string());
+    let reason = "[decision #2] keep table A because it includes the baseline";
+    cp.constraints_and_decisions.push(reason.to_string());
+    cp.current_state_and_evidence
+        .push("[user #3] 좋아 진행해".to_string());
+    let budget = cp.render_bounded(8192).len() - 1;
+    let compacted = cp.render_bounded(budget);
+    assert!(compacted.contains(reason), "{compacted}");
+    assert!(compacted.len() <= budget);
+}
+
+#[test]
+fn unrelated_correction_cannot_invalidate_database_and_cache_reasons() {
+    let mut cp = super::StructuredCheckpoint::default();
+    cp.goal.push("[user #1] 보고서 작성".to_string());
+    cp.constraints_and_decisions.extend([
+        "[decision #2] choose PostgreSQL because we need transactions".to_string(),
+        "[decision #5] cache static files because they rarely change".to_string(),
+    ]);
+    cp.current_state_and_evidence
+        .push("[user #6] 정정: 파일 이름은 report_v2.md야".to_string());
+    let budget = cp.render_bounded(8192).len() - 1;
+    let handoff = cp.render_bounded(budget);
+    assert!(handoff.len() <= budget);
+    assert_eq!(super::parse_structured_checkpoint(&handoff), cp);
+}

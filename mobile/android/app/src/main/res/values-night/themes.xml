@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.AgentFlow" parent="android:Theme.Material.NoActionBar">
+    <bool name="agentflow_light_bars">false</bool>
+    <style name="Theme.AgentFlow" parent="Theme.AgentFlow.Bars">
         <item name="android:windowBackground">#07090F</item>
-        <item name="android:statusBarColor">#07090F</item>
-        <item name="android:navigationBarColor">#07090F</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">@bool/agentflow_light_bars</item>
     </style>
 </resources>

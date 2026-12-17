@@ -365,6 +365,89 @@ pub fn rearm_qa_leases_on_conn(conn: &Connection) -> Result<usize, DbError> {
     Ok(updated)
 }
 
+fn expire_active_qa_lease_on_conn(
+    conn: &Connection,
+    now: &str,
+    lease_id: &str,
+) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE qa_job_leases
+         SET state = 'expired', released_at = COALESCE(released_at, ?1)
+         WHERE lease_id = ?2 AND state = 'active'",
+        params![now, lease_id],
+    )?;
+    Ok(())
+}
+
+fn demote_expired_running_attempt_on_conn(
+    conn: &Connection,
+    now: &str,
+    (request_id, platform, attempt): (&str, &str, i64),
+    (project_id, af_run, card_key): (&str, &str, &str),
+) -> Result<bool, DbError> {
+    let changed = conn.execute(
+        "UPDATE qa_attempts
+         SET state = 'unknown',
+             verdict = 'unknown',
+             code = 'lease_expired',
+             reason_code = 'interrupted',
+             lease_expires_mono_ms = NULL,
+             updated_at = ?1
+         WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4 AND state = 'running'",
+        params![now, request_id, platform, attempt],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    append_event_on_conn(
+        conn,
+        None,
+        "qa.result",
+        &json!({
+            "requestId": request_id,
+            "projectId": project_id,
+            "afRun": af_run,
+            "cardKey": card_key,
+            "platform": platform,
+            "attempt": attempt,
+            "status": "unknown",
+            "code": "lease_expired",
+            "reasonCode": "interrupted",
+            "failedStep": Value::Null,
+            "isAfRunDone": false,
+        }),
+    )?;
+    Ok(true)
+}
+
+fn expire_running_recovery_attempt_on_conn(
+    conn: &Connection,
+    now: &str,
+    row: &AttemptCommitRow,
+    req: &RequestCommitRow,
+) -> Result<(), DbError> {
+    if let Some(lid) = row.lease_id.as_deref() {
+        expire_active_qa_lease_on_conn(conn, now, lid)?;
+    }
+    let demoted = demote_expired_running_attempt_on_conn(
+        conn,
+        now,
+        (row.request_id.as_str(), row.platform.as_str(), row.attempt),
+        (
+            req.project_id.as_str(),
+            req.af_run.as_str(),
+            req.card_key.as_str(),
+        ),
+    )?;
+    if !demoted {
+        return Err(DbError::Conflict {
+            code: "stale_lease",
+            message: "QA attempt lease has expired".to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn sweep_expired_qa_leases_on_conn(
     conn: &Connection,
     current_mono_ms: i64,
@@ -401,12 +484,7 @@ pub(crate) fn sweep_expired_qa_leases_on_conn(
         let mut expired_running = 0usize;
         for (req_id, plat, att, state, lease_id, stop_req, project_id, af_run, card_key) in rows {
             if let Some(lid) = lease_id.as_deref() {
-                tx.execute(
-                    "UPDATE qa_job_leases
-                     SET state = 'expired', released_at = COALESCE(released_at, ?1)
-                     WHERE lease_id = ?2 AND state = 'active'",
-                    params![now, lid],
-                )?;
+                expire_active_qa_lease_on_conn(tx, &now, lid)?;
             }
             if state == "leased" {
                 let next_state = if stop_req.is_some() {
@@ -429,39 +507,15 @@ pub(crate) fn sweep_expired_qa_leases_on_conn(
                 if changed == 1 {
                     expired_pre_start += 1;
                 }
-            } else if state == "running" {
-                let changed = tx.execute(
-                    "UPDATE qa_attempts
-                     SET state = 'unknown',
-                         verdict = 'unknown',
-                         code = 'lease_expired',
-                         reason_code = 'interrupted',
-                         lease_expires_mono_ms = NULL,
-                         updated_at = ?1
-                     WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4 AND state = 'running'",
-                    params![now, req_id, plat, att],
-                )?;
-                if changed == 1 {
-                    expired_running += 1;
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "qa.result",
-                        &json!({
-                            "requestId": req_id,
-                            "projectId": project_id,
-                            "afRun": af_run,
-                            "cardKey": card_key,
-                            "platform": plat,
-                            "attempt": att,
-                            "status": "unknown",
-                            "code": "lease_expired",
-                            "reasonCode": "interrupted",
-                            "failedStep": Value::Null,
-                            "isAfRunDone": false,
-                        }),
-                    )?;
-                }
+            } else if state == "running"
+                && demote_expired_running_attempt_on_conn(
+                    tx,
+                    &now,
+                    (req_id.as_str(), plat.as_str(), att),
+                    (project_id.as_str(), af_run.as_str(), card_key.as_str()),
+                )?
+            {
+                expired_running += 1;
             }
         }
         Ok((expired_pre_start, expired_running))
@@ -2685,6 +2739,15 @@ impl DeskDb {
                         message: "QA attempt report requires an active lease".to_string(),
                     });
                 };
+                if row.lease_id.as_deref() == Some(supplied_lid)
+                    && row.leased_by_node_id.is_some()
+                    && parsed.node_id.as_deref() != row.leased_by_node_id.as_deref()
+                {
+                    return Err(DbError::Forbidden {
+                        code: "lease_owner_mismatch",
+                        message: "Lease belongs to a different QA node".to_string(),
+                    });
+                }
 
                 let req = load_request_for_commit(tx, &row.request_id)?;
                 let is_reported_replay = row.state == "reported";
@@ -2697,13 +2760,43 @@ impl DeskDb {
                     !is_reported_replay,
                 )?;
 
-                let interrupted_recovery = row.state == "unknown"
-                    && row.lease_id.as_deref() == Some(supplied_lid)
+                let recovery_report = row.lease_id.as_deref() == Some(supplied_lid)
                     && row.stop_requested_at.is_none()
                     && parsed.verdict_raw.as_deref() == Some("BLOCKED")
                     && parsed.code.as_deref() == Some("interrupted")
                     && parsed.reason_code.as_deref() == Some("interrupted")
                     && !has_evidence_metadata;
+                let expired_running_recovery = recovery_report
+                    && row.state == "running"
+                    && match (row.lease_id.as_deref(), row.leased_by_node_id.as_deref()) {
+                        (Some(active_lid), Some(owner)) => !verify_active_lease_unexpired_at_commit(
+                            tx,
+                            &row,
+                            active_lid,
+                            owner,
+                            commit_mono,
+                        )?,
+                        _ => false,
+                    };
+                let row = if expired_running_recovery {
+                    expired_at_commit = true;
+                    expired_sweep_mono = commit_mono;
+                    expire_running_recovery_attempt_on_conn(tx, &now, &row, &req)?;
+                    find_attempt_for_lease_action(
+                        tx,
+                        Some(row.request_id.as_str()),
+                        Some(row.platform.as_str()),
+                        Some(row.attempt),
+                        None,
+                    )?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "qa_attempt_not_found",
+                        message: "No matching QA attempt".to_string(),
+                    })?
+                } else {
+                    row
+                };
+                let interrupted_recovery = row.state == "unknown" && recovery_report;
                 let owner_node = if is_reported_replay || interrupted_recovery {
                     let lease_state = if interrupted_recovery { "expired" } else { "completed" };
                     let lease_owner: Option<String> = tx
@@ -2924,10 +3017,13 @@ impl DeskDb {
                     )? {
                         expired_at_commit = true;
                         expired_sweep_mono = pre_update_mono;
-                        return Err(DbError::Conflict {
-                            code: "stale_lease",
-                            message: "QA attempt lease has expired".to_string(),
-                        });
+                        if !(recovery_report && row.state == "running") {
+                            return Err(DbError::Conflict {
+                                code: "stale_lease",
+                                message: "QA attempt lease has expired".to_string(),
+                            });
+                        }
+                        expire_running_recovery_attempt_on_conn(tx, &now, &row, &req)?;
                     }
                 }
 
@@ -3010,7 +3106,7 @@ impl DeskDb {
                 }
                 Ok((row.request_id, row.platform, row.attempt))
             });
-            if expired_at_commit {
+            if expired_at_commit && tx_res.is_err() {
                 let _ = sweep_expired_qa_leases_on_conn(conn, expired_sweep_mono);
             }
             let (rid, plat, att) = tx_res?;

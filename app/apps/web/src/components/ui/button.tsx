@@ -12,6 +12,7 @@ const buttonVariants = cva("", {
       default: `${STYLED_BUTTON_BASE} bg-action text-action-ink shadow-[var(--lift-1)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)]`,
       action: `${STYLED_BUTTON_BASE} bg-action text-action-ink shadow-[var(--lift-1)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)]`,
       outline: `${STYLED_BUTTON_BASE} border-line-2 bg-s1 text-fg shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:-translate-y-px hover:bg-s2 hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] aria-expanded:bg-s2 aria-expanded:text-fg`,
+      field: `${STYLED_BUTTON_BASE} button-field text-fg shadow-none hover:bg-s2 aria-expanded:bg-s2`,
       secondary: `${STYLED_BUTTON_BASE} bg-s2 text-fg shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2),var(--lift-1)] hover:-translate-y-px hover:bg-s3 hover:shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_var(--line-2),var(--lift-2)] aria-expanded:bg-s3 aria-expanded:text-fg`,
       ghost: `${STYLED_BUTTON_BASE} bg-transparent text-fg3 shadow-none hover:bg-s2 hover:text-fg aria-expanded:bg-s2 aria-expanded:text-fg`,
       destructive: `${STYLED_BUTTON_BASE} bg-[color-mix(in_oklch,var(--failed)_14%,transparent)] text-failed shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed)_38%,transparent)] hover:-translate-y-px hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] focus-visible:border-failed/40 focus-visible:ring-failed/30`,

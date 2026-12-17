@@ -36,8 +36,10 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerUsage
-import com.agentflow.mobile.core.model.LimitLevel
-import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.SubscriptionLimit
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -49,7 +51,10 @@ import com.agentflow.mobile.ui.components.ComposerContextButton
 import com.agentflow.mobile.ui.components.ComposerUsageScope
 import com.agentflow.mobile.ui.components.ComposerUsageSource
 import com.agentflow.mobile.ui.components.ComposerUsageState
-import com.agentflow.mobile.ui.components.remainingLimit
+import com.agentflow.mobile.ui.components.MobileMenuActions
+import com.agentflow.mobile.ui.components.SubscriptionLinks
+import com.agentflow.mobile.ui.components.SubscriptionStrip
+import com.agentflow.mobile.ui.components.remainingLabel
 import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -63,6 +68,7 @@ import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -121,15 +127,70 @@ class UnifiedChatComposerReplySpecTest {
     }
 
     @Test
-    fun subscriptionRemainingUsesOnlyCurrentValidWindows() {
-        val row = LimitWindowRow("주간", 32, LimitLevel.OK, null, false)
-        assertEquals(68, remainingLimit(row))
-        assertEquals(0, remainingLimit(row.copy(usedPercent = 100)))
-        assertEquals(100, remainingLimit(row.copy(usedPercent = 0)))
-        assertEquals(null, remainingLimit(row.copy(stale = true)))
-        for (invalid in listOf(null, -1, 101)) {
-            assertEquals(null, remainingLimit(row.copy(usedPercent = invalid)))
+    fun drawerShowsZeroAndDistinguishesMissingEmptyErrorAndExpiredLimits() {
+        val row = SubscriptionLimit("future", "a", "Future", null, "account", "available", 0, null, null, null)
+        var state by mutableStateOf<Loadable<List<SubscriptionLimit>?>>(Loadable.Loaded(listOf(row)))
+        var retry = false
+        var report = false
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(296.dp)) {
+                    SubscriptionStrip(state, onReport = { report = true }, onRetry = { retry = true })
+                }
+            }
         }
+        composeRule.onNodeWithText("Future").assertIsDisplayed()
+        composeRule.onNodeWithText("0% 남음").assertIsDisplayed()
+        composeRule.runOnIdle {
+            state = Loadable.Loaded(listOf(row.copy(accountLabel = "A"), row.copy(accountId = "b", accountLabel = "B")))
+        }
+        composeRule.onNodeWithText("Future · A").assertIsDisplayed()
+        composeRule.onNodeWithText("Future · B").assertIsDisplayed()
+        composeRule.runOnIdle { state = Loadable.Loaded(listOf(row.copy(state = "expired"))) }
+        composeRule.onNodeWithText("만료").assertIsDisplayed()
+        composeRule.onNodeWithText("0% 남음").assertDoesNotExist()
+        composeRule.runOnIdle { state = Loadable.Loaded(null) }
+        composeRule.onNodeWithText("구독 요약 미지원").assertIsDisplayed()
+        composeRule.runOnIdle { state = Loadable.Loaded(emptyList()) }
+        composeRule.onNodeWithText("구독 계정 없음").assertIsDisplayed()
+        composeRule.runOnIdle { state = Loadable.Failed("한도 조회 실패") }
+        composeRule.onNodeWithText("조회 실패 · 재시도").performClick()
+        composeRule.runOnIdle { assertTrue(retry) }
+        composeRule.onNodeWithText("내 사용량").performClick()
+        composeRule.runOnIdle { assertTrue(report) }
+        for (invalid in listOf(null, -1, 101)) {
+            assertEquals("미확인", row.copy(remainingPercent = invalid).remainingLabel())
+        }
+        assertEquals("갱신 필요", row.copy(state = "stale").remainingLabel())
+        assertEquals("미집계", row.copy(state = "unmetered").remainingLabel())
+    }
+
+    @Test
+    fun drawerRetainsTheSelectedAccountOnRefreshAndForgetsItOnHostChange() {
+        val host = HostProfile("one", "A", "http://127.0.0.1", transportKind = TailscaleTransportKind.LAN_FALLBACK)
+        var active by mutableStateOf(host)
+        val account = SubscriptionLimit("future", "a", "Future", null, "account", "available", 23, null, null, null)
+        val local = account.copy(accountId = "default", source = "host", accountLabel = " ")
+        val rows = MutableStateFlow(Loadable.Loaded(listOf(local, account)))
+        val other = MutableStateFlow(Loadable.Loaded(listOf(local.copy(remainingPercent = 91))))
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                SubscriptionLinks(MobileMenuActions(active, {}, {}, {}, {}, {}) {
+                    if (it == host) rows else other
+                }) {}
+            }
+        }
+        composeRule.onNodeWithText("Future · 기본 연결").performClick()
+        composeRule.onNodeWithText("기본 연결").assertIsDisplayed()
+        composeRule.runOnIdle {
+            rows.value = Loadable.Loaded(listOf(account, local.copy(accountLabel = "Studio", remainingPercent = 63)))
+        }
+        composeRule.onNodeWithText("Studio").assertIsDisplayed()
+        composeRule.onNodeWithText("전체 사용량 리포트").assertIsDisplayed()
+        composeRule.runOnIdle { active = host.copy(id = "two", pairedAtEpochMs = 9) }
+        composeRule.onNodeWithText("전체 사용량 리포트").assertDoesNotExist()
+        composeRule.onNodeWithText("91% 남음").assertIsDisplayed()
+        composeRule.onNodeWithText("63% 남음").assertDoesNotExist()
     }
 
     @Test

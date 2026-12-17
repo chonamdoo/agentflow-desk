@@ -50,11 +50,13 @@ pub enum IconName {
     Link,
     Trash,
     Calendar,
+    History,
+    Dots,
     Download,
 }
 
 impl IconName {
-    pub const ALL: [IconName; 38] = [
+    pub const ALL: [IconName; 40] = [
         IconName::Home,
         IconName::Folder,
         IconName::Settings,
@@ -92,6 +94,8 @@ impl IconName {
         IconName::Link,
         IconName::Trash,
         IconName::Calendar,
+        IconName::History,
+        IconName::Dots,
         IconName::Download,
     ];
 
@@ -144,6 +148,8 @@ impl IconName {
             IconName::Link => "icons/link.svg",
             IconName::Trash => "icons/trash.svg",
             IconName::Calendar => "icons/calendar.svg",
+            IconName::History => "icons/history.svg",
+            IconName::Dots => "icons/dots.svg",
             IconName::Download => "icons/download.svg",
         }
     }
@@ -189,8 +195,42 @@ impl IconName {
             IconName::Link => include_bytes!("../../../assets/icons/link.svg"),
             IconName::Trash => include_bytes!("../../../assets/icons/trash.svg"),
             IconName::Calendar => include_bytes!("../../../assets/icons/calendar.svg"),
+            IconName::History => include_bytes!("../../../assets/icons/history.svg"),
+            IconName::Dots => include_bytes!("../../../assets/icons/dots.svg"),
             IconName::Download => include_bytes!("../../../assets/icons/download.svg"),
         }
+    }
+}
+
+pub(crate) fn provider_mark(id: &str, size: f32) -> gpui::AnyElement {
+    use crate::theme::type_scale;
+    use gpui::IntoElement;
+    macro_rules! logo {
+        ($kind:ident,$name:literal) => {{
+            static IMAGE: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+                Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::$kind,
+                    include_bytes!(concat!(
+                        "../../../../../design/ui/agentflow/assets/brands/",
+                        $name
+                    ))
+                    .to_vec(),
+                ))
+            });
+            gpui::img(Arc::clone(&IMAGE))
+                .size(px(size))
+                .into_any_element()
+        }};
+    }
+    match id {
+        "claude" => logo!(Png, "Claude.png"),
+        "agy" => logo!(Png, "AGY.png"),
+        "codex" => logo!(Webp, "Codex.webp"),
+        "gemini" => logo!(Png, "Gemini.png"),
+        _ => div()
+            .text_size(px(type_scale::XS2))
+            .child(id.chars().take(1).collect::<String>().to_uppercase())
+            .into_any_element(),
     }
 }
 

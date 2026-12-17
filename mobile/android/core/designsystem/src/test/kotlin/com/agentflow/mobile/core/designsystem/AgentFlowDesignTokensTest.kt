@@ -5,12 +5,13 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.backHeaderMinHeight
 import com.agentflow.mobile.core.designsystem.components.bottomSheetDragHandleColor
-import com.agentflow.mobile.core.designsystem.components.dockBottomPadding
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContainerColor
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
 import com.agentflow.mobile.core.designsystem.components.secondaryActionContainerColor
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDrawerMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDuration
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
@@ -33,6 +34,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentFlowDesignTokensTest {
+
+    @Test
+    fun drawerUsesSharedSidebarColorsAndLeavesRoomForDismissalOnNarrowScreens() {
+        assertEquals(Color(0xFFF6F8FB), AgentFlowLightColors.menuBackground)
+        assertEquals(Color(0xFF161C26), AgentFlowDarkColors.menuBackground)
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(360.dp))
+        assertEquals(300.dp, AgentFlowDrawerMetrics.widthFor(740.dp))
+        assertEquals(275.2f, AgentFlowDrawerMetrics.widthFor(320.dp).value, 0.01f)
+    }
 
     @Test
     fun enforcesNeutralPrimaryBlueAccentAndDistinctRefusalVsFailedTokens() {
@@ -64,6 +74,16 @@ class AgentFlowDesignTokensTest {
                 "Expected >= 4.5:1 user bubble contrast (isDark=${palette.isDark})",
                 wcagContrast(palette.userBubbleInk, palette.userBubble) >= 4.5,
             )
+        }
+    }
+
+    @Test
+    fun menuScrimKeepsSystemIconsVisibleOverTheExposedActivity() {
+        for (palette in listOf(AgentFlowDarkColors, AgentFlowLightColors)) {
+            val scrim = palette.menuScrim
+            val backdrop = blendOver(scrim, palette.bg, scrim.alpha)
+            val navigationIcon = if (palette.isDark) Color.White else Color(0xFF666666)
+            assertTrue(wcagContrast(navigationIcon, backdrop) >= 3.0)
         }
     }
 
@@ -217,9 +237,7 @@ class AgentFlowDesignTokensTest {
         assertEquals(62.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 740))
         assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 844))
         assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 800, screenHeightDp = 740))
-        assertEquals(14.dp, dockBottomPadding(0.dp))
-        assertEquals(14.dp, dockBottomPadding(10.dp))
-        assertEquals(24.dp, dockBottomPadding(24.dp))
+        assertEquals(12.dp, AgentFlowDockMetrics.bottomGap)
     }
 
     @Test

@@ -1,81 +1,83 @@
-import AgentFlowDomain
 import Foundation
 
-package struct MobileSubscription: Identifiable, Hashable, Sendable {
-    package struct Account: Identifiable, Hashable, Sendable {
-        package let id: String
-        package let label: String
-        package let periods: [Period]
-
-        package var primary: Period? {
-            let known = periods.filter { $0.remaining != nil }
-            return known.first { $0.label == "5시간" } ?? known.first
-        }
+package struct MobileSubscriptionPage: Decodable, Sendable {
+    private struct Summary: Decodable, Sendable {
+        let refreshAfterSeconds: Int
+        let entries: [MobileSubscription]
     }
 
-    package struct Period: Identifiable, Hashable, Sendable {
-        package let id: String
-        package let label: String
-        package let remaining: Int?
-        package let reset: Date?
-    }
+    private let summary: Summary?
 
-    package let id: String
-    package let title: String
-    package let accounts: [Account]
-
-    private static func provider(_ raw: String?) -> String {
-        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        return AccountFailoverProvider(wire: value)?.rawValue ?? value
-    }
-
-    private static func period(_ window: UsageLimitsDTO.Window, now: Date) -> Period? {
-        guard window.stale != true, !["expired", "stale"].contains(window.status.lowercased()),
-              window.resetsAt?.date.map({ $0 > now }) ?? true else { return nil }
-        let label = switch window.windowId.lowercased() {
-        case "5h", "5hour", "five_hour", "5시간": "5시간"
-        case "weekly", "week", "7d", "seven_day", "주간": "주간"
-        default: window.label.isEmpty ? window.windowId : window.label
-        }
-        let remaining = window.usedPercent.flatMap { used -> Int? in
-            guard used.isFinite, used >= 0 else { return nil }
-            return used >= 100 ? 0 : max(1, Int((100 - used).rounded()))
-        }
-        return Period(id: window.windowId, label: label, remaining: remaining, reset: window.resetsAt?.date)
-    }
-
-    package static func groups(
-        accounts: ProviderAccountsResponseDTO, limits: UsageLimitsDTO?,
-        selected: String?, now: Date = Date()
-    ) -> [Self] {
-        var order: [String] = []
-        var grouped: [String: [Account]] = [:]
-        let sorted = (accounts.accounts ?? []).sorted {
-            ($0.account?.priority ?? 0) < ($1.account?.priority ?? 0)
-        }
-        for envelope in sorted {
-            guard let info = envelope.account,
-                  info.archivedAt == nil, info.enabled == true, info.authMode == "subscription_cli",
-                  let accountID = info.id ?? envelope.id, !accountID.isEmpty else { continue }
-            let key = provider(info.providerKind)
-            guard !key.isEmpty, grouped[key]?.contains(where: { $0.id == accountID }) != true else { continue }
-            var seen = Set<String>()
-            let periods = (limits?.windows ?? []).compactMap { window -> Period? in
-                guard provider(window.provider) == key, window.accountId == accountID,
-                      let result = period(window, now: now), seen.insert(result.id).inserted else { return nil }
-                return result
+    package func readings(selected: String?, now: Date) throws -> Readings? {
+        guard let summary else { return nil }
+        guard summary.refreshAfterSeconds > 0 else { throw URLError(.cannotParseResponse) }
+        var refreshAfter = TimeInterval(summary.refreshAfterSeconds)
+        var rows: [MobileSubscription] = []
+        var seen = Set<MobileSubscription.ID>()
+        for entry in summary.entries {
+            guard !entry.provider.isEmpty, !entry.accountId.isEmpty, seen.insert(entry.id).inserted else { continue }
+            if case .remaining = entry.amount(at: now), let reset = entry.reset {
+                refreshAfter = min(refreshAfter, reset.timeIntervalSince(now))
             }
-            let name = info.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let account = Account(id: accountID, label: name.isEmpty ? "구독 계정" : name, periods: periods)
-            if grouped[key] == nil { order.append(key) }
-            if selected == accountID {
-                grouped[key, default: []].insert(account, at: 0)
+            if entry.accountId == selected {
+                rows.insert(entry, at: 0)
             } else {
-                grouped[key, default: []].append(account)
+                rows.append(entry)
             }
         }
-        return order.map { key in
-            Self(id: key, title: key == "agy" ? "AGY" : key.capitalized, accounts: grouped[key] ?? [])
+        return Readings(rows: rows, refreshAfter: refreshAfter)
+    }
+
+    package struct Readings: Sendable {
+        package let rows: [MobileSubscription]
+        package let refreshAfter: TimeInterval
+    }
+}
+
+package struct MobileSubscription: Decodable, Identifiable, Sendable {
+    package struct ID: Hashable, Sendable {
+        let provider: String
+        let account: String
+    }
+
+    package enum Amount: Equatable, Sendable {
+        case remaining(Int), unknown, expired, stale, unmetered
+    }
+
+    package let provider: String
+    package let accountId: String
+    private let displayName: String
+    private let accountLabel: String?
+    private let source: String
+    private let state: String
+    private let remainingPercent: Int?
+    private let observedAt: FlexibleTimestamp?
+    private let resetsAt: FlexibleTimestamp?
+    package let windowId: String?
+
+    package var id: ID { ID(provider: provider, account: accountId) }
+    package var title: String { displayName.isEmpty ? provider : displayName }
+    package var label: String {
+        let label = accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !label.isEmpty { return title + " · " + label }
+        return source == "host" ? title + " · 기본" : title
+    }
+    package var observed: Date? { observedAt?.date }
+    package var reset: Date? { resetsAt?.date }
+
+    package func amount(at now: Date) -> Amount {
+        switch state {
+        case "expired": return .expired
+        case "stale": return .stale
+        case "unmetered": return .unmetered
+        case "available":
+            if let resetsAt {
+                guard let reset = resetsAt.date else { return .unknown }
+                if reset <= now { return .expired }
+            }
+            guard let remainingPercent, (0...100).contains(remainingPercent) else { return .unknown }
+            return .remaining(remainingPercent)
+        default: return .unknown
         }
     }
 }

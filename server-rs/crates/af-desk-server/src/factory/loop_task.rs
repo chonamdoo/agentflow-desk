@@ -479,6 +479,7 @@ impl ProjectWorkerHandle {
 }
 
 pub struct FactorySupervisor {
+    evidence_root: Option<PathBuf>,
     db: Arc<DeskDb>,
     data_dir: PathBuf,
     host_mode: HostModeHandle,
@@ -512,6 +513,8 @@ impl FactorySupervisor {
             realtime,
             ports,
             config,
+            evidence_root: std::env::var_os(af_review_gate::readiness::DIRECTORY_ENV)
+                .map(PathBuf::from),
             attach_supervisor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
             viewer_login_cache: Mutex::new(None),
@@ -2709,6 +2712,36 @@ impl FactorySupervisor {
         .map_err(|err| err.to_string())
     }
 
+    async fn check_readiness(
+        root: PathBuf,
+        repo: PathBuf,
+        target: af_review_gate::readiness::Target,
+        signed: Option<super::signed_readiness::Observation>,
+    ) -> Result<(), &'static str> {
+        tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            if let Some(obs) = signed {
+                return obs.check(&root, &repo, &target);
+            }
+            let dir = af_review_gate::readiness::private_directory(&root, &repo)?;
+            let path = target.path(&dir);
+            let meta = path.symlink_metadata().map_err(|_| "missing_receipt")?;
+            if !meta.is_file() || meta.len() > 8192 {
+                return Err("invalid_receipt");
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)
+                .and_then(|file| file.take(8193).read_to_end(&mut bytes))
+                .map_err(|_| "unreadable_receipt")?;
+            if !target.accepts(&bytes) || !path.is_file() {
+                return Err("invalid_receipt");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| "readiness_worker_error")?
+    }
+
     async fn process_verifying_ci(
         &self,
         ctx: &mut PassWorkCtx<'_>,
@@ -2717,6 +2750,7 @@ impl FactorySupervisor {
         let StageData::Verifying {
             substage: VerifySubstage::Ci,
             pr: Some(pr),
+            run,
             ci_wait_since,
             ..
         } = &row.state.data
@@ -2749,6 +2783,53 @@ impl FactorySupervisor {
         let status = evaluate_ci(&pr_snap.checks, wait_since, ctx.now, ctx.limits);
         if status == CiStatus::Pending {
             return Ok(None);
+        }
+        let scoped = self
+            .data_dir
+            .join("verified-projects")
+            .join(af_review_gate::sha256_hex(ctx.project_id.as_bytes()));
+        let enabled = !matches!(
+            scoped.symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace)
+            && let Some(root) = if enabled {
+                Some(&scoped)
+            } else {
+                self.evidence_root.as_ref()
+            }
+        {
+            let check = match af_review_gate::readiness::Target::new(ctx.project_id, run, &head_sha)
+            {
+                Ok(target) if pr_snap.head_sha == head_sha => {
+                    Self::check_readiness(
+                        root.clone(),
+                        ctx.project_ref.repo_path.clone(),
+                        target,
+                        enabled.then(|| super::signed_readiness::Observation {
+                            repo: match ctx.gh_repo {
+                                GhRepoState::Ready(repo) => repo.to_string(),
+                                _ => String::new(),
+                            },
+                            pr: pr_number,
+                            base: pr_snap.base.clone(),
+                            now: ctx.now,
+                        }),
+                    )
+                    .await
+                }
+                _ => Err("invalid_target"),
+            };
+            if let Err(reason) = check {
+                record_error(
+                    ctx.last_error,
+                    format!("factory_readiness: PR {pr_number} {reason}"),
+                );
+                return Ok(None);
+            }
+            if let Some(report) = self.mid_pass_stop(ctx).await? {
+                return Ok(Some(report));
+            }
         }
         if self
             .apply_row_event(ctx, row, ItemEvent::CiObserved { status })
@@ -4982,6 +5063,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 99,
                 url: "https://github.com/acme/demo/pull/99".to_string(),
                 state: PrState::Closed,
@@ -5347,6 +5429,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 77,
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Open,
@@ -5370,6 +5453,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 77,
                 url: "https://github.com/acme/demo/pull/77".to_string(),
                 state: PrState::Closed,
@@ -6751,6 +6835,16 @@ mod tests {
 
     #[tokio::test]
     async fn s7_ci_grace_period_red_hold_and_merged_resolve_with_db_inbox() {
+        exercise_ready_transition(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn evidence_for_current_run_required_on_green_and_after_grace() {
+        exercise_ready_transition(true, false).await;
+        exercise_ready_transition(true, true).await;
+    }
+
+    async fn exercise_ready_transition(enforce: bool, green: bool) {
         use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
 
         let base_ts = 1_764_892_800;
@@ -6761,7 +6855,7 @@ mod tests {
             base_ts,
         );
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let sup_db = FactorySupervisor::new(
+        let mut sup_db = FactorySupervisor::new(
             Arc::clone(&h.db),
             h.data_dir.clone(),
             h.host_state.mode_handle(),
@@ -6781,6 +6875,14 @@ mod tests {
             shutdown_rx,
         );
 
+        let dir = h.root.join("evidence");
+        fs::create_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Arc::get_mut(&mut sup_db).unwrap().evidence_root = enforce.then(|| dir.clone());
         let seed_ci = |num: u64, sha: &str, ci: CiSnapshot| {
             let issue_snap = sample_issue(num, "maintainer", &format!("Item #{num}"), base_ts);
             let pr = PrRef {
@@ -6831,6 +6933,7 @@ mod tests {
             h.gh.upsert_pr(
                 &h.repo_ref,
                 PrSnapshot {
+                    base: None,
                     number: num,
                     url: format!("https://github.com/acme/demo/pull/{num}"),
                     state: PrState::Open,
@@ -6843,7 +6946,20 @@ mod tests {
 
         let sha_grace = "a".repeat(40);
         let sha_red = "b".repeat(40);
-        seed_ci(601, &sha_grace, CiSnapshot::default());
+        seed_ci(
+            601,
+            &sha_grace,
+            if green {
+                CiSnapshot {
+                    checks: vec![CiCheckRun {
+                        name: "unit".into(),
+                        conclusion: CiCheckConclusion::Success,
+                    }],
+                }
+            } else {
+                CiSnapshot::default()
+            },
+        );
         seed_ci(
             602,
             &sha_red,
@@ -6888,6 +7004,56 @@ mod tests {
         let grace_secs =
             i64::try_from(FactoryLimits::default().ci_grace_seconds).expect("ci_grace_seconds");
         h.clock.advance(grace_secs + 5);
+        if enforce {
+            use af_review_gate::manifest::{ManifestBuildInput, build_manifest};
+            use af_review_gate::readiness::{Target, review_pair};
+            let manifest = build_manifest(&ManifestBuildInput {
+                base_sha: &"b".repeat(40),
+                range_base_sha: &"b".repeat(40),
+                head_sha: &sha_grace,
+                round: 1,
+                diff_text: "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new\n",
+                expected_paths: None,
+                diff_truncated: false,
+                policy: &Default::default(),
+                policy_sha256: None,
+            });
+            let review = |id: &str| {
+                serde_json::json!({"reviewer":{"provider":id,"model":id,"session":id},"head_sha":sha_grace,"manifest_sha256":manifest.canonical_sha256(),"round":1,"verdict":"approve","coverage":[{"path":"x.rs","state":{"status":"reviewed"}}]}).to_string()
+            };
+            let target = |run: &str| Target::new(&h.project_id, run, &sha_grace).unwrap();
+            let receipt = |run: &str| {
+                review_pair(&manifest, [&review("alpha"), &review("beta")])
+                    .unwrap()
+                    .receipt(target(run), 1, b"execution")
+                    .unwrap()
+            };
+            let path = target("run-601").path(&dir);
+            for raw in [None, Some(b"{}".to_vec()), Some(receipt("run-602"))] {
+                if let Some(bytes) = raw {
+                    fs::write(&path, bytes).unwrap();
+                }
+                let blocked = sup_db
+                    .run_pass(&h.project_id, PassTrigger::Tick)
+                    .await
+                    .unwrap();
+                assert_eq!(blocked.ready_items, 0);
+                assert_eq!(
+                    h.db.get_factory_item_state(&h.project_id, "s7-601")
+                        .unwrap()
+                        .unwrap()
+                        .state
+                        .stage(),
+                    ItemStage::Verifying
+                );
+                assert_eq!(
+                    h.db.get_open_factory_inbox_kind(&h.project_id, "s7-601")
+                        .unwrap(),
+                    None
+                );
+            }
+            fs::write(&path, receipt("run-601")).unwrap();
+        }
         let r2 = sup_db
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
@@ -6920,6 +7086,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 601,
                 url: "https://github.com/acme/demo/pull/601".to_string(),
                 state: PrState::Merged,
@@ -7092,6 +7259,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 701,
                 url: "https://github.com/acme/demo/pull/701".to_string(),
                 state: PrState::Open,
@@ -7631,6 +7799,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 921,
                 url: "https://github.com/acme/demo/pull/921".to_string(),
                 state: PrState::Open,
@@ -8029,6 +8198,7 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
+                base: None,
                 number: 931,
                 url: "https://github.com/acme/demo/pull/931".to_string(),
                 state: PrState::Open,

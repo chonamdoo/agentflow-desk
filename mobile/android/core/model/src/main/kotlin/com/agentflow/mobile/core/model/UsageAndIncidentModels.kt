@@ -1,5 +1,18 @@
 package com.agentflow.mobile.core.model
 
+data class SubscriptionLimit(
+    val provider: String,
+    val accountId: String,
+    val displayName: String,
+    val accountLabel: String?,
+    val source: String,
+    val state: String,
+    val remainingPercent: Int?,
+    val observedAtEpochMs: Long?,
+    val resetsAtEpochMs: Long?,
+    val windowId: String?,
+)
+
 data class ComposerUsage(
     val used: Long?,
     val remaining: Long?,

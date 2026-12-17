@@ -135,10 +135,7 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
           : validTab;
 
   return (
-    <aside
-      style={{ width }}
-      className="ds-drawer-enter flex h-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]"
-    >
+    <aside className="ds-drawer-enter flex h-full w-full shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--panel))] shadow-[var(--lift-2)]">
       <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]/60 px-2">
         <div
           className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto scroll-thin"

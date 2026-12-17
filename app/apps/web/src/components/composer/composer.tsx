@@ -146,11 +146,12 @@ export function Composer({
     }
     if (matchesCombo(e.nativeEvent, shortcut("stop").combo) && (running || stoppable) && onStop) {
       e.preventDefault();
-      if (!stopping) onStop();
+      if (!e.repeat && !stopping) onStop();
       return;
     }
     if (isSendKey(e)) {
       e.preventDefault();
+      if (e.repeat) return;
       submit(running && canSteer && (e.ctrlKey || e.metaKey) ? "steer" : undefined);
     }
   };
@@ -697,7 +698,7 @@ export function SessionComposer({
           compact ? null : (
             <div
               className={cn(
-                "flex flex-wrap items-center gap-1.5",
+                "message-options flex flex-wrap items-center gap-1.5",
                 (session.role === "pm" || session.role === "orchestrator") &&
                   "message-role-options",
               )}

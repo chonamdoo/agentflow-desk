@@ -45,15 +45,18 @@ beforeEach(() => {
 describe("the composer's `/` and `@` menu for screen readers", () => {
   it("opens the file and command menus without dropping existing draft text", async () => {
     const box = renderComposer();
-    expect(screen.queryByRole("button", { name: "@ Mention" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "/ Skills" })).toBeNull();
-    fireEvent.change(box, { target: { value: "Keep this @" } });
+    fireEvent.change(box, { target: { value: "Keep this" } });
+    fireEvent.click(screen.getByRole("button", { name: "@ Mention" }));
+    expect(document.activeElement).toBe(box);
+    expect(box.value).toBe("Keep this @");
     const file = await screen.findByRole("option", { name: /README.md/ });
     fireEvent.mouseDown(file);
     expect(box.value).toBe("Keep this @README.md ");
-    fireEvent.change(box, {
-      target: { value: "/ Keep this @README.md ", selectionStart: 1, selectionEnd: 1 },
-    });
+    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    expect(document.activeElement).toBe(box);
+    expect(box.value).toBe("/ Keep this @README.md ");
+    expect(box.selectionStart).toBe(1);
+    expect(box.selectionEnd).toBe(1);
 
     const command = await screen.findByRole("option", { name: "/release, command" });
     fireEvent.mouseDown(command);

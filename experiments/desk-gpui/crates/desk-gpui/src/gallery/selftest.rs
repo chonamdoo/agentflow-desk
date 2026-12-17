@@ -571,6 +571,7 @@ fn check_svg_button(window: &mut Window, cx: &mut App, failures: &mut Vec<String
                 ),
                 ThemePalette::for_mode(ThemeMode::Dark),
                 disabled,
+                None,
                 |_, _| {},
             )
         };

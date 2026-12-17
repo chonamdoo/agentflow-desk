@@ -90,7 +90,7 @@ for (const theme of ["dark", "light"] as const) {
 
       const readProviders = async () => {
         await page.goto(`${server.url}/settings/providers`, { waitUntil: "networkidle" });
-        const smBtn = page.locator('main [data-slot="button"][data-size="sm"]').first();
+        const smBtn = page.locator('[data-testid="add-provider-account-btn"]').first();
         await expect(smBtn).toBeVisible({ timeout: 10000 });
         return page.evaluate(() => {
           const vw = document.documentElement.clientWidth;
@@ -102,7 +102,7 @@ for (const theme of ["dark", "light"] as const) {
           const heading = document.querySelector<HTMLElement>("main h2, main h1");
           const headingColor = heading ? getComputedStyle(heading).color : null;
           const smBtnEl = document.querySelector<HTMLElement>(
-            'main [data-slot="button"][data-size="sm"]',
+            '[data-testid="add-provider-account-btn"]',
           );
           const smBtnRect = smBtnEl ? smBtnEl.getBoundingClientRect() : null;
           return {
@@ -236,7 +236,7 @@ for (const theme of ["dark", "light"] as const) {
       expect(bots.actionBtnFontSize).toBe("12.5px");
 
       if (proofMode === "live") {
-        expect(providers.smBtnHeight).toBe(28);
+        expect(providers.smBtnHeight).toBe(36);
         await page.goto(`${server.url}/settings/autonomy`, { waitUntil: "networkidle" });
         await expect(page.getByTestId("autonomy-cards")).toBeVisible({ timeout: 10000 });
         const colorCheck = await page.evaluate(() => {
@@ -253,11 +253,11 @@ for (const theme of ["dark", "light"] as const) {
         expect(colorCheck.afterBg).toBe(colorCheck.beforeBg);
 
         await page.goto(`${server.url}/settings/providers`, { waitUntil: "networkidle" });
-        const smBtn = page.locator('main [data-slot="button"][data-size="sm"]').first();
+        const smBtn = page.locator('[data-testid="add-provider-account-btn"]').first();
         await expect(smBtn).toBeVisible({ timeout: 10000 });
         const sizeCheck = await page.evaluate(() => {
           const btn = document.querySelector<HTMLElement>(
-            'main [data-slot="button"][data-size="sm"]',
+            '[data-testid="add-provider-account-btn"]',
           );
           const card = document.querySelector<HTMLElement>("main .card");
           const beforeBtnH = btn ? Math.round(btn.getBoundingClientRect().height * 10) / 10 : null;
@@ -268,8 +268,8 @@ for (const theme of ["dark", "light"] as const) {
           document.documentElement.style.removeProperty("--sz-control-sm");
           return { beforeBtnH, afterBtnH, beforeCardBg, afterCardBg };
         });
-        expect(sizeCheck.beforeBtnH).toBe(28);
-        expect(sizeCheck.afterBtnH).toBe(36);
+        expect(sizeCheck.beforeBtnH).toBe(36);
+        expect(sizeCheck.afterBtnH).toBe(44);
         expect(sizeCheck.afterCardBg).toBe(sizeCheck.beforeCardBg);
       }
 

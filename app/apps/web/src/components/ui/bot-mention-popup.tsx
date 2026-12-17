@@ -1,5 +1,5 @@
-import { useEffect, useRef } from "react";
 import { BotCharacter } from "@/components/ui/bot-character";
+import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
 
 export interface BotMentionCandidate {
@@ -96,16 +96,9 @@ export function BotMentionPopup({
   onPick,
   className,
 }: BotMentionPopupProps) {
-  const listRef = useRef<HTMLDivElement>(null);
+  const { viewportRef, selectedRef } = useVisibleSelection<HTMLDivElement>();
   const clampedActive =
     candidates.length > 0 ? Math.max(0, Math.min(activeIndex, candidates.length - 1)) : 0;
-
-  useEffect(() => {
-    const el = listRef.current?.querySelector(`[data-index="${clampedActive}"]`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest" });
-    }
-  }, [clampedActive]);
 
   if (candidates.length === 0) {
     return null;
@@ -126,7 +119,7 @@ export function BotMentionPopup({
         봇
       </div>
       <div
-        ref={listRef}
+        ref={viewportRef}
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
@@ -138,6 +131,7 @@ export function BotMentionPopup({
             <div
               key={candidate.botId}
               id={`${id}-${encodeURIComponent(candidate.botId)}`}
+              ref={isActive ? selectedRef : undefined}
               role="option"
               tabIndex={-1}
               aria-selected={isActive}
@@ -150,9 +144,7 @@ export function BotMentionPopup({
               }}
               className={cn(
                 "flex cursor-pointer items-center justify-between gap-2.5 rounded-[var(--r-md,9px)] px-2.5 py-2 text-[13px] transition-colors",
-                isActive
-                  ? "bg-[var(--s2,var(--accent))]"
-                  : "hover:bg-[var(--s2,var(--accent))]",
+                isActive ? "bg-[var(--s2,var(--accent))]" : "hover:bg-[var(--s2,var(--accent))]",
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">

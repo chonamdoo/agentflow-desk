@@ -1,9 +1,11 @@
 import type { AccountLoginCommandResponse, ProviderAccountWithStatus } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, KeyRound, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
+import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -13,18 +15,28 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import { usageKeys } from "@/components/usage/api";
+import { PROVIDER_NAMES } from "@/components/usage/format";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
   failoverSettingsKey,
   providerAccountsKey,
-  providerUsageLimitsKey,
   useProviderAccountsList,
   useProviderUsageLimits,
 } from "@/lib/api/provider-accounts-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { AddAccountDialog } from "./add-account-dialog";
-import { SettingsSection } from "./settings-ui";
+import { SettingRow, SettingsSection } from "./settings-ui";
 
 function shellQuoteEnvValue(val: string): string {
   if (val.length === 0) {
@@ -107,10 +119,99 @@ export function formatProviderAccountMutationError(error: unknown, fallback: str
   return error instanceof Error ? error.message : fallback;
 }
 
-export function ProviderAccountsSettings() {
+function ModelSettingsRow() {
+  const { t } = useI18n();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const utility = isCapabilityAvailable(capabilities, "settings.utility_model");
+  return (
+    <SettingRow
+      label={t(utility ? "settings.providers.mediaModels" : "settings.nav.images")}
+      help={t(utility ? "settings.providers.mediaModelsHelp" : "settings.desc.images")}
+    >
+      {utility ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="field" size="sm">
+              {t("settings.providers.modelSettings")}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-max">
+            {(["images", "utility"] as const).map((section) => (
+              <DropdownMenuItem
+                asChild
+                key={section}
+                className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+              >
+                <Link to="/settings/$section" params={{ section }} replace>
+                  {t(section === "images" ? "settings.nav.images" : "settings.nav.utility")}
+                </Link>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        <Button asChild variant="field" size="sm">
+          <Link to="/settings/$section" params={{ section: "images" }} replace>
+            {t("settings.providers.modelSettings")}
+          </Link>
+        </Button>
+      )}
+    </SettingRow>
+  );
+}
+
+function PriorityAccount({
+  items,
+  disabledProviders,
+}: {
+  items: ProviderAccountWithStatus[];
+  disabledProviders?: ReadonlySet<string>;
+}) {
+  const { lang } = useI18n();
+  const first = items
+    .filter(
+      ({ account, status }) =>
+        account.enabled &&
+        !account.archivedAt &&
+        !disabledProviders?.has(account.providerKind) &&
+        account.id === status.accountId,
+    )
+    .sort((a, b) => a.account.priority - b.account.priority)[0];
+  if (!first) return null;
+  const { account } = first;
+  const name = PROVIDER_NAMES[account.providerKind] ?? account.providerKind;
+  const method =
+    account.authMode === "subscription_cli"
+      ? lang === "ko"
+        ? "구독"
+        : "Subscription"
+      : authModeLabel(account.authMode);
+  return (
+    <SettingRow
+      label={`${name} · ${account.label}`}
+      help={
+        lang === "ko"
+          ? "계정 목록에서 우선순위가 가장 높습니다."
+          : "Highest priority in the account list."
+      }
+    >
+      <span className="inline-flex rounded-[var(--r-sm)] border border-line bg-[var(--s1)] px-[var(--s2u)] py-[var(--s1u)] text-[length:var(--t-ui)]">
+        {method}
+      </span>
+    </SettingRow>
+  );
+}
+
+export function ProviderAccountsSettings({
+  children,
+  disabledProviders,
+}: {
+  children?: ReactNode;
+  disabledProviders?: ReadonlySet<string>;
+}) {
   const client = useClient();
   const queryClient = useQueryClient();
-  const { data, isLoading } = useProviderAccountsList();
+  const { data, isLoading, isError } = useProviderAccountsList();
   const { data: usageLimits } = useProviderUsageLimits();
   const [addOpen, setAddOpen] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -124,7 +225,7 @@ export function ProviderAccountsSettings() {
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
     void queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
-    void queryClient.invalidateQueries({ queryKey: providerUsageLimitsKey });
+    void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
   };
 
   const handleToggle = async (item: ProviderAccountWithStatus, enabled: boolean) => {
@@ -186,35 +287,61 @@ export function ProviderAccountsSettings() {
   const formattedLoginCommand = loginInfo ? formatIsolatedLoginCommand(loginInfo) : "";
 
   return (
-    <>
-      <SettingsSection
-        testId="provider-accounts-section"
-        title="프로바이더 계정 프로필"
-        description="같은 프로바이더에 개인·회사 계정을 여러 개 연결하고, 각 계정의 격리된 로그인 폴더와 사용량 한도를 따로 추적합니다."
-      >
-        <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
-          <div className="flex items-center justify-between gap-[var(--s2u)]">
-            <p className="text-xs text-muted-foreground">
-              {hostKind === "cloud_vm"
-                ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
-                : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
-            </p>
+    <div data-testid="provider-accounts-section">
+      <SettingsSection rows title="계정">
+        {!isBOff && !isError && (
+          <PriorityAccount items={accounts} disabledProviders={disabledProviders} />
+        )}
+        <SubscriptionStrip bundle />
+        <ModelSettingsRow />
+        <SettingRow
+          label="계정 관리"
+          help={
+            isLoading
+              ? "불러오는 중"
+              : isError
+                ? "계정 목록을 불러오지 못했습니다."
+                : `계정 ${accounts.length}개 · 사용량, 별칭과 자동 전환`
+          }
+        >
+          <div
+            className="flex items-center flex-wrap gap-[var(--s2u)]"
+            data-testid="settings-account-actions"
+          >
+            <Button asChild variant="field" size="sm">
+              <Link to="/reports">내 사용량</Link>
+            </Button>
             <Button
               type="button"
+              variant="field"
               size="sm"
               data-testid="add-provider-account-btn"
               onClick={() => setAddOpen(true)}
             >
-              <Plus className="mr-1.5 size-3.5" />
-              계정 추가
+              <Plus className="mr-[var(--s1u)] size-[var(--sz-icon-sm)]" /> 계정 추가
             </Button>
           </div>
-          {isLoading ? (
+        </SettingRow>
+      </SettingsSection>
+      {children}
+      <SettingsSection title="계정 세부 설정">
+        <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
+          <p className="text-xs text-muted-foreground">
+            {hostKind === "cloud_vm"
+              ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
+              : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
+          </p>
+          {isError ? (
+            <p role="alert">계정 목록을 불러오지 못했습니다.</p>
+          ) : isLoading ? (
             <p className="text-xs text-muted-foreground">계정 목록 불러오는 중…</p>
           ) : accounts.length === 0 ? (
             <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
           ) : (
-            <ul className="space-y-[var(--s2u)]" data-testid="provider-accounts-list">
+            <ul
+              className="divide-y divide-[var(--line-subtle)]"
+              data-testid="provider-accounts-list"
+            >
               {accounts.map((item, idx) => {
                 const { account, status } = item;
                 const quota = isBOff
@@ -224,7 +351,7 @@ export function ProviderAccountsSettings() {
                   <li
                     key={account.id}
                     data-testid={`provider-account-row-${account.id}`}
-                    className="@container/account flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-lg border border-border bg-card px-[var(--s3_5u)] py-[var(--s2_5u)]"
+                    className="@container/account flex flex-wrap items-center justify-between gap-[var(--s3u)] py-[var(--s2_5u)]"
                   >
                     <div className="flex min-w-0 flex-1 basis-full items-center gap-[var(--s3u)] @xl/account:basis-0">
                       <ProviderMark provider={account.providerKind} className="size-5 shrink-0" />
@@ -412,6 +539,6 @@ export function ProviderAccountsSettings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

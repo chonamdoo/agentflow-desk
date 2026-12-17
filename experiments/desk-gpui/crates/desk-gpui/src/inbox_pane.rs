@@ -319,6 +319,11 @@ impl InboxPane {
             .collect()
     }
 
+    #[cfg(all(unix, feature = "test-support"))]
+    pub(crate) fn decision_handler(&self) -> BotApprovalDecideHandler {
+        self.on_decide_bot_approval.clone()
+    }
+
     pub fn visible_bot_approvals(&self) -> &[BotApprovalCard] {
         match self.active_filter {
             InboxFilter::All | InboxFilter::Approval => &self.bot_approvals,

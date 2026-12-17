@@ -79,17 +79,13 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
 }
 
 extension LiveAccountFailoverRepository {
-    package func subscriptions(for profile: RemoteHostProfile, selected: String?) async throws -> [MobileSubscription] {
+    package func subscriptions(for profile: RemoteHostProfile) async throws -> MobileSubscriptionPage {
         let context = try await profileStore.boundRequestContext(for: profile, requireWrite: false)
         return try await profileStore.executeIsolated(context: context) { request in
-            let accounts: ProviderAccountsResponseDTO = try await apiClient.get(
-                baseURL: request.profile.baseURL, path: "/api/provider-accounts", bearerToken: request.token
+            try await apiClient.get(
+                baseURL: request.profile.baseURL, path: "/api/usage/limits", bearerToken: request.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
-            try await profileStore.verifyContextActive(request)
-            let limits: UsageLimitsDTO? = try? await apiClient.get(
-                baseURL: request.profile.baseURL, path: "/api/usage/limits", bearerToken: request.token
-            )
-            return MobileSubscription.groups(accounts: accounts, limits: limits, selected: selected)
         }
     }
 }

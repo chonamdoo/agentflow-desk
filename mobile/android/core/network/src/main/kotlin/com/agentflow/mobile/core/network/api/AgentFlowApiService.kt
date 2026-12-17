@@ -352,7 +352,7 @@ interface AgentFlowApiService {
     ): Response<UsageReportDto>
 
     @GET("/api/usage/limits")
-    suspend fun getUsageLimits(): Response<RateLimitsDto>
+    suspend fun getUsageLimits(@Tag binding: HostBinding? = null): Response<RateLimitsDto>
 
     @GET("/api/usage/budgets")
     suspend fun getUsageBudgets(): Response<BudgetsDto>

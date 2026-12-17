@@ -77,19 +77,27 @@ export function SettingsSection({
   description,
   testId,
   children,
+  rows = false,
 }: {
   title: string;
   description?: string;
   testId?: string;
+  rows?: boolean;
   children: ReactNode;
 }) {
   return (
-    <section className="set-g mb-7" data-testid={testId}>
+    <section className={cn("set-g", rows && "set-list")} data-testid={testId}>
       <h2 className="t-title tracking-[-0.012em]">{title}</h2>
       {description && (
         <p className="t-2xs ink3 mt-[var(--s1u)] max-w-[76ch] leading-relaxed">{description}</p>
       )}
-      <div className="card ds-lift-1 ds-card-enter mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden">
+      <div
+        className={
+          rows
+            ? "set-rows"
+            : "card ds-lift-1 ds-card-enter mt-3.5 divide-y divide-[var(--line,var(--border))] overflow-hidden"
+        }
+      >
         {children}
       </div>
     </section>
@@ -110,16 +118,18 @@ export function SettingRow({
   return (
     <div
       className={cn(
-        "gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3_5u)] sm:gap-[var(--s5u)]",
+        "set-option gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3_5u)] sm:gap-[var(--s5u)]",
         stacked
           ? "space-y-[var(--s3u)]"
           : "flex flex-wrap items-center justify-between sm:flex-nowrap",
       )}
     >
       <div className="min-w-0">
-        <div className="t-ui font-medium text-foreground">{label}</div>
+        <div className="set-label t-ui font-medium text-foreground">{label}</div>
         {help && (
-          <div className="t-2xs ink3 mt-[var(--s1u)] max-w-[68ch] leading-relaxed">{help}</div>
+          <div className="set-help t-2xs ink3 mt-[var(--s1u)] max-w-[68ch] leading-relaxed">
+            {help}
+          </div>
         )}
       </div>
       <div className={cn(!stacked && "shrink-0")}>{children}</div>

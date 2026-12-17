@@ -247,3 +247,88 @@ exit 1
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_management() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-862-gpui-{}-{nanos}", std::process::id()));
+    let data_dir = root.join("data");
+    let bin_dir = root.join("bin");
+    let fake_home = root.join("home");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    let _guard = TempDirGuard(root.clone());
+
+    let (base_url, mut server) = spawn_isolated_server(&root, &data_dir, &bin_dir, &fake_home);
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, TOKEN).expect("config")).expect("client");
+
+    let mut ids = Vec::new();
+    for provider in ["claude", "codex", "agy"] {
+        let created = client
+            .create_provider_account(&CreateProviderAccountRequest {
+                provider_kind: provider.to_string(),
+                label: format!("Studio {provider}"),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
+                api_key: None,
+                endpoint_url: None,
+                default_model: None,
+                default_effort: None,
+            })
+            .await
+            .expect("create subscription");
+        ids.push((created.account.id, provider));
+    }
+    let snapshot = client
+        .list_provider_accounts()
+        .await
+        .expect("list accounts");
+    let usage = client
+        .get_usage_limits()
+        .await
+        .expect("read usage")
+        .summary
+        .expect("subscription summary");
+    for (id, provider) in ids {
+        let row = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.account.id == id)
+            .expect("subscription visible");
+        assert_eq!(row.account.provider_kind, provider);
+        assert_eq!(
+            row.account.auth_mode,
+            ProviderAccountAuthMode::SubscriptionCli
+        );
+        assert_eq!(row.account.label, format!("Studio {provider}"));
+        let reading = usage
+            .entries
+            .iter()
+            .find(|entry| entry.provider == provider && entry.account_id == id)
+            .expect("account usage visible");
+        assert_eq!(reading.state, "unknown");
+        assert_eq!(reading.remaining_percent, None);
+    }
+    for enabled in [false, true] {
+        client
+            .set_provider_enabled("claude", enabled)
+            .await
+            .expect("switch provider");
+        let state = client
+            .get_snapshot()
+            .await
+            .expect("read saved provider state");
+        let disabled = state.settings["providers"]["disabled"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(disabled.iter().any(|id| id == "claude"), !enabled);
+        assert!(!disabled.iter().any(|id| id == "codex" || id == "agy"));
+    }
+    server.shutdown();
+}

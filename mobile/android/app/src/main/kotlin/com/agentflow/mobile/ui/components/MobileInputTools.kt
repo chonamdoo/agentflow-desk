@@ -38,7 +38,9 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.core.model.SubscriptionLimit
+import com.agentflow.mobile.domain.mvi.Loadable
+import kotlinx.coroutines.flow.Flow
 
 internal data class MobileMenuActions(
     val host: HostProfile?,
@@ -47,7 +49,7 @@ internal data class MobileMenuActions(
     val onBots: () -> Unit,
     val onSchedule: () -> Unit,
     val onOperations: () -> Unit,
-    val readLimits: suspend () -> Result<List<LimitWindowRow>>,
+    val readLimits: (HostProfile) -> Flow<Loadable<List<SubscriptionLimit>?>>,
 )
 
 internal val LocalMobileMenu = compositionLocalOf<MobileMenuActions?> { null }

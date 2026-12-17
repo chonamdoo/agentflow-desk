@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use af_desk_db::DbError;
+use af_desk_db::memory_restore_review::{ERR_INVALID_UNFORGET_REQUEST, UnforgetItemRef};
 use af_desk_db::storage_maintenance::verify_sqlite_snapshot_readonly;
 use af_desk_db::write::sha256_lower_hex;
 use af_redact::redact_sensitive_text_untruncated;
@@ -362,6 +363,106 @@ pub(crate) async fn handle_restore_bot_backup(
             "Online backup restore is disabled per §26.4; stop the Desk server and run offline restore under desk.server.lock: af-desk-host host restore --backup {file_name}"
         ),
     )
+}
+
+fn resolve_memory_restore_backup(
+    ctx: &Batch3Context<'_>,
+    body: &Value,
+    allowed: &[&str],
+) -> Result<PathBuf, Box<Response<Full<Bytes>>>> {
+    let invalid =
+        |msg: &str| Box::new(ctx.err(StatusCode::BAD_REQUEST, ERR_INVALID_UNFORGET_REQUEST, msg));
+    let Some(fields) = body.as_object() else {
+        return Err(invalid("Request body must be a JSON object"));
+    };
+    if fields.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(invalid("Request body has an unsupported field"));
+    }
+    let file_name = trimmed_str(body, "fileName");
+    let backup_id = trimmed_str(body, "backupId");
+    let raw = match (file_name, backup_id) {
+        (Some(name), None) => name,
+        (None, Some(id)) => format!("backup-{id}.db"),
+        _ => return Err(invalid("Exactly one of fileName or backupId is required")),
+    };
+    let file_name = validate_backup_file_name(&raw).map_err(invalid)?;
+    resolve_verified_backup_file(ctx.data_dir, &file_name)
+        .map(|(path, _)| path)
+        .map_err(|(status, code, msg)| Box::new(ctx.err(status, code, &msg)))
+}
+
+pub(crate) async fn handle_preview_backup_forgotten_memory(
+    ctx: &Batch3Context<'_>,
+    b1: &Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Some(resp) = require_local_owner(ctx) {
+        return resp;
+    }
+    if let Some(resp) = reject_blocked_host_mode(ctx) {
+        return resp;
+    }
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let backup_path = match resolve_memory_restore_backup(ctx, &body, &["fileName", "backupId"]) {
+        Ok(path) => path,
+        Err(resp) => return *resp,
+    };
+    match run_db(ctx.db, move |db| {
+        db.preview_forgotten_memory_in_backup(&backup_path)
+    })
+    .await
+    {
+        Ok(preview) => json_response_opts(StatusCode::OK, &preview, ctx.csp_host, ctx.skip_csp),
+        Err(err) => db_error_response(err, b1),
+    }
+}
+
+pub(crate) async fn handle_unforget_backup_memory(
+    ctx: &Batch3Context<'_>,
+    b1: &Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    if let Some(resp) = require_local_owner(ctx) {
+        return resp;
+    }
+    if let Some(resp) = reject_blocked_host_mode(ctx) {
+        return resp;
+    }
+    let body = match ctx.parse_json() {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let backup_path =
+        match resolve_memory_restore_backup(ctx, &body, &["fileName", "backupId", "items"]) {
+            Ok(path) => path,
+            Err(resp) => return *resp,
+        };
+    let items: Vec<UnforgetItemRef> = match body
+        .get("items")
+        .cloned()
+        .map(serde_json::from_value::<Vec<UnforgetItemRef>>)
+    {
+        Some(Ok(items)) => items,
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                ERR_INVALID_UNFORGET_REQUEST,
+                "items must be an array of { botId, noteId }",
+            );
+        }
+    };
+    let res = run_db(ctx.db, move |db| {
+        db.unforget_memory_from_backup(&backup_path, &items)
+    })
+    .await;
+    match res {
+        Ok(result) => {
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp)
+        }
+        Err(err) => db_error_response(err, b1),
+    }
 }
 
 async fn load_active_bot_for_onboarding(

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AgentFlow.Divider" parent="Theme.AgentFlow.Navigation">
+        <item name="android:navigationBarDividerColor">@android:color/transparent</item>
+    </style>
+    <style name="Theme.AgentFlow.Bars" parent="Theme.AgentFlow.Divider" />
+</resources>

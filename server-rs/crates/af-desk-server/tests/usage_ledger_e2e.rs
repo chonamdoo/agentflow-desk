@@ -313,6 +313,23 @@ esac
 }
 
 #[test]
+fn claude_optional_statusline_percentages_preserve_units_and_missing_observations() {
+    let event = r#"{"rate_limits":{"five_hour":{"used_percentage":0.5,"resets_at":1893456000},"seven_day":{"used_percentage":100}}}"#;
+    let snap = extract_cli_usage_snapshot("claude", event).expect("quota observation");
+    assert_eq!(snap.rate_limits.len(), 2);
+    let short = &snap.rate_limits[0];
+    assert_eq!(short.window_id, "5h");
+    assert_eq!(short.used_percent, Some(0.5));
+    assert_eq!(short.resets_at.as_deref(), Some("2030-01-01T00:00:00Z"));
+    assert_eq!(snap.rate_limits[1].window_id, "weekly");
+    assert_eq!(snap.rate_limits[1].status, "limited");
+    let partial = r#"{"rate_limits":{"five_hour":{"used_percentage":0},"seven_day":{"used_percentage":null}}}"#;
+    let snap = extract_cli_usage_snapshot("claude", partial).expect("partial quota");
+    assert_eq!(snap.rate_limits[0].used_percent, Some(0.0));
+    assert_eq!(snap.rate_limits[1].used_percent, None);
+}
+
+#[test]
 fn parses_claude_codex_and_agy_cli_usage_snapshots() {
     let claude = concat!(
         r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"allowed_warning","resetsAt":"2026-11-30T18:00:00Z","utilization":0.64}}"#,

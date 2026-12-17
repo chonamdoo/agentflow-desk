@@ -184,3 +184,90 @@ fn cli_self_test_subcommand_exits_zero() {
         assert_eq!(bad_out.status.code(), Some(2));
     }
 }
+
+#[tokio::test]
+async fn same_build_rejects_crossed_sandbox_observations() {
+    async fn start() -> OutOfProcessSandbox {
+        let providers = SUPPORTED_PROVIDERS
+            .iter()
+            .map(|p| (p.to_string(), FakeProviderSpec::default()))
+            .collect();
+        OutOfProcessSandbox::start(SandboxLaunchConfig::minimal(
+            "target-identity",
+            &ensure_paths(),
+            providers,
+        ))
+        .await
+        .expect("environment: launch sandbox")
+    }
+
+    async fn seed(sb: &OutOfProcessSandbox, id: &str) {
+        let body = json!({
+            "botId":id,"slug":id,"displayName":id,"role":"assistant",
+            "agentHarness":"claude","model":"claude-sonnet-4-6","instructionsMd":"Test target"
+        });
+        let (status, _) = sb
+            .request(Method::POST, "/api/bots", Some(body))
+            .await
+            .expect("environment: create bot");
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "environment: seed POST /api/bots returned unexpected HTTP status"
+        );
+    }
+
+    async fn read(sb: &OutOfProcessSandbox) -> Vec<String> {
+        let (status, body) = sb
+            .request(Method::GET, "/api/bots", None)
+            .await
+            .expect("environment: read roster");
+        assert_eq!(status, StatusCode::OK, "GET /api/bots");
+        body["bots"]
+            .as_array()
+            .expect("roster")
+            .iter()
+            .map(|bot| bot["botId"].as_str().expect("bot id").to_owned())
+            .collect()
+    }
+
+    let digest = || {
+        af_journey_runner::state_model::file_sha256_hex(&ensure_paths().server_bin)
+            .expect("environment: hash server binary")
+    };
+    let sha = digest();
+    let mut a = start().await;
+    let mut b = start().await;
+    assert_eq!(sha, digest());
+    let roots = [a.root.clone(), b.root.clone()];
+    assert_ne!(a.port, b.port);
+    assert_ne!(a.db_path(), b.db_path());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let ids = [format!("alpha-{nonce}"), format!("beta-{nonce}")];
+    seed(&a, &ids[0]).await;
+    seed(&b, &ids[1]).await;
+    let left = read(&a).await;
+    let right = read(&b).await;
+    assert_eq!(left.len(), right.len());
+    let matches = |roster: &[String], index: usize| {
+        roster
+            .iter()
+            .filter(|id| ids.contains(id))
+            .eq([&ids[index]])
+    };
+    assert!(matches(&left, 0) && matches(&right, 1));
+    assert!(!matches(&left, 1) && !matches(&right, 0));
+    a.stop_server().await;
+    drop(a);
+    assert!(!roots[0].exists());
+    assert!(matches(&read(&b).await, 1));
+    b.stop_server().await;
+    drop(b);
+    assert!(!roots[1].exists());
+    eprintln!(
+        "same build {sha}: AA BB matched, AB BA rejected despite equal counts, B survived A shutdown"
+    );
+}
