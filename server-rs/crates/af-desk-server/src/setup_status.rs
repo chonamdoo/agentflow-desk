@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::agy_account::resolve_user_home_dir;
+use crate::providers::agy_usage_probe::HostAgyObservation;
 use crate::providers::drivers::build_enriched_path_with_system_dirs;
 use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
@@ -135,6 +136,8 @@ pub struct SetupProbeEnv {
     pub class_b_off_override: Option<bool>,
     pub agy_home_override: Option<PathBuf>,
     pub(crate) probe_rules: ProbeRules,
+    pub(crate) host_agy_usage: std::sync::OnceLock<HostAgyObservation>,
+    pub(crate) previous_agy_usage: Option<HostAgyObservation>,
 }
 
 impl SetupProbeEnv {
@@ -158,6 +161,8 @@ impl SetupProbeEnv {
             class_b_off_override: None,
             agy_home_override: None,
             probe_rules: ProbeRules::HOST,
+            host_agy_usage: std::sync::OnceLock::new(),
+            previous_agy_usage: None,
         }
     }
 
@@ -173,6 +178,8 @@ impl SetupProbeEnv {
             class_b_off_override: None,
             agy_home_override: None,
             probe_rules: ProbeRules::HOST,
+            host_agy_usage: std::sync::OnceLock::new(),
+            previous_agy_usage: None,
         }
     }
 
@@ -213,6 +220,7 @@ impl SetupProbeEnv {
 
 struct SetupCacheInner {
     cached: Option<(Instant, SetupStatus)>,
+    host_agy_usage: Option<HostAgyObservation>,
     ttl: Duration,
     test_env: Option<SetupProbeEnv>,
     stale_providers: Vec<(SupportedProvider, u64)>,
@@ -223,6 +231,7 @@ impl Default for SetupCacheInner {
     fn default() -> Self {
         Self {
             cached: None,
+            host_agy_usage: None,
             ttl: DEFAULT_CACHE_TTL,
             test_env: None,
             stale_providers: Vec::new(),
@@ -249,6 +258,7 @@ impl SetupStatusCache {
             guard.ttl = custom_ttl;
         }
         guard.cached = None;
+        guard.host_agy_usage = None;
         guard.stale_providers.clear();
     }
 
@@ -271,6 +281,9 @@ impl SetupStatusCache {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if provider == SupportedProvider::Agy {
+            guard.host_agy_usage = None;
+        }
         guard.invalidation_seq += 1;
         let seq = guard.invalidation_seq;
         match guard
@@ -296,7 +309,7 @@ impl SetupStatusCache {
         if !refresh && let Some(cached) = self.read_fresh_cached(setup_completed) {
             return cached;
         }
-        let (env, previous, fresh_since, stale) = {
+        let (mut env, previous, fresh_since, stale) = {
             let guard = self
                 .inner
                 .lock()
@@ -314,6 +327,11 @@ impl SetupStatusCache {
             (env, previous, fresh_since, guard.stale_providers.clone())
         };
 
+        let agy_disabled =
+            af_desk_db::is_provider_disabled("agy", &af_desk_db::read_disabled_providers(data_dir));
+        env.agy_usage_probe_enabled &= refresh && !agy_disabled;
+        env.host_agy_usage.take();
+        env.previous_agy_usage = self.host_agy_usage();
         if !refresh
             && !stale.is_empty()
             && let (Some(cached_at), Some(prev)) = (fresh_since, previous.as_ref())
@@ -325,6 +343,9 @@ impl SetupStatusCache {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if agy_disabled {
+                guard.host_agy_usage = None;
+            }
             guard.cached = Some((cached_at, status.clone()));
             guard.stale_providers.retain(|entry| !stale.contains(entry));
             return status;
@@ -337,7 +358,26 @@ impl SetupStatusCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.cached = Some((Instant::now(), status.clone()));
         guard.stale_providers.retain(|entry| !stale.contains(entry));
+        if agy_disabled {
+            guard.host_agy_usage = None;
+        } else if env.agy_usage_probe_enabled
+            && !guard
+                .stale_providers
+                .iter()
+                .any(|(p, _)| *p == SupportedProvider::Agy)
+        {
+            guard.host_agy_usage = env.host_agy_usage.take();
+        }
         status
+    }
+
+    pub(crate) fn host_agy_usage(&self) -> Option<HostAgyObservation> {
+        let guard = self.inner.lock().ok()?;
+        guard
+            .host_agy_usage
+            .as_ref()
+            .filter(|o| o.is_fresh(guard.ttl))
+            .cloned()
     }
 
     fn read_fresh_cached(&self, setup_completed: bool) -> Option<SetupStatus> {

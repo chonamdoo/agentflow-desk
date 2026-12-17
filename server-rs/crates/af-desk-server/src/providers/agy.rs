@@ -381,6 +381,17 @@ pub async fn probe_agy_setup_for_account(
                 .flatten()
         });
     let resolved = resolve_agy_account_env(data_dir, &env.home, env_agy_home.as_deref(), account);
+    let key = AgyQuotaCacheKey::from_probe_env(&bin, &env.home, &resolved.agy_home, false);
+    if account.is_none()
+        && let Some(observation) = &env.previous_agy_usage
+        && observation.key == key
+    {
+        check.version = observation.version.clone();
+        apply_agy_usage_outcome_to_check(&mut check, observation.outcome.clone(), desc);
+        let _ = env.host_agy_usage.set(observation.clone());
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
     let search_path = env.effective_search_path();
 
     let ver_run = run_agy_probe_command(
@@ -422,6 +433,17 @@ pub async fn probe_agy_setup_for_account(
         &usage_run.stdout,
         &usage_run.stderr,
     );
+    if account.is_none() && matches!(outcome, AgyUsageProbeOutcome::LoggedIn { .. }) {
+        let _ = env
+            .host_agy_usage
+            .set(super::agy_usage_probe::HostAgyObservation {
+                key,
+                checked: Instant::now(),
+                observed_at: af_desk_db::write::now_iso(),
+                version: parsed_version,
+                outcome: outcome.clone(),
+            });
+    }
     apply_agy_usage_outcome_to_check(&mut check, outcome, desc);
     check.duration_ms = elapsed_ms(started);
     check

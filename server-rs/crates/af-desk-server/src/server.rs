@@ -3853,7 +3853,14 @@ async fn dispatch_authenticated(
                 |token| state.batch2_state.verify_cds_token(token),
             ),
         };
-        if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
+        if let Some(resp) = try_handle_batch1(
+            &parts.method,
+            &decoded_path,
+            &batch1_ctx,
+            &state.batch2_state.setup_status_cache,
+        )
+        .await
+        {
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),
                 parts.method == Method::HEAD,
