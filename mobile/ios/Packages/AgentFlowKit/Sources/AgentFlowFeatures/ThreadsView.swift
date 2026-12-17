@@ -952,10 +952,10 @@ public struct BotLiveRunView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
-        let canCompose = sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
+        let isPaused = botSummary?.state == .paused
         let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
         let header = Self.headerState(
-            isPaused: botSummary?.state == .paused,
+            isPaused: isPaused,
             hasInterrupt: state.activeInterrupt != nil,
             isRunning: state.isRunning
         )
@@ -1361,13 +1361,18 @@ public struct BotLiveRunView: View {
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
                 HStack(spacing: AgentFlowSpace.u2) {
-                    FilterChip(
-                        title: deepDrill ? "딥 드릴 ON" : "딥 드릴",
-                        isSelected: deepDrill
-                    ) {
-                        deepDrill.toggle()
+                    if isPaused {
+                        KindTag("이 봇은 정지 상태입니다")
+                            .accessibilityIdentifier("bot-composer-paused")
+                    } else {
+                        FilterChip(
+                            title: deepDrill ? "딥 드릴 ON" : "딥 드릴",
+                            isSelected: deepDrill
+                        ) {
+                            deepDrill.toggle()
+                        }
+                        .accessibilityIdentifier("bot-deep-drill-toggle")
                     }
-                    .accessibilityIdentifier("bot-deep-drill-toggle")
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
@@ -1396,9 +1401,8 @@ public struct BotLiveRunView: View {
                     textFieldIdentifier: "bot-composer-field",
                     sendButtonIdentifier: "bot-composer-send",
                     onSubmit: {
-                        let hasText = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        guard canSend else { return }
                         let pendingAttachments = attachments
-                        guard hasText || !pendingAttachments.isEmpty else { return }
                         attachmentError = nil
                         lastSubmittedPrompt = draft
                         lastSubmittedAttachments = pendingAttachments
@@ -1473,6 +1477,9 @@ public struct BotLiveRunView: View {
             if nextState.isRunning {
                 lastEventAt = Date()
             }
+        }
+        .onChange(of: canCompose) { _, enabled in
+            if !enabled { composerFocused = false }
         }
         .alert(UserFacingCopy.pauseThisBotLabel, isPresented: $pauseConfirmPresented) {
             Button("취소", role: .cancel) {}
@@ -1770,8 +1777,13 @@ public struct BotLiveRunView: View {
         }
     }
 
+    private var canCompose: Bool {
+        sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
+            && MobileBotActionGate.allowsPrompt(state: botSummary?.state, toggling: botToggleBusy)
+    }
+
     private var retryAction: (() -> Void)? {
-        guard MobileBotActionGate.canToggleBotState(scope: sessionScope, estopActive: estopActive) else {
+        guard canCompose && !sending else {
             return nil
         }
         return {

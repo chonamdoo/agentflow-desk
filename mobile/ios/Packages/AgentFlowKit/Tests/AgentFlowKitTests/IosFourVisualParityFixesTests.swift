@@ -25,6 +25,33 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         )
     }
 
+    func testPausedBotRetainsDraftAndBlocksOnlyItsOwnPromptUntilResumeSucceeds() {
+        let reducer = BotsReducer()
+        let draft = ComposerDraftSnapshot(text: "저장한 초안")
+        let send = BotsIntent.sendPrompt(botId: "a", prompt: draft.text)
+        func summary(_ state: BotCharacterState) -> BotSummary {
+            BotSummary(id: "a", slug: "a", displayName: "A", role: "coding", state: state,
+                       cardState: state == .paused ? .paused : .idle, autonomyLevel: 1, policyEpoch: 1, pendingApprovals: 0)
+        }
+        var state = reducer.reduce(state: BotsState(), intent: .updateBotDraft(botId: "a", draft: draft)).state
+        state = reducer.reduce(state: state, intent: .toggleBotState(botId: "a", active: false)).state
+        XCTAssertTrue(reducer.reduce(state: state, intent: send).effects.isEmpty)
+        state = reducer.reduce(state: state, intent: .botStateUpdated(summary(.paused))).state
+        let blocked = reducer.reduce(state: state, intent: send)
+        XCTAssertTrue(blocked.effects.isEmpty)
+        XCTAssertNil(blocked.state.pendingSubmissionsByBotId["a"])
+        XCTAssertFalse(blocked.state.sendingPromptBotIds.contains("a"))
+        XCTAssertEqual(blocked.state.draftsByBotId["a"]?.text, draft.text)
+        XCTAssertFalse(reducer.reduce(state: state, intent: .sendPrompt(botId: "b", prompt: "다른 봇")).effects.isEmpty)
+        state = reducer.reduce(state: state, intent: .toggleBotState(botId: "a", active: true)).state
+        state = reducer.reduce(state: state, intent: .botToggleFailed("연결 끊김")).state
+        XCTAssertTrue(reducer.reduce(state: state, intent: send).effects.isEmpty)
+        let resumed = reducer.reduce(state: state, intent: .botStateUpdated(summary(.idle)))
+        XCTAssertTrue(resumed.effects.isEmpty)
+        XCTAssertEqual(resumed.state.draftsByBotId["a"]?.text, draft.text)
+        XCTAssertEqual(reducer.reduce(state: resumed.state, intent: send).effects.count, 1)
+    }
+
     func testBotHeaderFollowsPauseThenReturnsToLiveState() {
         let paused = BotLiveRunView.headerState(isPaused: true, hasInterrupt: false, isRunning: true)
         XCTAssertEqual(paused.character, .paused)

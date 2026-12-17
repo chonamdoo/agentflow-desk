@@ -81,13 +81,21 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertLessThanOrEqual(chip.frame.maxY, composer.frame.minY)
         XCTAssertLessThanOrEqual(app.scrollViews.firstMatch.frame.maxY, chip.frame.minY)
         XCTAssertFalse(app.staticTexts["모바일 QA 요청을 처리하지 못했습니다"].exists)
+        let send = app.buttons["bot-composer-send"]
+        let draft = "draft872"
+        composer.tap()
+        composer.typeText(draft)
+        XCTAssertTrue(send.isEnabled)
         pause.tap()
         let confirm = app.buttons["멈추기"].firstMatch
-        if confirm.waitForExistence(timeout: 2) {
-            confirm.tap()
-        }
+        XCTAssertTrue(confirm.waitForExistence(timeout: 3))
+        confirm.tap()
         let paused = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 일시정지'")).firstMatch
         XCTAssertTrue(paused.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.descendants(matching: .any)["bot-composer-paused"].waitForExistence(timeout: 4))
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertFalse(composer.isEnabled)
+        XCTAssertEqual(composer.value as? String, draft)
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = "paused-bot"
         attachment.lifetime = .keepAlways
@@ -95,6 +103,9 @@ final class StateJourneyRealServerUITests: XCTestCase {
         pause.tap()
         let idle = app.descendants(matching: .any).matching(NSPredicate(format: "label == '상태 쉬는 중'")).firstMatch
         XCTAssertTrue(idle.waitForExistence(timeout: 10))
+        XCTAssertTrue(composer.isEnabled)
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertEqual(composer.value as? String, draft)
     }
 
     @MainActor
