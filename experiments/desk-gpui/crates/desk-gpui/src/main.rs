@@ -20791,7 +20791,7 @@ impl Render for DeskApp {
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
                     && !this.root_modal_open()
                 {
-                    if this.open_subscription == Some(subscription_rail::Selection::All) {
+                    if this.open_subscription.is_some() {
                         this.subscription_focus.cycle(window, tab_mods.shift);
                         cx.stop_propagation();
                         return;
@@ -20800,7 +20800,10 @@ impl Render for DeskApp {
                         && this.settings_page == SettingsPage::Native(SettingsTab::Models)
                         && this.settings_focus.contains_focused(window, cx)
                         && this.settings_pane.read(cx).active_field.is_none();
-                    if !models && !this.starter_surface_visible(cx) {
+                    if !models
+                        && !this.starter_surface_visible(cx)
+                        && !this.subscription_focus.rail_focused(window)
+                    {
                         return;
                     }
                     if event.keystroke.modifiers.shift {

@@ -9,9 +9,10 @@ use crate::ui_components::{
 };
 use desk_protocol::ProviderAccountAuthMode;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Selection {
     All,
     Provider(String),
@@ -34,17 +35,17 @@ impl Selection {
 
 pub(super) struct SubscriptionFocus {
     trigger: FocusHandle,
+    rail: HashMap<Selection, FocusHandle>,
     close: FocusHandle,
     report: FocusHandle,
     manage: FocusHandle,
 }
 
-fn next_action(current: Option<usize>, reverse: bool) -> usize {
-    match (current, reverse) {
-        (None | Some(0), true) => 2,
-        (Some(index), true) => index - 1,
-        (None | Some(2), false) => 0,
-        (Some(index), false) => index + 1,
+fn next_action(current: Option<usize>, reverse: bool, count: usize) -> usize {
+    if reverse {
+        current.unwrap_or(0).checked_sub(1).unwrap_or(count - 1)
+    } else {
+        current.map_or(0, |index| (index + 1) % count)
     }
 }
 
@@ -52,16 +53,21 @@ impl SubscriptionFocus {
     pub(super) fn new(cx: &mut Context<DeskApp>) -> Self {
         Self {
             trigger: cx.focus_handle().tab_stop(true),
+            rail: HashMap::new(),
             close: cx.focus_handle(),
             report: cx.focus_handle(),
             manage: cx.focus_handle(),
         }
     }
 
+    pub(super) fn rail_focused(&self, window: &Window) -> bool {
+        self.rail.values().any(|handle| handle.is_focused(window))
+    }
+
     pub(super) fn cycle(&self, window: &mut Window, reverse: bool) {
         let actions = [&self.close, &self.report, &self.manage];
         let current = actions.iter().position(|h| h.is_focused(window));
-        actions[next_action(current, reverse)].focus(window);
+        actions[next_action(current, reverse, actions.len())].focus(window);
     }
 }
 
@@ -299,6 +305,8 @@ impl DeskApp {
         };
         if selection == Selection::All {
             self.subscription_focus.trigger.focus(window);
+        } else if let Some(handle) = self.subscription_focus.rail.get(&selection) {
+            handle.focus(window);
         }
         true
     }
@@ -409,7 +417,7 @@ impl DeskApp {
     }
 
     pub(super) fn subscription_strip(
-        &self,
+        &mut self,
         groups: &[Service],
         visible: usize,
         palette: &'static ThemePalette,
@@ -423,7 +431,15 @@ impl DeskApp {
             .px(px(INSET))
             .pb(px(space::S2U))
             .bg(rgb(palette.sunk));
-        let button = |key: Selection, label: String| {
+        self.subscription_focus
+            .rail
+            .retain(|key, _| !key.selected(groups, visible).is_empty());
+        let mut button = |key: Selection, label: String| {
+            let handle = self
+                .subscription_focus
+                .rail
+                .entry(key.clone())
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
             let selected = self.open_subscription.as_ref() == Some(&key);
             let keyboard_key = key.clone();
             div()
@@ -439,6 +455,8 @@ impl DeskApp {
                 .rounded_full()
                 .relative()
                 .cursor_pointer()
+                .track_focus(handle)
+                .focus(|d| d.bg(rgb(palette.s3)))
                 .when(selected, |d| d.bg(rgb(palette.s3)))
                 .hover(|style| style.bg(rgb(palette.s2)))
                 .tooltip(build_room_hint_tooltip(label, palette))
@@ -556,9 +574,8 @@ impl DeskApp {
         let nav = |id: &'static str, label: &'static str, handle: &FocusHandle| {
             render_row_between()
                 .id(id)
-                .when(all, |d| {
-                    d.track_focus(handle).focus(|s| s.bg(rgb(palette.s3)))
-                })
+                .track_focus(handle)
+                .focus(|s| s.bg(rgb(palette.s3)))
                 .cursor_pointer()
                 .h(px(HIT))
                 .px(px(space::S3U))
@@ -651,10 +668,8 @@ impl DeskApp {
                     )
                     .child(
                         render_secondary_button("subscription-close", "닫기", palette)
-                            .when(all, |d| {
-                                d.track_focus(&self.subscription_focus.close)
-                                    .focus(|s| s.border_color(palette.active_border()))
-                            })
+                            .track_focus(&self.subscription_focus.close)
+                            .focus(|s| s.border_color(palette.active_border()))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss_subscription(window);
                                 cx.notify();
@@ -709,10 +724,15 @@ mod tests {
     use super::*;
     #[test]
     fn subscription_rail_tab_stays_inside_the_popup_in_both_directions() {
-        for (reverse, expected) in [(false, [0, 1, 2, 0]), (true, [2, 1, 0, 2])] {
+        for (reverse, expected) in [
+            (false, &[0, 1, 2, 0][..]),
+            (true, &[2, 1, 0, 2][..]),
+            (false, &[0, 1, 0][..]),
+            (true, &[1, 0, 1][..]),
+        ] {
             let mut current = None;
-            for index in expected {
-                let actual = next_action(current, reverse);
+            for &index in expected {
+                let actual = next_action(current, reverse, expected.len() - 1);
                 assert_eq!(actual, index);
                 current = Some(actual);
             }
