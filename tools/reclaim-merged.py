@@ -94,12 +94,31 @@ def gh_issue_state(repo):
     return state
 
 
-def probe_processes():
+def open_file_names(output, pinned_fds):
+    if b"\0" not in output:
+        raise ProbeError("lsof field format")
+    own_pid = str(os.getpid()).encode()
+    excluded = {str(fd).encode() for fd in pinned_fds}
+    own = False
+    pinned = False
     names = []
-    done = subprocess.run(["lsof", "-n", "-Fn", "-p", f"^{os.getpid()}"], capture_output=True, text=True)
+    for field in output.split(b"\0"):
+        field = field.lstrip(b"\n")
+        if field.startswith(b"p"):
+            own = field[1:] == own_pid
+            pinned = False
+        elif field.startswith(b"f"):
+            pinned = own and field[1:] in excluded
+        elif field.startswith(b"n/") and not pinned:
+            names.append(os.fsdecode(field[1:]))
+    return names
+
+
+def probe_processes(pinned_fds=()):
+    done = subprocess.run(["lsof", "-n", "-F0pfn"], capture_output=True)
     if done.returncode != 0 or not done.stdout:
         raise ProbeError(f"lsof rc={done.returncode}")
-    names.extend(line[1:] for line in done.stdout.splitlines() if line.startswith("n/"))
+    names = open_file_names(done.stdout, pinned_fds)
     done = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True)
     if done.returncode != 0 or not done.stdout:
         raise ProbeError(f"ps rc={done.returncode}")
@@ -283,15 +302,22 @@ def pin_tmp(path, pins, stack):
     info = os.lstat(path)
     if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
         return None
-    if stack is None:
-        return identity(info)
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
         return None
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    stack.callback(os.close, fd)
-    pinned = identity(os.fstat(fd))
-    if pinned != identity(info):
+    if stack is None:
+        return identity(info)
+    if pins is None:
         return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        pinned = identity(os.fstat(fd))
+    except OSError:
+        os.close(fd)
+        raise
+    if pinned != identity(info):
+        os.close(fd)
+        return None
+    stack.callback(os.close, fd)
     pins[str(path)] = fd
     return pinned
 
@@ -475,7 +501,11 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
 
     repo = git(["rev-parse", "--show-toplevel"], args.repo).stdout.decode().strip()
     fetch_prs = fetch_prs or (lambda: gh_prs(repo))
-    probe = probe or probe_processes
+    pins = {}
+    if probe is None:
+        def probe():
+            return probe_processes(pins.values())
+
     issue_state = issue_state or gh_issue_state(repo)
     mover = mover or move_to_trash
     try:
@@ -484,11 +514,10 @@ def run(argv=None, fetch_prs=None, probe=None, issue_state=None, mover=None):
         print(f"reclaim-merged: {err}", file=sys.stderr)
         return 2
     with ExitStack() as stack:
-        return execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack)
+        return execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack, pins)
 
 
-def execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack):
-    pins = {}
+def execute_plan(ctx, args, repo, fetch_prs, probe, issue_state, mover, stack, pins):
     rows = plan(ctx, pins, stack if args.apply else None)
     for r in rows:
         if r["decision"] == "reclaim":

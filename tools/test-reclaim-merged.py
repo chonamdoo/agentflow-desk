@@ -372,6 +372,26 @@ class Refusals(Base):
 
 
 class Probes(unittest.TestCase):
+    def test_probe_excludes_only_own_pinned_descriptor(self):
+        fields = [
+            f"p{os.getpid()}", "fcwd", "n/tmp/current", "f3", "n/tmp/af-71.log",
+            "f1", "n/tmp/af-71.log", "f4", "n/tmp/af-72.log",
+            "f5", "n/tmp/af-73.log", f"p{os.getpid() + 1}", "f3", "n/tmp/af-74.log",
+            "f5", "n/tmp/af-75\np1\nf3.log",
+        ]
+        output = ("\0\n".join(fields) + "\0\n").encode()
+        self.assertEqual(API["open_file_names"](output, [3, 5]), [
+            "/tmp/current", "/tmp/af-71.log", "/tmp/af-72.log", "/tmp/af-74.log", "/tmp/af-75\np1\nf3.log",
+        ])
+
+    def test_probe_keeps_same_process_writer_on_recheck(self):
+        pid = str(os.getpid()).encode()
+        output = b"p" + pid + b"\0\nf3\0n/tmp/af-73.log\0\nf7\0n/tmp/af-73.log\0\n"
+        replies = [subprocess.CompletedProcess([], 0, output), subprocess.CompletedProcess([], 0, "test")]
+        with patch.object(subprocess, "run", side_effect=replies) as run:
+            self.assertEqual(API["probe_processes"]([3]), ["/tmp/af-73.log"])
+        self.assertEqual(run.call_args_list[0].args[0], ["lsof", "-n", "-F0pfn"])
+
     def test_path_boundaries_and_tmp_alias(self):
         in_use = API["in_use"]
         self.assertTrue(in_use("/private/tmp/af-1-x", ["/tmp/af-1-x/server.sock"]))
