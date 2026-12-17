@@ -1,0 +1,226 @@
+[
+  {
+    "platform": "Mac",
+    "mode": "light",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 5.25,
+        "gallery": 5.05
+      },
+      "failed/s3": {
+        "web": 5.47,
+        "gallery": 5.58
+      },
+      "refusal/s3": {
+        "web": 5.47,
+        "gallery": 6.12
+      },
+      "line2/s1": {
+        "web": 1.97,
+        "gallery": 2.39
+      },
+      "ring/s1": {
+        "web": 6.08,
+        "gallery": 6.08
+      }
+    }
+  },
+  {
+    "platform": "Mac",
+    "mode": "dark",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 8.55,
+        "gallery": 8.01
+      },
+      "failed/s3": {
+        "web": 7.45,
+        "gallery": 6.16
+      },
+      "refusal/s3": {
+        "web": 7.45,
+        "gallery": 6.59
+      },
+      "line2/s1": {
+        "web": 3.26,
+        "gallery": 2.37
+      },
+      "ring/s1": {
+        "web": 8.48,
+        "gallery": 8.48
+      }
+    }
+  },
+  {
+    "platform": "Web",
+    "mode": "light",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 5.25,
+        "gallery": 3.88
+      },
+      "failed/s3": {
+        "web": 5.47,
+        "gallery": 4.64
+      },
+      "refusal/s3": {
+        "web": 5.47,
+        "gallery": 5.11
+      },
+      "line2/s1": {
+        "web": 1.97,
+        "gallery": 2.39
+      },
+      "ring/s1": {
+        "web": 6.08,
+        "gallery": 6.08
+      }
+    }
+  },
+  {
+    "platform": "Web",
+    "mode": "dark",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 8.55,
+        "gallery": 7.05
+      },
+      "failed/s3": {
+        "web": 7.45,
+        "gallery": 4.28
+      },
+      "refusal/s3": {
+        "web": 7.45,
+        "gallery": 5.1
+      },
+      "line2/s1": {
+        "web": 3.26,
+        "gallery": 2.37
+      },
+      "ring/s1": {
+        "web": 8.48,
+        "gallery": 8.48
+      }
+    }
+  },
+  {
+    "platform": "iOS",
+    "mode": "light",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 5.25,
+        "gallery": 6.33
+      },
+      "failed/s3": {
+        "web": 5.47,
+        "gallery": 5.54
+      },
+      "refusal/s3": {
+        "web": 5.47,
+        "gallery": 6.88
+      },
+      "line2/s1": {
+        "web": 1.97,
+        "gallery": 2.39
+      },
+      "ring/s1": {
+        "web": 6.08,
+        "gallery": 6.08
+      }
+    }
+  },
+  {
+    "platform": "iOS",
+    "mode": "dark",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 8.55,
+        "gallery": 7.73
+      },
+      "failed/s3": {
+        "web": 7.45,
+        "gallery": 5.92
+      },
+      "refusal/s3": {
+        "web": 7.45,
+        "gallery": 7.9
+      },
+      "line2/s1": {
+        "web": 3.26,
+        "gallery": 2.37
+      },
+      "ring/s1": {
+        "web": 8.48,
+        "gallery": 8.48
+      }
+    }
+  },
+  {
+    "platform": "Android",
+    "mode": "light",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 5.25,
+        "gallery": 4.99
+      },
+      "failed/s3": {
+        "web": 5.47,
+        "gallery": 5
+      },
+      "refusal/s3": {
+        "web": 5.47,
+        "gallery": 6.12
+      },
+      "line2/s1": {
+        "web": 1.97,
+        "gallery": 2.39
+      },
+      "ring/s1": {
+        "web": 6.08,
+        "gallery": 6.08
+      }
+    }
+  },
+  {
+    "platform": "Android",
+    "mode": "dark",
+    "count": 149,
+    "focus": "1.5px",
+    "ratios": {
+      "needs/s3": {
+        "web": 8.55,
+        "gallery": 7.73
+      },
+      "failed/s3": {
+        "web": 7.45,
+        "gallery": 5.32
+      },
+      "refusal/s3": {
+        "web": 7.45,
+        "gallery": 7.9
+      },
+      "line2/s1": {
+        "web": 3.26,
+        "gallery": 2.37
+      },
+      "ring/s1": {
+        "web": 8.48,
+        "gallery": 8.48
+      }
+    }
+  }
+]
