@@ -381,8 +381,7 @@ const healthStudioRoute = createRoute({
     HEALTH_STUDIO_TABS.includes(s.tab as HealthStudioTab) ? { tab: s.tab as HealthStudioTab } : {},
   component: withPage(HealthStudioPage, function HealthStudio() {
     const { tab } = healthStudioRoute.useSearch();
-    const resolvedTab: HealthStudioTab = tab ?? "health";
-    return <HealthStudioPage key={resolvedTab} initialTab={resolvedTab} />;
+    return <HealthStudioPage initialTab={tab ?? "health"} />;
   }),
 });
 
