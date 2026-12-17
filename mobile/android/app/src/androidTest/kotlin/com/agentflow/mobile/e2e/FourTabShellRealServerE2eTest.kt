@@ -173,7 +173,7 @@ class FourTabShellRealServerE2eTest {
     }
 
     private fun leaveSettingsIndex() {
-        composeRule.onNodeWithContentDescription("설정 찾기").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("설정 검색").assertIsDisplayed()
         InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
         composeRule.waitUntil(10_000L) {
             composeRule.onAllNodesWithContentDescription("설정").fetchSemanticsNodes().size == 1
