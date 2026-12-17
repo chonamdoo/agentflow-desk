@@ -63,8 +63,8 @@ class RoomWorkspaceFooterRealServerE2eTest {
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
 
-            waitForText("봇", timeoutMs = 20_000L)
-            composeRule.onAllNodesWithText("봇").onFirst().performClick()
+            waitForText("홈", timeoutMs = 20_000L)
+            composeRule.openBotsFromDrawer()
             composeRule.waitForIdle()
 
             openRoomFromBotsTab(hiddenRoomName)

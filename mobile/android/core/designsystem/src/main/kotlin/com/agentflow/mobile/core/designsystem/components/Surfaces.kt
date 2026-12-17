@@ -734,27 +734,7 @@ private fun FloatingDockTabItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3, Alignment.CenterVertically),
     ) {
-        if (tab.badgeCount > 0) {
-            BadgedBox(
-                badge = {
-                    Badge(
-                        containerColor = tokens.needs,
-                        contentColor = tokens.emberInk,
-                    ) {
-                        Text(
-                            text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                },
-            ) {
-                Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
-            }
-        } else {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
-        }
+        AgentFlowTabIcon(tab, contentColor = contentColor)
         Text(
             text = tab.label,
             style = MaterialTheme.typography.labelMedium.copy(
@@ -765,6 +745,36 @@ private fun FloatingDockTabItem(
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+@Composable
+fun AgentFlowTabIcon(
+    tab: TabSpec,
+    modifier: Modifier = Modifier,
+    contentColor: Color = androidx.compose.material3.LocalContentColor.current,
+) {
+    val tokens = AgentFlowTokens.colors
+    if (tab.badgeCount > 0) {
+        BadgedBox(
+            badge = {
+                Badge(
+                    containerColor = tokens.needs,
+                    contentColor = tokens.emberInk,
+                ) {
+                    Text(
+                        text = if (tab.badgeCount > 99) "99+" else tab.badgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            },
+        ) {
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(20.dp))
+        }
+    } else {
+        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(20.dp))
     }
 }
 

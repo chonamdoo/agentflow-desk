@@ -131,5 +131,4 @@ enum class TopLevelTab(
     HOME(AppDestination.Home, "홈"),
     APPROVALS(AppDestination.Approvals, "확인"),
     PROJECTS(AppDestination.Projects, "프로젝트"),
-    BOTS(AppDestination.Bots, "봇"),
 }

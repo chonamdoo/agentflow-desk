@@ -80,14 +80,13 @@ class AppNavigationContractTest {
     }
 
     @Test
-    fun hasExactlyFourAdr0005TabsInCanonicalOrder() {
-        assertEquals(listOf("홈", "확인", "프로젝트", "봇"), TopLevelTab.entries.map { it.labelKo })
+    fun threeMainTabsKeepBotsAsADetail() {
+        assertEquals(listOf("홈", "확인", "프로젝트"), TopLevelTab.entries.map { it.labelKo })
         assertEquals(
             listOf(
                 AppDestination.Home,
                 AppDestination.Approvals,
                 AppDestination.Projects,
-                AppDestination.Bots,
             ),
             TopLevelTab.entries.map { it.destination },
         )

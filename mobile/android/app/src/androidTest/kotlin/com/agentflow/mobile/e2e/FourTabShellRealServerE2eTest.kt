@@ -73,7 +73,7 @@ class FourTabShellRealServerE2eTest {
             )
             val deadlineMs = System.currentTimeMillis() + 45_000L
             while (System.currentTimeMillis() < deadlineMs) {
-                if (hasAnyText("확인") && hasAnyText("프로젝트") && hasAnyText("봇") && !hasAnyText("코드가 같습니다") && !hasAnyText("홈으로")) {
+                if (hasAnyText("확인") && hasAnyText("프로젝트") && hasAnyText("홈") && !hasAnyText("코드가 같습니다") && !hasAnyText("홈으로")) {
                     break
                 }
                 var clicked = false
@@ -113,15 +113,17 @@ class FourTabShellRealServerE2eTest {
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("project-detail-chip-row").assertIsDisplayed()
 
-            composeRule.onAllNodesWithText("봇").onFirst().performClick()
-            composeRule.waitForIdle()
+            composeRule.onNodeWithText("프로젝트 목록").performClick()
+            composeRule.openBotsFromHeader()
             val botsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             waitForText("개인 봇", 15_000L)
             val personalBounds = composeRule.onNodeWithText("개인 봇").assertIsDisplayed().getUnclippedBoundsInRoot()
-            val dockBotTab = composeRule.onAllNodesWithText("봇").onLast().getUnclippedBoundsInRoot()
-            Log.i("FourTabShellE2E", "BOTS_TOPBAR h=${(botsTopBar.bottom - botsTopBar.top).value} personalTop=${personalBounds.top.value} dockTop=${dockBotTab.top.value}")
+            composeRule.onAllNodesWithText("봇").assertCountEquals(0)
+            Log.i("FourTabShellE2E", "BOTS_TOPBAR h=${(botsTopBar.bottom - botsTopBar.top).value} personalTop=${personalBounds.top.value}")
             assertTrue("Bots top bar height >= 62dp", (botsTopBar.bottom - botsTopBar.top).value >= 61.5f)
-            assertTrue("Personal bots section renders near top above dock", personalBounds.bottom.value < dockBotTab.top.value)
+            assertTrue("Personal bots section follows the title", personalBounds.top >= botsTopBar.bottom)
+            composeRule.closeBotList()
+            composeRule.onNodeWithContentDescription("프로젝트 · 대화 이름 검색").assertIsDisplayed()
         }
     }
 

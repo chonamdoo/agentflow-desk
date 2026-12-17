@@ -1,0 +1,87 @@
+package com.agentflow.mobile.navigation
+
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.input.key.Key
+import androidx.navigation3.runtime.NavKey
+import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+
+@Immutable
+internal data class ShellUiState(
+    val tab: TopLevelTab?,
+    val pendingConfirmCount: Int,
+)
+
+internal fun shellUiState(current: NavKey, pendingConfirmCount: Int) =
+    ShellUiState(TopLevelTab.entries.firstOrNull { it.destination == current }, pendingConfirmCount)
+
+@Immutable
+internal sealed interface ShellAction {
+    data class SelectTab(val tab: TopLevelTab) : ShellAction
+    data class Open(val destination: AppDestination) : ShellAction
+    data class Notification(val target: NotificationDeepLinkTarget) : ShellAction
+    data object Back : ShellAction
+}
+
+internal fun shellShortcut(key: Key): ShellAction? = when (key) {
+    Key.K -> ShellAction.Open(AppDestination.Search)
+    Key.Comma -> ShellAction.Open(AppDestination.Settings)
+    Key.Two -> ShellAction.SelectTab(TopLevelTab.PROJECTS)
+    Key.Three -> ShellAction.SelectTab(TopLevelTab.HOME)
+    Key.Five -> ShellAction.SelectTab(TopLevelTab.APPROVALS)
+    Key.Six -> ShellAction.Open(AppDestination.Bots)
+    else -> null
+}
+
+internal fun MutableList<NavKey>.ensureShellRoot() {
+    if (isEmpty() || first() == AppDestination.Bots) add(0, AppDestination.Home)
+}
+
+internal fun MutableList<NavKey>.dispatchShell(action: ShellAction) {
+    ensureShellRoot()
+    when (action) {
+        is ShellAction.SelectTab -> {
+            if (size == 1 && first() == action.tab.destination) return
+            clear()
+            add(action.tab.destination)
+        }
+        ShellAction.Back -> if (size > 1) removeAt(lastIndex)
+        is ShellAction.Open -> {
+            if (last() == action.destination) return
+            if (action.destination == AppDestination.Bots && contains(AppDestination.Bots)) {
+                while (last() != AppDestination.Bots) removeAt(lastIndex)
+            } else {
+                add(action.destination)
+            }
+        }
+        is ShellAction.Notification -> openNotification(action.target)
+    }
+}
+
+private fun MutableList<NavKey>.openNotification(target: NotificationDeepLinkTarget) {
+    fun openThread(thread: AppDestination) {
+        if (last() == thread) return
+        dispatchShell(ShellAction.Open(AppDestination.Bots))
+        add(thread)
+    }
+    when (target) {
+        is NotificationDeepLinkTarget.BotThread -> openThread(AppDestination.BotThread(target.botId))
+        is NotificationDeepLinkTarget.RoomThread -> openThread(AppDestination.RoomThread(target.roomId))
+        is NotificationDeepLinkTarget.Approval -> {
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.APPROVALS))
+            add(AppDestination.Approval(target.approvalId))
+        }
+        is NotificationDeepLinkTarget.ProjectSession -> {
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.PROJECTS))
+            add(AppDestination.ProjectSession(target.sessionId, target.projectName))
+        }
+        is NotificationDeepLinkTarget.QaDetail -> with(target.anchor) {
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.HOME))
+            add(AppDestination.QaList)
+            add(AppDestination.QaDetail(afRun, requestId, attempt, platform?.wire))
+        }
+        NotificationDeepLinkTarget.NotificationsInbox -> {
+            dispatchShell(ShellAction.SelectTab(TopLevelTab.HOME))
+            add(AppDestination.Notifications)
+        }
+    }
+}

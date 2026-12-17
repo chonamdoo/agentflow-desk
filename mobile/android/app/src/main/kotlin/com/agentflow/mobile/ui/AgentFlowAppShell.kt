@@ -1,34 +1,16 @@
 package com.agentflow.mobile.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.key
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalConfiguration
 import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
-import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -40,25 +22,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
-import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
-import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
-import com.agentflow.mobile.core.designsystem.components.TabSpec
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
-import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
-import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
@@ -71,6 +46,10 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.navigation.ShellAction
+import com.agentflow.mobile.navigation.dispatchShell
+import com.agentflow.mobile.navigation.ensureShellRoot
+import com.agentflow.mobile.navigation.shellUiState
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
@@ -131,22 +110,6 @@ import com.agentflow.mobile.viewmodel.UsageViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
-private val tabIcons = mapOf(
-    TopLevelTab.HOME to DsIcons.TabHome,
-    TopLevelTab.APPROVALS to DsIcons.TabApprovals,
-    TopLevelTab.PROJECTS to DsIcons.TabProjects,
-    TopLevelTab.BOTS to DsIcons.TabBots,
-)
-
-internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
-    TopLevelTab.entries.map { tab ->
-        TabSpec(
-            label = tab.labelKo,
-            icon = tabIcons.getValue(tab),
-            badgeCount = if (tab == TopLevelTab.APPROVALS) pendingConfirmCount else 0,
-        )
-    }
-
 internal fun HomeUiState.actionScope(reported: String): String = when {
     activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
     MobileScope.isMobileOwner(reported) && !MobileScope.isMobileOwner(activeHost?.scope) -> MobileScope.MOBILE_READONLY.wire
@@ -163,7 +126,6 @@ fun AgentFlowAppShell(
     onNotificationTargetConsumed: () -> Unit = {},
     onRequestBiometric: (title: String, subtitle: String, onResult: (Boolean) -> Unit) -> Unit,
 ) {
-    val tokens = AgentFlowTokens.colors
     val backStack = rememberNavBackStack(AppDestination.Home)
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -256,19 +218,17 @@ fun AgentFlowAppShell(
         }
     }
 
-    fun push(destination: NavKey) {
-        backStack.add(destination)
+    LaunchedEffect(backStack) { backStack.ensureShellRoot() }
+    val dispatch = remember(backStack, snackbarHostState) {
+        { action: ShellAction ->
+            if (action is ShellAction.SelectTab) snackbarHostState.dismissTransientSuccessSnackbar()
+            backStack.dispatchShell(action)
+        }
     }
 
-    fun pop() {
-        if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
-    }
-
-    fun selectTab(tab: TopLevelTab) {
-        snackbarHostState.dismissTransientSuccessSnackbar()
-        backStack.clear()
-        backStack.add(tab.destination)
-    }
+    fun push(destination: AppDestination) = dispatch(ShellAction.Open(destination))
+    fun pop() = dispatch(ShellAction.Back)
+    fun selectTab(tab: TopLevelTab) = dispatch(ShellAction.SelectTab(tab))
 
     LaunchedEffect(incomingPairingUri) {
         if (!incomingPairingUri.isNullOrBlank()) {
@@ -305,47 +265,16 @@ fun AgentFlowAppShell(
     LaunchedEffect(incomingNotificationRoute) {
         val route = incomingNotificationRoute ?: return@LaunchedEffect
         val target = route.request.target
-        backStack.clear()
-        backStack.add(AppDestination.Home)
-        when (target) {
-            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.Approval -> {
-                backStack.add(AppDestination.Approvals)
-                backStack.add(AppDestination.Approval(target.approvalId))
-            }
-            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.BotThread -> {
-                backStack.add(AppDestination.Bots)
-                backStack.add(AppDestination.BotThread(target.botId))
-            }
-            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.ProjectSession -> {
-                backStack.add(AppDestination.Projects)
-                backStack.add(AppDestination.ProjectSession(sessionId = target.sessionId, projectName = target.projectName))
-            }
-            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.RoomThread -> {
-                backStack.add(AppDestination.Bots)
-                backStack.add(AppDestination.RoomThread(target.roomId))
-            }
-            is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail -> {
-                val anchor = target.anchor
-                qaViewModel.openDetail(
-                    afRun = anchor.afRun,
-                    requestId = anchor.requestId,
-                    attempt = anchor.attempt,
-                    platform = anchor.platform,
-                )
-                backStack.add(AppDestination.QaList)
-                backStack.add(
-                    AppDestination.QaDetail(
-                        afRun = anchor.afRun,
-                        requestId = anchor.requestId,
-                        attempt = anchor.attempt,
-                        platform = anchor.platform?.wire,
-                    ),
-                )
-            }
-            com.agentflow.mobile.core.model.NotificationDeepLinkTarget.NotificationsInbox -> {
-                backStack.add(AppDestination.Notifications)
-            }
+        if (target is com.agentflow.mobile.core.model.NotificationDeepLinkTarget.QaDetail) {
+            val anchor = target.anchor
+            qaViewModel.openDetail(
+                afRun = anchor.afRun,
+                requestId = anchor.requestId,
+                attempt = anchor.attempt,
+                platform = anchor.platform,
+            )
         }
+        dispatch(ShellAction.Notification(target))
         onNotificationTargetConsumed()
         if (route.requiresOnlineVerification) {
             snackbarHostState.showAgentFlowSnackbar(
@@ -466,7 +395,6 @@ fun AgentFlowAppShell(
     }
 
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
-    val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val approvalsAuthoritative = homeState.hasAuthoritativeApprovals()
     val visibleBoardCards = remember(snapshot?.boardCards, approvalsAuthoritative) {
@@ -483,7 +411,6 @@ fun AgentFlowAppShell(
     val realtimeConnected = connected && !homeState.authExpired
     val actionScope = homeState.actionScope(qaState.activeScope)
     val allowEdit = MobileScope.isMobileOwner(actionScope)
-    val rail = currentTab != null && LocalConfiguration.current.screenWidthDp >= 600
     val openSession: (String, String) -> Unit = { id, title -> push(AppDestination.ProjectSession(id, title)) }
     var lastHost by remember { mutableStateOf(activeHost) }
     var lastAuthExpired by remember { mutableStateOf(false) }
@@ -520,66 +447,18 @@ fun AgentFlowAppShell(
             )
         }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize().background(tokens.bg).onPreviewKeyEvent { event ->
-            if ((!event.isCtrlPressed && !event.isMetaPressed) || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            val destination = when (event.key) {
-                Key.K -> AppDestination.Search
-                Key.Comma -> AppDestination.Settings
-                Key.Two -> AppDestination.Projects
-                Key.Three -> AppDestination.Home
-                Key.Five -> AppDestination.Approvals
-                Key.Six -> AppDestination.Bots
-                else -> return@onPreviewKeyEvent false
-            }
-            if (destination != currentKey) push(destination)
-            true
-        },
-        containerColor = tokens.bg,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
-        bottomBar = {
-            if (currentTab != null && !rail) {
-                AgentFlowTabBar(
-                    tabs = buildTopLevelTabSpecs(pendingConfirmCount),
-                    selectedIndex = currentTab.ordinal,
-                    onSelect = { selectTab(TopLevelTab.entries[it]) },
-                )
-            }
-        },
-    ) { innerPadding ->
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .consumeWindowInsets(innerPadding)
-                .imePadding(),
-        ) {
-            if (rail) {
-                NavigationRail(containerColor = tokens.bg) {
-                    TopLevelTab.entries.forEach { tab ->
-                        NavigationRailItem(
-                            selected = currentTab == tab,
-                            onClick = { selectTab(tab) },
-                            icon = { Icon(tabIcons.getValue(tab), contentDescription = null) },
-                            label = { Text(tab.labelKo) },
-                            colors = NavigationRailItemDefaults.colors(
-                                indicatorColor = tokens.accentTint,
-                                selectedIconColor = tokens.accentTintInk,
-                                selectedTextColor = tokens.accentTintInk,
-                                unselectedIconColor = tokens.fg3,
-                                unselectedTextColor = tokens.fg3,
-                            ),
-                        )
-                    }
-                }
-            }
-            Box(Modifier.weight(1f)) {
+    ShellScreen(
+        state = shellUiState(currentKey, pendingConfirmCount),
+        onAction = dispatch,
+        snackbarHostState = snackbarHostState,
+    ) {
+        Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost,
                     onUsage = { push(AppDestination.Usage) },
                     onScope = { push(AppDestination.Scope) },
-                    onBots = { selectTab(TopLevelTab.BOTS) },
+                    onBots = { push(AppDestination.Bots) },
                     onSchedule = { push(AppDestination.Schedules) },
                     onOperations = { push(AppDestination.HealthStudio) },
                     readLimits = usageViewModel::subscriptionWindows,
@@ -667,7 +546,7 @@ fun AgentFlowAppShell(
                             onOpenProjects = { selectTab(TopLevelTab.PROJECTS) },
                             onOpenSearch = { push(AppDestination.Search) },
                             showFollowUps = prefs.followUps,
-                            onOpenBots = { selectTab(TopLevelTab.BOTS) },
+                            onOpenBots = { push(AppDestination.Bots) },
                             onLoadModels = briefingViewModel::loadModels,
                             onRecentSessionLogin = briefingViewModel::recentSessionLogin,
                             onReadMaterialKind = briefingViewModel::recentProjectMaterialKind,
@@ -873,6 +752,7 @@ fun AgentFlowAppShell(
                         snapshot?.estop?.active != true &&
                         (snapshot?.bots?.size ?: 0) >= 2
                     ThreadsScreen(
+                        onBack = ::pop,
                         bots = threadBots,
                         rooms = rooms,
                         connected = connected,
@@ -1467,7 +1347,6 @@ fun AgentFlowAppShell(
                         .align(Alignment.TopCenter)
                         .padding(AgentFlowSpacing.s4u),
                 )
-            }
             }
         }
     }

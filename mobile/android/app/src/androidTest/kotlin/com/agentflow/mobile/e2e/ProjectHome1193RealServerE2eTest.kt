@@ -123,13 +123,19 @@ class ProjectHome1193RealServerE2eTest {
         assertZeroSends()
     }
 
-    private fun fourTabsReturnToHomeWithReachableQuickMenu() {
+    private fun threeTabsReturnToHomeWithReachableQuickMenu() {
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-        composeRule.onAllNodes(tab).assertCountEquals(4)
-        for (label in listOf("확인", "프로젝트", "봇", "홈")) {
+        composeRule.onAllNodes(tab).assertCountEquals(3)
+        for (label in listOf("확인", "프로젝트", "홈")) {
             val target = composeRule.onNode(tab and hasText(label))
             target.assertIsDisplayed().performClick()
             target.assertIsSelected()
+            if (label != "홈") {
+                composeRule.openBotsFromHeader()
+                composeRule.onAllNodes(tab).assertCountEquals(0)
+                composeRule.closeBotList()
+                target.assertIsSelected()
+            }
         }
         waitForTag("home-drawer-button", timeoutMs = 10_000L)
         val drawer = composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed()
@@ -223,7 +229,7 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
             resetComposer(activity)
-            fourTabsReturnToHomeWithReachableQuickMenu()
+            threeTabsReturnToHomeWithReachableQuickMenu()
             assertZeroSends()
         }
     }

@@ -68,11 +68,10 @@ class ShellAndApprovalsRealServerE2eTest {
             logSafeScreen("after_pairing_home")
 
             assertTrue(
-                "All 4 bottom tabs must appear after pairing",
+                "All 3 bottom tabs must appear after pairing",
                 waitForNode("홈", 20_000L) &&
                     waitForNode("확인", 20_000L) &&
-                    waitForNode("프로젝트", 20_000L) &&
-                    waitForNode("봇", 20_000L),
+                    waitForNode("프로젝트", 20_000L),
             )
             assertHomeReady(
                 stage = "dark-home",
@@ -172,9 +171,9 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-projects")
 
-            clickTab("봇")
+            composeRule.openBotsFromHeader()
             assertTrue(
-                "봇 tab must prioritize 개인 봇 (3 bots) and 그룹 대화 (2 rooms)",
+                "Bot list must prioritize 개인 봇 (3 bots) and 그룹 대화 (2 rooms)",
                 waitForCondition(15_000L) {
                     hasAnyNodeWithText("개인 봇") &&
                         hasAnyNodeWithText("딥 드릴") &&
@@ -186,6 +185,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-bots")
 
+            composeRule.closeBotList()
             postControl(ctrlUrl, "/__test_ctrl/error500")
             clickTab("확인")
             assertTrue(
@@ -445,7 +445,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-projects")
 
-            clickTab("봇")
+            composeRule.openBotsFromHeader()
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-bots")
         }

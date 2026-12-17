@@ -53,6 +53,7 @@ import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
+import com.agentflow.mobile.ui.components.OpenBotsButton
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
@@ -151,7 +152,7 @@ internal fun WorkspaceScreen(
             if (wide || selected == null) {
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
-                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개")
+                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개", leading = { OpenBotsButton() })
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }

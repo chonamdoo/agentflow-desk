@@ -1,0 +1,112 @@
+package com.agentflow.mobile
+
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.remember
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.rememberNavBackStack
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
+import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ShellAction
+import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.navigation.dispatchShell
+import com.agentflow.mobile.navigation.ensureShellRoot
+import com.agentflow.mobile.navigation.shellShortcut
+import com.agentflow.mobile.navigation.shellUiState
+import com.agentflow.mobile.ui.ShellScreen
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class ShellNavigationTest {
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun botShortcutAndNotificationRestoreThePreviousRoute() {
+        for (tab in TopLevelTab.entries) {
+            val stack = mutableListOf<NavKey>(tab.destination)
+            repeat(2) { stack.dispatchShell(checkNotNull(shellShortcut(Key.Six))) }
+            assertEquals(listOf(tab.destination, AppDestination.Bots), stack)
+            assertNull(shellUiState(stack.last(), 1).tab)
+            val link = ShellAction.Notification(NotificationDeepLinkTarget.BotThread("a"))
+            repeat(2) { stack.dispatchShell(link) }
+            assertEquals(listOf(tab.destination, AppDestination.Bots, AppDestination.BotThread("a")), stack)
+            stack.dispatchShell(ShellAction.Notification(NotificationDeepLinkTarget.RoomThread("b")))
+            assertEquals(listOf(tab.destination, AppDestination.Bots, AppDestination.RoomThread("b")), stack)
+            repeat(2) { stack.dispatchShell(ShellAction.Back) }
+            assertEquals(tab, shellUiState(stack.single(), 1).tab)
+        }
+    }
+
+    @Test
+    fun restoredLegacyBotRootCanReturnHomeAndShortcutsSwitchTabs() {
+        val stack = mutableListOf<NavKey>(AppDestination.Bots, AppDestination.RoomThread("a"))
+        repeat(2) { stack.ensureShellRoot() }
+        repeat(2) { stack.dispatchShell(ShellAction.Back) }
+        assertEquals(AppDestination.Home, stack.single())
+        for ((key, tab) in listOf(Key.Two to TopLevelTab.PROJECTS, Key.Three to TopLevelTab.HOME, Key.Five to TopLevelTab.APPROVALS)) {
+            stack.dispatchShell(checkNotNull(shellShortcut(key)))
+            assertEquals(tab.destination, stack.single())
+        }
+        val detail = AppDestination.ProjectSession("draft")
+        stack.dispatchShell(ShellAction.Open(detail))
+        stack.dispatchShell(ShellAction.Open(AppDestination.Bots))
+        stack.dispatchShell(ShellAction.Back)
+        assertEquals(detail, stack.last())
+    }
+
+    @Test
+    fun dockKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
+
+    @Test
+    @Config(qualifiers = "w760dp-h740dp-xhdpi")
+    fun railKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
+
+    private fun navigationRoundTrip() {
+        val restore = StateRestorationTester(compose)
+        lateinit var stack: MutableList<NavKey>
+        restore.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                val path = rememberNavBackStack(AppDestination.Home)
+                stack = path
+                ShellScreen(
+                    state = shellUiState(path.last(), pendingConfirmCount = 2),
+                    onAction = path::dispatchShell,
+                    snackbarHostState = remember { SnackbarHostState() },
+                ) {}
+            }
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(3)
+        compose.onAllNodesWithText("봇").assertCountEquals(0)
+        compose.onNodeWithText("2", useUnmergedTree = true).assertIsDisplayed()
+        val target = compose.onNode(isSelectable() and hasText("프로젝트"))
+        target.assertIsDisplayed().performClick()
+        target.assertIsSelected()
+        compose.runOnIdle { stack.dispatchShell(ShellAction.Open(AppDestination.Bots)) }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        restore.emulateSavedInstanceStateRestore()
+        compose.runOnIdle {
+            assertEquals(listOf(AppDestination.Projects, AppDestination.Bots), stack)
+            stack.dispatchShell(ShellAction.Back)
+        }
+        target.assertIsDisplayed().assertIsSelected()
+    }
+}
