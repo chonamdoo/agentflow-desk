@@ -75,6 +75,14 @@ fn guard_game() -> Value {
     );
     json!({"expression":expression,"returnByValue":true})
 }
+fn remaining_ms(budget: Duration, elapsed: Duration) -> LiveBrowserResult<u128> {
+    let ms = budget.saturating_sub(elapsed).as_millis();
+    if ms == 0 {
+        return Err(stale());
+    }
+    Ok(ms)
+}
+
 fn stale() -> LiveBrowserError {
     LiveBrowserError::bad_request("stale_observation", "Observe the active tab again")
 }
@@ -179,17 +187,25 @@ impl LiveCdpClient {
                 .find(|t| t.session_id == observation.session)
                 .map(|t| t.tab_id.clone())
                 .ok_or_else(stale)?;
-            let visibility = |enabled: bool| {
-                self.send(
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({"enabled":enabled}),
-                    Some(observation.session.clone()),
-                )
-            };
-            visibility(true).await?;
-            let pair = boxing::sample(self, &tab).await;
-            visibility(false).await?;
-            let (first, last) = pair?;
+            let client = Arc::clone(self);
+            let session = observation.session.clone();
+            let (first, last) = tokio::spawn(async move {
+                let visibility = |enabled: bool| {
+                    client.send(
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({"enabled":enabled}),
+                        Some(session.clone()),
+                    )
+                };
+                let pair = match visibility(true).await {
+                    Ok(_) => boxing::sample(&client, &tab).await,
+                    Err(e) => Err(e),
+                };
+                visibility(false).await?;
+                pair
+            })
+            .await
+            .map_err(|_| stale())??;
             let age = boxing::age(last.metadata.timestamp.ok_or_else(stale)?)?;
             observation.started = Instant::now().checked_sub(age).ok_or_else(stale)?;
             observation.freshness = Duration::from_millis(2200);
@@ -212,11 +228,13 @@ impl LiveCdpClient {
             );
             observation.check(&*self.shared.lock().await)?;
         }
+        let elapsed = observation.started.elapsed();
+        let valid_for_ms = remaining_ms(observation.freshness, elapsed)?;
         let mut result = json!({"type":"decision.observed","observationId":observation.id,
             "tabId":frame.tab_id,"mediaType":frame.media_type,"data":frame.data,
-            "validForMs":observation.freshness.saturating_sub(observation.started.elapsed()).as_millis()});
+            "validForMs":valid_for_ms});
         if let Some(first) = prior {
-            result["video"] = json!({"from":first.metadata.timestamp,"to":frame.metadata.timestamp,"ageMs":observation.started.elapsed().as_millis()});
+            result["video"] = json!({"from":first.metadata.timestamp,"to":frame.metadata.timestamp,"ageMs":elapsed.as_millis()});
         }
         if let Some(prediction) = observation.prediction {
             result["prediction"] = json!(prediction);
@@ -403,6 +421,17 @@ mod boxing_round_tests {
         }
         assert!(round.advance(Weak::new(), 17, false).is_err());
     }
+    #[test]
+    fn refuses_zero_or_submillisecond_validity() {
+        let budget = Duration::from_millis(2200);
+        assert_eq!(
+            remaining_ms(budget, Duration::from_millis(2199)).unwrap(),
+            1
+        );
+        assert!(remaining_ms(budget, Duration::from_micros(2199001)).is_err());
+        assert!(remaining_ms(budget, budget).is_err());
+    }
+
     #[test]
     fn foreign_input_and_stop_end_the_sequence() {
         let mut round = Round::default();
