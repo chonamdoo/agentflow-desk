@@ -16,6 +16,21 @@
     "maxWidth": 336,
     "backdropWidth": 40
   },
+  "settings": {
+    "navigationHeight": 43,
+    "navigationWeight": 540,
+    "selectedWeight": 680,
+    "sectionWeight": 640,
+    "labelSize": 15,
+    "labelWeight": 565,
+    "textLeading": 1.55,
+    "captionLeading": 1.65,
+    "hintSize": 13,
+    "hintLeading": 1.6,
+    "hintGap": 3,
+    "rowInset": 17,
+    "sectionGap": 29
+  },
   "subscriptions": {
     "panelWidth": 352,
     "windowMinWidth": 136,

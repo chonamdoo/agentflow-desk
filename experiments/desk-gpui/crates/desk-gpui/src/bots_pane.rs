@@ -47,6 +47,8 @@ use gpui::{
 use crate::backend::BotChatSettings;
 use crate::project_home_starters::{DraftConnectionScope, DraftTargetKey, ScopedDraftOwnerKey};
 
+#[path = "bot_pages_view.rs"]
+mod bot_pages_view;
 #[path = "bot_workflows_view.rs"]
 mod bot_workflows_view;
 use crate::bot_avatars::{
@@ -94,7 +96,7 @@ use crate::selectable_text::{
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card, danger_pill_colors,
     dashed_unfilled_pill, motion, primary_action_style, radius, space, spacing, status_badge,
-    status_pill, type_scale,
+    status_pill, stored_page_layout, type_scale,
 };
 use crate::thread_pane::{
     MarkdownBlockStyle, MarkdownBlockTextCtx, MessageBlock, StreamingMarkdownCache,
@@ -2843,6 +2845,9 @@ pub struct BotsPane {
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
     pub on_upgrade_bot_instructions: Option<UpgradeBotInstructionsHandler>,
+    page_viewer: Option<bot_pages_view::Viewer>,
+    page_serial: u64,
+    pub(crate) on_pages: Option<bot_pages_view::PageHandler>,
     pub on_import_bot_skill_zip: Option<BotFileUploadHandler>,
     pub on_unpin_bot_skill: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     pub on_upload_bot_tone: Option<BotFileUploadHandler>,
@@ -3037,6 +3042,9 @@ impl BotsPane {
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
             on_upgrade_bot_instructions: None,
+            page_viewer: None,
+            page_serial: 0,
+            on_pages: None,
             on_import_bot_skill_zip: None,
             on_unpin_bot_skill: None,
             on_upload_bot_tone: None,
@@ -3065,6 +3073,7 @@ impl BotsPane {
             self.usage = Default::default();
             self.context_panel_for = None;
             self.connected = connected;
+            self.page_viewer = None;
             cx.notify();
         }
     }
@@ -5296,6 +5305,9 @@ impl BotsPane {
     ) -> R {
         let previous = self.composer_owner();
         let out = mutate(&mut self.selection, &mut self.bots);
+        if self.composer_owner() != previous {
+            self.page_viewer = None;
+        }
         if self.composer.is_composing() && self.composer_owner() != previous {
             self.composer.unmark_text();
         }
@@ -5358,6 +5370,7 @@ impl BotsPane {
             &mut self.pending_attachments,
         );
         if reset {
+            self.page_viewer = None;
             self.usage = Default::default();
             self.context_panel_for = None;
             for bot in std::mem::take(&mut self.bots) {
@@ -6436,6 +6449,7 @@ impl BotsPane {
     }
 
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
+        self.page_viewer = None;
         self.inline_a2ui_submissions.release();
         self.busy = false;
         self.committing_room_card_ids.clear();
@@ -7794,6 +7808,9 @@ impl BotsPane {
     }
 
     pub(crate) fn is_input_disabled(&self) -> bool {
+        if self.page_viewer.is_some() {
+            return true;
+        }
         match self.resolved_composer_target() {
             ResolvedBotsComposerTarget::Room(room) => {
                 self.scope_is_unverified()
@@ -9328,6 +9345,39 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 
 impl Render for BotsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(viewer) = self.page_viewer.as_mut() {
+            viewer.expire();
+        }
+        if let Some(viewer) = self.page_viewer.as_ref() {
+            let width: f32 = window.viewport_size().width.into();
+            return div()
+                .id("bots-page-viewer")
+                .size_full()
+                .bg(rgb(ThemePalette::for_mode(self.theme_mode).bg))
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key == "tab" && !(mods.control || mods.alt || mods.platform)
+                    {
+                        if mods.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
+                        this.page_viewer = None;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(self.render_pages(
+                    viewer,
+                    ThemePalette::for_mode(self.theme_mode),
+                    width > stored_page_layout::GRID_MIN,
+                    cx,
+                ));
+        }
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
         let composer_focused = is_focused && !self.search_focused;
@@ -10202,6 +10252,16 @@ impl BotsPane {
             .max_w_full()
             .gap(px(space::S2U))
             .flex_shrink_0()
+            .when(
+                self.on_pages.is_some() && self.connected && !self.scope_is_unverified(),
+                |bar| {
+                    bar.child(
+                        bot_pages_view::page_button("bot-pages", "자료", palette).on_click(
+                            cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
+                        ),
+                    )
+                },
+            )
             .when(outdated_template_count > 0, |bar| {
                 bar.child(
                     div()

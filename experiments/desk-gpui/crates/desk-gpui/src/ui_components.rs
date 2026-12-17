@@ -264,6 +264,17 @@ pub fn render_fill_column_wide() -> Div {
         .gap(px(space::S0_5U))
 }
 
+pub fn render_workspace_content(frame: crate::theme::workspace_content::Frame, column: Div) -> Div {
+    div()
+        .w_full()
+        .px(px(frame.inset))
+        .pt(px(frame.top))
+        .pb(px(space::S6U))
+        .flex()
+        .justify_center()
+        .child(column.flex_1().min_w_0().max_w(px(frame.width)))
+}
+
 pub fn render_padded_section_column() -> Div {
     div()
         .w_full()
@@ -1844,6 +1855,112 @@ pub fn render_secondary_button(
     palette: &ThemePalette,
 ) -> Stateful<Div> {
     render_secondary_button_frame(id, palette).child(label.into())
+}
+
+pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalette) -> Div {
+    let metrics = &crate::theme::SHELL_METRICS.settings;
+    div()
+        .text_size(px(type_scale::BODY))
+        .line_height(px(metrics.section_height()))
+        .font_weight(FontWeight(metrics.section_weight))
+        .text_color(palette.selected_ink())
+        .child(title)
+}
+
+pub(crate) fn render_settings_detail_row(
+    title: &'static str,
+    hint: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Div {
+    let metrics = &crate::theme::SHELL_METRICS.settings;
+    render_wrap_row_between()
+        .items_center()
+        .gap(px(space::S3U))
+        .py(px(metrics.row_inset))
+        .border_b_1()
+        .border_color(rgba(palette.line))
+        .child(
+            render_fill_column_wide()
+                .max_w_full()
+                .gap(px(metrics.hint_gap))
+                .child(
+                    div()
+                        .text_size(px(metrics.label_size))
+                        .line_height(px(metrics.label_height()))
+                        .font_weight(FontWeight(metrics.label_weight))
+                        .text_color(rgb(palette.text_primary))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(metrics.hint_size))
+                        .line_height(px(metrics.hint_height()))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(hint.into()),
+                ),
+        )
+}
+
+pub(crate) fn render_navigation_item(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    selected: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    let metrics = &crate::theme::SHELL_METRICS.settings;
+    let ink = if selected {
+        palette.selected_ink()
+    } else {
+        rgb(palette.text_primary)
+    };
+    let weight = if selected {
+        metrics.selected_weight
+    } else {
+        metrics.navigation_weight
+    };
+    div()
+        .id(id)
+        .tab_index(0)
+        .w_full()
+        .min_h(px(metrics.navigation_hit()))
+        .bg(palette.sidebar_bg())
+        .flex()
+        .items_center()
+        .rounded(px(radius::MD))
+        .when(!selected, |d| d.hover(|s| s.bg(palette.sidebar_hover_bg())))
+        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .mx(px(metrics.navigation_edge()))
+                .min_h(px(metrics.navigation_fill()))
+                .mb(px(border::HAIRLINE))
+                .flex()
+                .items_center()
+                .gap(px(space::S5U))
+                .px(px(space::S3U - metrics.navigation_edge()))
+                .py(px(space::S1U))
+                .rounded(px(radius::MD))
+                .text_size(px(type_scale::BODY))
+                .font_weight(FontWeight(weight))
+                .text_color(ink)
+                .when(selected, |d| d.bg(palette.selected_surface()))
+                .child(icon_svg(icon, component_size::ICON_LG, Hsla::from(ink)))
+                .child(div().flex_1().min_w_0().child(label)),
+        )
+}
+
+pub(crate) fn render_settings_button(
+    id: &'static str,
+    title: &'static str,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    render_secondary_button(id, title, palette)
+        .tab_index(0)
+        .focus(|style| style.border_color(palette.active_border()))
 }
 
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {

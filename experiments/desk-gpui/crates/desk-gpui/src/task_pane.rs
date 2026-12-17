@@ -1423,6 +1423,17 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
 
 impl Render for TaskListPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_sidebar(window, cx, None)
+    }
+}
+
+impl TaskListPane {
+    pub(crate) fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        navigation: Option<(gpui::Div, ScrollHandle)>,
+    ) -> impl IntoElement + use<> {
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let query = self.filter_composer.text().trim().to_ascii_lowercase();
@@ -1449,7 +1460,7 @@ impl Render for TaskListPane {
             .flex_shrink_0()
             .pl(px(brand_header_pad_left))
             .pr(px(space::S3_5U))
-            .bg(rgb(palette.s1))
+            .bg(palette.sidebar_bg())
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
@@ -1708,7 +1719,7 @@ impl Render for TaskListPane {
             .min_h_0()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(palette.sunk))
+            .bg(palette.sidebar_bg())
             .border_r_1()
             .border_color(rgba(palette.line))
             .child(brand_header)
@@ -1917,6 +1928,21 @@ impl Render for TaskListPane {
                 }
             })
             .child(primary_nav);
+
+        if let Some((links, handle)) = navigation {
+            return root
+                .child(crate::ui_components::render_block_scroll_viewport(
+                    "settings-navigation",
+                    &handle,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .child(nav_slot)
+                        .child(links),
+                ))
+                .child(footer);
+        }
 
         let mut flat_nav = div()
             .w_full()
