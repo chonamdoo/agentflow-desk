@@ -1,0 +1,37 @@
+theme,view,field,unit,reference,actual,actual_minus_reference,method
+light,home,composer_y,pt,649,608,-41,x=168 borders
+light,home,composer_bottom,pt,760,716,-44,x=168 borders
+light,home,composer_height,pt,111,108,-3,x=168 borders
+light,home,tabs_y,pt,771,732,-39,x=168 borders
+light,home,tabs_bottom,pt,832,798,-34,x=168 borders
+light,home,tabs_height,pt,61,66,5,x=168 borders
+light,home,viewport_gap,pt,12,46,34,x=168 borders
+light,home,composer_tabs_gap,pt,11,16,5,x=168 borders
+light,home,composer_x,pt,13,16,3,y=670 border
+light,home,tabs,count,3,3,0,visual
+light,home,composer_border,RGB,#ADBACD,#A3A8B1,,x=168
+light,home,tabs_border,RGB,#D6DEE9,#D7DCE4,,x=168
+light,home,last_card_bottom,pt,524,522.33,-1.67,PNG and build.md
+light,menu,width,pt,336,336,0,y=400
+light,menu,panel_bg,RGB,#F6F8FB,#F6F7FA,,x=332 y=400
+light,input-tools,sheet_top,pt,245,254.67,9.67,"x=165 native material edge, approximate"
+light,keyboard,ime_gap,pt,,8,,build.md
+light,project-start,last_bottom,pt,,535.67,,build.md
+dark,home,composer_y,pt,649,608,-41,x=168 borders
+dark,home,composer_bottom,pt,760,716,-44,x=168 borders
+dark,home,composer_height,pt,111,108,-3,x=168 borders
+dark,home,tabs_y,pt,771,732,-39,x=168 borders
+dark,home,tabs_bottom,pt,832,798,-34,x=168 borders
+dark,home,tabs_height,pt,61,66,5,x=168 borders
+dark,home,viewport_gap,pt,12,46,34,x=168 borders
+dark,home,composer_tabs_gap,pt,11,16,5,x=168 borders
+dark,home,composer_x,pt,13,16,3,y=670 border
+dark,home,tabs,count,3,3,0,visual
+dark,home,composer_border,RGB,#60718B,#555B65,,x=168
+dark,home,tabs_border,RGB,#394557,#2B303A,,x=168
+dark,home,last_card_bottom,pt,524,522.33,-1.67,PNG and build.md
+dark,menu,width,pt,336,336,0,y=400
+dark,menu,panel_bg,RGB,#161C26,#07090F,,x=332 y=400
+dark,input-tools,sheet_top,pt,245,254.67,9.67,"x=165 native material edge, approximate"
+dark,keyboard,ime_gap,pt,,8,,build.md
+dark,project-start,last_bottom,pt,,535.67,,build.md

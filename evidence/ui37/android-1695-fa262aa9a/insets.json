@@ -1,0 +1,302 @@
+[
+  {
+    "screen": "compact-dark-drawer",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      0.0,
+      0.0
+    ],
+    "color": [
+      "#161C26",
+      "#020305",
+      "#161C26",
+      "#020305",
+      "#161C26",
+      "#020305",
+      "#161C26",
+      "#020305"
+    ],
+    "overflow": [],
+    "sha256": "ff64e4ade9a704f736a3ecbd33f0741ee658cb8083b1ad78e42828f207be334f"
+  },
+  {
+    "screen": "compact-dark-home",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      8.0,
+      18.0
+    ],
+    "color": [
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F"
+    ],
+    "overflow": [],
+    "sha256": "ec14f69229f2da936f2adf75b682b3a387412716516dc80b5b8561372daa105a"
+  },
+  {
+    "screen": "compact-dark-return-home",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      8.0,
+      18.0
+    ],
+    "color": [
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F"
+    ],
+    "overflow": [],
+    "sha256": "ec14f69229f2da936f2adf75b682b3a387412716516dc80b5b8561372daa105a"
+  },
+  {
+    "screen": "compact-light-drawer",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      0.0,
+      0.0
+    ],
+    "color": [
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F6F8FB",
+      "#D1D2D5"
+    ],
+    "overflow": [],
+    "sha256": "7c74c2e43743caa348f41d14c378fecf4ea7c23de4b3e5d00b0bbe364cc9d52a"
+  },
+  {
+    "screen": "compact-light-home",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      8.0,
+      18.0
+    ],
+    "color": [
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA"
+    ],
+    "overflow": [],
+    "sha256": "affb9ee5a9bf8bd052c32579ae8ef625c3d652bf9fd5aad63b768440085efd55"
+  },
+  {
+    "screen": "compact-light-return-home",
+    "width": 360,
+    "height": 740,
+    "systemBarDp": [
+      24.0,
+      48.0
+    ],
+    "gapDp": [
+      8.0,
+      18.0
+    ],
+    "color": [
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA"
+    ],
+    "overflow": [],
+    "sha256": "affb9ee5a9bf8bd052c32579ae8ef625c3d652bf9fd5aad63b768440085efd55"
+  },
+  {
+    "screen": "wide-dark-drawer",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      0.0,
+      0.0
+    ],
+    "color": [
+      "#161C26",
+      "#020305",
+      "#161C26",
+      "#020305",
+      "#161C26",
+      "#020305",
+      "#111318",
+      "#111318"
+    ],
+    "overflow": [],
+    "sha256": "90c676e6669f000d88b3020c63498e5d7506e69f20120ad218a94b6215d01bdb"
+  },
+  {
+    "screen": "wide-dark-home",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      4.0,
+      16.0
+    ],
+    "color": [
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#111318",
+      "#111318"
+    ],
+    "overflow": [],
+    "sha256": "54d83961058485d64f535558ff1b04034d684ebf988a143d4bd20964afdf97cb"
+  },
+  {
+    "screen": "wide-dark-return-home",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      4.0,
+      16.0
+    ],
+    "color": [
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#07090F",
+      "#111318",
+      "#111318"
+    ],
+    "overflow": [],
+    "sha256": "54d83961058485d64f535558ff1b04034d684ebf988a143d4bd20964afdf97cb"
+  },
+  {
+    "screen": "wide-light-drawer",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      0.0,
+      0.0
+    ],
+    "color": [
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F6F8FB",
+      "#D1D2D5",
+      "#F9F9FF",
+      "#F9F9FF"
+    ],
+    "overflow": [],
+    "sha256": "a024c26435f2363bb2dba1514020a083bb239cd5ce369e7583b9dc27c8a0a51c"
+  },
+  {
+    "screen": "wide-light-home",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      4.0,
+      16.0
+    ],
+    "color": [
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F9F9FF",
+      "#F9F9FF"
+    ],
+    "overflow": [],
+    "sha256": "7f0f00bfa5bdb8426470936e90c52a3c78a40bfaa6b5ecf0182a5a22d40d73b5"
+  },
+  {
+    "screen": "wide-light-return-home",
+    "width": 720,
+    "height": 960,
+    "systemBarDp": [
+      24.0,
+      60.0
+    ],
+    "gapDp": [
+      4.0,
+      16.0
+    ],
+    "color": [
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F6F7FA",
+      "#F9F9FF",
+      "#F9F9FF"
+    ],
+    "overflow": [],
+    "sha256": "4572dfc2b910a50493f20cdcd332aa6445cb4af598a6b39293e3b405f445f11c"
+  }
+]
