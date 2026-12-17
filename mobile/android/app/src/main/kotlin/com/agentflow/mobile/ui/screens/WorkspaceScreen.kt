@@ -3,7 +3,7 @@ package com.agentflow.mobile.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,7 +25,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -34,6 +33,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -66,6 +66,9 @@ internal enum class ProjectForm(val label: String) {
 internal fun WorkspaceScreen(
     host: HostProfile,
     snapshot: DeskSnapshot,
+    splitProjects: Boolean,
+    selected: String?,
+    onSelectProject: (String?) -> Unit,
     online: Boolean,
     scope: String,
     workspace: WorkspaceViewModel,
@@ -81,7 +84,6 @@ internal fun WorkspaceScreen(
     onAllWork: () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
-    var selected by rememberSaveable { mutableStateOf<String?>(null) }
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
     var filter by rememberSaveable { mutableStateOf(ProjectList.ALL) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -94,7 +96,7 @@ internal fun WorkspaceScreen(
     val coroutine = rememberCoroutineScope()
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
-        selected = id
+        onSelectProject(id)
         tab = ProjectTab.OVERVIEW
         error = null
     }
@@ -136,11 +138,10 @@ internal fun WorkspaceScreen(
             ProjectList.PINNED -> matched.filter { p -> p.pinned || p.sessions.any { it.sessionId in pins } }
         }
     }
-    BoxWithConstraints(modifier.fillMaxSize()) {
-        val wide = maxWidth >= 720.dp
+    Box(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
-            if (wide || selected == null) {
-                ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
+            if (splitProjects || selected == null) {
+                ScreenList(if (splitProjects) Modifier.width(AgentFlowProjectMetrics.listWidth) else Modifier.weight(1f)) {
                     item {
                         val count = "${snapshot.projects.size}개"
                         if (start == ProjectStart.LIST) {

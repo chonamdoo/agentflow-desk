@@ -16,6 +16,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -449,11 +450,14 @@ fun AgentFlowAppShell(
             )
         }
 
+    val projectTabSelection = key(activeHost?.id, realtimeConnected, backStack.firstOrNull()) {
+        rememberSaveable { mutableStateOf<String?>(null) }
+    }
     ShellScreen(
-        state = shellUiState(currentKey, pendingConfirmCount),
+        state = shellUiState(currentKey, pendingConfirmCount, projectDetail = projectTabSelection.value != null),
         onAction = dispatch,
         snackbarHostState = snackbarHostState,
-    ) {
+    ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
@@ -663,8 +667,13 @@ fun AgentFlowAppShell(
                             Box(Modifier.weight(1f)) { evidence() }
                         }
                     } else key(activeHost.id) {
+                        val selection = if (route.start == ProjectStart.LIST) projectTabSelection
+                            else rememberSaveable { mutableStateOf<String?>(null) }
                         WorkspaceScreen(
                             start = route.start,
+                            splitProjects = splitProjects,
+                            selected = selection.value,
+                            onSelectProject = { selection.value = it },
                             host = activeHost,
                             snapshot = snapshot,
                             online = homeState.errorMessage == null,

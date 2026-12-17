@@ -3,11 +3,14 @@ package com.agentflow.mobile
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
@@ -200,6 +203,34 @@ class ShellNavigationTest {
             keyUp(Key.MetaLeft)
         }
         assertEquals(listOf(ShellAction.Open(AppDestination.Bots), ShellAction.SelectTab(TopLevelTab.PROJECTS)), actions)
+    }
+
+    @Test
+    @Config(qualifiers = "sw720dp-w760dp-h740dp-xhdpi")
+    fun tabletDetailOnlyKeepsTabsWhenBothProjectPanesFit() {
+        val width = mutableStateOf(720.dp)
+        val route = mutableStateOf<AppDestination>(AppDestination.Projects())
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ShellScreen(
+                    state = shellUiState(route.value, 0, projectDetail = true),
+                    onAction = {},
+                    snackbarHostState = remember { SnackbarHostState() },
+                    modifier = Modifier.width(width.value),
+                ) { split ->
+                    Box(Modifier.testTag(if (split) "split" else "detail"))
+                }
+            }
+        }
+        compose.onNodeWithTag("split").assertExists()
+        compose.onAllNodes(isSelectable()).assertCountEquals(4)
+        compose.runOnIdle { width.value = 719.dp }
+        compose.onNodeWithTag("detail").assertExists()
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle { route.value = AppDestination.Bots }
+        compose.onNode(isSelectable() and hasText("봇")).assertIsSelected()
+        compose.runOnIdle { route.value = AppDestination.Settings() }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
     }
 
     @Test
