@@ -8,6 +8,7 @@ import {
   RecallErrorCode,
   type RecallMemory,
   type RecallMemoryStatus,
+  type StartSessionRequestInit,
   type UiLanguage,
 } from "@codeden/contracts";
 import {
@@ -81,18 +82,20 @@ const RecallSendErrorCode = RecallErrorCode.exclude([
   "unauthorized",
 ]);
 
-export interface SentRecall {
-  quotes: boolean;
-  excludes: boolean;
-}
+export type SentRecall = Pick<
+  StartSessionRequestInit,
+  "projectId" | "quoteRefs" | "excludeMemoryIds"
+>;
 
 export function isRecallSendError(error: unknown, sent: SentRecall): boolean {
   if (!(error instanceof ApiRequestError) || error.status === 0) return false;
-  if (!sent.quotes && !sent.excludes) return false;
+  const quotes = Boolean(sent.quoteRefs?.length);
+  const excludes = Boolean(sent.excludeMemoryIds?.length);
+  if (!quotes && !excludes) return false;
   if (error.code === "capability_unavailable") {
     return (
-      (sent.quotes && error.capability === QUOTE_CAPABILITY) ||
-      (sent.excludes && error.capability === MEMORY_CAPABILITY)
+      (quotes && error.capability === QUOTE_CAPABILITY) ||
+      (excludes && error.capability === MEMORY_CAPABILITY)
     );
   }
   return RecallSendErrorCode.safeParse(error.code).success;
@@ -131,19 +134,28 @@ export async function verifyRecallForSend(
   for (const [index, ref] of check.refs.entries()) {
     const reason = await results[index];
     if (reason) {
-      void queryClient.invalidateQueries({
-        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
-        exact: true,
-      });
+      invalidateRecallSource(queryClient, ref);
       return reason;
     }
   }
   return null;
 }
 
-export function invalidateRecallQueries(queryClient: QueryClient): void {
-  void queryClient.invalidateQueries({ queryKey: ["recall", "source"] });
-  void queryClient.invalidateQueries({ queryKey: ["recall", "memories"] });
+function invalidateRecallSource(queryClient: QueryClient, ref: QuoteRef): void {
+  void queryClient.invalidateQueries({
+    queryKey: ["recall", "source", ref.sessionId, ref.itemId],
+    exact: true,
+  });
+}
+
+export function invalidateRecallQueries(queryClient: QueryClient, sent: SentRecall): void {
+  for (const ref of sent.quoteRefs ?? []) invalidateRecallSource(queryClient, ref);
+  if (sent.projectId) {
+    void queryClient.invalidateQueries({
+      queryKey: ["recall", "memories", sent.projectId],
+      exact: true,
+    });
+  }
 }
 
 export function sameMemoryRevision(memory: RecallMemory, source: OwnerItemSource): boolean {
