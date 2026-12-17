@@ -6,8 +6,10 @@ import {
   ArrowUpRight,
   Compass,
   Eye,
+  GitPullRequest,
   GitPullRequestDraft,
   ListChecks,
+  PanelsTopLeft,
   PenLine,
   RotateCcw,
 } from "lucide-react";
@@ -58,6 +60,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
+import "./pm-start.css";
 import { SuggestionGrid, type SuggestionItem } from "./home";
 
 interface PmBlockedIssueSend {
@@ -780,7 +783,40 @@ function PmGitHubStarterIssues({
   );
 }
 
-export function PmPage({ projectId, embedded = false }: { projectId: string; embedded?: boolean }) {
+function PmWelcome({ project }: { project: Project }) {
+  const { t, lang } = useI18n();
+  const [openedAt] = useState(() => new Date());
+  return (
+    <section className="pm-intro">
+      <h2 data-testid="pm-project-context-pill" data-project-id={project.id} title={project.name}>
+        {t("pm.start.welcome", { name: project.name })}
+      </h2>
+      <p>{t("pm.start.guide")}</p>
+      <ul>
+        <li>{t("pm.start.status")}</li>
+        <li>{t("pm.start.plan")}</li>
+        <li>{t("pm.start.review")}</li>
+      </ul>
+      <time dateTime={openedAt.toISOString()}>
+        {openedAt.toLocaleTimeString(lang, {
+          hour: "2-digit",
+          minute: "2-digit",
+          hourCycle: "h23",
+        })}
+      </time>
+    </section>
+  );
+}
+
+export function PmPage({
+  projectId,
+  embedded = false,
+  focused = false,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  focused?: boolean;
+}) {
   const project = useProject(projectId);
   const client = useClient();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
@@ -936,26 +972,47 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
 
   if (!project) return null;
 
-  const suggestions: readonly SuggestionItem[] = [
-    {
-      icon: PenLine,
-      text: t("pm.suggestion1"),
-      draft: t("pm.suggestion1Draft"),
-      testId: "pm-starter-writing",
-    },
-    {
-      icon: ListChecks,
-      text: t("pm.suggestion2"),
-      draft: t("pm.suggestion2Draft"),
-      testId: "pm-starter-todo",
-    },
-    {
-      icon: Compass,
-      text: t("pm.suggestion3"),
-      draft: t("pm.suggestion3Draft"),
-      testId: "pm-starter-status",
-    },
-  ];
+  const suggestions: readonly SuggestionItem[] = focused
+    ? [
+        {
+          icon: PanelsTopLeft,
+          text: t("pm.start.structure"),
+          draft: t("pm.start.structureDraft"),
+          testId: "pm-starter-structure",
+        },
+        {
+          icon: GitPullRequest,
+          text: t("pm.start.changes"),
+          draft: t("pm.start.changesDraft"),
+          testId: "pm-starter-changes",
+        },
+        {
+          icon: ListChecks,
+          text: t("pm.start.release"),
+          draft: t("pm.start.releaseDraft"),
+          testId: "pm-starter-release",
+        },
+      ]
+    : [
+        {
+          icon: PenLine,
+          text: t("pm.suggestion1"),
+          draft: t("pm.suggestion1Draft"),
+          testId: "pm-starter-writing",
+        },
+        {
+          icon: ListChecks,
+          text: t("pm.suggestion2"),
+          draft: t("pm.suggestion2Draft"),
+          testId: "pm-starter-todo",
+        },
+        {
+          icon: Compass,
+          text: t("pm.suggestion3"),
+          draft: t("pm.suggestion3Draft"),
+          testId: "pm-starter-status",
+        },
+      ];
 
   const pinnedBanner =
     activeBlocked || selectedIssue || activeMaterialBlocked || selectedMaterial ? (
@@ -1019,6 +1076,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       kind="pm"
       projectId={projectId}
       hideHeader={embedded}
+      focusedStart={focused}
       pinnedBanner={pinnedBanner}
       beforeSend={selectedIssue || selectedMaterial ? beforeSend : undefined}
       onSendSuccess={handleSendSuccess}
@@ -1029,24 +1087,28 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
             data-testid="pm-d-guide"
             data-project-id={project.id}
           >
-            <RequestHeading
-              icon={
-                <span className="hidden size-12 items-center justify-center border border-[var(--line)] bg-[var(--s2)] sm:flex">
-                  <ProjectTile project={project} />
-                </span>
-              }
-              title={
-                <span
-                  className="block truncate"
-                  title={project.name}
-                  data-testid="pm-project-context-pill"
-                  data-project-id={project.id}
-                >
-                  {t("pm.title", { name: project.name })}
-                </span>
-              }
-              subtitle={t("pm.subtitle")}
-            />
+            {focused ? (
+              <PmWelcome project={project} />
+            ) : (
+              <RequestHeading
+                icon={
+                  <span className="hidden size-12 items-center justify-center border border-[var(--line)] bg-[var(--s2)] sm:flex">
+                    <ProjectTile project={project} />
+                  </span>
+                }
+                title={
+                  <span
+                    className="block truncate"
+                    title={project.name}
+                    data-testid="pm-project-context-pill"
+                    data-project-id={project.id}
+                  >
+                    {t("pm.title", { name: project.name })}
+                  </span>
+                }
+                subtitle={t("pm.subtitle")}
+              />
+            )}
             <PreviousSessionFailure
               project={project}
               lang={lang}
@@ -1063,7 +1125,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               }}
             />
             <p className="request-hint" data-testid="pm-edit-before-send-hint">
-              {t("pm.hint")}
+              {t(focused ? "pm.start.hint" : "pm.hint")}
             </p>
             <PmGitHubStarterIssues
               project={project}
@@ -1075,6 +1137,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               onSelectIssueRef={setProjectIssue}
             />
             <ProjectMaterialsPanel
+              hideWhenEmpty={focused}
               project={project}
               draftKey={draftKey || roleDraftKey("pm", projectId)}
               lang={lang}

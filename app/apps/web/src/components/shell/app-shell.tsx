@@ -1,4 +1,5 @@
-import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
+import { PanelRight } from "lucide-react";
 import { useEffect } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useRoleSession } from "@/components/orchestration/role-chat";
@@ -6,9 +7,11 @@ import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
+import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
-import { useSession, useSnapshot } from "@/lib/queries";
+import { useI18n } from "@/lib/i18n";
+import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
@@ -25,7 +28,7 @@ import { CommandPalette } from "./command-palette";
 import { FirstRunAfBanner } from "./first-run-af-banner";
 import { HostDisconnectBanner, HostModeBanner } from "./host-mode-banner";
 import { LiveEffects } from "./live-effects";
-import { MobileBottomNav, MobileNavDrawer } from "./mobile-nav";
+import { MobileBottomNav, MobileNavButton, MobileNavDrawer } from "./mobile-nav";
 import { RemoteDisconnectBanner, useRemoteDisconnect } from "./remote-disconnect-banner";
 import { ResizeHandle } from "./resize-handle";
 import { useShellChromeMode } from "./shell-routes";
@@ -68,6 +71,10 @@ export function AppShell() {
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const sessionId = useCurrentSessionId();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { t } = useI18n();
+  const { projectId } = useParams({ strict: false });
+  const pmProject = useProject(pathname.endsWith("/pm") ? projectId : undefined);
+  const pmStart = pmProject && !pmProject.archivedAt && !pmProject.killSwitch && !sessionId;
   const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
@@ -148,7 +155,27 @@ export function AppShell() {
               isDisconnected && "pointer-events-none opacity-60",
             )}
           >
-            {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
+            {pmStart ? (
+              <div className="pm-start-bar">
+                <div className="flex min-w-0 flex-1 items-center gap-2 md:hidden">
+                  <MobileNavButton />
+                  <span className="truncate font-semibold">{pmProject.name}</span>
+                </div>
+                <AmbientTopBar key="shell-top-bar" />
+                <Button variant="ghost" size="sm" asChild>
+                  <Link
+                    to="/projects/$projectId"
+                    params={{ projectId: pmProject.id }}
+                    search={{ tab: "work" }}
+                  >
+                    <PanelRight aria-hidden="true" />
+                    {t("pm.start.panel")}
+                  </Link>
+                </Button>
+              </div>
+            ) : shellChrome.isPhone || isSettingsRoute ? null : (
+              <AmbientTopBar key="shell-top-bar" />
+            )}
             <HostDisconnectBanner />
             <HostModeBanner />
             <FirstRunAfBanner />
@@ -159,7 +186,12 @@ export function AppShell() {
               <Outlet />
             </div>
             {effectiveBottomChrome === "desktop-footer" ? (
-              <AmbientStatusFooter key="shell-desktop-footer" sessionActive={Boolean(sessionId)} />
+              pmStart ? null : (
+                <AmbientStatusFooter
+                  key="shell-desktop-footer"
+                  sessionActive={Boolean(sessionId)}
+                />
+              )
             ) : effectiveBottomChrome === "mobile-tabs" ? (
               <MobileBottomNav
                 key="shell-mobile-bottom-nav"

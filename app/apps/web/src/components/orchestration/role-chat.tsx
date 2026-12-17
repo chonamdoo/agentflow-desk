@@ -1,6 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUp } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { ArrowUp, ChevronDown, SlidersHorizontal } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -72,6 +73,7 @@ export function useRoleSession(
 
 export function StartComposer({
   kind: role,
+  focusedStart = false,
   projectId,
   homeController,
   pinnedBanner,
@@ -79,6 +81,7 @@ export function StartComposer({
   onSendSuccess,
 }: {
   kind: OrchestrationRole;
+  focusedStart?: boolean;
   projectId: string | null;
   homeController?: HomeProjectRequestController;
   pinnedBanner?: ReactNode;
@@ -119,6 +122,13 @@ export function StartComposer({
   } | null>(null);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
+  const roleDefaults = snapshot?.settings.providers[role];
+  const configuredProvider = project?.defaultProvider ?? roleDefaults?.provider;
+  const providerLabel =
+    !configuredProvider || configuredProvider === "auto"
+      ? t("pm.start.auto")
+      : (snapshot?.runner.providers.find((item) => item.id === configuredProvider)?.displayName ??
+        configuredProvider);
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
   const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
     kind: "role",
@@ -374,10 +384,27 @@ export function StartComposer({
       <ComposerBox
         draftKey={key}
         placeholder={t(
-          isEmptyOrchestratorProjects
-            ? "composer.placeholder.orchestratorEmpty"
-            : composerPlaceholderKeys[role],
+          focusedStart
+            ? "pm.start.placeholder"
+            : isEmptyOrchestratorProjects
+              ? "composer.placeholder.orchestratorEmpty"
+              : composerPlaceholderKeys[role],
         )}
+        attachText={focusedStart ? t("pm.start.attach") : undefined}
+        beforeAttach={
+          focusedStart && project ? (
+            <Button variant="ghost" size="icon" className="pm-options" asChild>
+              <Link
+                to="/projects/$projectId"
+                params={{ projectId: project.id }}
+                search={{ tab: "settings" }}
+                aria-label={t("project.settingsBtn")}
+              >
+                <SlidersHorizontal aria-hidden="true" />
+              </Link>
+            </Button>
+          ) : undefined
+        }
         onKeyDown={onKeyDown}
         onCaret={setCaret}
         onOpenSuggestions={suggestions.reopen}
@@ -419,7 +446,29 @@ export function StartComposer({
           </>
         }
         options={
-          activeHomeController ? (
+          focusedStart && project ? (
+            <>
+              <Button variant="ghost" size="sm" className="pm-provider" asChild>
+                <Link to="/settings/$section" params={{ section: "providers" }}>
+                  <span className="truncate">
+                    {[
+                      providerLabel,
+                      project.defaultModel ??
+                        (!project.defaultProvider ? roleDefaults?.model : null),
+                      project.defaultEffort ??
+                        (!project.defaultProvider ? roleDefaults?.effort : null),
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || t("project.settingsBtn")}
+                  </span>
+                  <ChevronDown aria-hidden="true" />
+                </Link>
+              </Button>
+              <span className="pm-permission" title={t("role.readonlyTip")}>
+                {t("role.readonly")}
+              </span>
+            </>
+          ) : activeHomeController ? (
             <div className="flex min-w-0 flex-1 items-center">
               <HomeProjectTargetPicker
                 projects={activeHomeController.projects}
@@ -431,16 +480,18 @@ export function StartComposer({
           ) : undefined
         }
         footer={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
-            <span
-              className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
-              data-testid="role-first-message-hint"
-            >
-              {t("role.firstMessageStarts", {
-                role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
-              })}
-            </span>
-          </div>
+          focusedStart ? undefined : (
+            <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
+              <span
+                className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+                data-testid="role-first-message-hint"
+              >
+                {t("role.firstMessageStarts", {
+                  role: role === "orchestrator" ? t("role.orchestratorLower") : t("role.pmShort"),
+                })}
+              </span>
+            </div>
+          )
         }
       >
         <Button
@@ -451,7 +502,9 @@ export function StartComposer({
           disabled={!canSend || isBusy}
           aria-label={t("role.send")}
         >
-          <span className="message-submit-label">{t("role.send")}</span>
+          <span className="message-submit-label">
+            {t(focusedStart ? "pm.start.send" : "role.send")}
+          </span>
           <ArrowUp />
         </Button>
       </ComposerBox>
@@ -461,6 +514,7 @@ export function StartComposer({
 
 export function RoleChat({
   kind: role,
+  focusedStart = false,
   projectId,
   empty,
   hideHeader = false,
@@ -472,6 +526,7 @@ export function RoleChat({
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
+  focusedStart?: boolean;
   empty: (draftKey: string, isComposing: boolean) => ReactNode;
   hideHeader?: boolean;
   hideDesktopHeader?: boolean;
@@ -570,6 +625,7 @@ export function RoleChat({
         {starters}
       </div>
       <StartComposer
+        focusedStart={focusedStart}
         kind={role}
         projectId={projectId}
         homeController={isHome ? homeController : undefined}

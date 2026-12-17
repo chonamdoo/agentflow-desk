@@ -88,6 +88,8 @@ export function ComposerBox({
   combobox,
   menu,
   pinnedBanner,
+  beforeAttach,
+  attachText,
   options,
   actions,
   footer,
@@ -104,6 +106,8 @@ export function ComposerBox({
   combobox?: { listId: string; open: boolean; activeId?: string };
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
+  attachText?: string;
+  beforeAttach?: ReactNode;
   options?: ReactNode;
   actions?: ReactNode;
   footer?: ReactNode;
@@ -346,7 +350,8 @@ export function ComposerBox({
                 void attach(picked);
               }}
             />
-            <ComposerAttachButton onClick={() => fileInput.current?.click()} />
+            {beforeAttach}
+            <ComposerAttachButton text={attachText} onClick={() => fileInput.current?.click()} />
             <Button
               type="button"
               variant="ghost"

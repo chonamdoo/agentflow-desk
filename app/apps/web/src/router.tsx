@@ -214,7 +214,9 @@ const pmRoute = createRoute({
   path: "/projects/$projectId/pm",
   component: withPage(ProjectPage, function Pm() {
     const { projectId } = pmRoute.useParams();
-    return <ProjectPage key={projectId} projectId={projectId} tab="chat" sessionView="active" />;
+    return (
+      <ProjectPage key={projectId} projectId={projectId} tab="chat" sessionView="active" focusPm />
+    );
   }),
 });
 
