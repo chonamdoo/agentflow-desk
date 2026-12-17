@@ -79,6 +79,8 @@ pub struct ApiStep {
     pub body: Option<Value>,
     pub expect_status: u16,
     pub wait_terminal: Option<String>,
+    #[serde(default)]
+    pub expected_recipients: Vec<String>,
     pub expect_terminal_status: Option<String>,
     pub wait_invocations: Option<usize>,
     pub wait_poll_ms: Option<u64>,
@@ -622,12 +624,15 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
             ) && (a.path.starts_with('/') || a.path.starts_with('$'))
                 && a.wait_invocations.is_none_or(|n| n > 0)
                 && a.wait_poll_ms.is_none_or(|ms| ms > 0 && ms <= 30_000)
-                && a.wait_terminal
-                    .as_deref()
-                    .is_none_or(|w| matches!(w, "session" | "bot" | "room" | "factory" | "botRun"))
+                && a.wait_terminal.as_deref().is_none_or(|w| {
+                    matches!(
+                        w,
+                        "session" | "bot" | "room" | "roomReplies" | "factory" | "botRun"
+                    )
+                })
                 && a.expect_terminal_status.as_deref().is_none_or(|e| {
                     a.wait_terminal.is_some()
-                        && a.wait_terminal.as_deref() != Some("factory")
+                        && !matches!(a.wait_terminal.as_deref(), Some("factory" | "roomReplies"))
                         && !e.trim().is_empty()
                 });
             if !ok {

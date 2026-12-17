@@ -2953,6 +2953,38 @@ async fn handle_rooms_route(
     }
 
     let rest = sub.strip_prefix("/rooms/")?;
+    if *method == Method::GET
+        && let Some((room, chain)) = rest
+            .strip_suffix("/reply-progress")
+            .and_then(|path| path.split_once("/chains/"))
+    {
+        let missing = || {
+            ctx.err(
+                StatusCode::NOT_FOUND,
+                "room_chain_not_found",
+                "Room chain not found",
+            )
+        };
+        if room.is_empty()
+            || chain.is_empty()
+            || room.contains('/')
+            || chain.contains('/')
+            || room_sender(ctx, room).is_none()
+        {
+            return Some(missing());
+        }
+        let room = room.to_owned();
+        let chain = chain.to_owned();
+        return Some(
+            match run_db(ctx.db, move |db| db.room_reply_progress(&room, &chain)).await {
+                Ok(Some(value)) => {
+                    json_response_opts(StatusCode::OK, &value, ctx.csp_host, ctx.skip_csp)
+                }
+                Ok(None) => missing(),
+                Err(err) => db_error_response(err, &b1),
+            },
+        );
+    }
     if !rest.contains('/') {
         let rid = rest.to_string();
         return match *method {
@@ -2963,7 +2995,7 @@ async fn handle_rooms_route(
                     let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
                         db, &data_dir, &rid,
                     );
-                    let room = db.get_p4_room(&rid)?;
+                    let room = db.room_detail(&rid, reader.is_some())?;
                     let room = match reader {
                         Some(s) => s.expose(db, &rid, room)?,
                         None => room,

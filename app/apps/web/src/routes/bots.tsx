@@ -66,6 +66,7 @@ import {
   fetchBotRuns,
   fetchBotScopedData,
   fetchBotsInitialHydration,
+  fetchRoomReplyProgress,
   mapApiBotToRosterItem,
   mergeBotDetailIntoRosterItem,
   normalizeBotWriteMode,
@@ -357,40 +358,98 @@ function ScopedBotsPage({
   const roomSyncEpochRef = useRef(0);
   const roomDetailSeqRef = useRef(new Map<string, number>());
   const roomDetailAbortRef = useRef(new Map<string, AbortController>());
-  const loadRoomDetail = useCallback(async (roomId: string, signal?: AbortSignal) => {
-    const seq = (roomDetailSeqRef.current.get(roomId) ?? 0) + 1;
-    roomDetailSeqRef.current.set(roomId, seq);
-    roomDetailAbortRef.current.get(roomId)?.abort();
-    const localController = new AbortController();
-    roomDetailAbortRef.current.set(roomId, localController);
-    const forwardAbort = () => localController.abort();
-    if (signal) {
-      if (signal.aborted) {
-        localController.abort();
-      } else {
-        signal.addEventListener("abort", forwardAbort, { once: true });
-      }
-    }
-    try {
-      const detail = await fetchBotRoomDetail(roomId, localController.signal);
-      if (
-        signal?.aborted ||
-        localController.signal.aborted ||
-        !mountedRef.current ||
-        roomDetailSeqRef.current.get(roomId) !== seq ||
-        !detail
-      ) {
-        return;
-      }
-      const epoch = ++roomSyncEpochRef.current;
-      setRoomDetailsById((prev) => ({ ...prev, [roomId]: { detail, epoch } }));
-    } finally {
-      signal?.removeEventListener("abort", forwardAbort);
-      if (roomDetailAbortRef.current.get(roomId) === localController) {
-        roomDetailAbortRef.current.delete(roomId);
-      }
-    }
+  const checkReplyChain = useRef<{ roomId: string; chainId?: string | null } | null>(null);
+  const clearRoomReplies = useCallback((roomId: string) => {
+    setRoomDetailsById((prev) => {
+      const old = prev[roomId];
+      if (!old?.detail.replyProgress) return prev;
+      return { ...prev, [roomId]: { ...old, detail: { ...old.detail, replyProgress: undefined } } };
+    });
   }, []);
+  useLayoutEffect(() => {
+    if (!selectedRoomId) return;
+    const clear = () => {
+      roomDetailAbortRef.current.get(selectedRoomId)?.abort();
+      clearRoomReplies(selectedRoomId);
+    };
+    const unsubscribe = useConnectionStore.subscribe((current, previous) => {
+      if (
+        (current.auth === "unauthorized" && previous.auth !== "unauthorized") ||
+        (current.disconnected && !previous.disconnected) ||
+        (current.checkingDrafts && !previous.checkingDrafts) ||
+        current.hostInstanceId !== previous.hostInstanceId ||
+        current.accountScope !== previous.accountScope ||
+        (previous.draftScope &&
+          (!current.draftScope || !sameDraftScope(previous.draftScope, current.draftScope)))
+      )
+        clear();
+    });
+    return () => {
+      unsubscribe();
+      clear();
+      if (checkReplyChain.current?.roomId === selectedRoomId) checkReplyChain.current = null;
+    };
+  }, [selectedRoomId, clearRoomReplies]);
+  const loadRoomDetail = useCallback(
+    async (roomId: string, signal?: AbortSignal) => {
+      const seq = (roomDetailSeqRef.current.get(roomId) ?? 0) + 1;
+      roomDetailSeqRef.current.set(roomId, seq);
+      roomDetailAbortRef.current.get(roomId)?.abort();
+      const localController = new AbortController();
+      roomDetailAbortRef.current.set(roomId, localController);
+      const forwardAbort = () => localController.abort();
+      if (signal) {
+        if (signal.aborted) {
+          localController.abort();
+        } else {
+          signal.addEventListener("abort", forwardAbort, { once: true });
+        }
+      }
+      try {
+        const valid = () =>
+          mountedRef.current &&
+          !localController.signal.aborted &&
+          roomDetailSeqRef.current.get(roomId) === seq &&
+          selectedRoomIdRef.current === roomId;
+        const detail = await fetchBotRoomDetail(roomId, localController.signal);
+        if (!valid()) return;
+        if (!detail) {
+          clearRoomReplies(roomId);
+          return;
+        }
+        const check = checkReplyChain.current;
+        if (
+          check?.roomId === roomId &&
+          detail.replyProgress &&
+          (!check.chainId || check.chainId === detail.replyProgress.chainId)
+        ) {
+          clearRoomReplies(roomId);
+          detail.replyProgress = await fetchRoomReplyProgress(
+            roomId,
+            detail.replyProgress.chainId,
+            localController.signal,
+          );
+          if (!valid()) return;
+        }
+        if (checkReplyChain.current?.roomId === roomId) checkReplyChain.current = null;
+        const connection = useConnectionStore.getState();
+        if (
+          connection.auth === "unauthorized" ||
+          connection.disconnected ||
+          connection.checkingDrafts
+        )
+          detail.replyProgress = undefined;
+        const epoch = ++roomSyncEpochRef.current;
+        setRoomDetailsById((prev) => ({ ...prev, [roomId]: { detail, epoch } }));
+      } finally {
+        signal?.removeEventListener("abort", forwardAbort);
+        if (roomDetailAbortRef.current.get(roomId) === localController) {
+          roomDetailAbortRef.current.delete(roomId);
+        }
+      }
+    },
+    [clearRoomReplies],
+  );
   loadRoomDetailRef.current = loadRoomDetail;
   const handleSelectRoom = useCallback(
     (roomId: string | null) => {
@@ -410,6 +469,7 @@ function ScopedBotsPage({
         return {
           ...detail,
           ...room,
+          replyProgress: undefined,
           members: room.members ?? detail.members,
           messages: room.messages ?? detail.messages,
           ownerCards: room.ownerCards ?? detail.ownerCards,
@@ -1011,8 +1071,14 @@ function ScopedBotsPage({
     const offBot = onBotEvent(handleLiveBotEvent);
     const offBotChatMessage = onBotChatMessageEvent(handleBotChatMessageEvent);
     const offLive = onLiveEvent((env) => {
-      if (env.type === "room.updated") {
+      if (
+        env.type === "room.updated" ||
+        env.type === "room.completed" ||
+        env.type === "room.chain_completed"
+      ) {
         if (env.payload.roomId === selectedRoomIdRef.current) {
+          if (env.type !== "room.updated")
+            checkReplyChain.current = { roomId: env.payload.roomId, chainId: env.payload.chainId };
           void loadRoomDetail(env.payload.roomId);
         }
         return;
@@ -1053,6 +1119,8 @@ function ScopedBotsPage({
     const prev = prevSocketStateRef.current;
     prevSocketStateRef.current = socketState;
     if (prev !== "open" && socketState === "open") {
+      const roomId = selectedRoomIdRef.current;
+      if (roomId) checkReplyChain.current = { roomId };
       setStreamingMessageByBotId({});
       const currentMap = botTranscriptsRef.current;
       const nextMap: Record<string, BotTranscriptState> = {};
@@ -1252,6 +1320,7 @@ function ScopedBotsPage({
                   ? {
                       ...existing,
                       ...stoppedRoom,
+                      replyProgress: undefined,
                       members: stoppedRoom.members ?? existing.members,
                       messages: stoppedRoom.messages ?? existing.messages,
                       ownerCards: stoppedRoom.ownerCards ?? existing.ownerCards,

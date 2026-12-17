@@ -5,6 +5,7 @@ import {
   isBotEnvelope,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
+  type RoomReplyProgress,
   type StopReason,
   type VerifiedScopeReceipt,
   type WorkBoardSnapshot,
@@ -188,6 +189,7 @@ import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
+import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -356,6 +358,7 @@ export interface BotRoomSummary {
   ownerCards?: readonly RoomOwnerCard[];
   ownerCardsParseError?: string | null;
   messages?: readonly BotRoomMessageRow[];
+  replyProgress?: RoomReplyProgress;
   workspacePath?: string | null;
   workspaceLabel?: string | null;
 }
@@ -4757,7 +4760,11 @@ export function BotWorkspace({
 
         {selectedView === "room" && activeRoom
           ? (() => {
-              const activeRoomMeta = resolveRoomChainMeta(activeRoom);
+              const chainMeta = resolveRoomChainMeta(activeRoom);
+              const activeRoomMeta =
+                chainMeta === ROOM_CHAIN_META.completed && !activeRoom.replyProgress?.complete
+                  ? { ...ROOM_CHAIN_META.idle, label: t("bots.chainEnded") }
+                  : chainMeta;
               const activeRoomHalted = isHaltedRoom(activeRoom);
               const composerMode = roomComposerMode(activeRoom);
               const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
@@ -4885,6 +4892,9 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {activeRoom.replyProgress && (
+                        <RoomReplySummary progress={activeRoom.replyProgress} />
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <ToneBadge tone={activeRoomMeta.tone} glyph={activeRoomMeta.glyph}>
@@ -5234,6 +5244,13 @@ export function BotWorkspace({
                             <div className="text-foreground/95">
                               <Markdown>{msg.content}</Markdown>
                             </div>
+                            {activeRoom.replyProgress && msg.roomId === activeRoom.roomId && (
+                              <RoomReplyEvidence
+                                progress={activeRoom.replyProgress}
+                                origin={msg.messageId}
+                                recipientName={(id) => botsById.get(id)?.name ?? id}
+                              />
+                            )}
                             {msg.executionHold &&
                               msg.roomId === activeRoom.roomId &&
                               scope &&

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Id } from "../common";
 
 const resumeToken = z
   .string()
@@ -24,3 +25,49 @@ export const RoomDeliveryResult = z.discriminatedUnion("status", [
 ]);
 
 export type RoomDeliveryResult = z.infer<typeof RoomDeliveryResult>;
+
+const evidenceId = Id.refine((id) => id === id.trim() && id !== "." && id !== "..");
+
+export const RoomReplyProgress = z
+  .strictObject({
+    chainId: evidenceId,
+    complete: z.boolean(),
+    pairs: z
+      .array(
+        z.strictObject({
+          originMessageId: evidenceId,
+          recipientId: evidenceId,
+          executed: z.boolean(),
+          handedOff: z.boolean(),
+          replyMessageId: evidenceId.nullable(),
+        }),
+      )
+      .min(1),
+  })
+  .refine(({ complete, pairs }) => {
+    const seen = new Set<string>();
+    const replies = new Set<string>();
+    for (const pair of pairs) {
+      const key = JSON.stringify([pair.originMessageId, pair.recipientId]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      if (pair.replyMessageId === null) {
+        if (complete) return false;
+      } else {
+        if (
+          !pair.executed ||
+          replies.has(pair.replyMessageId) ||
+          pair.replyMessageId === pair.originMessageId
+        )
+          return false;
+        replies.add(pair.replyMessageId);
+      }
+    }
+    return true;
+  });
+export type RoomReplyProgress = z.infer<typeof RoomReplyProgress>;
+
+export const RoomReplyProgressResult = z.strictObject({
+  chainId: evidenceId,
+  replyProgress: RoomReplyProgress.optional(),
+});
