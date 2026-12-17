@@ -18,6 +18,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -76,8 +77,9 @@ internal fun CodeReviewSettingsRoute(
 ) {
     val entry = rememberSaveable { UUID.randomUUID().toString() }
     LaunchedEffect(host, writable, entry) { viewModel.bind(host, writable, entry) }
+    val isChangingConfigurations by rememberUpdatedState(changingConfigurations)
     DisposableEffect(viewModel, entry) {
-        onDispose { if (!changingConfigurations()) viewModel.leave(entry) }
+        onDispose { if (!isChangingConfigurations()) viewModel.leave(entry) }
     }
     val state by viewModel.state.collectAsStateWithLifecycle()
     CodeReviewSettingsScreen(state, viewModel, host != null, onBack, onOpenPairing, modifier)

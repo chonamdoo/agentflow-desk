@@ -582,6 +582,36 @@ class CodeReviewSettingsScreenTest {
     }
 
     @Test
+    fun staleSaveReturningToSameHostAndProjectNeverOverwritesTheNewerSave() {
+        val staleOutcome = ReviewSaveOutcome.Saved(status(revision = "rev-9", policy = seeded.copy(parallel = true, revision = "rev-9")))
+        val newer = ReviewSaveOutcome.Saved(status(revision = "rev-2", policy = seeded.copy(parallel = true, revision = "rev-2")))
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status())), outcomes = ArrayDeque(listOf(staleOutcome, newer)))
+        repo.saveIgnoresCancel = true
+        val vm = render(repo)
+        val stale = CompletableDeferred<Unit>()
+        repo.saveGate = stale
+        vm.setParallel(true)
+        vm.save()
+        vm.bind(host.copy(id = "h2"), writable = true)
+        vm.bind(host, writable = true)
+        composeRule.waitForIdle()
+        val fresh = CompletableDeferred<Unit>()
+        repo.saveGate = fresh
+        vm.setParallel(true)
+        vm.save()
+        assertTrue(vm.state.value.saving)
+        stale.complete(Unit)
+        composeRule.waitForIdle()
+        assertTrue(vm.state.value.saving)
+        assertNull(vm.state.value.savedRevision)
+        assertEquals("rev-1", vm.state.value.context?.status?.revision)
+        fresh.complete(Unit)
+        composeRule.waitForIdle()
+        assertFalse(vm.state.value.saving)
+        assertEquals("rev-2", vm.state.value.savedRevision)
+    }
+
+    @Test
     fun rebindingSameHostDuringSaveStillFinishesTheSave() {
         val repo = FakeRepo(
             statuses = ArrayDeque(listOf(status())),
