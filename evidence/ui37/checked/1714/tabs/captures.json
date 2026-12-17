@@ -1,0 +1,58 @@
+[
+  {
+    "name": "phone-landscape-light.png",
+    "size": [
+      1170,
+      2532
+    ],
+    "sha256": "4c55845eb73df58a8716b93468fbf0d8f512bb5b3e4c74815ac6e3173f117966"
+  },
+  {
+    "name": "tablet-bots-dark.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "ce8dd95c43191ef4d4dacf46ca30140e5c7b6253d9659bd024b63555ccfd3e90"
+  },
+  {
+    "name": "tablet-bots-light.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "f1106d73ce6b289864a3a577b548863700c16306b20f1769769682ea1f4f6ba3"
+  },
+  {
+    "name": "tablet-home-dark.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "0a2cd490a37eeb47436fe6720842e9c600098f33214ce3b110ccfbaa466607bb"
+  },
+  {
+    "name": "tablet-home-light.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "b7cd5d72720456eac5ecb22c03af0edf651b75efb15898bb8d94320dcf959e20"
+  },
+  {
+    "name": "tablet-thread-dark.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "f0647142ab434d776a652b8efaab009ed6937205d00aafa9488e7a08bbaabcc8"
+  },
+  {
+    "name": "tablet-thread-light.png",
+    "size": [
+      1668,
+      2420
+    ],
+    "sha256": "de73c5a4d69038da8d9337596be230952f2c335de7428e99cbebd4acbe9a8775"
+  }
+]
