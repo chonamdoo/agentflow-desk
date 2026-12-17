@@ -3,19 +3,31 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { formatCombo, leavesTypingAlone } from "@/lib/shortcuts";
+import { formatCombo, isMacPlatform, leavesTypingAlone, shortcutKey } from "@/lib/shortcuts";
 import { SettingRow, useSettings } from "./settings-ui";
 
 /** A combo from a key event, e.g. `mod+shift+space` (modifier-only presses return null). */
 export function comboFromEvent(e: KeyboardEvent | React.KeyboardEvent): string | null {
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
   const parts: string[] = [];
-  if (e.ctrlKey || e.metaKey) parts.push("mod");
+  const native = "nativeEvent" in e ? e.nativeEvent : e;
+  if (
+    native.isComposing ||
+    native.keyCode === 229 ||
+    native.getModifierState?.("AltGraph") ||
+    e.key === "Process"
+  )
+    return null;
+  if (isMacPlatform()) {
+    if (e.ctrlKey) parts.push("ctrl");
+    if (e.metaKey) parts.push("mod");
+  } else {
+    if (e.metaKey) return null;
+    if (e.ctrlKey) parts.push("mod");
+  }
   if (e.altKey) parts.push("alt");
   if (e.shiftKey) parts.push("shift");
-  const key =
-    e.key === " " ? "space" : e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
-  parts.push(key);
+  parts.push(shortcutKey(e));
   return parts.join("+");
 }
 

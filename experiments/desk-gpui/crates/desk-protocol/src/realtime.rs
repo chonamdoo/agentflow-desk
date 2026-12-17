@@ -1094,7 +1094,8 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
         "bot.approval.created"
         | "bot.approval.approved"
         | "bot.approval.consumed"
-        | "bot.approval.denied" => {
+        | "bot.approval.denied"
+        | "bot_ticket.dispatched" => {
             notices.push(RealtimeNotice::BotApprovalsUpdated {
                 bot_id,
                 event_type: ty.to_string(),
@@ -1849,6 +1850,21 @@ mod tests {
                     && ev.provider.as_deref() == Some("codex")
                     && ev.heartbeat
         ));
+    }
+
+    #[test]
+    fn dispatched_ticket_refreshes_approvals_without_a_bot_id() {
+        let mut event = RawEventEnvelope {
+            seq: 1,
+            session_id: None,
+            event_type: "bot_ticket.issued".into(),
+            payload: serde_json::json!({"approvalId":"X","action":"deny","status":"denied"}),
+            ts: String::new(),
+        };
+        assert!(classify_realtime_event_notices(&event).is_empty());
+        event.event_type = "bot_ticket.dispatched".into();
+        assert!(matches!(classify_realtime_event_notices(&event).as_slice(),
+            [RealtimeNotice::BotApprovalsUpdated{bot_id:None,event_type}] if event_type=="bot_ticket.dispatched"));
     }
 
     #[test]

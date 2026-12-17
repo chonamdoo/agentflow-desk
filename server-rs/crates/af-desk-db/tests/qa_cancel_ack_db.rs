@@ -575,3 +575,329 @@ fn foreign_lease_or_node_stale_report_and_heartbeat_get_no_cancel_flag() {
     assert_eq!(acked["state"], "cancelled");
     assert!(acked["verdict"].is_null());
 }
+
+fn recovery_body(lease_id: &str) -> Value {
+    json!({
+        "leaseId": lease_id,
+        "nodeId": NODE,
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    })
+}
+
+fn report_at_commit(
+    db: &DeskDb,
+    request_id: &str,
+    body: &Value,
+    commit_mono_ms: i64,
+) -> Result<Value, DbError> {
+    af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        db,
+        Some(request_id),
+        Some("android"),
+        Some(1),
+        body,
+        commit_mono_ms,
+    )
+}
+
+fn job_lease_state(db: &DeskDb, lease_id: &str) -> String {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT state FROM qa_job_leases WHERE lease_id = ?1",
+            [lease_id],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    })
+    .expect("job lease state")
+}
+
+fn qa_result_statuses(db: &DeskDb, request_id: &str) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(payload, '$.status') FROM events
+             WHERE type = 'qa.result' AND json_extract(payload, '$.requestId') = ?1
+             ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map([request_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("qa.result events")
+}
+
+fn attempt_of(db: &DeskDb, request_id: &str) -> Value {
+    db.get_qa_request(request_id).expect("get request")["attempts"][0].clone()
+}
+
+#[test]
+fn recovery_on_running_attempt_expired_at_commit_is_demoted_and_reported_atomically() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-recovery";
+    let lease_id = start_running(&db, rid);
+    let body = recovery_body(&lease_id);
+
+    let recovered = report_at_commit(&db, rid, &body, now_mono_ms() + 100_000)
+        .expect("recovery at the expiry boundary is accepted");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["code"], "interrupted");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+
+    let attempt = attempt_of(&db, rid);
+    assert_eq!(attempt["state"], "reported");
+    assert_eq!(attempt["verdict"], "BLOCKED");
+    assert!(attempt["cancelRequestedAt"].is_null());
+    assert_eq!(job_lease_state(&db, &lease_id), "completed");
+    assert_eq!(qa_result_statuses(&db, rid), vec!["unknown", "BLOCKED"]);
+
+    let replay = db
+        .report_qa_attempt_with_evidence_files(
+            Some(rid),
+            Some("android"),
+            Some(1),
+            &body,
+            &no_evidence_root(),
+        )
+        .expect("recovery replay");
+    assert_eq!(replay, recovered);
+    assert!(matches!(
+        db.cancel_ack_qa_job_lease(Some(rid), Some("android"), Some(1), &lease_body(&lease_id)),
+        Err(DbError::Conflict { .. })
+    ));
+}
+
+fn lease_deadline(db: &DeskDb, request_id: &str) -> i64 {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT lease_expires_mono_ms FROM qa_attempts WHERE request_id = ?1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .map_err(DbError::from)
+    })
+    .expect("deadline")
+}
+
+#[test]
+fn recovery_at_the_exact_lease_deadline_takes_the_atomic_expiry_path() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-exact";
+    let lease_id = start_running(&db, rid);
+    let deadline = lease_deadline(&db, rid);
+
+    let recovered = report_at_commit(&db, rid, &recovery_body(&lease_id), deadline)
+        .expect("recovery at the exact deadline");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(qa_result_statuses(&db, rid), vec!["unknown", "BLOCKED"]);
+
+    let live_rid = "req-boundary-before-deadline";
+    let live_lease_id = start_running(&db, live_rid);
+    let live_deadline = lease_deadline(&db, live_rid);
+    let live = report_at_commit(
+        &db,
+        live_rid,
+        &recovery_body(&live_lease_id),
+        live_deadline - 1,
+    )
+    .expect("recovery one tick before the deadline");
+    assert_eq!(live["state"], "reported");
+    assert_eq!(live["verdict"], "BLOCKED");
+    assert_eq!(qa_result_statuses(&db, live_rid), vec!["BLOCKED"]);
+}
+
+#[test]
+fn recovery_whose_lease_expires_between_commit_and_update_is_demoted_and_reported_atomically() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-pre-update";
+    let lease_id = start_running(&db, rid);
+    let deadline = lease_deadline(&db, rid);
+
+    let recovered = af_desk_db::test_support::report_qa_attempt_with_evidence_files_at(
+        &db,
+        Some(rid),
+        Some("android"),
+        Some(1),
+        &recovery_body(&lease_id),
+        &no_evidence_root(),
+        (deadline - 1, deadline),
+    )
+    .expect("recovery expiring before the update is accepted");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["code"], "interrupted");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+
+    let attempt = attempt_of(&db, rid);
+    assert_eq!(attempt["state"], "reported");
+    assert_eq!(attempt["verdict"], "BLOCKED");
+    assert_eq!(job_lease_state(&db, &lease_id), "completed");
+    assert_eq!(qa_result_statuses(&db, rid), vec!["unknown", "BLOCKED"]);
+}
+
+#[test]
+fn recovery_on_running_attempt_with_live_lease_keeps_the_active_lease_path() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-live";
+    let lease_id = start_running(&db, rid);
+
+    let reported = db
+        .report_qa_attempt_with_evidence_files(
+            Some(rid),
+            Some("android"),
+            Some(1),
+            &recovery_body(&lease_id),
+            &no_evidence_root(),
+        )
+        .expect("recovery on a live lease");
+    assert_eq!(reported["state"], "reported");
+    assert_eq!(reported["verdict"], "BLOCKED");
+    assert_eq!(reported["reasonCode"], "interrupted");
+    assert_eq!(job_lease_state(&db, &lease_id), "completed");
+    assert_eq!(qa_result_statuses(&db, rid), vec!["BLOCKED"]);
+}
+
+#[test]
+fn foreign_lease_or_node_recovery_at_the_expiry_boundary_is_rejected_without_demotion() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-foreign";
+    let lease_id = start_running(&db, rid);
+    let commit = now_mono_ms() + 100_000;
+
+    let mut foreign_lease = recovery_body(&lease_id);
+    foreign_lease["leaseId"] = json!("lease-not-held");
+    let mut other_node = recovery_body(&lease_id);
+    other_node["nodeId"] = json!("node-other");
+    for (label, body, want) in [
+        ("foreign lease", &foreign_lease, "stale_lease"),
+        ("other node", &other_node, "lease_owner_mismatch"),
+    ] {
+        let code = match report_at_commit(&db, rid, body, commit) {
+            Err(DbError::Conflict { code, .. } | DbError::Forbidden { code, .. }) => code,
+            other => panic!("{label}: {other:?}"),
+        };
+        assert_eq!(code, want, "{label}");
+        let attempt = attempt_of(&db, rid);
+        assert_eq!(attempt["state"], "running", "{label}");
+        assert!(attempt["verdict"].is_null(), "{label}");
+        assert_eq!(job_lease_state(&db, &lease_id), "active", "{label}");
+        assert!(qa_result_statuses(&db, rid).is_empty(), "{label}");
+    }
+
+    let mut no_node = recovery_body(&lease_id);
+    no_node
+        .as_object_mut()
+        .expect("recovery body object")
+        .remove("nodeId");
+    assert!(matches!(
+        report_at_commit(&db, rid, &no_node, commit),
+        Err(DbError::Forbidden {
+            code: "lease_owner_mismatch",
+            ..
+        })
+    ));
+    let attempt = attempt_of(&db, rid);
+    assert_eq!(attempt["state"], "running");
+    assert!(attempt["verdict"].is_null());
+    assert_eq!(job_lease_state(&db, &lease_id), "active");
+    assert!(qa_result_statuses(&db, rid).is_empty());
+}
+
+#[test]
+fn non_recovery_reports_on_running_attempt_expired_at_commit_stay_stale() {
+    let db = open_mem();
+    register_node(&db);
+    let sha = "a".repeat(64);
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    let mut fail = recovery_body("");
+    fail["verdict"] = json!("FAIL");
+    cases.push(("req-boundary-fail", fail));
+    let mut blocked_other = recovery_body("");
+    blocked_other["code"] = json!("device_unavailable");
+    blocked_other["reasonCode"] = json!("device_unavailable");
+    cases.push(("req-boundary-blocked", blocked_other));
+    let mut with_evidence = recovery_body("");
+    with_evidence["artifactSha256"] = json!(sha);
+    cases.push(("req-boundary-evidence", with_evidence));
+    cases.push((
+        "req-boundary-pass",
+        json!({
+            "verdict": "PASS",
+            "builtCommitSha": "abcdef1234",
+            "checkoutSha": "abcdef1234",
+            "artifactSha256": sha,
+            "installedSha256": sha,
+            "appQaRunId": "dq-req-boundary-pass-android-1",
+            "requiredTestIds": ["smoke.launch"],
+            "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": DEVICE }]
+        }),
+    ));
+
+    for (rid, mut body) in cases {
+        let lease_id = start_running(&db, rid);
+        body["leaseId"] = json!(lease_id);
+        body["nodeId"] = json!(NODE);
+        assert!(
+            matches!(
+                report_at_commit(&db, rid, &body, now_mono_ms() + 100_000),
+                Err(DbError::Conflict {
+                    code: "stale_lease",
+                    ..
+                })
+            ),
+            "{rid}"
+        );
+        let attempt = attempt_of(&db, rid);
+        assert_eq!(attempt["state"], "unknown", "{rid}");
+        assert_eq!(attempt["verdict"], "unknown", "{rid}");
+        assert_eq!(attempt["result"]["resultSha256"], "", "{rid}");
+        assert_eq!(job_lease_state(&db, &lease_id), "expired", "{rid}");
+        assert!(
+            !db.qa_stale_lease_cancel_requested(Some(rid), Some("android"), Some(1), &body)
+                .expect("stale lease cancel probe"),
+            "{rid}"
+        );
+    }
+}
+
+#[test]
+fn cancel_requested_recovery_at_the_expiry_boundary_is_stale_with_cancel_flag_then_acked() {
+    let db = open_mem();
+    register_node(&db);
+    let rid = "req-boundary-cancel";
+    let lease_id = start_running(&db, rid);
+    db.cancel_qa_attempt(rid, "android", 1)
+        .expect("user cancel");
+    let body = recovery_body(&lease_id);
+
+    assert!(matches!(
+        report_at_commit(&db, rid, &body, now_mono_ms() + 100_000),
+        Err(DbError::Conflict {
+            code: "stale_lease",
+            ..
+        })
+    ));
+    let attempt = attempt_of(&db, rid);
+    assert_eq!(attempt["state"], "unknown");
+    assert_eq!(attempt["verdict"], "unknown");
+    assert!(attempt["cancelRequestedAt"].is_string());
+    assert!(
+        db.qa_stale_lease_cancel_requested(Some(rid), Some("android"), Some(1), &body)
+            .expect("stale lease cancel probe")
+    );
+
+    let acked = db
+        .cancel_ack_qa_job_lease(Some(rid), Some("android"), Some(1), &lease_body(&lease_id))
+        .expect("cancel-ack after stale recovery");
+    assert_eq!(acked["state"], "cancelled");
+    assert!(acked["verdict"].is_null());
+}

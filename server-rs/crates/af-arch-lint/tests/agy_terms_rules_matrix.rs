@@ -19,6 +19,7 @@ const PROBE: &str = "server-rs/crates/af-desk-server/src/providers/agy_usage_pro
 const SMALLS: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
 const MOBILE: &str = "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
 const CONNECTORS: &str = "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
+const DIRECT_API: &str = "server-rs/crates/af-desk-db/src/direct_api_binding.rs";
 const AGY_ROUTING: &str = "server-rs/crates/af-desk-server/src/agy_routing.rs";
 const CLI: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 const PLAN: &str = "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
@@ -342,6 +343,9 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("endpoint-gemini-in-agy-let-inside-smalls", SMALLS, "pub fn f() -> &'static str {\n    let agy_url = \"https://generativelanguage.googleapis.com/v1beta\";\n    agy_url\n}\n", 2, "Google API endpoint"),
         ("endpoint-gemini-in-agy-match-arm-inside-smalls", SMALLS, "pub fn f(p: SupportedProvider) -> &'static str {\n    match p {\n        SupportedProvider::Agy => \"https://generativelanguage.googleapis.com/v1beta\",\n        _ => \"\",\n    }\n}\n", 3, "Google API endpoint"),
         ("endpoint-gemini-lookalike-host-blocked", SMALLS, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com.evil.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-url-in-direct-api-binding-blocked", DIRECT_API, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
+        ("endpoint-cloudcode-host-in-direct-api-binding-blocked", DIRECT_API, r#"pub fn host() -> &'static str { "cloudcode-pa.googleapis.com" }"#, 1, "Google API endpoint"),
+        ("endpoint-gemini-host-in-agy-fn-inside-direct-api-binding", DIRECT_API, r#"pub fn agy_host() -> &'static str { "generativelanguage.googleapis.com" }"#, 1, "Google API endpoint"),
         ("endpoint-gemini-multi-googleapis-smuggle-blocked", SMALLS, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta?x=cloudcode-pa.googleapis.com" }"#, 1, "Google API endpoint"),
         ("endpoint-gemini-http-scheme-blocked", SMALLS, r#"pub fn url() -> &'static str { "http://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
         ("endpoint-gmail-cloud-platform-scope-blocked", CONNECTORS, r#"pub fn scope() -> &'static str { "https://www.googleapis.com/auth/cloud-platform" }"#, 1, "Google API endpoint"),
@@ -417,6 +421,10 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
             (
                 CONNECTORS,
                 "fn default_api_base() -> &'static str { \"https://gmail.googleapis.com\" }\nfn oauth_provider_defaults() -> (&'static str, [&'static str; 2]) {\n    (\"https://oauth2.googleapis.com/token\", [\"https://www.googleapis.com/auth/gmail.readonly\", \"https://www.googleapis.com/auth/gmail.send\"])\n}\n",
+            ),
+            (
+                DIRECT_API,
+                "pub fn direct_api_fixed_host(harness: &str) -> Option<&'static str> {\n    match harness {\n        \"google-generate-content\" => Some(\"generativelanguage.googleapis.com\"),\n        _ => None,\n    }\n}\n",
             ),
         ],
     );
