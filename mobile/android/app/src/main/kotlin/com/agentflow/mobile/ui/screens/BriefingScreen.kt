@@ -33,19 +33,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +55,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -75,9 +74,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.BrandLogo
-import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.MarkdownText
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -114,12 +113,13 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
-import com.agentflow.mobile.ui.components.ChatScreenList
-import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.navigation.MobileShortcut
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.LocalMobileMenu
 import com.agentflow.mobile.ui.components.MobileActionRow
 import com.agentflow.mobile.ui.components.MobileMenuDrawer
+import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
 import kotlinx.coroutines.ensureActive
@@ -583,7 +583,6 @@ fun BriefingScreen(
 
     if (showQuickMenu) {
         HomeQuickMenuSheet(
-            statusPill = topStatusPill,
             projects = projects,
             onSearch = { showQuickMenu = false; onOpenSearch() },
             onOpenApprovals = { showQuickMenu = false; onOpenApprovals() },
@@ -678,49 +677,16 @@ private fun FloatingDrawerButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tokens = AgentFlowTokens.colors
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
-        animationSpec = AgentFlowMotion.springSpec(),
-        label = "drawer-btn-scale",
-    )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.5f) else tokens.fg.copy(alpha = 0.14f)
-
     Box(
         modifier = modifier
-            .size(AgentFlowSpacing.s8u)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .size(AgentFlowComponentSize.controlMd)
+            .clip(RoundedCornerShape(AgentFlowRadius.md))
             .testTag("home-drawer-button")
             .semantics { contentDescription = "빠른 메뉴 열기" }
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                role = Role.Button,
-                onClick = onClick,
-            ),
+            .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .shadow(elevation = AgentFlowSpacing.s1u, shape = CircleShape, ambientColor = shadowColor, spotColor = shadowColor)
-                .clip(CircleShape)
-                .background(tokens.s2, CircleShape)
-                .innerTopHighlight(highlightColor = tokens.hl, shape = CircleShape, borderColor = tokens.line2),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = DsIcons.DrawerMenu,
-                contentDescription = null,
-                tint = tokens.fg,
-                modifier = Modifier.size(18.dp),
-            )
-        }
+        Icon(DsIcons.DrawerMenu, null, Modifier.size(AgentFlowLegacySpacing.dp21), tint = AgentFlowTokens.colors.fg)
     }
 }
 
@@ -741,7 +707,6 @@ private fun FloatingConnectionStatusPill(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "status-pill-scale",
     )
-    val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.12f)
 
     Box(
         modifier = modifier
@@ -762,8 +727,7 @@ private fun FloatingConnectionStatusPill(
     ) {
         Row(
             modifier = Modifier
-                .heightIn(min = 36.dp)
-                .shadow(elevation = AgentFlowSpacing.s1u, shape = pillShape, ambientColor = shadowColor, spotColor = shadowColor)
+                .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clip(pillShape)
                 .background(tokens.s2, pillShape)
                 .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = tokens.line2)
@@ -772,11 +736,14 @@ private fun FloatingConnectionStatusPill(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (pill.tone == StatusTone.DONE) {
-                Icon(DsIcons.Device, null, Modifier.size(18.dp), tint = textColor)
+                Box(Modifier.size(AgentFlowComponentSize.avatarSm)) {
+                    Icon(DsIcons.Device, pill.label, Modifier.size(AgentFlowLegacySpacing.dp21).align(Alignment.Center), tint = tokens.fg)
+                    Box(Modifier.size(AgentFlowSpacing.s2u).align(Alignment.BottomEnd).background(tokens.done, CircleShape))
+                }
             } else {
                 Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
             }
-            Text(
+            if (pill.tone != StatusTone.DONE) Text(
                 text = pill.label,
                 style = MaterialTheme.typography.labelLarge,
                 color = textColor,
@@ -1675,7 +1642,6 @@ private fun CompactSectionLink(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeQuickMenuSheet(
-    statusPill: HomeStatusPill,
     projects: List<RegisteredProject>,
     onOpenApprovals: () -> Unit,
     onSearch: () -> Unit,
@@ -1696,37 +1662,39 @@ private fun HomeQuickMenuSheet(
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
     val actions = LocalMobileMenu.current
+    fun navigate(destination: MobileShortcut) {
+        onDismiss()
+        actions?.onShortcut?.invoke(destination)
+    }
     MobileMenuDrawer(
         onDismiss = onDismiss,
         onSettings = onOpenSettings,
-        title = {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BrandLogo(size = AgentFlowComponentSize.avatarMd)
-                Column(Modifier.weight(1f)) {
-                    Text("AgentFlow", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Text("빠른 이동", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
-                }
-                StatusPill(text = statusPill.label, tone = statusPill.tone)
-            }
-        },
+        onSearch = onSearch,
+        onNewChat = { navigate(MobileShortcut.CHAT) },
     ) {
-        SearchInput("목록 필터", query, { query = it })
-        MobileActionRow("전체 대화 검색", Icons.Rounded.Search, onClick = onSearch)
+        MobileActionRow(MobileShortcut.RECENT.label, DsIcons.DrawerRecent) { navigate(MobileShortcut.RECENT) }
         MobileActionRow("프로젝트", DsIcons.Folder, onClick = onOpenProjects)
         MobileActionRow("내 봇과 그룹", DsIcons.TabBots, onClick = onOpenBots)
-        MobileActionRow("확인함", DsIcons.TabApprovals, onClick = onOpenApprovals)
-        SectionLabel("작업 도구")
+        MobileActionRow("확인함", DsIcons.DrawerReview, onClick = onOpenApprovals)
+        HorizontalDivider(Modifier.padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s3u), color = tokens.line)
+        Text(
+            "작업 도구", color = tokens.fg3, style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+        )
         if (actions != null) {
-            MobileActionRow("일정", DsIcons.Gauge) { onDismiss(); actions.onSchedule() }
-            MobileActionRow("운영 점검", DsIcons.Shield) { onDismiss(); actions.onOperations() }
+            MobileActionRow(MobileShortcut.FLOW.label, DsIcons.DrawerFlow) { navigate(MobileShortcut.FLOW) }
+            MobileActionRow("일정", DsIcons.DrawerSchedule) { onDismiss(); actions.onSchedule() }
+            MobileActionRow(MobileShortcut.CHANNELS.label, DsIcons.DrawerChannels) { navigate(MobileShortcut.CHANNELS) }
+            MobileActionRow(MobileShortcut.DIFF.label, DsIcons.DrawerDiff) { navigate(MobileShortcut.DIFF) }
+            MobileActionRow("운영 점검", DsIcons.DrawerOperations) { onDismiss(); actions.onOperations() }
+            MobileActionRow(MobileShortcut.TASK.label, DsIcons.DrawerTask) { navigate(MobileShortcut.TASK) }
         }
+        HorizontalDivider(Modifier.padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s3u), color = tokens.line)
         MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
         MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
+        if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
             MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
         }
@@ -1801,7 +1769,7 @@ private fun HomeComposerContextRow(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = if (selectedProjectId == null) Arrangement.Center else Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
@@ -1888,11 +1856,11 @@ private fun HomeComposerContextRow(
         ) {
             Icon(
                 imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
+                contentDescription = permissionMode.label.takeIf { selected == null || permissionMode.isReadOnly },
                 tint = tokens.fg3,
                 modifier = Modifier.size(AgentFlowSpacing.s3_5u),
             )
-            if (!permissionMode.isReadOnly) {
+            if (selected != null && !permissionMode.isReadOnly) {
                 Text(
                     text = permissionMode.label,
                     style = MaterialTheme.typography.labelMedium,

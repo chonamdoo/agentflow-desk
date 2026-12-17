@@ -655,7 +655,7 @@ fun AgentFlowTabBar(
         modifier = modifier.fillMaxWidth(),
     ) {
         val capsuleShape = RoundedCornerShape(AgentFlowRadius.dock)
-        val containerColor = tokens.s1
+        val containerColor = tokens.tileBg
         val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.45f) else tokens.fg.copy(alpha = 0.08f)
 
         Box(
@@ -712,7 +712,7 @@ private fun FloatingDockTabItem(
         label = "dock-tab-scale",
     )
     val contentColor = if (selected) tokens.accentTintInk else tokens.fg3
-    val indicatorColor = if (selected) tokens.accentTint else Color.Transparent
+    val indicatorColor = if (selected) tokens.navigationSelection else Color.Transparent
 
     Column(
         modifier = modifier
@@ -723,6 +723,7 @@ private fun FloatingDockTabItem(
             .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
+            .then(if (selected) Modifier.border(AgentFlowBorder.hairline, tokens.ring, itemShape) else Modifier)
             .semantics { this.selected = selected }
             .clickable(
                 interactionSource = interactionSource,

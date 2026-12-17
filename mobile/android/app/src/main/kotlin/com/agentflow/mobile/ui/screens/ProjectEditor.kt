@@ -37,6 +37,7 @@ internal fun ProjectEditor(
     loadVision: suspend (String) -> Result<String>,
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
+    title: String = form.label,
 ) {
     val id = project?.projectId.orEmpty()
     var input by remember {
@@ -69,7 +70,7 @@ internal fun ProjectEditor(
     AlertDialog(
         modifier = Modifier.imePadding(),
         onDismissRequest = { if (!busy) onClose() },
-        title = { Text(form.label) },
+        title = { Text(title) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
                 if (form != ProjectForm.ADD) Text(project?.name.orEmpty())

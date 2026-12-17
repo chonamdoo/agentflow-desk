@@ -26,6 +26,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data class Shortcut(val target: MobileShortcut) : AppDestination
+
+    @Immutable
+    @Serializable
     data object Bots : AppDestination
 
     @Immutable
@@ -122,6 +126,16 @@ sealed interface AppDestination : NavKey {
         val runId: String,
         val exitCode: Int? = null,
     ) : AppDestination
+}
+
+@Serializable
+enum class MobileShortcut(val label: String) {
+    CHAT("새 대화"),
+    RECENT("최근 대화"),
+    FLOW("작업 흐름"),
+    CHANNELS("연결 · 채널"),
+    DIFF("Diff · PR"),
+    TASK("새 작업"),
 }
 
 enum class TopLevelTab(

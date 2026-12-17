@@ -18,7 +18,10 @@ import com.agentflow.mobile.core.model.ReproSurface
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.MobileShortcut
 import com.agentflow.mobile.navigation.TopLevelTab
+import com.agentflow.mobile.ui.buildTopLevelTabSpecs
+import com.agentflow.mobile.ui.mobileDockTabs
 import com.agentflow.mobile.viewmodel.BotHealthFilter
 import com.agentflow.mobile.viewmodel.HealthStudioTab
 import kotlinx.serialization.json.Json
@@ -73,10 +76,19 @@ class AppNavigationContractTest {
             AppDestination.StopHandoff(runId = "run_91c4", exitCode = 75),
             AppDestination.AppUpdates,
         )
-        keys.forEach { key ->
+        (keys + MobileShortcut.entries.map { AppDestination.Shortcut(it) }).forEach { key ->
             val encoded = Json.encodeToString(AppDestination.serializer(), key)
             assertEquals(key, Json.decodeFromString(AppDestination.serializer(), encoded))
         }
+    }
+
+    @Test
+    fun compactDockKeepsThreeDestinationsAndOnlyBadgesApprovals() {
+        val tabs = buildTopLevelTabSpecs(3)
+        assertEquals(listOf("홈", "확인", "프로젝트"), tabs.map { it.label })
+        assertEquals(listOf(0, 3, 0), tabs.map { it.badgeCount })
+        assertEquals(listOf(AppDestination.Home, AppDestination.Approvals, AppDestination.Projects), mobileDockTabs.map { it.destination })
+        assertEquals(tabs.map { it.label }, mobileDockTabs.map { it.labelKo })
     }
 
     @Test

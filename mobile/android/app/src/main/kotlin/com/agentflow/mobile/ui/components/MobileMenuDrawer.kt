@@ -1,5 +1,8 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -16,8 +20,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,53 +40,103 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
+import com.agentflow.mobile.core.designsystem.components.BrandLogo
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.navigation.MobileShortcut
 
 @Composable
 internal fun MobileMenuDrawer(
     onDismiss: () -> Unit,
     onSettings: () -> Unit,
-    title: @Composable () -> Unit,
+    onSearch: () -> Unit,
+    onNewChat: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
     val actions = LocalMobileMenu.current
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val drawer = rememberDrawerState(DrawerValue.Open)
+        val close = remember { FocusRequester() }
+        var focused by remember { mutableStateOf(false) }
+        LaunchedEffect(close) { close.requestFocus() }
         LaunchedEffect(drawer.currentValue) {
             if (drawer.isClosed) onDismiss()
         }
         ModalNavigationDrawer(
             drawerState = drawer,
+            scrimColor = Color.Transparent,
             drawerContent = {
                 ModalDrawerSheet(
                     modifier = Modifier.padding(end = AgentFlowSpacing.s7u + AgentFlowSpacing.s2u)
                         .widthIn(max = AgentFlowComponentSize.controlMd * 7).fillMaxHeight().imePadding(),
                     drawerShape = RoundedCornerShape(topEnd = AgentFlowLegacySpacing.dp22, bottomEnd = AgentFlowLegacySpacing.dp22),
-                    drawerContainerColor = colors.s1,
+                    drawerContainerColor = if (colors.isDark) colors.tileBg else colors.bg,
                 ) {
                     Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u)) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f)) { title() }
-                            IconButton(onClick = onDismiss) { Icon(DsIcons.Close, "메뉴 닫기", tint = colors.fg) }
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = AgentFlowLegacySpacing.dp9, top = AgentFlowSpacing.s2_5u, bottom = AgentFlowSpacing.s1_5u),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            BrandLogo(size = AgentFlowComponentSize.avatarMd)
+                            Text(
+                                "AgentFlow", Modifier.weight(1f), color = colors.fg,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold, fontSize = AgentFlowTypeScale.h2Size),
+                            )
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier.focusRequester(close).onFocusChanged { focused = it.isFocused }
+                                    .then(if (focused) Modifier.border(AgentFlowBorder.focus, colors.ring, RoundedCornerShape(AgentFlowRadius.md)) else Modifier),
+                            ) { Icon(DsIcons.Close, "메뉴 닫기", Modifier.size(AgentFlowLegacySpacing.dp21), tint = colors.fg) }
                         }
                         Column(
-                            Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                            content = content,
-                        )
+                            Modifier.weight(1f).verticalScroll(rememberScrollState())
+                                .padding(top = AgentFlowSpacing.s1_5u, bottom = AgentFlowSpacing.s3_5u),
+                        ) {
+                            val surface = Modifier.clip(RoundedCornerShape(AgentFlowRadius.md)).background(colors.navigationSelection)
+                            Row(
+                                Modifier.fillMaxWidth().padding(bottom = AgentFlowSpacing.s3u),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    Modifier.weight(1f).then(surface).heightIn(min = AgentFlowComponentSize.controlMd)
+                                        .clickable(role = Role.Button, onClick = onNewChat)
+                                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp13),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(DsIcons.DrawerCompose, null, Modifier.size(AgentFlowLegacySpacing.dp21), tint = colors.accentTintInk)
+                                    Text(MobileShortcut.CHAT.label, color = colors.accentTintInk, fontWeight = FontWeight.SemiBold, fontSize = AgentFlowTypeScale.titleSize)
+                                }
+                                IconButton(onClick = onSearch, modifier = surface.size(AgentFlowComponentSize.controlMd)) {
+                                    Icon(DsIcons.DrawerSearch, "전체 검색", Modifier.size(AgentFlowLegacySpacing.dp21), tint = colors.accentTintInk)
+                                }
+                            }
+                            content()
+                        }
                         HorizontalDivider(color = colors.line)
-                        MobileActionRow("설정", Icons.Outlined.Settings, onClick = onSettings)
+                        MobileActionRow("설정", DsIcons.DrawerSettings, showChevron = true, onClick = onSettings)
                         if (actions != null) SubscriptionLinks(actions, onDismiss)
                     }
                 }
@@ -128,7 +180,11 @@ private fun SubscriptionLinks(actions: MobileMenuActions, dismiss: () -> Unit) {
                 }
             }
         }
-        TextButton(onClick = report) { Text("내 사용량", color = colors.fg2) }
+        TextButton(onClick = report) {
+            if (services.isEmpty()) Icon(DsIcons.DrawerUsage, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.fg2)
+            Text("내 사용량", Modifier.padding(horizontal = AgentFlowSpacing.s1u), color = colors.fg2)
+            Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg2)
+        }
     }
     val provider = selected ?: return
     AgentFlowModalBottomSheet(onDismissRequest = { selected = null }) {

@@ -58,6 +58,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
+import com.agentflow.mobile.navigation.MobileShortcut
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -85,6 +86,8 @@ internal fun WorkspaceScreen(
     onEvidence: (String) -> Unit,
     onModels: suspend (String) -> Result<List<ChatModelOption>>,
     modifier: Modifier = Modifier,
+    shortcut: MobileShortcut? = null,
+    onBackToHome: () -> Unit = {},
     allWork: @Composable () -> Unit,
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
@@ -103,7 +106,10 @@ internal fun WorkspaceScreen(
     val project = snapshot.projects.find { it.projectId == selected }
     fun open(id: String?) {
         selected = id
-        tab = ProjectTab.OVERVIEW
+        tab = if (shortcut == MobileShortcut.DIFF) ProjectTab.GIT else ProjectTab.OVERVIEW
+        if (id != null && writable && !busy && (shortcut == MobileShortcut.CHAT || shortcut == MobileShortcut.TASK)) {
+            form = ProjectForm.START
+        }
         error = null
     }
     fun show(next: ProjectForm?, session: ProjectSessionSummary? = null) {
@@ -140,6 +146,23 @@ internal fun WorkspaceScreen(
         }
         return
     }
+    if (shortcut == MobileShortcut.RECENT) {
+        val recent = remember(snapshot.projects) {
+            snapshot.projects.flatMap { project ->
+                project.sessions.filter { it.projectId == project.projectId && !it.isArchived }
+                    .map { session -> project to session }
+            }.sortedByDescending { it.second.updatedAtEpochMs }
+        }
+        ScreenList(modifier) {
+            item { BackHeader(onBack = onBackToHome, label = "홈") }
+            item { ScreenTitle(shortcut.label) }
+            if (recent.isEmpty()) item { Text("최근 대화가 없습니다.") }
+            items(recent, key = { it.second.sessionId }) { (project, session) ->
+                SettingsRow(session.title, subtitle = project.name, onClick = { onSession(session.sessionId, project.name) })
+            }
+        }
+        return
+    }
     val projects = remember(snapshot.projects, query, filter, pins) {
         val term = query.trim()
         val matched = snapshot.projects.filter { p ->
@@ -157,7 +180,12 @@ internal fun WorkspaceScreen(
             if (wide || selected == null) {
                 ScreenList(if (wide) Modifier.width(320.dp) else Modifier.weight(1f)) {
                     item {
-                        AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개")
+                        if (shortcut == null) AgentFlowTopBar(title = "프로젝트", subtitle = "${snapshot.projects.size}개")
+                        else {
+                            BackHeader(onBack = onBackToHome, label = "홈")
+                            ScreenTitle(shortcut.label, subtitle = "프로젝트를 선택하세요.")
+                            if (!writable && shortcut != MobileShortcut.DIFF) Text("읽기 전용입니다. 시작하려면 쓰기 권한이 필요합니다.")
+                        }
                         SearchInput("프로젝트 · 대화 이름 검색", query, { query = it })
                         Row(Modifier.horizontalScroll(rememberScrollState())) {
                             TextButton(onSearch) { Text("전체 대화 검색") }
@@ -303,7 +331,9 @@ internal fun WorkspaceScreen(
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
             ProjectEditor(current, project, target, writable, busy, error, onModels,
-                loadVision = { workspace.vision(host, it) }, onClose = { show(null) }, submit = ::apply)
+                loadVision = { workspace.vision(host, it) }, onClose = { show(null) }, submit = ::apply,
+                title = if (current == ProjectForm.START && shortcut == MobileShortcut.CHAT) shortcut.label else current.label,
+            )
         }
     }
 }

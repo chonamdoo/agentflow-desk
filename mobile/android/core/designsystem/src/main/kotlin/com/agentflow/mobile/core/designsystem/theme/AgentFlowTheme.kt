@@ -12,6 +12,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -219,6 +220,9 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    val navigationSelection: Color
+        get() = ring.copy(alpha = AgentFlowOpacity.TINT_BG).compositeOver(s1)
+
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2
         !isDark && tone in setOf(

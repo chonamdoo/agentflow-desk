@@ -31,20 +31,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LimitWindowRow
+import com.agentflow.mobile.navigation.MobileShortcut
 
 internal data class MobileMenuActions(
     val host: HostProfile?,
     val onUsage: () -> Unit,
     val onScope: () -> Unit,
     val onBots: () -> Unit,
+    val onShortcut: (MobileShortcut) -> Unit,
     val onSchedule: () -> Unit,
     val onOperations: () -> Unit,
     val readLimits: suspend () -> Result<List<LimitWindowRow>>,
@@ -59,6 +63,7 @@ internal fun MobileActionRow(
     modifier: Modifier = Modifier,
     hint: String? = null,
     enabled: Boolean = true,
+    showChevron: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = AgentFlowTokens.colors
@@ -66,11 +71,12 @@ internal fun MobileActionRow(
         modifier.fillMaxWidth().heightIn(min = AgentFlowComponentSize.controlMd)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp13),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(AgentFlowComponentSize.iconLg), tint = colors.fg2)
-        Text(label, Modifier.weight(1f), color = if (enabled) colors.fg else colors.fg4, style = MaterialTheme.typography.bodyLarge)
+        Icon(icon, null, Modifier.size(AgentFlowLegacySpacing.dp21), tint = colors.fg)
+        Text(label, Modifier.weight(1f), color = if (enabled) colors.fg else colors.fg4, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+        if (showChevron) Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = colors.fg3)
         if (hint != null) Text(hint, color = colors.fg3, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

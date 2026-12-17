@@ -4,13 +4,31 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -19,27 +37,6 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
-import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
-import com.agentflow.mobile.ui.screens.WorkspaceScreen
-import com.agentflow.mobile.viewmodel.WorkspaceViewModel
-import androidx.compose.foundation.layout.consumeWindowInsets
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -70,28 +67,25 @@ import com.agentflow.mobile.domain.mvi.ConnectionUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.MobileShortcut
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
-import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
-import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
-import com.agentflow.mobile.ui.screens.visibleApprovals
-import com.agentflow.mobile.ui.screens.visibleBoardCards
-import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.BriefingScreen
-import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.FailoverToastBanner
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
-import com.agentflow.mobile.ui.screens.SchedulesScreen
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.HostModeDetailScreen
 import com.agentflow.mobile.ui.screens.IncidentsScreen
+import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
@@ -100,13 +94,19 @@ import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
 import com.agentflow.mobile.ui.screens.ReferenceScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
+import com.agentflow.mobile.ui.screens.SchedulesScreen
 import com.agentflow.mobile.ui.screens.ScopeScreen
-import com.agentflow.mobile.ui.screens.FailoverToastBanner
-import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.SettingsScreen
 import com.agentflow.mobile.ui.screens.StopHandoffScreen
 import com.agentflow.mobile.ui.screens.ThreadsScreen
+import com.agentflow.mobile.ui.screens.TranscriptSearchScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
+import com.agentflow.mobile.ui.screens.WorkspaceScreen
+import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
+import com.agentflow.mobile.ui.screens.visibleApprovals
+import com.agentflow.mobile.ui.screens.visibleBoardCards
+import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
@@ -116,17 +116,18 @@ import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
-import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
-import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
+import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
+import com.agentflow.mobile.viewmodel.SchedulesViewModel
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.UsageViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
 
@@ -137,8 +138,10 @@ private val tabIcons = mapOf(
     TopLevelTab.BOTS to DsIcons.TabBots,
 )
 
+internal val mobileDockTabs = listOf(TopLevelTab.HOME, TopLevelTab.APPROVALS, TopLevelTab.PROJECTS)
+
 internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
-    TopLevelTab.entries.map { tab ->
+    mobileDockTabs.map { tab ->
         TabSpec(
             label = tab.labelKo,
             icon = tabIcons.getValue(tab),
@@ -538,8 +541,8 @@ fun AgentFlowAppShell(
             if (currentTab != null && !rail) {
                 AgentFlowTabBar(
                     tabs = buildTopLevelTabSpecs(pendingConfirmCount),
-                    selectedIndex = currentTab.ordinal,
-                    onSelect = { selectTab(TopLevelTab.entries[it]) },
+                    selectedIndex = mobileDockTabs.indexOf(currentTab),
+                    onSelect = { selectTab(mobileDockTabs[it]) },
                 )
             }
         },
@@ -577,6 +580,7 @@ fun AgentFlowAppShell(
                     onUsage = { push(AppDestination.Usage) },
                     onScope = { push(AppDestination.Scope) },
                     onBots = { selectTab(TopLevelTab.BOTS) },
+                    onShortcut = { push(AppDestination.Shortcut(it)) },
                     onSchedule = { push(AppDestination.Schedules) },
                     onOperations = { push(AppDestination.HealthStudio) },
                     readLimits = usageViewModel::subscriptionWindows,
@@ -587,6 +591,118 @@ fun AgentFlowAppShell(
                     }
                 },
             ) {
+            val showProjects: @Composable (MobileShortcut?) -> Unit = { shortcut ->
+                LaunchedEffect(activeHost, realtimeConnected) {
+                    if (realtimeConnected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
+                }
+                val evidence: @Composable () -> Unit = {
+                    EvidenceListScreen(
+                        targets = snapshot?.evidence.orEmpty(),
+                        connected = connected,
+                        authExpired = homeState.authExpired,
+                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
+                        onRetry = homeViewModel::refresh,
+                        onOpenPairing = { push(AppDestination.Pairing) },
+                        onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
+                        projects = snapshot?.projects.orEmpty(),
+                        onOpenSession = { session, project ->
+                            projectSessionViewModel.openSession(
+                                sessionId = session.sessionId,
+                                projectName = project.name,
+                                cachedSession = session,
+                            )
+                            push(AppDestination.ProjectSession(session.sessionId, project.name))
+                        },
+                        resumableSessions = recoveryState.sessions,
+                        resumingSessionIds = recoveryState.resumingIds,
+                        canResumeSessions = allowEdit,
+                        onResumeSession = sessionRecoveryViewModel::resume,
+                    )
+                }
+                if (activeHost == null || snapshot == null || !realtimeConnected) {
+                    if (shortcut == null) evidence()
+                    else androidx.compose.foundation.layout.Column {
+                        TextButton(::pop) { Text("뒤로") }
+                        Text("프로젝트에 연결한 뒤 다시 시도해 주세요.")
+                        if (!realtimeConnected) TextButton({ push(AppDestination.Pairing) }) { Text("기기 연결") }
+                        else TextButton(homeViewModel::refresh) { Text("목록 새로 고침") }
+                    }
+                } else key(activeHost.id) {
+                    WorkspaceScreen(
+                        shortcut = shortcut,
+                        onBackToHome = ::pop,
+                        host = activeHost,
+                        snapshot = snapshot,
+                        online = homeState.errorMessage == null,
+                        scope = actionScope,
+                        workspace = workspace,
+                        onRefresh = homeViewModel::refresh,
+                        onSearch = { push(AppDestination.Search) },
+                        onRequest = { id ->
+                            briefingViewModel.selectProjectTarget(id)
+                            selectTab(TopLevelTab.HOME)
+                        },
+                        onSession = openSession,
+                        onEvidence = { push(AppDestination.EvidenceDetail(it)) },
+                        onModels = projectSessionViewModel::loadModels,
+                        allWork = evidence,
+                    )
+                }
+            }
+            val showSettings: @Composable (MobileShortcut?) -> Unit = { shortcut ->
+                val activeHostUrl = homeState.activeHost?.baseUrl
+                LaunchedEffect(activeHostUrl) {
+                    if (activeHostUrl != null) {
+                        connectionViewModel.probeActiveHost()
+                        settingsViewModel.loadAccountFailover()
+                    }
+                }
+                val reachable = (snapshot != null && homeState.errorMessage == null) ||
+                    connectionState.isHostReachable(activeHostUrl)
+                val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
+                    ?: connectionState.probedServerVersion(activeHostUrl)
+                SettingsScreen(
+                    shortcut = shortcut,
+                    host = homeState.activeHost,
+                    serverVersion = resolvedServerVersion,
+                    reachable = reachable,
+                    prefs = prefs,
+                    onNotifications = settingsViewModel::setNotifications,
+                    onReadAloud = settingsViewModel::setReadAloud,
+                    onQuietHours = settingsViewModel::setQuietHours,
+                    onQuietRange = settingsViewModel::setQuietRange,
+                    onDisplayMode = settingsViewModel::setDisplayMode,
+                    onFollowUps = settingsViewModel::setFollowUps,
+                    onProjects = { push(AppDestination.Projects) },
+                    onSchedules = { push(AppDestination.Schedules) },
+                    onBots = { push(AppDestination.BotCatalog) },
+                    writable = allowEdit,
+                    workspace = workspace,
+                    onOpenScope = { push(AppDestination.Scope) },
+                    onOpenUsage = { push(AppDestination.Usage) },
+                    onOpenIncidents = { push(AppDestination.Incidents) },
+                    onOpenHealthStudio = {
+                        push(AppDestination.HealthStudio)
+                    },
+                    onOpenReference = { push(AppDestination.Reference(it)) },
+                    onOpenPairing = { push(AppDestination.Pairing) },
+                    onSignOut = settingsViewModel::signOut,
+                    devices = devicesState,
+                    nowMs = nowMs,
+                    onLoadDevices = devicesViewModel::load,
+                    onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
+                    onRegisterBiometric = devicesViewModel::registerBiometricKey,
+                    onBack = ::pop,
+                    bots = snapshot?.bots.orEmpty(),
+                    accountFailoverState = { accountFailoverState },
+                    onLoadAccountFailover = settingsViewModel::loadAccountFailover,
+                    onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
+                    onMoveBackupAccount = settingsViewModel::moveBackupAccount,
+                    onAddBackupAccount = settingsViewModel::addBackupAccount,
+                    onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
+                    projects = snapshot?.projects.orEmpty(),
+                )
+            }
             NavDisplay(
                 backStack = backStack,
                 onBack = { pop() },
@@ -727,6 +843,12 @@ fun AgentFlowAppShell(
                         },
                     )
                 }
+                entry<AppDestination.Shortcut> { key ->
+                    when (key.target) {
+                        MobileShortcut.FLOW, MobileShortcut.CHANNELS -> showSettings(key.target)
+                        MobileShortcut.CHAT, MobileShortcut.RECENT, MobileShortcut.DIFF, MobileShortcut.TASK -> showProjects(key.target)
+                    }
+                }
                 entry<AppDestination.Search> {
                     if (activeHost != null && snapshot != null && realtimeConnected) {
                         key(activeHost.id) {
@@ -741,55 +863,7 @@ fun AgentFlowAppShell(
                         }
                     }
                 }
-                entry<AppDestination.Projects> {
-                    LaunchedEffect(activeHost, realtimeConnected) {
-                        if (realtimeConnected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
-                    }
-                    val evidence: @Composable () -> Unit = {
-                    EvidenceListScreen(
-                        targets = snapshot?.evidence.orEmpty(),
-                        connected = connected,
-                        authExpired = homeState.authExpired,
-                        errorMessage = if (snapshot == null || homeState.authExpired) homeState.errorMessage else null,
-                        onRetry = homeViewModel::refresh,
-                        onOpenPairing = { push(AppDestination.Pairing) },
-                        onOpen = { push(AppDestination.EvidenceDetail(it.runId)) },
-                        projects = snapshot?.projects.orEmpty(),
-                        onOpenSession = { session, project ->
-                            projectSessionViewModel.openSession(
-                                sessionId = session.sessionId,
-                                projectName = project.name,
-                                cachedSession = session,
-                            )
-                            push(AppDestination.ProjectSession(session.sessionId, project.name))
-                        },
-                        resumableSessions = recoveryState.sessions,
-                        resumingSessionIds = recoveryState.resumingIds,
-                        canResumeSessions = allowEdit,
-                        onResumeSession = sessionRecoveryViewModel::resume,
-                    )
-                    }
-                    if (activeHost == null || snapshot == null || !realtimeConnected) evidence()
-                    else key(activeHost.id) {
-                        WorkspaceScreen(
-                            host = activeHost,
-                            snapshot = snapshot,
-                            online = homeState.errorMessage == null,
-                            scope = actionScope,
-                            workspace = workspace,
-                            onRefresh = homeViewModel::refresh,
-                            onSearch = { push(AppDestination.Search) },
-                            onRequest = { id ->
-                                briefingViewModel.selectProjectTarget(id)
-                                selectTab(TopLevelTab.HOME)
-                            },
-                            onSession = openSession,
-                            onEvidence = { push(AppDestination.EvidenceDetail(it)) },
-                            onModels = projectSessionViewModel::loadModels,
-                            allWork = evidence,
-                        )
-                    }
-                }
+                entry<AppDestination.Projects> { showProjects(null) }
                 entry<AppDestination.ProjectSession> { key ->
                     val cachedMatch = remember(snapshot?.projects, key.sessionId) {
                         snapshot?.projects.orEmpty().firstNotNullOfOrNull { project ->
@@ -1258,59 +1332,7 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                 }
-                entry<AppDestination.Settings> {
-                    val activeHostUrl = homeState.activeHost?.baseUrl
-                    LaunchedEffect(activeHostUrl) {
-                        if (activeHostUrl != null) {
-                            connectionViewModel.probeActiveHost()
-                            settingsViewModel.loadAccountFailover()
-                        }
-                    }
-                    val reachable = (snapshot != null && homeState.errorMessage == null) ||
-                        connectionState.isHostReachable(activeHostUrl)
-                    val resolvedServerVersion = snapshot?.serverVersion?.takeIf { it.isNotBlank() }
-                        ?: connectionState.probedServerVersion(activeHostUrl)
-                    SettingsScreen(
-                        host = homeState.activeHost,
-                        serverVersion = resolvedServerVersion,
-                        reachable = reachable,
-                        prefs = prefs,
-                        onNotifications = settingsViewModel::setNotifications,
-                        onReadAloud = settingsViewModel::setReadAloud,
-                        onQuietHours = settingsViewModel::setQuietHours,
-                        onQuietRange = settingsViewModel::setQuietRange,
-                        onDisplayMode = settingsViewModel::setDisplayMode,
-                        onFollowUps = settingsViewModel::setFollowUps,
-                        onProjects = { push(AppDestination.Projects) },
-                        onSchedules = { push(AppDestination.Schedules) },
-                        onBots = { push(AppDestination.BotCatalog) },
-                        writable = allowEdit,
-                        workspace = workspace,
-                        onOpenScope = { push(AppDestination.Scope) },
-                        onOpenUsage = { push(AppDestination.Usage) },
-                        onOpenIncidents = { push(AppDestination.Incidents) },
-                        onOpenHealthStudio = {
-                            push(AppDestination.HealthStudio)
-                        },
-                        onOpenReference = { push(AppDestination.Reference(it)) },
-                        onOpenPairing = { push(AppDestination.Pairing) },
-                        onSignOut = settingsViewModel::signOut,
-                        devices = devicesState,
-                        nowMs = nowMs,
-                        onLoadDevices = devicesViewModel::load,
-                        onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
-                        onRegisterBiometric = devicesViewModel::registerBiometricKey,
-                        onBack = ::pop,
-                        bots = snapshot?.bots.orEmpty(),
-                        accountFailoverState = { accountFailoverState },
-                        onLoadAccountFailover = settingsViewModel::loadAccountFailover,
-                        onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
-                        onMoveBackupAccount = settingsViewModel::moveBackupAccount,
-                        onAddBackupAccount = settingsViewModel::addBackupAccount,
-                        onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
-                        projects = snapshot?.projects.orEmpty(),
-                    )
-                }
+                entry<AppDestination.Settings> { showSettings(null) }
                 entry<AppDestination.Reference> { key ->
                     val counts = BoardProjection.ongoingCounts(visibleBoardCards)
                     ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop)

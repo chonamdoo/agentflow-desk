@@ -2,20 +2,21 @@ package com.agentflow.mobile.ui.screens
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -30,11 +31,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.agentflow.mobile.BuildConfig
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
@@ -57,8 +62,11 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
+import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BudgetLevel
+import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
+import com.agentflow.mobile.core.model.FailoverNoticeCopy
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.IncidentDraftRow
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -66,26 +74,19 @@ import com.agentflow.mobile.core.model.LimitLevel
 import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
-import com.agentflow.mobile.core.model.UsageSnapshot
-import com.agentflow.mobile.domain.mvi.Loadable
-import androidx.activity.compose.BackHandler
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.agentflow.mobile.BuildConfig
-import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdatesUiState
-import com.agentflow.mobile.prefs.DisplayMode
+import com.agentflow.mobile.core.model.UsageSnapshot
+import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.navigation.MobileShortcut
 import com.agentflow.mobile.prefs.DevicePrefsState
-import com.agentflow.mobile.viewmodel.UpdatesViewModel
-import com.agentflow.mobile.viewmodel.WorkspaceViewModel
-import java.time.LocalTime
+import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
-import com.agentflow.mobile.core.model.FailoverNoticeCopy
-import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.viewmodel.UpdatesViewModel
+import com.agentflow.mobile.viewmodel.WorkspaceViewModel
+import java.time.LocalTime
 
 @Composable
 fun SettingsScreen(
@@ -129,6 +130,7 @@ fun SettingsScreen(
     onRefreshUpdates: (() -> Unit)? = null,
     onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
     projects: List<RegisteredProject> = emptyList(),
+    shortcut: MobileShortcut? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val context = LocalContext.current
@@ -152,13 +154,24 @@ fun SettingsScreen(
         onNotifications(granted)
     }
     var confirmSignOut by rememberSaveable(host?.id) { mutableStateOf(false) }
-    var page by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    var page by rememberSaveable {
+        mutableStateOf(when (shortcut) {
+            MobileShortcut.FLOW -> SettingsPage.FLOW
+            MobileShortcut.CHANNELS -> SettingsPage.CHANNELS
+            else -> null
+        })
+    }
     var query by rememberSaveable { mutableStateOf("") }
     var quiet by rememberSaveable { mutableStateOf(false) }
     var account by remember(host?.id) { mutableStateOf(false) }
     var images by remember(host?.id) { mutableStateOf(false) }
     var accountCreated by remember(host?.id) { mutableStateOf(false) }
-    var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
+    var workspacePage by rememberSaveable(host?.id) {
+        mutableStateOf<String?>(if (shortcut == MobileShortcut.FLOW) "흐름" else null)
+    }
+    androidx.compose.runtime.LaunchedEffect(page) {
+        if (page != SettingsPage.FLOW) workspacePage = null
+    }
     val configuration = LocalConfiguration.current
     val current = page
     if (current == null) {
