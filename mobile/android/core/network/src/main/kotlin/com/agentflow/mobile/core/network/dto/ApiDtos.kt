@@ -1273,6 +1273,7 @@ data class QaApproveRequestDto(
 @Serializable
 data class McpInstallDto(
     val installId: String,
+    val catalogId: String = "",
     val titleKo: String = "",
     val name: String = "",
     val transport: String = "stdio",

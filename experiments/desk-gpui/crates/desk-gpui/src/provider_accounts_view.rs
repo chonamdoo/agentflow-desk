@@ -275,6 +275,7 @@ impl AccountFailoverSettings {
 
 #[derive(Debug, Clone)]
 pub struct ProviderAccountsViewState {
+    pub accounts_collapsed: bool,
     pub registry: ProviderRegistry,
     pub installed_providers: Vec<ProviderInfo>,
     pub disabled_providers: Vec<String>,
@@ -303,6 +304,7 @@ pub struct ProviderAccountsViewState {
 impl Default for ProviderAccountsViewState {
     fn default() -> Self {
         Self {
+            accounts_collapsed: false,
             registry: ProviderRegistry::default(),
             installed_providers: Vec::new(),
             disabled_providers: Vec::new(),
@@ -378,6 +380,16 @@ pub fn format_isolated_login_command(cmd: &AccountLoginCommandResponse) -> Strin
 }
 
 impl ProviderAccountsViewState {
+    pub fn show_accounts(&self) -> bool {
+        !self.accounts_collapsed || self.account_feedback_visible()
+    }
+
+    pub fn account_feedback_visible(&self) -> bool {
+        self.error_message.is_some()
+            || self.login_command.is_some()
+            || self.probing_account_id.is_some()
+    }
+
     pub fn sync_from_snapshot(&mut self, snap: &Snapshot) {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
@@ -2466,19 +2478,15 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = render_raised_settings_card(palette)
+    let mut providers_card = crate::ui_components::render_section_stack()
+        .flex_shrink_0()
+        .pt(px(crate::theme::SHELL_METRICS.settings.section_inset()))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(space::legacy::PX3))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .child("설치된 프로바이더"),
-                )
+                .child(crate::ui_components::render_settings_section("설치된 프로바이더", palette))
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T11_5))
@@ -2492,10 +2500,8 @@ fn render_provider_accounts_settings_observed_internal(
             .id(("provider-toggle-row", idx))
             .w_full()
             .min_w_0()
-            .p(px(space::S2_5U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.s2))
-            .border_1()
+            .py(px(space::S2_5U))
+            .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
@@ -2511,6 +2517,10 @@ fn render_provider_accounts_settings_observed_internal(
                     .items_center()
                     .flex_wrap()
                     .gap(px(space::S1_5U))
+                    .child(crate::icons::provider_mark(
+                        &item.id,
+                        crate::theme::component_size::ICON_MD,
+                    ))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -2564,19 +2574,20 @@ fn render_provider_accounts_settings_observed_internal(
             let cb = on_action.clone();
             let pid = item.id.clone();
             let next_enabled = item.is_disabled;
-            let toggle_label = if item.is_disabled { "OFF" } else { "ON" };
-            row = row.child(toggle_chip(
-                palette,
-                ("provider-toggle-btn", idx),
-                toggle_label,
-                !item.is_disabled,
-                move || {
+            row = row.child(
+                crate::ui_components::render_settings_switch(
+                    ("provider-toggle-btn", idx),
+                    &item.display_name,
+                    !item.is_disabled,
+                    palette,
+                )
+                .on_click(move |_, _, _| {
                     cb(ProviderSettingsAction::ToggleProviderEnabled {
                         id: pid.clone(),
                         enabled: next_enabled,
                     });
-                },
-            ));
+                }),
+            );
         }
         providers_card = providers_card.child(row);
         if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
@@ -2598,8 +2609,8 @@ fn render_provider_accounts_settings_observed_internal(
         .flex()
         .flex_col()
         .gap(px(space::S3_5U))
+        .when(state.show_accounts(), |d| d.child(accounts_card))
         .child(providers_card)
-        .child(accounts_card)
         .child(failover_card)
 }
 
@@ -2987,6 +2998,12 @@ mod tests {
         assert_eq!(accounts[0].label, "Future Tool");
         assert_eq!(accounts[0].remaining_percent, Some(0));
         assert_eq!(accounts[0].windows[1].remaining_percent, Some(89));
+        assert_eq!(
+            groups[0]
+                .display_window(&state)
+                .and_then(|w| w.remaining_percent),
+            Some(0)
+        );
         assert_eq!(accounts[1].label, "Future Tool · 업무");
         assert!(accounts[1].windows.is_empty());
         assert_eq!(accounts[1].status_label_ko.as_deref(), Some("한도 미확인"));
@@ -3026,6 +3043,24 @@ mod tests {
             assert_eq!(meter.status_label_ko.as_deref(), Some(caption));
             assert_eq!(meter.remaining_percent, None);
         }
+    }
+
+    #[test]
+    fn subscription_rail_compact_management_keeps_errors_and_live_checks_visible() {
+        let mut state = ProviderAccountsViewState {
+            accounts_collapsed: true,
+            ..Default::default()
+        };
+        assert!(!state.show_accounts());
+        state.error_message = Some("failed".into());
+        assert!(state.show_accounts());
+        state.error_message = None;
+        state.probing_account_id = Some("probe".into());
+        assert!(state.show_accounts());
+        state.probing_account_id = None;
+        assert!(!state.show_accounts());
+        state.accounts_collapsed = false;
+        assert!(state.show_accounts());
     }
 
     #[test]

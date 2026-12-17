@@ -43,7 +43,45 @@ data class ActiveImageEngineDto(val engine: String? = null)
 @Serializable
 data class ImageEnginesDto(val engines: List<ImageEngineDto>, val active: ActiveImageEngineDto)
 
+@Serializable
+data class ConnectionCatalogDto(val entries: List<ConnectionEntryDto>)
+
+@Serializable
+data class ConnectionEntryDto(
+    val id: String,
+    val titleKo: String,
+    val name: String,
+    val summaryKo: String,
+    val publisher: String,
+    val transport: String,
+    val riskTier: String,
+)
+
+@Serializable
+data class TicketListDto(val tickets: List<TicketDto>)
+
+@Serializable
+data class TicketDto(val provider: String, val expiresAt: String, val consumedAt: String? = null)
+
 interface WorkspaceApi {
+    @GET("/api/mcp-marketplace/catalog")
+    suspend fun catalog(@Tag host: HostBinding): Response<ConnectionCatalogDto>
+
+    @GET("/api/mcp-marketplace/installs")
+    suspend fun installs(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.McpInstallsResponseDto>
+
+    @GET("/api/connectors")
+    suspend fun connectors(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.ConnectorsResponseDto>
+
+    @GET("/api/channels/tickets")
+    suspend fun tickets(@Tag host: HostBinding): Response<TicketListDto>
+
+    @GET("/api/bots/workflows")
+    suspend fun flowRuns(@Tag host: HostBinding): Response<com.agentflow.mobile.core.network.dto.WorkflowRunsResponseDto>
+
+    @GET("/api/bots/{botId}/workflows")
+    suspend fun flows(@Tag host: HostBinding, @Path("botId") bot: String): Response<com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto>
+
     @GET("/api/images/engines")
     suspend fun imageEngines(@Tag host: HostBinding): Response<ImageEnginesDto>
 

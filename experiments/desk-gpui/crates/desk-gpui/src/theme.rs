@@ -9,6 +9,7 @@ use gpui::{
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ShellMetrics {
     pub sidebar: SidebarMetrics,
+    pub settings: SettingsMetrics,
     pub header_height: f32,
     pub home_logo: f32,
     mac_header_height: f32,
@@ -17,8 +18,58 @@ pub(crate) struct ShellMetrics {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SidebarMetrics {
     pub logo: f32,
+    pub max_width: f32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SettingsMetrics {
+    pub navigation_height: f32,
+    pub navigation_weight: f32,
+    pub selected_weight: f32,
+    pub section_weight: f32,
+    pub label_size: f32,
+    pub label_weight: f32,
+    pub text_leading: f32,
+    pub caption_leading: f32,
+    pub hint_size: f32,
+    pub hint_leading: f32,
+    pub hint_gap: f32,
+    pub row_inset: f32,
+    pub section_gap: f32,
+}
+
+impl SettingsMetrics {
+    pub fn navigation_hit(&self) -> f32 {
+        self.navigation_height.max(component_size::CONTROL_LG)
+    }
+
+    pub fn navigation_edge(&self) -> f32 {
+        border::HAIRLINE / 2.0
+    }
+
+    pub fn navigation_fill(&self) -> f32 {
+        self.navigation_height - border::HAIRLINE
+    }
+
+    pub fn section_height(&self) -> f32 {
+        type_scale::BODY * self.text_leading
+    }
+
+    pub fn section_inset(&self) -> f32 {
+        self.section_gap - space::S1U
+    }
+
+    pub fn label_height(&self) -> f32 {
+        self.label_size * self.text_leading
+    }
+
+    pub fn hint_height(&self) -> f32 {
+        self.hint_size * self.hint_leading
+    }
 }
 
 impl ShellMetrics {
@@ -43,6 +94,35 @@ pub(crate) static SHELL_METRICS: std::sync::LazyLock<ShellMetrics> =
     std::sync::LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../../../design/tokens/web-shell.json"))
             .expect("invalid shared shell dimensions")
+    });
+
+struct ShellColors {
+    switch_off: u32,
+    sidebar: u32,
+    canvas: u32,
+}
+
+static SHELL_COLORS: std::sync::LazyLock<(ShellColors, ShellColors)> =
+    std::sync::LazyLock::new(|| {
+        let tokens: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../../design/tokens/preview.json"))
+                .expect("invalid shared shell palette");
+        let read = |mode: &str| {
+            let color = |key: &str| {
+                let value = tokens[mode][key]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('#'))
+                    .filter(|s| s.len() == 6)
+                    .expect("missing shell RGB");
+                u32::from_str_radix(value, 16).expect("invalid shell RGB")
+            };
+            ShellColors {
+                switch_off: color("switchOff"),
+                sidebar: color("sidebar"),
+                canvas: color("canvas"),
+            }
+        };
+        (read("dark"), read("light"))
     });
 
 pub(crate) const SIDEBAR_WIDTH_PX: f32 = 260.0;
@@ -423,8 +503,62 @@ pub mod channels_ops {
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
 }
 
+pub mod workspace_content {
+    use super::{dim, settings_layout, space, thread_layout};
+
+    pub const WIDE_HEADER_MIN: f32 = dim::legacy::D600;
+    pub const REPORT_MAX: f32 = 1060.0;
+
+    #[derive(Clone, Copy)]
+    pub struct Frame {
+        pub width: f32,
+        pub top: f32,
+        pub inset: f32,
+    }
+
+    pub const REPORT_HEADER_GAP: f32 = space::S4U + space::S0_5U;
+
+    pub fn settings(shared_header: bool) -> Frame {
+        if shared_header {
+            Frame {
+                width: thread_layout::READING_MAX_WIDTH_PX,
+                top: space::S7U + space::S0_5U,
+                inset: space::S6U,
+            }
+        } else {
+            Frame {
+                width: settings_layout::CARD_MAX_WIDTH_PX,
+                top: space::S6U,
+                inset: space::S6U,
+            }
+        }
+    }
+
+    pub const REPORT: Frame = Frame {
+        width: REPORT_MAX,
+        top: space::S5U,
+        inset: space::S4U,
+    };
+}
+
 pub mod settings_layout {
+    pub const SWITCH_KNOB: f32 = super::component_size::ICON_MD;
+    pub const SWITCH_INSET: f32 = super::space::legacy::PX3;
+    pub const SWITCH_HEIGHT: f32 = SWITCH_KNOB + super::space::both_sides(SWITCH_INSET);
+    pub const SWITCH_WIDTH: f32 = SWITCH_HEIGHT + SWITCH_KNOB;
+    pub const ROLE_BUTTON_WIDTH: f32 = super::dim::legacy::D124;
+    pub const MENU_WIDTH: f32 = super::dim::legacy::D240;
+    pub const MENU_HEIGHT: f32 = super::dim::legacy::D280;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
+}
+
+pub mod stored_page_layout {
+    pub const CALLOUT_HEADER_GAP: f32 = super::space::S1_5U - super::border::HAIRLINE;
+    pub const GRID_MIN: f32 = 760.0;
+    pub const TITLE_MIN_WIDTH: f32 = 200.0;
+    pub const CHART_MAX_HEIGHT: f32 = 64.0;
+    pub const PREVIEW_FRAME_MIN: f32 = super::dim::legacy::D120;
+    pub const COLUMN_MIN_WIDTH: f32 = 60.0;
 }
 
 pub mod project_home_layout {
@@ -1080,6 +1214,41 @@ impl ThemePalette {
         rgb(self.agents[index % self.agents.len()])
     }
 
+    pub fn selected_ink(&self) -> Rgba {
+        rgb(self.brand_amber)
+    }
+
+    pub fn selected_surface(&self) -> Rgba {
+        rgb(self.brand_tile_bg)
+    }
+
+    fn shell(&self) -> &'static ShellColors {
+        match self.mode {
+            ThemeMode::Dark => &SHELL_COLORS.0,
+            ThemeMode::Light => &SHELL_COLORS.1,
+        }
+    }
+
+    pub fn switch_track(&self, enabled: bool) -> Rgba {
+        rgb(if enabled {
+            self.action_bg
+        } else {
+            self.shell().switch_off
+        })
+    }
+
+    pub fn sidebar_bg(&self) -> Rgba {
+        rgb(self.shell().sidebar)
+    }
+
+    pub fn workspace_header_bg(&self, settings: bool) -> Rgba {
+        rgb(if settings {
+            self.bg
+        } else {
+            self.shell().canvas
+        })
+    }
+
     pub fn sidebar_active_bg(&self) -> Rgba {
         match self.mode {
             ThemeMode::Dark => rgb(self.s2),
@@ -1092,6 +1261,15 @@ impl ThemePalette {
             ThemeMode::Dark => rgb(self.s1),
             ThemeMode::Light => rgb(self.s2),
         }
+    }
+
+    pub fn settings_outline(&self, color: Hsla) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(border::HAIRLINE),
+        }]
     }
 
     pub fn lift_1(&self) -> Vec<BoxShadow> {
@@ -2010,6 +2188,65 @@ mod tests {
                 assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
             }
             assert_ne!(p.surface_elevated, p.surface_popover);
+        }
+    }
+
+    #[test]
+    fn workspace_content_settings_separate_navigation_target_and_row_metrics() {
+        let metrics = &SHELL_METRICS.settings;
+        assert!(metrics.navigation_hit() >= component_size::CONTROL_LG);
+        assert_eq!(
+            metrics.navigation_fill() + border::HAIRLINE,
+            metrics.navigation_height
+        );
+        assert!(metrics.navigation_height < metrics.navigation_hit());
+        assert_eq!(
+            metrics.navigation_fill() + space::both_sides(metrics.navigation_edge()),
+            metrics.navigation_height
+        );
+        let room = metrics.navigation_fill() - component_size::ICON_LG;
+        assert!(room >= space::both_sides(space::S1U + border::HAIRLINE));
+        assert_eq!(
+            metrics.section_height(),
+            type_scale::BODY * metrics.text_leading
+        );
+        assert!(metrics.label_height() > metrics.hint_height());
+        let line = metrics.label_height() + metrics.hint_gap + metrics.hint_height();
+        assert!(line >= component_size::CONTROL_LG);
+        assert!(metrics.selected_weight > metrics.navigation_weight);
+    }
+
+    #[test]
+    fn workspace_content_navigation_uses_shared_surface_and_readable_ink() {
+        for palette in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert_eq!(palette.workspace_header_bg(true), rgb(palette.bg));
+            assert_ne!(palette.sidebar_bg(), rgb(palette.sunk));
+            for surface in [
+                palette.sidebar_bg(),
+                palette.workspace_header_bg(false),
+                palette.workspace_header_bg(true),
+            ] {
+                assert!(contrast_ratio(rgb(palette.text_primary), surface) >= 4.5);
+                assert!(contrast_ratio(rgb(palette.text_secondary), surface) >= 4.5);
+                assert!(contrast_ratio(rgb(palette.ring), surface) >= 3.0);
+            }
+        }
+        assert_eq!(
+            LIGHT_PALETTE.workspace_header_bg(false),
+            rgb(LIGHT_PALETTE.surface_card)
+        );
+        assert_eq!(
+            DARK_PALETTE.workspace_header_bg(false),
+            rgb(DARK_PALETTE.bg)
+        );
+    }
+
+    #[test]
+    fn subscription_rail_selection_and_headings_keep_contrast_in_both_modes() {
+        for palette in [DARK_PALETTE, LIGHT_PALETTE] {
+            for background in [palette.selected_surface(), rgb(palette.bg)] {
+                assert!(contrast_ratio(palette.selected_ink(), background) >= 4.5);
+            }
         }
     }
 
