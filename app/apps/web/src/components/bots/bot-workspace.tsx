@@ -2154,6 +2154,7 @@ export function BotWorkspace({
     action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
     if (
+      isClientDisconnected() ||
       roomOutbox.restoring ||
       botSendLocked ||
       !canEditBotPrompt(draftEpoch) ||
@@ -4822,6 +4823,7 @@ export function BotWorkspace({
                 activeRoomSendBusy ||
                 Boolean(pendingRetry);
               const sendDisabled =
+                disconnected ||
                 staleTarget ||
                 botSendLocked ||
                 roomOutbox.restoring ||

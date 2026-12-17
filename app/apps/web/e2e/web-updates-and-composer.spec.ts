@@ -16,7 +16,15 @@ async function expectChevronInset(control: Locator) {
   const arrow = control.locator(":scope > svg:last-child");
   await expect(arrow).toBeVisible();
   await arrow.evaluate(async (icon) => {
-    await Promise.allSettled(icon.getAnimations().map((animation) => animation.finished));
+    const transitions = document.getAnimations().filter((animation) => {
+      const effect = animation.effect;
+      return (
+        effect instanceof KeyframeEffect &&
+        effect.target?.contains(icon) &&
+        Number.isFinite(effect.getComputedTiming().endTime)
+      );
+    });
+    await Promise.allSettled(transitions.map((animation) => animation.finished));
   });
   const { inset, clipped, overlap } = await arrow.evaluate((icon) => {
     const parent = icon.parentElement;
@@ -422,11 +430,14 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await textarea.fill("첫째 줄 초안\n둘째 줄 초안\n셋째 줄 초안   ");
 
     const fileInput = composerBox.locator('input[type="file"]');
-    await fileInput.setInputFiles({
-      name: "login.ts",
-      mimeType: "text/typescript",
-      buffer: Buffer.from("export const ok = true;\n"),
-    });
+    await fileInput.setInputFiles([
+      {
+        name: "login.ts",
+        mimeType: "text/typescript",
+        buffer: Buffer.from("export const ok = true;\n"),
+      },
+      { name: "점검.txt", mimeType: "text/plain", buffer: Buffer.from("점검 결과") },
+    ]);
     await expect(composerBox.getByText("login.ts", { exact: true })).toBeVisible();
 
     await page.getByTestId("sidebar-update-notice").click();
@@ -446,7 +457,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
     await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("초안 2건");
-    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 1개");
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 2개");
     await page.getByTestId("web-refresh-guide-confirm").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
 
@@ -484,6 +495,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       "첫째 줄 초안\n둘째 줄 초안\n셋째 줄 초안   ",
     );
     await expect(page.locator(".message-box").getByText("login.ts", { exact: true })).toBeVisible();
+    await expect(page.locator(".message-box").getByText("점검.txt", { exact: true })).toBeVisible();
     await page.locator(".message-box textarea.message-body").first().fill("");
 
     await page.locator('a[href="/bots/update-draft-bot"]').first().click();
@@ -495,7 +507,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await page.getByTestId("web-update-guide-btn").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeVisible();
     await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("초안 1건");
-    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 1개");
+    await expect(page.getByTestId("web-refresh-guide-unsaved")).toContainText("첨부 2개");
     await page.getByTestId("web-refresh-guide-confirm").click();
     await expect(page.getByTestId("web-refresh-guide-dialog")).toBeHidden();
     expect(

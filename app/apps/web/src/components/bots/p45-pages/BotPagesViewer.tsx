@@ -17,6 +17,7 @@ import {
   tonePillStyle,
 } from "../bot-design-tokens";
 import type { PagePreview } from "./page-preview";
+import { SnapshotTable } from "./SnapshotTable";
 import { StoredPage } from "./StoredPage";
 
 export interface BlobUrlApi {
@@ -343,6 +344,18 @@ export function BotPagesViewer({
     [bundle.dataSnapshot, searchText, dateFrom, dateTo, effectiveSortColumn, sortDir],
   );
 
+  const tableInContent =
+    "blocks" in bundle &&
+    bundle.blocks.some(
+      (block) =>
+        block.kind === "DataTable" &&
+        block.maxPreviewRows >= projected.rows.length &&
+        block.columns.length === bundle.dataSnapshot.columns.length &&
+        block.columns.every(
+          (column, index) => column.key === bundle.dataSnapshot.columns[index]?.key,
+        ),
+    );
+
   const visibleAssets = useMemo(
     () => computeCarouselWindow(bundle.assets, clampedCarouselIndex, CAROUSEL_WINDOW_SIZE),
     [bundle.assets, clampedCarouselIndex],
@@ -350,11 +363,11 @@ export function BotPagesViewer({
 
   return (
     <section
-      className={`p45-pages-viewer flex flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
+      className={`p45-pages-viewer flex min-w-0 flex-col gap-3 p-4 ${AF_SURFACE_CARD}`}
       data-testid="bot-pages-viewer"
     >
       <header className="p45-pages-viewer-header flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[15px] font-semibold tracking-tight text-foreground">{bundle.title}</h2>
+        <h2 className="t-title min-w-0 text-foreground">{bundle.title}</h2>
         <div className="p45-pages-viewer-actions flex items-center gap-2">
           {onShareRequest ? (
             <button
@@ -459,32 +472,13 @@ export function BotPagesViewer({
               Showing {projected.rows.length} of {projected.totalMatched}
             </span>
           </div>
-          <div className="overflow-x-auto rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]">
-            <table className="w-full border-collapse text-left text-[11.5px]">
-              <thead>
-                <tr className="border-b border-[var(--line-2,var(--border))] text-[10px] tracking-[0.07em] text-muted-foreground uppercase">
-                  {bundle.dataSnapshot.columns.map((c) => (
-                    <th key={c.key} className="px-3 py-2 font-bold">
-                      {c.label}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--line,var(--border))]">
-                {projected.rows.map((entry) => (
-                  <tr key={entry.rowKey}>
-                    {bundle.dataSnapshot.columns.map((c) => (
-                      <td key={c.key} className="px-3 py-2 text-foreground">
-                        {entry.row[c.key] === null || entry.row[c.key] === undefined
-                          ? ""
-                          : String(entry.row[c.key])}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          {!tableInContent && (
+            <SnapshotTable
+              title={bundle.title}
+              columns={bundle.dataSnapshot.columns}
+              rows={projected.rows}
+            />
+          )}
         </div>
       ) : null}
 
@@ -539,7 +533,7 @@ export function BotPagesViewer({
       ) : null}
 
       {"blocks" in bundle ? (
-        <StoredPage page={bundle} />
+        <StoredPage page={bundle} rows={projected.rows} />
       ) : (
         <iframe
           data-testid="sandboxed-page-iframe"
