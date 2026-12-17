@@ -17,10 +17,30 @@ extension XCUIApplication {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
         }
         XCTAssertEqual(descendants(matching: .any).matching(identifier: "settings-close").count, 1)
-        XCTAssertTrue(close.isHittable)
-        XCTAssertGreaterThanOrEqual(close.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(close.frame.height, 44)
+        let window = windows.firstMatch.frame
+        let bar = navigationBars.firstMatch.frame
+        let closeBounds = close.frame
+        var geometry = "close=\(closeBounds), bar=\(bar), window=\(window)"
+        XCTAssertTrue(close.isHittable, geometry)
+        XCTAssertGreaterThanOrEqual(closeBounds.width, 44, geometry)
+        XCTAssertGreaterThanOrEqual(closeBounds.height, 44, geometry)
         XCTAssertEqual(controls.count, detail ? 2 : 1)
+        XCTAssertTrue(window.contains(closeBounds), geometry)
+        if detail {
+            let back = settingsBack
+            let backBounds = back.frame
+            geometry += ", back=\(backBounds)"
+            XCTAssertTrue(back.isHittable, geometry)
+            XCTAssertFalse(backBounds.isEmpty, geometry)
+            XCTAssertTrue(window.contains(backBounds), geometry)
+            XCTAssertFalse(backBounds.intersects(closeBounds), geometry)
+        }
+        XCTContext.runActivity(named: "Settings geometry") { activity in
+            let record = XCTAttachment(string: geometry)
+            record.name = detail ? "settings-detail-geometry" : "settings-list-geometry"
+            record.lifetime = .keepAlways
+            activity.add(record)
+        }
         XCTAssertFalse(buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).firstMatch.exists)
     }
 

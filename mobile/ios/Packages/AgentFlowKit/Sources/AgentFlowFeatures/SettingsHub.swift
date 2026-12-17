@@ -154,6 +154,7 @@ private struct SettingsCloseAction: ToolbarContent {
                     systemName: "xmark",
                     accessibilityLabel: "설정 닫기",
                     accessibilityIdentifier: "settings-close",
+                    placement: .toolbar,
                     action: close
                 )
                 .keyboardShortcut("w", modifiers: .command)
