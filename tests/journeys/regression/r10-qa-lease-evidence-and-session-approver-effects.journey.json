@@ -353,6 +353,77 @@
       }
     },
     {
+      "id": "r10-upload-report-without-summary",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "두 번째 시도에는 보고서만 저장한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/2/artifacts/report.json",
+        "expectStatus": 200,
+        "body": {
+          "id": "smoke.launch",
+          "status": "PASS",
+          "deviceId": "registered-device"
+        }
+      }
+    },
+    {
+      "id": "r10-reject-missing-summary",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "요약이 빠지면 PASS를 거부하고 두 번째 시도를 실행 중으로 유지한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/2/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "evidence_missing"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_2",
+          "nodeId": "node-r10-1",
+          "afRun": "run-r10-1",
+          "deviceId": "registered-device",
+          "devices": [
+            {
+              "id": "registered-device",
+              "platform": "android"
+            }
+          ],
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-2",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "PASS",
+              "deviceId": "registered-device"
+            }
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 2,
+            "state": "running"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
       "id": "r10-missing-run-id-blocked",
       "tier": "T0",
       "actor": "clientA",
@@ -501,6 +572,92 @@
           "maxRows": 1
         }
       ]
+    },
+    {
+      "id": "r10-upload-summary",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "summary.json 파일을 같은 임대의 세 번째 시도에 저장한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/artifacts/summary.json",
+        "expectStatus": 200,
+        "body": {
+          "status": "done",
+          "deviceId": "registered-device"
+        }
+      }
+    },
+    {
+      "id": "r10-reject-missing-report",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "요약만 제출한 경우 PASS를 거부하고 같은 시도를 실행 중으로 유지한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "evidence_missing"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1",
+          "afRun": "run-r10-1",
+          "deviceId": "registered-device",
+          "devices": [
+            {
+              "id": "registered-device",
+              "platform": "android"
+            }
+          ],
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-3",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "PASS",
+              "deviceId": "registered-device"
+            }
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 3,
+            "state": "running"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
+    },
+    {
+      "id": "r10-upload-report",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "report.json 파일을 같은 임대의 세 번째 시도에 저장한다",
+      "api": {
+        "method": "PUT",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/artifacts/report.json",
+        "expectStatus": 200,
+        "body": {
+          "id": "smoke.launch",
+          "status": "PASS",
+          "deviceId": "registered-device"
+        }
+      }
     },
     {
       "id": "r10-full-binding-chain-pass",

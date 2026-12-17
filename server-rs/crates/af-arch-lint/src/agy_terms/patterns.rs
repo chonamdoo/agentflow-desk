@@ -21,9 +21,12 @@ pub(crate) const MOBILE_PARITY_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
 pub(crate) const CONNECTORS_RUNTIME_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
+pub(crate) const DIRECT_API_BINDING_PATH: &str =
+    "server-rs/crates/af-desk-db/src/direct_api_binding.rs";
 
 pub(crate) const GOOGLEAPIS_HOST: &str = "googleapis.com";
 pub(crate) const GEMINI_IMAGE_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub(crate) const GOOGLE_DIRECT_API_HOST: &str = "generativelanguage.googleapis.com";
 pub(crate) const FCM_SEND_BASE_URL: &str = "https://fcm.googleapis.com";
 pub(crate) const FCM_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 pub(crate) const GMAIL_API_BASE_URL: &str = "https://gmail.googleapis.com";

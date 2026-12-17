@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useSettings } from "@/components/settings/settings-ui";
 import { useClient } from "@/lib/api";
-import { isTyping, leavesTypingAlone, matchesCombo, shortcut } from "@/lib/shortcuts";
+import { isTyping, leavesTypingAlone, matchesCombo, shortcut, shortcutKey } from "@/lib/shortcuts";
 import { createCloudStt } from "@/lib/voice/cloud-stt";
 import { stt as browserStt, type SpeechToText } from "@/lib/voice/engines";
 import { separator } from "@/lib/voice/segment-queue";
@@ -151,7 +151,7 @@ export function useDictation({
     const typingWins = (e: KeyboardEvent) =>
       pushToTalk !== null && !leavesTypingAlone(pushToTalk) && isTyping(e.target);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!engine.supported) return;
+      if (!engine.supported || e.defaultPrevented) return;
       if (pushToTalk && matchesCombo(e, pushToTalk) && !typingWins(e)) {
         e.preventDefault();
         if (!e.repeat && phaseRef.current === "idle") {
@@ -162,7 +162,7 @@ export function useDictation({
       }
       if (matchesCombo(e, combo)) {
         e.preventDefault();
-        handlers.current.toggle();
+        if (!e.repeat) handlers.current.toggle();
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -170,7 +170,10 @@ export function useDictation({
       // button or the dictate shortcut keeps going while that key is typed.
       if (!pushToTalk || !held.current) return;
       const key = pushToTalk.split("+").at(-1)?.toLowerCase();
-      if (key && (e.key.toLowerCase() === key || e.code.toLowerCase() === key))
+      if (
+        key &&
+        (shortcutKey(e) === key || e.key.toLowerCase() === key || e.code.toLowerCase() === key)
+      )
         handlers.current.stop();
     };
     window.addEventListener("keydown", onKeyDown);

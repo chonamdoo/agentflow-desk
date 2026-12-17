@@ -74,10 +74,11 @@ const I_GATE_VISION_OK: usize = 24;
 const I_COMMENT_VIOLATION: usize = 25;
 const I_DAILY_PAUSED: usize = 26;
 const I_FAIL_STREAK: usize = 27;
+const I_UNVERIFIED_READY: usize = 28;
 
 const MAX_CONCURRENT_BUILDS: i32 = 1;
 
-const F_FACTORY: [&str; 28] = [
+const F_FACTORY: [&str; 29] = [
     "stage",
     "trust",
     "held",
@@ -106,17 +107,19 @@ const F_FACTORY: [&str; 28] = [
     "comment_violation",
     "daily_paused",
     "fail_streak",
+    "unverified_ready",
 ];
 
-type FactoryState = [i32; 28];
+type FactoryState = [i32; 29];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy)]
 struct FactoryCfg {
+    require_current_receipt: bool,
     terminal_absorbing: bool,
     persist_request_id_before_start: bool,
     require_run_done_for_verifying: bool,
@@ -158,6 +161,7 @@ struct FactoryCfg {
 impl Default for FactoryCfg {
     fn default() -> Self {
         Self {
+            require_current_receipt: true,
             terminal_absorbing: true,
             persist_request_id_before_start: true,
             require_run_done_for_verifying: true,
@@ -273,6 +277,15 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             label: "check:I5".to_string(),
             kind: StepKind::Env,
             target: Outcome::Viol("I5 보호 경로 또는 admitted 항목이 자동 병합 대상이 됐다"),
+        });
+    }
+    if stage == ST_READY && s[I_UNVERIFIED_READY] != 0 {
+        out.push(Step {
+            label: "check:EVIDENCE".into(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(
+                "EVIDENCE 현재 실행의 검증 결과가 필요한데 확인 없이 ready에 진입했다",
+            ),
         });
     }
     if stage == ST_READY && pr_head != gate_head {
@@ -1009,7 +1022,21 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         if trust == TRUST_TRUSTED && protected == 0 {
             green[I_AUTO_MERGE] = 1;
         }
-        push_env(&mut out, "env:CiObserved(green) -> ready", green);
+        for (required, current, label) in [
+            (false, false, "env:CiObserved(pass,disabled) -> ready"),
+            (true, true, "env:CiObserved(pass,current) -> ready"),
+            (
+                true,
+                false,
+                "mut:CiObserved(pass,missing_or_stale) -> ready",
+            ),
+        ] {
+            if c.require_current_receipt && required && !current {
+                continue;
+            }
+            green[I_UNVERIFIED_READY] = i32::from(required && !current);
+            push_env(&mut out, label, green);
+        }
 
         let mut red = *s;
         red[I_STAGE] = ST_HELD;
@@ -1394,6 +1421,14 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
     vec![
         (
             FactoryCfg {
+                require_current_receipt: false,
+                ..FactoryCfg::default()
+            },
+            "mut_missing_receipt 필수 검증 결과 누락·불일치 허용",
+            &["EVIDENCE"],
+        ),
+        (
+            FactoryCfg {
                 terminal_absorbing: false,
                 ..FactoryCfg::default()
             },
@@ -1709,7 +1744,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     println!(
-        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES) =="
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE) =="
     );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
