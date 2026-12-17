@@ -894,13 +894,19 @@ impl ProviderAccountsViewState {
         self.usage_refresh_at.take_if(|at| *at <= now).is_some()
     }
 
+    fn matches_subscription(&self, entry: &SubscriptionEntry, provider: &str, id: &str) -> bool {
+        entry.account_id == id
+            && self.registry.normalize_or_raw(&entry.provider)
+                == self.registry.normalize_or_raw(provider)
+    }
+
     pub(crate) fn summary_entry(&self, meter: &StatusBarQuotaMeter) -> Option<&SubscriptionEntry> {
         self.subscription_summary
             .as_ref()?
             .entries
             .iter()
             .find(|entry| {
-                entry.provider == meter.provider_kind && entry.account_id == meter.account_key
+                self.matches_subscription(entry, &meter.provider_kind, &meter.account_key)
             })
     }
 
@@ -998,7 +1004,10 @@ impl ProviderAccountsViewState {
                     || self.account_list_loaded == Some(false)
                     || a.id.trim().is_empty()
                     || a.provider_kind.trim().is_empty()
-                    || summary.entries.iter().any(|e| e.account_id == a.id)
+                    || summary
+                        .entries
+                        .iter()
+                        .any(|entry| self.matches_subscription(entry, &a.provider_kind, &a.id))
                 {
                     continue;
                 }
@@ -1049,17 +1058,14 @@ impl ProviderAccountsViewState {
                 {
                     continue;
                 }
-                let account = self
-                    .accounts
-                    .iter()
-                    .find(|item| item.account.id == entry.account_id);
+                let account = self.accounts.iter().find(|item| {
+                    self.matches_subscription(entry, &item.account.provider_kind, &item.account.id)
+                });
                 if let Some(item) = account {
                     let a = &item.account;
                     if !a.enabled
                         || a.archived_at.is_some()
                         || a.auth_mode == ProviderAccountAuthMode::ApiKey
-                        || self.registry.normalize_or_raw(&a.provider_kind)
-                            != self.registry.normalize_or_raw(&entry.provider)
                         || self.is_provider_disabled(&a.provider_kind)
                     {
                         continue;
@@ -3062,9 +3068,10 @@ mod tests {
         assert_eq!(groups[0].accounts[1].remaining_percent, Some(42));
         assert_eq!(groups[1].accounts[0].account_key, "default:agy");
         state.apply_limits(Err("offline".into()), Instant::now());
+        let failed_meters = state.status_bar_meters();
+        assert_eq!(failed_meters.len(), 3);
         assert!(
-            state
-                .status_bar_meters()
+            failed_meters
                 .iter()
                 .all(|m| m.status_label_ko.as_deref() == Some("한도 조회 실패")
                     && m.remaining_percent.is_none())
@@ -3078,6 +3085,33 @@ mod tests {
             Instant::now(),
         );
         assert!(state.status_bar_meters().is_empty());
+    }
+
+    #[test]
+    fn subscription_rail_separates_same_id_across_providers() {
+        let mut state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![
+                mk_acct("work", "claude", "업무", AccountAuthState::Ready, true),
+                mk_acct("work", "codex", "개발", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
+        let limits = serde_json::from_value(json!({
+            "summary":{"refreshAfterSeconds":60,"entries":[
+                {"provider":"codex","accountId":"work","displayName":"Codex","source":"account","state":"available","remainingPercent":42,"windowId":"weekly"}
+            ]}
+        })).unwrap();
+        state.apply_limits(Ok(limits), Instant::now());
+        let mut meters = state.status_bar_meters();
+        let groups =
+            crate::subscription_rail::groups(&state, &mut meters, Some(("claude", "work")));
+        assert!(meters.is_empty());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].accounts[0].provider_kind, "claude");
+        assert_eq!(groups[0].accounts[0].remaining_percent, None);
+        assert_eq!(groups[1].accounts[0].provider_kind, "codex");
+        assert_eq!(groups[1].accounts[0].remaining_percent, Some(42));
     }
 
     #[test]
