@@ -464,14 +464,12 @@ fun AgentFlowAppShell(
             projectTarget = briefingState.selectedProjectId != null,
         ),
         onAction = { action ->
-            if (action == ShellAction.SelectTab(TopLevelTab.HOME) && briefingState.selectedProjectId != null) {
-                if (!briefingState.isSending) {
-                    briefingViewModel.selectProjectTarget(null)
-                    dispatch(action)
-                }
-            } else {
-                dispatch(action)
+            if (action == ShellAction.SelectTab(TopLevelTab.HOME) &&
+                briefingState.selectedProjectId != null && !briefingState.isSending
+            ) {
+                briefingViewModel.selectProjectTarget(null)
             }
+            dispatch(action)
         },
         snackbarHostState = snackbarHostState,
     ) { splitProjects ->

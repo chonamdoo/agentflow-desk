@@ -70,6 +70,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -1098,12 +1099,12 @@ private fun HomeIdleCanvas(
 
             val projectId = selectedProject?.projectId
             val canLoad = activeHost != null && projectId != null && canReadMaterials
-            val recent = remember(activeHost, projectId, canLoad, snapshotTime) {
+            val recent = remember(activeHost, projectId, canLoad) {
                 mutableStateOf<RecentProjectMaterial?>(null)
             }
-            var awaitingMaterial by remember(recent) { mutableStateOf(canLoad) }
+            var awaitingMaterial by remember(recent, snapshotTime) { mutableStateOf(canLoad) }
             val latestOnReadMaterial by rememberUpdatedState(onReadMaterial)
-            LaunchedEffect(recent) {
+            LaunchedEffect(recent, snapshotTime) {
                 if (activeHost != null && projectId != null && canReadMaterials) {
                     val material = latestOnReadMaterial(activeHost, projectId)
                     ensureActive()
@@ -1113,14 +1114,14 @@ private fun HomeIdleCanvas(
             }
             val material = recent.value
             if (material != null && material.title.isNotBlank()) {
-                key(activeHost, projectId, material) {
-                    ProjectMaterialPreview(material)
+                key(activeHost, projectId, material.kind, material.title, material.excerpt) {
+                    ProjectMaterialPreview(material, awaitingMaterial)
                 }
             }
             if (showStarters) {
                 HomeStarterList(
                     stacked = stacked,
-                    items = remember(projectId, material) { HomeBriefingHelpers.homeStartItems(selectedProject, material) },
+                    items = HomeBriefingHelpers.homeStartItems(selectedProject, material.takeUnless { awaitingMaterial }),
                     loadingFirst = awaitingMaterial,
                     onSelect = onSelectStarter,
                 )
@@ -1155,9 +1156,9 @@ private fun ProjectWelcome(name: String, stacked: Boolean) {
                 Row(
                     modifier = lineHeight,
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                 ) {
-                    Text("•", Modifier.widthIn(min = AgentFlowSpacing.s3_5u), style = body, color = colors.fg3, textAlign = TextAlign.End)
+                    Text("•", Modifier.widthIn(min = AgentFlowSpacing.s3_5u).clearAndSetSemantics {}, style = body, color = colors.fg3, textAlign = TextAlign.End)
                     Text(line, style = body, color = colors.fg2)
                 }
             }
@@ -1168,22 +1169,24 @@ private fun ProjectWelcome(name: String, stacked: Boolean) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProjectMaterialPreview(material: RecentProjectMaterial) {
+private fun ProjectMaterialPreview(material: RecentProjectMaterial, refreshing: Boolean) {
     val colors = AgentFlowTokens.colors
     var expanded by remember { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-        SectionLabel("최근 자료")
-        AgentFlowStartCard(
-            label = material.title,
-            icon = if (HomeBriefingHelpers.isEventMaterial(material)) DsIcons.Schedule else DsIcons.EditNote,
-            iconBackground = colors.accentTint,
-            iconTint = colors.accentTintInk,
-            trailingIcon = DsIcons.Chevron,
-            actionLabel = "최근 자료 미리보기",
-            stacked = false,
-            supportingText = material.excerpt,
-            modifier = Modifier.testTag("project-start-material"),
-        ) { expanded = true }
+    if (!refreshing) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            SectionLabel("최근 자료")
+            AgentFlowStartCard(
+                label = material.title,
+                icon = if (HomeBriefingHelpers.isEventMaterial(material)) DsIcons.Schedule else DsIcons.EditNote,
+                iconBackground = colors.accentTint,
+                iconTint = colors.accentTintInk,
+                trailingIcon = DsIcons.Chevron,
+                actionLabel = "최근 자료 미리보기",
+                stacked = false,
+                supportingText = material.excerpt,
+                modifier = Modifier.testTag("project-start-material"),
+            ) { expanded = true }
+        }
     }
     if (expanded) {
         AgentFlowModalBottomSheet(onDismissRequest = { expanded = false }) {
@@ -1191,8 +1194,12 @@ private fun ProjectMaterialPreview(material: RecentProjectMaterial) {
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(AgentFlowSpacing.s4u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-                Text(material.title, style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                Text(material.excerpt.ifBlank { "미리 볼 내용이 없어요." }, color = colors.fg2)
+                if (refreshing) {
+                    Text("최근 자료를 확인하고 있어요.", color = colors.fg2)
+                } else {
+                    Text(material.title, style = MaterialTheme.typography.titleMedium, color = colors.fg)
+                    Text(material.excerpt.ifBlank { "미리 볼 내용이 없어요." }, color = colors.fg2)
+                }
                 TextButton(onClick = { expanded = false }) { Text("닫기") }
             }
         }

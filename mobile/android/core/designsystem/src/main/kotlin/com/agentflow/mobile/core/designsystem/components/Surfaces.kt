@@ -697,9 +697,9 @@ fun AgentFlowStartCard(
     }
     Column(
         modifier = modifier.fillMaxWidth()
-            .heightIn(min = if (supportingText == null) AgentFlowStartMetrics.cardMinHeight(stacked) else AgentFlowSpacing.s9u)
+            .heightIn(min = if (supportingText.isNullOrBlank()) AgentFlowStartMetrics.cardMinHeight(stacked) else AgentFlowComponentSize.controlLg)
             .clip(shape)
-            .background(if (supportingText == null) colors.mobileSurface else colors.s2, shape)
+            .background(if (supportingText.isNullOrBlank()) colors.mobileSurface else colors.s2, shape)
             .border(AgentFlowBorder.hairline, colors.line, shape)
             .clickable(role = Role.Button, onClickLabel = actionLabel, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowStartMetrics.cardPadding),

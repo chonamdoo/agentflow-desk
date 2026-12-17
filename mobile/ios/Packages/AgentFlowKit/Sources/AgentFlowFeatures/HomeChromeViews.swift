@@ -131,6 +131,9 @@ struct StarterSuggestionCard: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tile = tone.colors(in: palette)
+        let supportingText = self.supportingText.flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        }
         let minHeight = compactHeight ? AgentFlowComponentSize.controlLg : AgentFlowLayout.starterHeight
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
         Button(action: action) {
@@ -165,7 +168,7 @@ struct StarterSuggestionCard: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.vertical, compactHeight ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
-            .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : AgentFlowSpace.u9, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: supportingText == nil ? minHeight : AgentFlowComponentSize.controlLg, alignment: .leading)
             .background(containerShape.fill(supportingText == nil ? palette.s1 : palette.s2))
             .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .contentShape(containerShape)

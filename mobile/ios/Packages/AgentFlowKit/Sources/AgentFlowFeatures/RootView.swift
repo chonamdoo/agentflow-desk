@@ -309,8 +309,8 @@ public struct RootView: View {
                     layout: layout,
                     confirmationsBadgeCount: stores.board.state.titleCount
                 ) { tab in
-                    if tab == .home && stores.orchestrator.state.selectedProjectId != nil {
-                        guard !stores.orchestrator.state.isSending else { return }
+                    if tab == .home, stores.orchestrator.state.selectedProjectId != nil,
+                       !stores.orchestrator.state.isSending {
                         stores.orchestrator.send(.selectProjectTarget(id: nil, name: nil))
                     }
                     router.selectedTab = tab

@@ -94,7 +94,7 @@ struct ProjectStartPanel: View {
                 }
             }
             if isProjectPM {
-                Text(opened, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute())
+                Text(opened, format: .verbatim("\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits)", timeZone: .current, calendar: .current))
                     .font(AgentFlowFont.monoSmall)
                     .frame(minHeight: AgentFlowSpace.u4 + AgentFlowSpace.u0_5)
                     .foregroundStyle(palette.fg3)
