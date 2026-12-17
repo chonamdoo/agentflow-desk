@@ -96,6 +96,7 @@ define_capability_ids!(
     ProvidersOpenaiResponses => "providers.openai_responses",
     ProvidersGoogleGenerateContent => "providers.google_generate_content",
     BotsMemoryRestoreReview => "bots.memory_restore_review",
+    PersonalAssistReplyStyle => "personal_assist.reply_style",
 );
 
 impl CapabilityId {
