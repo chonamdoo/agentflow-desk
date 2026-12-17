@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
-import { decision, nextReview, pin, seal, authentic } from './verify.mjs'
+import { scope, decision, nextReview, pin, seal, authentic } from './verify.mjs'
 
 const head='a'.repeat(40)
 const base='b'.repeat(40)
@@ -45,4 +45,14 @@ test('signed evidence rejects modified contents and a different signer',()=>{
   assert.ok(!authentic(envelope,pub(pair().publicKey)))
   envelope.payload+=' '
   assert.ok(!authentic(envelope,pub(publicKey)))
+})
+
+test('a revert and an unresolved earlier finding survive a partial attempt',()=>{
+  const previous={head,mergeBase:base,reviewed:true,paths:['a','b','c'],findings:[[{path:'a'}],[]]}
+  const next=nextReview([previous,{head:'failed'}],'new',base)
+  assert.deepEqual(next,{round:3,from:head})
+  const plan={base_sha:base,paths:['a','c']}
+  assert.deepEqual(scope(plan,next.from,['b'],previous),{delta:['b'],unresolved:['a']})
+  assert.deepEqual(scope(plan,next.from,['c'],previous),{delta:['c'],unresolved:['a']})
+  assert.throws(()=>scope(plan,next.from,['ignored'],previous),/no_reviewable_delta/)
 })

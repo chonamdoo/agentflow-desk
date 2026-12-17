@@ -2,7 +2,7 @@ import { execFile, execFileSync } from 'node:child_process'
 import { createPublicKey, createHash, generateKeyPairSync, randomUUID, sign, verify } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve, dirname } from 'node:path'
+import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -142,12 +142,12 @@ export function authentic(envelope, key) {
 }
 
 export function nextReview(attempts, head, manifestBase) {
-  const previous = attempts.at(-1)
+  const previous = attempts.findLast(a=>a.reviewed || a.approvals)
   if (previous?.head === head && previous.mergeBase === manifestBase && previous.approvals)
     return { round:previous.round, approvals:previous.approvals }
   check(attempts.length < 3, 'human_review_required')
   check(!(previous?.outcome==='changes_requested' && previous.head===head),'changes_requested')
-  const delta = previous?.mergeBase === manifestBase && previous.reviewed && previous.head !== head
+  const delta = previous?.mergeBase === manifestBase && previous.head !== head
   return { round:attempts.length+1, from:delta ? previous.head : manifestBase }
 }
 
@@ -172,12 +172,24 @@ function tool(args, folder) {
   }
 }
 
-async function collect(plan, from, folder, previous) {
+export function scope(plan, from, paths, previous) {
+  const allowed = new Set(plan.paths)
+  if (from !== plan.base_sha) for (const p of previous.paths) allowed.add(p)
+  const delta = paths.filter(p=>allowed.has(p))
+  check(delta.length > 0,'no_reviewable_delta')
+  const prior = new Set((previous?.findings ?? []).flat().map(f=>f.path))
+  const unresolved = plan.paths.filter(p=>prior.has(p) && !delta.includes(p))
+  return {delta,unresolved}
+}
+
+async function collect(plan, from, folder, previous, reserve) {
   const paths = git('diff','--no-renames','--name-only','-z',from,plan.head_sha,'--').split('\0').filter(Boolean)
-  const changed = plan.paths.filter(p => paths.includes(p))
-  check(changed.length > 0,'no_reviewable_delta')
-  const diff = git('--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--no-renames',from,plan.head_sha,'--',...changed)
-  check(diff && !/^Binary files /m.test(diff), 'manual_diff_required')
+  const {delta,unresolved}=scope(plan,from,paths,previous)
+  const changed=[...delta,...unresolved]
+  const patch=(start,files)=>git('--literal-pathspecs','diff','--no-color','--no-ext-diff','--no-textconv','--no-renames',start,plan.head_sha,'--',...files)
+  const diff=patch(from,delta)+(unresolved.length?'\nPrior findings still in scope:\n'+patch(plan.base_sha,unresolved):'')
+  check(diff && !/^Binary files /m.test(diff) && Buffer.byteLength(diff)<96000,'manual_diff_required')
+  reserve()
   const results = await Promise.allSettled(models.map((model,i) => reviewer(model,plan,changed,diff,folder,previous?.findings?.[i])))
   for (const [i,r] of results.entries()) {
     if (r.status === 'rejected') phase(models[i][0] + ' review unavailable or malformed')
@@ -195,8 +207,19 @@ async function execute(cfg, number, task, checkOnly) {
   const file = targetFile(dir,cfg.project,task,head)
   const stateFile = join(binDir,'pr-'+number+'.json')
   const lock = stateFile + '.lock'
-  mkdirSync(lock,{mode:0o700})
+  try { mkdirSync(lock,{mode:0o700}) }
+  catch(e) {
+    if (e.code==='EEXIST') throw new Error('verification_in_progress')
+    throw e
+  }
   let folder, pending=false, item
+  const interrupt=()=>{
+    if (folder) rmSync(folder,{recursive:true,force:true})
+    rmSync(lock,{recursive:true,force:true})
+    process.exit(130)
+  }
+  process.once('SIGINT',interrupt)
+  process.once('SIGTERM',interrupt)
   try {
     if (!checkOnly) rmSync(file,{force:true})
     const base = status(cfg,number,head)
@@ -231,11 +254,12 @@ async function execute(cfg, number, task, checkOnly) {
       item = record.attempts.at(-1)
       check(item.manifest === plan.manifest_sha256, 'review_scope_changed')
     } else {
-      item = {round:next.round,head,mergeBase,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
-      record.attempts.push(item)
-      persist()
+      item = {round:next.round,head,mergeBase,paths:plan.paths,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
       phase('Review round '+round+' of 3')
-      const pair = await collect(plan,next.from,folder,record.attempts.at(-2))
+      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed),()=>{
+        record.attempts.push(item)
+        persist()
+      })
       item.findings = pair.map(r=>r.findings)
       item.reviewed = true
       if (!pair.every(r=>r.approved)) {
@@ -278,6 +302,8 @@ async function execute(cfg, number, task, checkOnly) {
     }
     throw error
   } finally {
+    process.off('SIGINT',interrupt)
+    process.off('SIGTERM',interrupt)
     if (folder) rmSync(folder,{recursive:true,force:true})
     rmSync(lock,{recursive:true,force:true})
   }
@@ -298,7 +324,7 @@ async function main(args) {
   return execute(cfg,number,task,checkOnly)
 }
 
-if (process.argv[1] && resolve(process.argv[1])===here) {
+if (process.argv[1] && realpathSync(process.argv[1])===here) {
   try { console.log(JSON.stringify(await main(process.argv.slice(2)))) }
   catch(e) {
     console.error(/^[a-z_]+(:[\w./-]+)?$/.test(e.message)?e.message:'local_verification_failed')
