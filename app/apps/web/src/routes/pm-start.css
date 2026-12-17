@@ -55,8 +55,7 @@
   color: var(--fg3);
   font: 500 var(--s3u) / var(--lh-ui) var(--font-mono);
 }
-.pm-workspace [data-testid="starter-failed-session-section"],
-.pm-workspace .request-example {
+.pm-workspace [data-testid="starter-failed-session-section"] {
   border-radius: var(--pm-corner);
   background: color-mix(in srgb, var(--s1) 78%, var(--bg));
 }
@@ -96,8 +95,10 @@
     flex-direction: column;
     align-items: start;
     justify-content: start;
-    gap: var(--s3_5u);
-    padding: calc(var(--s4u) + var(--s0_5u));
+    gap: calc(var(--s4u) - var(--border-hairline));
+    padding: calc(var(--s4u) + var(--border-hairline)) calc(var(--s4u) + var(--s0_5u));
+    border-radius: var(--r-button);
+    letter-spacing: -0.025em;
     min-height: calc(var(--sz-composer-min-height) + var(--lh-body));
     height: auto;
     white-space: normal;
@@ -113,15 +114,23 @@
     flex: none;
     width: var(--sz-control-md);
     height: var(--sz-control-md);
-    color: var(--action);
-    background: color-mix(in srgb, currentColor 12%, transparent);
-    border-radius: var(--r-button);
+    color: var(--tile-fg);
+    background: var(--tile-bg);
+    border-radius: calc(var(--r-button) - var(--border-hairline));
   }
   .pm-workspace .request-example:nth-child(2) .request-example-icon {
-    color: var(--running);
+    color: var(--merged);
+    background: var(--home-mint-light);
+  }
+  :where(.dark, [data-theme="dark"])
+    .pm-workspace
+    .request-example:nth-child(2)
+    .request-example-icon {
+    background: var(--home-mint-dark);
   }
   .pm-workspace .request-example:nth-child(3) .request-example-icon {
-    color: var(--done);
+    color: var(--fg2);
+    background: var(--s2);
   }
   .pm-workspace .request-example-arrow {
     display: none;

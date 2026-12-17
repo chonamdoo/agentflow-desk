@@ -1058,7 +1058,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       const snap = await baseGetSnapshot();
       return {
         ...snap,
-        sessions: [...snap.sessions, idleAfterFailedTurn],
+        sessions: [
+          ...snap.sessions.filter((item) => item.role !== "pm" || item.projectId !== LOCAL_PROJECT),
+          idleAfterFailedTurn,
+        ],
       };
     });
 
@@ -1121,6 +1124,26 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
 
     return { client, startSession, snapshotSpy };
   }
+
+  it("keeps the failure when the snapshot has no thread metadata and restores focus with disabled suggestions", async () => {
+    const { client, snapshotSpy } = await clientWithFailedTurn();
+    const snapshot = await client.getSessionSnapshot("sess-local-idle-failed-turn");
+    snapshotSpy.mockResolvedValue({
+      ...snapshot,
+      session: { ...snapshot.session, rootThreadId: null },
+      threads: [],
+      turns: snapshot.turns.slice(0, 1),
+    });
+    renderWithClient(<PmPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    const guide = await screen.findByTestId("pm-d-guide");
+    const dismiss = await within(guide).findByRole("button", { name: "이 추천 숨기기" });
+    for (const button of within(guide).getByTestId("starter-grid").querySelectorAll("button")) {
+      button.disabled = true;
+    }
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    expect(document.activeElement).toBe(guide);
+  });
 
   it("shows the same failed root turn on the PM starter and dismisses it without sending", async () => {
     const { client, startSession } = await clientWithFailedTurn();

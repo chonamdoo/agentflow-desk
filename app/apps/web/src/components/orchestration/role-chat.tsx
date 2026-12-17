@@ -71,6 +71,16 @@ export function useRoleSession(
   }, undefined);
 }
 
+export function usePmWorkspace(projectId: string | undefined) {
+  const project = useProject(projectId);
+  const session = useRoleSession("pm", projectId ?? null);
+  const starterProject =
+    projectId && project && !session && !project.archivedAt && !project.killSwitch
+      ? project
+      : undefined;
+  return { session, starterProject };
+}
+
 export function StartComposer({
   kind: role,
   focusedStart = false,

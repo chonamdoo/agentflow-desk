@@ -6,14 +6,13 @@ import {
   ArrowUpRight,
   Compass,
   Eye,
-  GitPullRequest,
   GitPullRequestDraft,
   ListChecks,
-  PanelsTopLeft,
   PenLine,
   RotateCcw,
 } from "lucide-react";
 import {
+  type CSSProperties,
   useCallback,
   useLayoutEffect,
   useMemo,
@@ -47,6 +46,7 @@ import {
 import { isClientDisconnected } from "@/lib/offline-guard";
 import type { BlockedMaterialSend, MaterialDraftRef } from "@/lib/project-materials";
 import { useProject, useSnapshotData } from "@/lib/queries";
+import { homePalette } from "@/lib/shell-metrics";
 import { cn } from "@/lib/utils";
 import {
   clearDeliveredIssue,
@@ -60,7 +60,6 @@ import {
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
-import "./pm-start.css";
 import { SuggestionGrid, type SuggestionItem } from "./home";
 
 interface PmBlockedIssueSend {
@@ -975,19 +974,19 @@ export function PmPage({
   const suggestions: readonly SuggestionItem[] = focused
     ? [
         {
-          icon: PanelsTopLeft,
+          icon: "M4 5h16v14H4zM4 10h16M9 10v9",
           text: t("pm.start.structure"),
           draft: t("pm.start.structureDraft"),
           testId: "pm-starter-structure",
         },
         {
-          icon: GitPullRequest,
+          icon: "M6 4v12m0 0a3 3 0 1 0 .1 0M6 8a3 3 0 1 0 -.1 0M13 5h2a4 4 0 0 1 4 4v7m0 0a3 3 0 1 0 .1 0M15 2l-3 3 3 3",
           text: t("pm.start.changes"),
           draft: t("pm.start.changesDraft"),
           testId: "pm-starter-changes",
         },
         {
-          icon: ListChecks,
+          icon: "M9 6h11M9 12h11M9 18h11M3 5l1 1 2-2M3 11l1 1 2-2M3 17l1 1 2-2",
           text: t("pm.start.release"),
           draft: t("pm.start.releaseDraft"),
           testId: "pm-starter-release",
@@ -1085,10 +1084,12 @@ export function PmPage({
           <div
             className="request-guide project-request-guide"
             data-testid="pm-d-guide"
+            tabIndex={-1}
+            style={focused ? (homePalette as CSSProperties) : undefined}
             data-project-id={project.id}
           >
             {focused ? (
-              <PmWelcome project={project} />
+              <PmWelcome key={project.id} project={project} />
             ) : (
               <RequestHeading
                 icon={

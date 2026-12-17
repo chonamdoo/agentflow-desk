@@ -737,6 +737,7 @@ export function NewSessionStarters({
     <section
       ref={mountRef}
       data-testid="new-session-starters"
+      tabIndex={-1}
       aria-label={copy.heading}
       className="mt-[var(--s4u)] w-full text-left sm:mt-[var(--s6u)]"
     >

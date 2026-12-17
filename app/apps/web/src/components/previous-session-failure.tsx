@@ -83,8 +83,7 @@ export function PreviousSessionFailure({
     shouldProbeLatestTurn &&
     snapshot?.session.id === latestAgentSession.id &&
     snapshot.session.projectId === project.id &&
-    snapshot.session.updatedAt === latestAgentSession.updatedAt &&
-    latestRootThreadId
+    snapshot.session.updatedAt === latestAgentSession.updatedAt
       ? latestFailedStarterTurn(snapshot.turns, latestRootThreadId)
       : undefined;
   if (!latestAgentSession || (!directlyFailed && !turn)) return null;
@@ -146,9 +145,15 @@ export function PreviousSessionFailure({
         size="icon-sm"
         aria-label={copy.dismissFailure}
         onClick={(event) => {
-          event.currentTarget.parentElement?.nextElementSibling
-            ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
-            ?.focus();
+          const card = event.currentTarget.parentElement;
+          const next = card?.nextElementSibling;
+          const selector = 'button:enabled:not([aria-disabled="true"])';
+          const target =
+            next instanceof HTMLButtonElement && next.matches(selector)
+              ? next
+              : next?.querySelector<HTMLButtonElement>(selector);
+          target?.focus();
+          if (!target || document.activeElement !== target) card?.parentElement?.focus();
           setHidden(key);
         }}
       >
