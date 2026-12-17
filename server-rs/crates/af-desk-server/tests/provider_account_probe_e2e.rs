@@ -398,7 +398,12 @@ exit 1
 
     fs::write(data_dir.join("profiles/acc-claude/authenticated"), "1").expect("mark claude");
     fs::write(data_dir.join("profiles/acc-codex/authenticated"), "1").expect("mark codex");
-    fs::write(data_dir.join("profiles/acc-agy/settings.json"), "{}").expect("mark agy");
+    let agy_state =
+        af_desk_server::agy_account::isolated_acp_home(&data_dir.join("profiles/acc-agy"))
+            .unwrap()
+            .join("review");
+    fs::create_dir_all(&agy_state).unwrap();
+    fs::write(agy_state.join("installation_id"), "managed").expect("mark agy");
 
     let (live_ollama_port, ollama_task) = spawn_fake_ollama().await;
     let (st_patch, patched_ollama) = http_req(

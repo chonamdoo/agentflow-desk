@@ -1140,8 +1140,11 @@ done
     assert_eq!(
         args.trim(),
         format!(
-            "acp --stdio --process-per-session --add-dir {}",
-            expected_skills_dir.display()
+            "acp --stdio --process-per-session --add-dir {} --gemini-dir {} --app-data-dir review",
+            expected_skills_dir.display(),
+            af_desk_server::agy_account::isolated_acp_home(&agy_profile)
+                .unwrap()
+                .display()
         )
     );
 

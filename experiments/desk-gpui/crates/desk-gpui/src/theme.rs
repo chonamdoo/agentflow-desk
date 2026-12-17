@@ -21,7 +21,9 @@ pub(crate) struct ShellMetrics {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SidebarMetrics {
     pub logo: f32,
+    pub min_width: f32,
     pub max_width: f32,
+    pub viewport_share: f32,
 }
 
 #[derive(serde::Deserialize)]
@@ -569,7 +571,8 @@ pub mod project_home_layout {
     pub const HEADLINE: f32 = 32.0;
     pub const DESKTOP_RAIL_MIN: f32 = 970.0;
     pub fn rail_width(viewport: f32) -> f32 {
-        (viewport * 0.21).clamp(270.0, 312.0)
+        let sidebar = &super::SHELL_METRICS.sidebar;
+        (viewport * sidebar.viewport_share).clamp(sidebar.min_width, sidebar.max_width)
     }
 }
 

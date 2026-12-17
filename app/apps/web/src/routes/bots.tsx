@@ -849,6 +849,32 @@ function ScopedBotsPage({
             prev.filter((card) => card.approvalId !== event.payload.approvalId),
           );
           break;
+        case "bot.memory.changed":
+        case "bot.memory.forgotten":
+        case "bot.memory.expired": {
+          const { botId } = event.payload;
+          if (event.type !== "bot.memory.changed") {
+            const removed = new Set(
+              event.type === "bot.memory.forgotten"
+                ? [event.payload.noteId]
+                : event.payload.expiredNoteIds,
+            );
+            setBots((prev) =>
+              prev.map((item) =>
+                item.botId === botId
+                  ? {
+                      ...item,
+                      memoryNotes: item.memoryNotes.filter((note) => !removed.has(note.noteId)),
+                    }
+                  : item,
+              ),
+            );
+          }
+          if (botId === effectiveSelectedBotIdRef.current) {
+            void loadBotScope(botId);
+          }
+          return;
+        }
         case "bot.page_updated":
           pageChanged(
             event.payload,
@@ -953,7 +979,7 @@ function ScopedBotsPage({
 
       scheduleLiveRefresh();
     },
-    [commitTranscript, pageChanged, scheduleLiveRefresh],
+    [commitTranscript, loadBotScope, pageChanged, scheduleLiveRefresh],
   );
 
   const handleBotChatMessageEvent = useCallback(

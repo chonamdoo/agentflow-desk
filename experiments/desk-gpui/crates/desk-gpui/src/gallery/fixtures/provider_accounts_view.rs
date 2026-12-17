@@ -7,16 +7,16 @@ use desk_protocol::{
     ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo,
     ProviderRegistry, RateLimitWindow,
 };
-use gpui::{ParentElement, ScrollHandle, Styled, div, px};
+use gpui::{IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 
 use super::{centered_scroll, gallery_entries, sv};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::provider_accounts_view::{
-    ProviderAccountsViewState, render_provider_accounts_settings_with_search,
+    ProviderAccountsViewState, StatusBarQuotaMeter, render_provider_accounts_settings_with_search,
 };
 use crate::theme::ThemePalette;
 
-const SOURCES: &[&str] = &["provider_accounts_view.rs"];
+const SOURCES: &[&str] = &["provider_accounts_view.rs", "subscription_rail.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOURCES;
     "typical", Typical, typical, || sv(&["Claude 업무", "Codex CLI"]), None;
@@ -25,6 +25,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "error", Blocked, error, || sv(&["계정 목록을 불러오지 못했습니다."]), None;
     "auth-expired", Blocked, auth_expired, || sv(&["재로그인 필요", "다시 로그인"]), None;
     "long-text", LongText, long_text, || sv(&["매우긴프로바이더계정별칭-사내호환게이트웨이운영자용-01"]), None;
+    "subscription-rail", Dense, subscription_rail, || sv(&["73%", "0%", "—"]), None;
     "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
 );
 
@@ -54,6 +55,32 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         ..Default::default()
     };
     view_from_state(fx, state, "")
+}
+
+fn subscription_rail(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let palette = ThemePalette::for_mode(theme);
+    let scroll = ScrollHandle::new();
+    Box::new(move || {
+        let meters = [("claude", Some(73)), ("codex", Some(0)), ("agy", None)];
+        let rail = div().flex().gap(px(crate::theme::space::S2U)).children(
+            meters
+                .into_iter()
+                .enumerate()
+                .map(|(index, (kind, remaining))| {
+                    let meter = StatusBarQuotaMeter {
+                        provider_kind: kind.into(),
+                        label: kind.into(),
+                        remaining_percent: remaining,
+                        is_limited: remaining == Some(0),
+                        ..Default::default()
+                    };
+                    crate::subscription_rail::compact_meter(index, &meter, palette)
+                        .into_any_element()
+                }),
+        );
+        centered_scroll("gallery-subscription-rail", &scroll, theme, rail)
+    })
 }
 
 fn cli_update(fx: &mut FixtureCx) -> GalleryView {

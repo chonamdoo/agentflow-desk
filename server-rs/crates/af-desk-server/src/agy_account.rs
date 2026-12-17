@@ -6,6 +6,71 @@ use serde_json::Value;
 
 pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 
+pub(crate) const REVIEW_HOME_DIR: &str = "agy-gated";
+pub(crate) const REVIEW_APP_DATA_DIR: &str = "review";
+
+pub fn isolated_acp_home(profile: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let profiles = profile.parent()?;
+    if !profile.is_absolute()
+        || !profiles.ends_with("profiles")
+        || profile
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let digest = Sha256::digest(profile.file_name()?.as_encoded_bytes());
+    Some(
+        profiles
+            .parent()?
+            .join(REVIEW_HOME_DIR)
+            .join(format!("account-{digest:x}")),
+    )
+}
+
+pub(crate) fn isolated_acp_args(profile: &Path) -> Option<[String; 4]> {
+    Some([
+        "--gemini-dir".to_string(),
+        isolated_acp_home(profile)?.display().to_string(),
+        "--app-data-dir".to_string(),
+        REVIEW_APP_DATA_DIR.to_string(),
+    ])
+}
+
+pub(crate) fn bind_isolated_home(
+    cmd: &mut tokio::process::Command,
+) -> Result<Option<PathBuf>, &'static str> {
+    let profile = isolated_home(cmd)?;
+    if let Some(home) = &profile {
+        let root = home.parent().and_then(Path::parent);
+        if !root.is_some_and(|dir| valid_isolated_agy_profile(dir, home)) {
+            return Err("격리 계정의 프로필 경로를 확인할 수 없습니다");
+        }
+        cmd.env("HOME", home);
+    }
+    Ok(profile)
+}
+
+pub(crate) fn isolated_home(
+    cmd: &tokio::process::Command,
+) -> Result<Option<PathBuf>, &'static str> {
+    let env_value = |key: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find_map(|(k, v)| if k == key { v } else { None })
+    };
+    if env_value(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV).and_then(|v| v.to_str()) != Some("1") {
+        return Ok(None);
+    }
+    let profile = env_value("AGY_HOME")
+        .map(PathBuf::from)
+        .filter(|p| isolated_acp_home(p).is_some())
+        .ok_or("격리 계정의 프로필 경로를 확인할 수 없습니다")?;
+    Ok(Some(profile))
+}
+
 /// Resolved `AGY_HOME` environment details without reading or copying credential files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,9 +85,45 @@ pub fn is_legacy_agy_alias(id: &str) -> bool {
     matches!(id.trim(), "default:agy" | "legacy:agy")
 }
 
-/// Returns `true` when `dir` is an initialized `agy` home containing `settings.json` or `installation_id`.
-pub fn is_agy_dir_initialized(dir: &Path) -> bool {
-    dir.is_dir() && (dir.join("settings.json").exists() || dir.join("installation_id").exists())
+pub(crate) enum AgyDir {
+    Host,
+    IsolatedProfile,
+    IsolatedCli,
+}
+
+pub(crate) fn valid_isolated_agy_profile(data_dir: &Path, profile: &Path) -> bool {
+    profile.parent() == Some(data_dir.join("profiles").as_path())
+        && is_agy_dir_initialized(profile, AgyDir::IsolatedProfile)
+}
+
+pub(crate) fn is_agy_dir_initialized(dir: &Path, kind: AgyDir) -> bool {
+    if matches!(kind, AgyDir::Host) {
+        return dir.is_dir()
+            && [dir.to_path_buf(), dir.join(".gemini/antigravity-cli")]
+                .iter()
+                .any(|path| {
+                    path.join("settings.json").is_file() || path.join("installation_id").is_file()
+                });
+    }
+    let Some(home) = isolated_acp_home(dir) else {
+        return false;
+    };
+    let (Some(profiles), Some(base)) = (dir.parent(), home.parent()) else {
+        return false;
+    };
+    let state = home.join(REVIEW_APP_DATA_DIR);
+    for path in [profiles, dir, base, &home, &state] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return matches!(kind, AgyDir::IsolatedProfile) && path != dir && path != profiles;
+            }
+            _ => return false,
+        }
+    }
+    matches!(kind, AgyDir::IsolatedProfile)
+        || std::fs::symlink_metadata(state.join("installation_id"))
+            .is_ok_and(|meta| meta.file_type().is_file())
 }
 
 /// Resolves the user's home directory from `HOME`, falling back to `data_dir`.
@@ -74,6 +175,7 @@ fn build_resolved(
     let mut env = BTreeMap::new();
     env.insert("AGY_HOME".to_string(), agy_home.clone());
     if force_file_token_storage {
+        env.insert("HOME".to_string(), agy_home.clone());
         env.insert(
             AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
             "1".to_string(),
@@ -84,6 +186,10 @@ fn build_resolved(
         env,
         legacy_fallback_used,
     }
+}
+
+pub(crate) fn isolated_profile_env(profile: &Path) -> BTreeMap<String, String> {
+    build_resolved(profile.to_path_buf(), false, true).env
 }
 
 /// Resolves `AGY_HOME` for an `agy` account or host/legacy fallback using path existence checks only.
@@ -108,7 +214,7 @@ pub fn resolve_agy_account_env(
     let candidates = legacy_candidates(home_dir, env_agy_home);
     if let Some((initialized, is_legacy)) = candidates
         .iter()
-        .find(|(cand, _)| is_agy_dir_initialized(cand))
+        .find(|(cand, _)| is_agy_dir_initialized(cand, AgyDir::Host))
     {
         return build_resolved(initialized.clone(), *is_legacy, false);
     }
@@ -140,6 +246,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("af-agy-{label}-{nanos}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn legacy_markers_do_not_initialize_managed_profiles() {
+        let root = temp_root("markers");
+        let profile = root.join("profiles/account-a");
+        let legacy = profile.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&legacy).unwrap();
+        for marker in ["settings.json", "installation_id"] {
+            fs::write(legacy.join(marker), "{}").unwrap();
+            assert!(is_agy_dir_initialized(&profile, AgyDir::Host));
+            assert!(!is_agy_dir_initialized(&profile, AgyDir::IsolatedCli));
+            fs::remove_file(legacy.join(marker)).unwrap();
+        }
+        let state = isolated_acp_home(&profile)
+            .unwrap()
+            .join(REVIEW_APP_DATA_DIR);
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("settings.json"), "{}").unwrap();
+        assert!(!is_agy_dir_initialized(&profile, AgyDir::IsolatedCli));
+        fs::write(state.join("installation_id"), "instance").unwrap();
+        assert!(is_agy_dir_initialized(&profile, AgyDir::IsolatedCli));
+        fs::remove_dir_all(&profile).unwrap();
+        assert!(!is_agy_dir_initialized(&profile, AgyDir::IsolatedCli));
+        fs::write(&profile, "").unwrap();
+        assert!(!is_agy_dir_initialized(&profile, AgyDir::IsolatedCli));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn isolated_home_requires_an_absolute_profile_and_explicit_file_storage() {
+        for path in [
+            None,
+            Some(""),
+            Some("/"),
+            Some("relative"),
+            Some("/profiles/../host"),
+        ] {
+            let mut cmd = tokio::process::Command::new("unused");
+            if let Some(path) = path {
+                cmd.env("AGY_HOME", path);
+            }
+            cmd.env(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, "0");
+            assert_eq!(bind_isolated_home(&mut cmd), Ok(None));
+            cmd.env(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
+            assert!(bind_isolated_home(&mut cmd).is_err(), "{path:?}");
+        }
     }
 
     #[test]

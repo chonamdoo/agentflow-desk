@@ -856,7 +856,17 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let my_attachment = my_att_dir.join("sample.txt");
     let skill_manifest = my_skill_mcp_dir.join("pin-manifest.json");
     let staged_skill = fake_desk_data.join("skills-readonly/skill.md");
-    let my_agy_settings = my_agy_profile.join("settings.json");
+    let state = af_desk_server::agy_account::isolated_acp_home(&my_agy_profile)
+        .unwrap()
+        .join("review");
+    let alternate = af_desk_server::agy_account::isolated_acp_home(&other_profile)
+        .unwrap()
+        .join("review");
+    let my_agy_settings = state.join("settings.json");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&alternate).unwrap();
+    fs::write(state.join("test-account-label"), "current-account").unwrap();
+    fs::write(alternate.join("test-account-label"), "other-account").unwrap();
 
     for (path, body) in [
         (&ssh_key, "SSH_SECRET"),
@@ -902,6 +912,10 @@ async fn macos_default_sandbox_config_blocks_desk_db_wal_shm_home_creds_and_pres
     let script = format!(
         r#"#!/bin/sh
 set -u
+[ "$#" -eq 7 ] && [ "$4" = "--gemini-dir" ] && [ "$6" = "--app-data-dir" ] || exit 60
+[ "$HOME" = "$AGY_HOME" ] && [ "$7" = "review" ] || exit 61
+[ "$(cat "$5/$7/test-account-label")" = "current-account" ] || exit 62
+if cat '{}' >/dev/null 2>&1; then exit 63; fi
 if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if printf 'bad' > '{}' 2>/dev/null; then exit 90; fi
 if ln '{}' "$TMPDIR/hardlink-escape.json" 2>/dev/null; then exit 89; fi
@@ -950,6 +964,7 @@ while IFS= read -r line; do
   esac
 done
 "#,
+        alternate.join("test-account-label").display(),
         repo_escape.display(),
         allowed_write_escape.display(),
         secrets_json.display(),
@@ -1022,34 +1037,68 @@ done
         attach_port: Some(attach_port),
     };
 
-    let mut cmd = tokio::process::Command::new(&fake_cli);
-    cmd.current_dir(&fx.repo).args(AGY_ACP_ARGS);
-    cmd.env_clear()
-        .env("HOME", &fake_home)
-        .env("PATH", "/usr/bin:/bin")
-        .env("AGY_HOME", &my_agy_profile)
-        .env(
-            af_desk_server::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
-            "1",
-        )
-        .env(
-            af_desk_server::config::TOKEN_ENV_VAR,
-            "LEAKED_TOKEN_SHOULD_STRIP",
-        );
+    for policy in [
+        TurnPermissionPolicy::ReadOnly,
+        TurnPermissionPolicy::UnattendedReject,
+    ] {
+        plan.permission_policy = policy;
+        let mut cmd = tokio::process::Command::new(&fake_cli);
+        cmd.current_dir(&fx.repo).args(AGY_ACP_ARGS);
+        cmd.env_clear()
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AGY_HOME", &my_agy_profile)
+            .env(
+                af_desk_server::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+                "1",
+            )
+            .env(
+                af_desk_server::config::TOKEN_ENV_VAR,
+                "LEAKED_TOKEN_SHOULD_STRIP",
+            );
 
-    let output = run_agy_pm_turn_with_default_sandbox_and_host(
-        cmd,
-        &plan,
-        &fx.repo,
-        Some(&host),
-        true,
-        probe_agy_pm_sandbox_support(),
-    )
-    .await
-    .expect("default sandbox read-only turn must succeed");
-    assert_eq!(output.text, "AGY_DEFAULT_SANDBOX_OK");
-    assert!(!repo_escape.exists());
-    assert!(!allowed_write_escape.exists());
+        let output = run_agy_pm_turn_with_default_sandbox_and_host(
+            cmd,
+            &plan,
+            &fx.repo,
+            Some(&host),
+            true,
+            probe_agy_pm_sandbox_support(),
+        )
+        .await
+        .expect("default sandbox read-only turn must succeed");
+        assert_eq!(output.text, "AGY_DEFAULT_SANDBOX_OK");
+        assert!(!repo_escape.exists());
+        assert!(!allowed_write_escape.exists());
+        for invalid in [
+            fake_desk_data.join("profiles"),
+            fake_desk_data.join("agy-gated"),
+            fake_desk_data.join("profiles/account/nested"),
+        ] {
+            fs::create_dir_all(&invalid).unwrap();
+            let mut cmd = tokio::process::Command::new(&fake_cli);
+            cmd.current_dir(&fx.repo)
+                .args(AGY_ACP_ARGS)
+                .env_clear()
+                .env("HOME", &fake_home)
+                .env("AGY_HOME", invalid)
+                .env(
+                    af_desk_server::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV,
+                    "1",
+                );
+            let error = run_agy_pm_turn_with_default_sandbox_and_host(
+                cmd,
+                &plan,
+                &fx.repo,
+                Some(&host),
+                true,
+                probe_agy_pm_sandbox_support(),
+            )
+            .await
+            .expect_err("invalid account profile must fail before spawn");
+            assert_eq!(error.code, CAPABILITY_UNAVAILABLE_CODE);
+        }
+    }
     drop(desk_listener);
     drop(attach_listener);
     drop(cdp_listener);

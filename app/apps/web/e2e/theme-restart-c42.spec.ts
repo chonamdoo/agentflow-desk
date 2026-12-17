@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
+import { openSidebarActions } from "./support/sidebar-actions";
 
 async function apiJson<T>(
   baseUrl: string,
@@ -293,7 +294,7 @@ test("C42 (#797): restores light/dark/system and non-default language across sam
     );
     expect(largeFontOverflowX).toBe(0);
 
-    const shortcutsBtn = pageR2
+    const shortcutsBtn = (await openSidebarActions(pageR2))
       .getByRole("button", { name: /키보드 단축키|단축키|Shortcuts/i })
       .first();
     await expect(shortcutsBtn).toBeVisible();

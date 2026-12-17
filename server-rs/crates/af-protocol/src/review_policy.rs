@@ -79,7 +79,9 @@ fn parse_policy_value(
 }
 
 fn extract_flat_policy_object(root: &Map<String, Value>) -> Option<Value> {
-    let has_flat_policy_keys = has_non_null_key(root, "revision")
+    let invalid_revision =
+        has_non_null_key(root, "revision") && non_empty_str(root.get("revision")).is_none();
+    let has_flat_policy_keys = invalid_revision
         || has_non_null_key(root, "parallel")
         || has_non_null_key(root, "max_rounds")
         || has_non_null_key(root, "maxRounds")
@@ -351,18 +353,6 @@ mod tests {
         assert!(serialized_invalid["policyParseError"].is_string());
         assert!(serialized_invalid.get("policyError").is_none());
 
-        let revision_only = json!({
-            "units": [{ "provider": "claude", "pinned": true }],
-            "floor": "cross_provider",
-            "revision": "rev-only"
-        });
-        let parsed_rev_only = parse_review_show_policy(Some(&revision_only));
-        assert!(parsed_rev_only.has_extended_policy);
-        assert!(matches!(
-            parsed_rev_only.state(),
-            ReviewShowPolicyState::Invalid(_)
-        ));
-
         let empty_slots = json!({
             "revision": "rev-empty",
             "parallel": true,
@@ -439,6 +429,33 @@ mod tests {
             parsed_null_extended.state(),
             ReviewShowPolicyState::Absent
         ));
+    }
+
+    #[test]
+    fn revision_without_policy_preserves_concurrency_token_and_is_absent() {
+        for show in [
+            json!({"revision": "rev-only"}),
+            json!({"revision": "rev-only", "policy": null}),
+            json!({
+                "units": [{ "provider": "claude", "pinned": true }],
+                "floor": "cross_provider",
+                "revision": "rev-only"
+            }),
+        ] {
+            let parsed = parse_review_show_policy(Some(&show));
+            assert_eq!(parsed.revision.as_deref(), Some("rev-only"));
+            assert!(!parsed.has_extended_policy);
+            assert!(matches!(parsed.state(), ReviewShowPolicyState::Absent));
+        }
+        for show in [
+            json!({"revision": " "}),
+            json!({"revision": 3}),
+            json!({"revision": "rev-only", "policy": {}}),
+            json!({"revision": "rev-only", "slots": []}),
+        ] {
+            let parsed = parse_review_show_policy(Some(&show));
+            assert!(matches!(parsed.state(), ReviewShowPolicyState::Invalid(_)));
+        }
     }
 
     #[test]
