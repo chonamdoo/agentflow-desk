@@ -689,3 +689,92 @@ impl AgyQuotaProbeCache {
         self.refresh_lock.lock().await
     }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct HostAgyObservation {
+    pub key: AgyQuotaCacheKey,
+    pub checked: Instant,
+    pub observed_at: String,
+    pub version: Option<String>,
+    pub outcome: AgyUsageProbeOutcome,
+}
+
+impl HostAgyObservation {
+    pub fn is_fresh(&self, ttl: Duration) -> bool {
+        self.checked.elapsed() < ttl.min(AGY_USAGE_PROBE_CACHE_TTL)
+    }
+}
+
+pub(crate) fn append_host_usage(
+    limits: &mut af_desk_db::RateLimitsResponse,
+    db: &af_desk_db::DeskDb,
+    data_dir: &Path,
+    setup: &crate::setup_status::SetupStatusCache,
+) {
+    let Some(HostAgyObservation {
+        observed_at,
+        outcome: AgyUsageProbeOutcome::LoggedIn { windows },
+        ..
+    }) = setup.host_agy_usage()
+    else {
+        return;
+    };
+    let provider = "agy";
+    let id = "default:agy";
+    if is_class_b_off()
+        || af_desk_db::is_provider_disabled(
+            provider,
+            &af_desk_db::read_disabled_providers(data_dir),
+        )
+        || !matches!(
+            db.get_provider_account(id),
+            Err(af_desk_db::DbError::NotFound { .. })
+        )
+    {
+        return;
+    }
+    let now = Utc::now();
+    let passed = |at: &str| !DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > now);
+    if crate::provider_secrets_store::read_probes_map(data_dir)
+        .iter()
+        .any(|(account, probe)| {
+            is_legacy_agy_alias(account)
+                && (probe.login_expires_at.as_deref().is_some_and(passed)
+                    || (!probe.probe_ok() && probe.last_checked_at >= observed_at))
+        })
+    {
+        return;
+    }
+    for window in windows {
+        if window.resets_at.as_deref().is_some_and(passed)
+            || limits.windows.iter().any(|w| {
+                w.account_id == id
+                    && w.window_id == window.window_id
+                    && (w.provider != provider || w.observed_at >= observed_at)
+            })
+        {
+            continue;
+        }
+        limits
+            .windows
+            .retain(|w| w.account_id != id || w.window_id != window.window_id);
+        limits.windows.push(af_desk_db::RateLimitWindowRecord {
+            account_id: id.into(),
+            account_label: None,
+            provider: provider.into(),
+            label: window.window_id.clone(),
+            window_id: window.window_id,
+            status: window.status,
+            used_percent: window.used_percent,
+            used_percent_at: window.used_percent.map(|_| observed_at.clone()),
+            resets_at: window.resets_at,
+            observed_at: observed_at.clone(),
+            stale: false,
+            session_id: None,
+        });
+        limits
+            .billing
+            .entry(provider.into())
+            .or_insert_with(|| "subscription".into());
+    }
+}

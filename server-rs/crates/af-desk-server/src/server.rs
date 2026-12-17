@@ -637,6 +637,7 @@ impl ServerState {
         }
         let mut batch2_inner = Batch2State::default();
         batch2_inner.provider_update = Arc::clone(&provider_update);
+        batch2_inner.setup_status_cache = Arc::clone(&host_state.setup_status_cache);
         let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;

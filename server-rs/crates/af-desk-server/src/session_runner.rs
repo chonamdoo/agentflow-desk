@@ -2371,6 +2371,7 @@ pub(crate) fn parse_generic_rate_limits(container: &Value, out: &mut Vec<CliRate
     ] {
         if let Some(w) = obj.get(key).filter(|v| v.is_object()) {
             let used_percent = json_f64(w, &["used_percent", "usedPercent"])
+                .or_else(|| json_f64(w, &["used_percentage"]).filter(|p| (0.0..=100.0).contains(p)))
                 .or_else(|| json_f64(w, &["utilization"]))
                 .map(|p| p.clamp(0.0, 100.0));
             let raw_status = non_empty_trimmed(w.get("status"));

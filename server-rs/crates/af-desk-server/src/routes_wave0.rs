@@ -245,6 +245,7 @@ impl HostModeHandle {
 }
 
 pub struct HostRuntimeState {
+    pub(crate) setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     mode: Arc<RwLock<HostMode>>,
     resuming: AtomicBool,
 }
@@ -252,6 +253,7 @@ pub struct HostRuntimeState {
 impl HostRuntimeState {
     pub fn new(initial_mode: HostMode) -> Self {
         Self {
+            setup_status_cache: Arc::default(),
             mode: Arc::new(RwLock::new(initial_mode)),
             resuming: AtomicBool::new(false),
         }

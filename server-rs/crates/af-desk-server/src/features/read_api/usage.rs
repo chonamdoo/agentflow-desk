@@ -180,7 +180,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/usage/limits" {
-        let res = run_db(ctx.db, |db| db.usage_limits()).await;
+        let setup = ctx.host_state.setup_status_cache.clone();
+        let data_dir = ctx.data_dir.to_owned();
+        let res = run_db(ctx.db, move |db| {
+            let mut limits = db.usage_limits()?;
+            crate::providers::agy_usage_probe::append_host_usage(
+                &mut limits,
+                db,
+                &data_dir,
+                &setup,
+            );
+            Ok(limits)
+        })
+        .await;
         return Some(match res {
             Ok(limits) => json_response_opts(StatusCode::OK, &limits, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),

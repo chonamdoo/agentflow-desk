@@ -571,3 +571,149 @@ async fn setup_status_reports_broken_installs_without_running_cli_and_omits_brok
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
+    let root = unique_temp_dir("manual-agy-observation");
+    let data = root.join("data");
+    let lock = root.join("lock");
+    let bin = root.join("bin");
+    let home = root.join("home");
+    for dir in [&data, &lock, &bin, &home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let calls = root.join("calls");
+    let reply = root.join("reply");
+    let result = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{
+        "name":"g","buckets":[
+          {"id":"weekly","remaining_percent":37},
+          {"id":"5h","remaining_percent":0},
+          {"id":"expired","remaining_percent":92,"reset_time":"2020-01-01T00:00:00Z"}
+        ]
+    }]}}});
+    fs::write(&reply, result.to_string()).expect("reply");
+    write_fake_bin(
+        &bin,
+        "agy",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'agy 1.5.31'; exit 0; fi\n[ \"$*\" = 'usage --json' ] || exit 1\necho hit >> '{}'\n/bin/cat '{}'\n",
+            calls.display(),
+            reply.display()
+        ),
+    );
+    let server = af_desk_server::server::spawn_server_isolated(
+        test_config(data.clone(), lock),
+        home.clone(),
+        bin.clone(),
+    )
+    .await
+    .expect("isolated server");
+    let env =
+        SetupProbeEnv::for_isolated_path(bin, home, Duration::from_secs(2)).with_class_b_off(false);
+    server.set_test_setup_probe_env(Some(env.clone()), None);
+    let port = server.port();
+    let setup = "/api/setup/status?refresh=1";
+    let usage = "/api/usage/limits";
+    assert_eq!(
+        http_req(port, Method::GET, "/api/setup/status", None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http_req(port, Method::GET, usage, None).await.1["windows"],
+        json!([])
+    );
+    assert!(!calls.exists());
+    for id in ["isolated-a", "isolated-b"] {
+        let account = json!({
+            "id":id, "providerKind":"agy", "label":id, "authMode":"subscription_cli",
+            "enabled":true, "profileIsolation":"isolated_dir"
+        });
+        let (st, _) = http_req(port, Method::POST, "/api/provider-accounts", Some(account)).await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, status) = http_req(port, Method::GET, setup, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(find_check(&status, "agy")["loggedIn"], true);
+    assert!(find_check(&status, "agy").get("windows").is_none());
+    let mut first = None;
+    for order in [["isolated-b", "isolated-a"], ["isolated-a", "isolated-b"]] {
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(json!({"orderedIds":order})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            http_req(port, Method::GET, setup, None).await.0,
+            StatusCode::OK
+        );
+        let (st, limits) = http_req(port, Method::GET, usage, None).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows = limits["windows"].as_array().expect("windows");
+        assert_eq!(rows.len(), 2, "{limits}");
+        assert!(
+            rows.iter()
+                .all(|row| row["accountId"] == "default:agy" && row["provider"] == "agy")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["windowId"] == "weekly" && row["usedPercent"] == 63.0)
+        );
+        assert!(rows.iter().any(|row| row["windowId"] == "5h"
+            && row["usedPercent"] == 100.0
+            && row["status"] == "limited"));
+        assert_eq!(rows, first.get_or_insert_with(|| rows.clone()));
+    }
+    assert_eq!(fs::read_to_string(&calls).expect("calls"), "hit\n");
+    let state = server.state();
+    for (body, logged_in) in [
+        (r#"{"loggedIn":false}"#, json!(false)),
+        ("invalid", Value::Null),
+    ] {
+        fs::write(&reply, body).expect("replace synthetic reply");
+        state
+            .batch2_state
+            .setup_status_cache
+            .invalidate_provider("agy");
+        assert_eq!(
+            http_req(port, Method::GET, usage, None).await.1["windows"],
+            json!([])
+        );
+        let (_, status) = http_req(port, Method::GET, setup, None).await;
+        assert_eq!(find_check(&status, "agy")["loggedIn"], logged_in);
+        assert_eq!(
+            http_req(port, Method::GET, usage, None).await.1["windows"],
+            json!([])
+        );
+    }
+    drop(state);
+    fs::write(&reply, result.to_string()).expect("reply");
+    server.set_test_setup_probe_env(Some(env), Some(Duration::ZERO));
+    assert_eq!(
+        http_req(port, Method::GET, setup, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http_req(port, Method::GET, usage, None).await.1["windows"],
+        json!([])
+    );
+    fs::write(
+        data.join("settings.json"),
+        r#"{"providers":{"disabled":["agy"]}}"#,
+    )
+    .expect("disable");
+    assert_eq!(
+        http_req(port, Method::GET, setup, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).expect("calls").lines().count(),
+        4
+    );
+    server.shutdown().await;
+    fs::remove_dir_all(root).expect("cleanup");
+}
