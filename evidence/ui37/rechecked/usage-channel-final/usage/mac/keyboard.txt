@@ -1,0 +1,26 @@
+summary [('codex', 37), ('claude', 0), ('agy', None)]
+captured home-dark
+captured home-light
+captured settings-light
+captured settings-dark
+GPUI query settings closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab trigger closed settings
+GPUI enter trigger open settings
+captured quotas-dark
+GPUI escape trigger closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+captured switch-focus-dark
+disabled before []
+GPUI enter other closed settings
+captured switch-off-dark
+disabled enter ['claude']
+captured switch-off-light
+GPUI space other closed settings
+disabled space []
+captured switch-on-light
