@@ -695,8 +695,29 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(login_cmd["accountId"], "agy-isolated");
-    assert_eq!(login_cmd["command"], "agy acp --login");
-    assert_eq!(login_cmd["argv"], json!(["agy", "acp", "--login"]));
+    let dir = agy_isolated.display().to_string();
+    let managed = af_desk_server::agy_account::isolated_acp_home(&agy_isolated).unwrap();
+    assert!(managed.starts_with(data_dir.join("agy-gated")));
+    assert_eq!(login_cmd["env"]["HOME"], dir);
+    assert_eq!(
+        login_cmd["command"],
+        format!(
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1' AGY_HOME='{dir}' HOME='{dir}' agy acp --login --gemini-dir '{}' --app-data-dir review",
+            managed.display()
+        )
+    );
+    assert_eq!(
+        login_cmd["argv"],
+        json!([
+            "agy",
+            "acp",
+            "--login",
+            "--gemini-dir",
+            managed,
+            "--app-data-dir",
+            "review"
+        ])
+    );
     assert_eq!(login_cmd["envKeys"], json!(["AGY_HOME"]));
     assert_eq!(
         login_cmd["env"]["AGY_HOME"],
@@ -719,6 +740,7 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
         active_env["env"]["AGY_HOME"],
         agy_isolated.display().to_string()
     );
+    assert_eq!(active_env["env"]["HOME"], dir);
     assert_eq!(active_env["legacyFallbackUsed"], false);
 
     let (st, sess_resp) = http_req(
@@ -752,6 +774,7 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     assert_eq!(ready["type"], "pty.ready");
     assert_eq!(ready["accountId"], "agy-isolated");
     assert_eq!(ready["env"]["AGY_HOME"], agy_isolated.display().to_string());
+    assert_eq!(ready["env"]["HOME"], dir);
     let _ = pty_ws.close(None).await;
 
     srv.shutdown().await;
@@ -835,7 +858,24 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(login_cmd["accountId"], id);
-        assert_eq!(login_cmd["command"], expected_cmd);
+        if provider == "agy" {
+            assert_eq!(login_cmd["env"]["HOME"], expected_abs_str);
+            assert_eq!(
+                login_cmd["argv"][4],
+                af_desk_server::agy_account::isolated_acp_home(&expected_abs)
+                    .unwrap()
+                    .display()
+                    .to_string()
+            );
+            assert!(
+                login_cmd["command"]
+                    .as_str()
+                    .unwrap()
+                    .contains("agy acp --login --gemini-dir")
+            );
+        } else {
+            assert_eq!(login_cmd["command"], expected_cmd);
+        }
         assert_eq!(login_cmd["envKeys"], json!([env_key]));
         assert_eq!(login_cmd["env"][env_key], expected_abs_str);
         assert_eq!(login_cmd["cwd"], expected_abs_str);
