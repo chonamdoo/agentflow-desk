@@ -567,3 +567,33 @@ test("device revocation yields a real 401 and reauthentication instead of offlin
     await proxy.close();
   }
 });
+test("search dialog can find a provider beyond the first page and open its result by keyboard", async ({
+  page,
+  desk,
+}) => {
+  const { api, create, project, message, server } = desk;
+  await api("PATCH", "/settings", { appearance: { language: "ko" } });
+  const olderId = await create(project.id, "agent", "older-session", "claude");
+  await message("older861 filter861", olderId);
+  for (let i = 0; i < 50; i++) await message(`filter861 result ${i}`);
+  await page.goto(server.launchUrl);
+  await page.getByRole("button", { name: "최근 대화", exact: true }).click();
+  await page.getByRole("button", { name: "전체 검색", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "전체 대화 기록 검색" });
+  const field = dialog.getByRole("searchbox");
+  const rows = dialog.getByTestId("search-results-list").getByRole("link");
+  await field.fill("filter861");
+  await expect(rows).toHaveCount(50);
+  await dialog.getByRole("combobox", { name: "프로바이더" }).click();
+  await page.getByRole("option", { name: /claude/i }).click();
+  await expect(rows).toHaveCount(0);
+  await expect(dialog.getByText(/불러온 결과만/)).toBeVisible();
+  await expect(dialog.getByText("일치하는 결과 없음")).toHaveCount(0);
+  await dialog.getByRole("button", { name: /더 불러오기|이전/ }).click();
+  await expect(rows).toHaveCount(1);
+  await field.press("ArrowDown");
+  await expect(rows.first()).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(new RegExp(`/sessions/${olderId}`));
+  await expect(dialog).toHaveCount(0);
+});
