@@ -456,7 +456,7 @@ pub fn run() {
             ));
             let entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
             let entity_slot_init = Arc::clone(&entity_slot);
-            let _app_handle = cx
+            let app_handle = cx
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(window_bounds),
@@ -488,6 +488,7 @@ pub fn run() {
                     },
                 )
                 .expect("open hidden DeskApp window");
+            let window: gpui::AnyWindowHandle = app_handle.into();
             let app_entity = entity_slot
                 .lock()
                 .expect("entity_slot")
@@ -619,6 +620,9 @@ pub fn run() {
                 assert_eq!(after.side_effects, 0);
                 eprintln!("C22_STEP3_RESTART_KEEPS_PARENT_SIBLINGS_AND_RESULT_VERIFIED");
 
+                verify_short_window(cx, window, &app_entity, &sid).await;
+                eprintln!("C22_STEP4_SHORT_WINDOW_WITH_PENDING_APPROVALS_VERIFIED");
+
                 journey.cleanup();
                 journey_completed_app.store(true, Ordering::SeqCst);
                 eprintln!("C22_SUBAGENT_REAL_SERVER_JOURNEY: PASSED");
@@ -633,4 +637,99 @@ pub fn run() {
         journey_completed.load(Ordering::SeqCst),
         "GPUI Application::run exited before C22 journey completed"
     );
+}
+
+async fn verify_short_window(
+    cx: &mut AsyncApp,
+    window: gpui::AnyWindowHandle,
+    app: &Entity<DeskApp>,
+    sid: &str,
+) {
+    use crate::inbox_pane::InboxItemView;
+    use crate::theme::ThemeMode;
+
+    let target = size(px(640.0), px(640.0));
+    window.update(cx, |_, win, _| win.resize(target)).unwrap();
+    wait_for(cx, "short window", Duration::from_secs(5), |cx| {
+        window
+            .update(cx, |_, win, _| win.viewport_size() == target)
+            .unwrap()
+    })
+    .await;
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            let mut projection = pane.subagent_coordinator().unwrap().projection().clone();
+            for i in 2..6 {
+                let mut child = projection.children[0].clone();
+                child.child_thread_id = format!("child-{i}");
+                child.item_id = format!("item-{i}");
+                child.title = format!("하위 작업 {i}");
+                projection.children.push(child);
+            }
+            pane.set_subagents(sid, projection, LiveStreamSupport::Supported);
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+    })
+    .unwrap();
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        for count in [0, 4] {
+            probe.lock().unwrap().clear();
+            app.update(cx, |app, cx| {
+                app.set_theme_mode(mode, cx);
+                app.thread_pane.update(cx, |pane, cx| {
+                    pane.pending_approvals = (0..count)
+                        .map(|i| InboxItemView {
+                            id: format!("approval-{i}"),
+                            kind: "approval".into(),
+                            status: "open".into(),
+                            priority: "high".into(),
+                            title: "파일 수정 확인".into(),
+                            body: "수정을 승인할까요?".into(),
+                            project_id: None,
+                            session_id: Some(sid.into()),
+                            request_id: Some(format!("req-{i}")),
+                        })
+                        .collect();
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            window
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                    let pane = app.read(cx).thread_pane.read(cx);
+                    let map = probe.lock().unwrap();
+                    let list = map["thread-list"];
+                    let card = map["thread-composer-card"];
+                    let send = map["thread-send-btn"];
+                    let panel = pane.subagent_scroll_handle.clone();
+                    let pixel = px(1.0 / window.scale_factor());
+                    assert!(
+                        card.bottom() <= window.viewport_size().height,
+                        "{mode:?} approvals={count} card={card:?}"
+                    );
+                    assert!(send.bottom() <= card.bottom());
+                    assert!(list.size.height >= px(crate::theme::type_scale::LH_UI));
+                    assert!(panel.bounds().size.height >= px(crate::theme::type_scale::LH_UI));
+                    assert!(panel.bounds().bottom() <= list.top() + pixel);
+                    assert!(panel.max_offset().height > px(0.0));
+                    if count > 0 {
+                        let approvals = &pane.approvals_scroll_handle;
+                        assert!(approvals.max_offset().height > px(0.0));
+                        assert!(list.bottom() <= approvals.bounds().top() + pixel);
+                        assert!(approvals.bounds().bottom() <= card.top());
+                    }
+                    drop(map);
+                    panel.set_offset(Point::new(px(0.0), -panel.max_offset().height));
+                    window.draw(cx).clear();
+                    assert!(panel.offset().y.abs() + pixel >= panel.max_offset().height);
+                    assert_eq!(probe.lock().unwrap()["thread-composer-card"], card);
+                    panel.set_offset(Point::default());
+                })
+                .unwrap();
+        }
+    }
 }

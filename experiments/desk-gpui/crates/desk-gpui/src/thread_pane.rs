@@ -8,7 +8,7 @@ pub mod slash_commands;
 mod turn_diff;
 use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
-    render_note_panel, render_ui_title_semibold, render_wrap_row_between,
+    render_fill_column_clip, render_note_panel, render_ui_title_semibold, render_wrap_row_between,
     render_wrap_row_between_fit, render_wrap_row_between_tight_clamped,
 };
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
@@ -2000,6 +2000,7 @@ pub struct ThreadPane {
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
+    pub(crate) subagent_scroll_handle: ScrollHandle,
     on_stop_subagent: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub work_items: Vec<SessionWorkItem>,
     work_items_session_id: Option<String>,
@@ -2100,6 +2101,7 @@ impl ThreadPane {
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             subagents: None,
+            subagent_scroll_handle: ScrollHandle::new(),
             on_stop_subagent: None,
             unread_message_id: None,
             composer_tools_open: false,
@@ -3274,6 +3276,7 @@ impl ThreadPane {
                 coord.reconcile_projection(projection);
             }
             _ => {
+                self.subagent_scroll_handle = ScrollHandle::new();
                 self.subagents = Some(SubagentControlCoordinator::from_projection(projection));
             }
         }
@@ -7170,14 +7173,6 @@ impl Render for ThreadPane {
             root = root.child(work_items_bar);
         }
 
-        if let Some(panel) = self.render_subagent_panel(palette, cx) {
-            root = root.child(
-                centered_reading_row(div().w_full().mt(px(space::S2U)).child(panel))
-                    .id("thread-subagent-panel")
-                    .flex_shrink_0(),
-            );
-        }
-
         let now_ms = thread_now_epoch_ms();
         if !self.is_session_archived()
             && let Some(recovery) = self.recovery.resumable_session.clone()
@@ -7308,13 +7303,13 @@ impl Render for ThreadPane {
                 )
         } else {
             let pane_entity = cx.entity().clone();
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .w_full()
-                .min_h_0()
-                .overflow_hidden()
+            let (top, bottom) =
+                if self.visible_subagents().is_some() && !self.pending_approvals.is_empty() {
+                    (space::S1U, space::S1U)
+                } else {
+                    (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
+                };
+            render_fill_column_clip()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -7495,8 +7490,8 @@ impl Render for ThreadPane {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pt(px(space::S4U))
-                    .pb(px(spacing::CHAT_TAIL_BREATHING_PX)),
+                    .pt(px(top))
+                    .pb(px(bottom)),
                 )
                 .when(show_jump, |body| {
                     body.child(
@@ -7541,10 +7536,32 @@ impl Render for ThreadPane {
                 })
         };
 
-        let mut root = if show_starter_surface {
-            root
+        let (subagent_layout, mut root) = if show_starter_surface {
+            (None, root)
+        } else if let Some(panel) = self.render_subagent_panel(palette, cx) {
+            let tasks = div()
+                .id("thread-subagent-panel")
+                .block()
+                .w_full()
+                .flex_shrink_0()
+                .max_h(gpui::relative(spacing::SUBAGENT_LIST_FRACTION))
+                .track_scroll(&self.subagent_scroll_handle)
+                .overflow_y_scroll()
+                .child(centered_reading_row(
+                    div().w_full().mt(px(space::S2U)).child(panel),
+                ));
+            let conversation = render_fill_column_clip().child(tasks).child(body);
+            let actions = div()
+                .id("thread-subagent-actions")
+                .block()
+                .w_full()
+                .flex_shrink_0()
+                .max_h(gpui::relative(spacing::THREAD_ACTIONS_FRACTION))
+                .track_scroll(&self.approvals_scroll_handle)
+                .overflow_y_scroll();
+            (Some((root, conversation)), actions)
         } else {
-            root.child(body)
+            (None, root.child(body))
         };
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
             let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
@@ -8122,10 +8139,12 @@ impl Render for ThreadPane {
                 let pending_scroll = div()
                     .id("thread-pending-approvals-scroll")
                     .block()
-                    .track_scroll(&self.approvals_scroll_handle)
                     .w_full()
-                    .max_h(px(dim::legacy::D220))
-                    .overflow_y_scroll()
+                    .when(subagent_layout.is_none(), |list| {
+                        list.track_scroll(&self.approvals_scroll_handle)
+                            .max_h(px(dim::legacy::D220))
+                            .overflow_y_scroll()
+                    })
                     .child(pending_col);
                 approvals_col = approvals_col.child(pending_scroll);
             }
@@ -8138,6 +8157,12 @@ impl Render for ThreadPane {
                     .child(centered_reading_row(approvals_col)),
             );
         }
+
+        let mut root = if let Some((outer, conversation)) = subagent_layout {
+            outer.child(render_fill_column_clip().child(conversation).child(root))
+        } else {
+            root
+        };
 
         let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         let compact_dismissed = self.session_id.as_deref().is_some_and(|sid| {
