@@ -14,7 +14,7 @@ use crate::routes_wave0::json_response_opts;
 pub async fn handle(
     path: &str,
     ctx: &Batch1Context<'_>,
-    setup: &crate::setup_status::SetupStatusCache,
+    setup: &std::sync::Arc<crate::setup_status::SetupStatusCache>,
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/usage/report" {
         let q = parse_query_map(ctx.raw_query);
@@ -184,14 +184,16 @@ pub async fn handle(
     }
 
     if path == "/usage/limits" {
-        let observation =
-            crate::providers::agy_usage_probe::host_usage_for_limits(ctx.data_dir, setup);
+        let data_dir = ctx.data_dir.to_owned();
+        let setup = std::sync::Arc::clone(setup);
         let res = run_db(ctx.db, move |db| {
-            let mut limits = db.usage_limits()?;
-            if let Some(observation) = observation {
+            let (mut limits, accounts) = db.usage_limits_with_accounts()?;
+            if let Some(observation) =
+                crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir, &setup)
+            {
                 crate::providers::agy_usage_probe::append_host_usage(&mut limits, db, observation);
             }
-            Ok(limits)
+            Ok(super::usage_summary::response(limits, accounts, &data_dir))
         })
         .await;
         return Some(match res {

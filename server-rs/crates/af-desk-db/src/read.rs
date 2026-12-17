@@ -2766,6 +2766,12 @@ impl DeskDb {
     }
 
     pub fn usage_limits(&self) -> Result<RateLimitsResponse, DbError> {
+        self.usage_limits_with_accounts().map(|(limits, _)| limits)
+    }
+
+    pub fn usage_limits_with_accounts(
+        &self,
+    ) -> Result<(RateLimitsResponse, Vec<UsageAccount>), DbError> {
         let now_ms = Utc::now().timestamp_millis();
         let warn_percent = self
             .data_dir()
@@ -2776,6 +2782,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let ProviderAccountMetadata {
                 labels: account_labels,
+                accounts,
                 mut billing,
             } = load_provider_account_metadata(conn)?;
             let mut stmt = conn.prepare(
@@ -2836,11 +2843,11 @@ impl DeskDb {
                     .or_insert_with(|| "unknown".to_string());
                 windows.push(record);
             }
-            Ok(RateLimitsResponse {
+            Ok((RateLimitsResponse {
                 windows,
                 warn_percent,
                 billing,
-            })
+            }, accounts))
         })
     }
 
@@ -4616,16 +4623,26 @@ fn compute_previous_totals(
     Ok(totals)
 }
 
+pub struct UsageAccount {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub auth_mode: String,
+    pub active: bool,
+}
+
 struct ProviderAccountMetadata {
+    accounts: Vec<UsageAccount>,
     labels: HashMap<String, String>,
     billing: BTreeMap<String, String>,
 }
 
 fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMetadata, DbError> {
+    let mut accounts = Vec::new();
     let mut labels = HashMap::new();
     let mut billing: BTreeMap<String, String> = BTreeMap::new();
     let mut stmt =
-        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled FROM provider_accounts")?;
+        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled, archived_at IS NULL FROM provider_accounts ORDER BY priority, created_at, id")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -4633,10 +4650,18 @@ fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMe
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, i64>(4)?,
+            r.get::<_, bool>(5)?,
         ))
     })?;
     for row in rows {
-        let (id, provider_kind, label, auth_mode, enabled) = row?;
+        let (id, provider_kind, label, auth_mode, enabled, current) = row?;
+        accounts.push(UsageAccount {
+            id: id.clone(),
+            provider: normalize_provider_id(&provider_kind.to_ascii_lowercase()).to_owned(),
+            label: label.trim().to_string(),
+            auth_mode: auth_mode.clone(),
+            active: enabled != 0 && current,
+        });
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             labels.insert(id, trimmed_label.to_string());
@@ -4661,7 +4686,11 @@ fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMe
             })
             .or_insert_with(|| mode.to_string());
     }
-    Ok(ProviderAccountMetadata { labels, billing })
+    Ok(ProviderAccountMetadata {
+        accounts,
+        labels,
+        billing,
+    })
 }
 
 fn sanitize_github_pr_ref(raw: Option<String>) -> Option<Value> {

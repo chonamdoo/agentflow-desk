@@ -137,7 +137,10 @@ const swiftShell = [
   "import CoreGraphics", "", "enum GeneratedAgentFlowShell {",
   ...["dark", "light"].flatMap(theme => [
     swiftColor(theme, "Drawer", "sidebar"),
-    swiftColor(theme, "Canvas", "canvas")
+    swiftColor(theme, "Canvas", "canvas"),
+    swiftColor(theme, "MintSoft", "mintSoft"),
+    swiftColor(theme, "MintInk", "mintInk"),
+    swiftColor(theme, "QuietInk", "fg2")
   ]),
   swiftRGBA("drawerShadow", shadowBytes), ...shellKeys.map(swiftSize), "}", ""
 ].join("\n");

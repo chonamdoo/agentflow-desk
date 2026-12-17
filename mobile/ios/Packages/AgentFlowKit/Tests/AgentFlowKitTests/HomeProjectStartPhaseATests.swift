@@ -26,7 +26,11 @@ final class HomeProjectStartPhaseATests: XCTestCase {
         let items = HomeStarterItem.defaultItems
         XCTAssertEqual(items.count, 3)
         XCTAssertEqual(items.map(\.title), ["글 다듬기", "할 일 정리하기", "프로젝트 이어가기"])
-        XCTAssertEqual(items.map(\.iconTone), [.accent, .done, .running])
+        for palette in [AgentFlowPalette.light, AgentFlowPalette.dark] {
+            let tiles = items.map { $0.iconTone.colors(in: palette) }
+            XCTAssertEqual(tiles.map { $0.background }, [palette.tileBg, palette.mintSoft, palette.s2])
+            XCTAssertEqual(tiles.map { $0.foreground }, [palette.tileFg, palette.mintInk, palette.quietInk])
+        }
         if case .fillPrompt(let writePrompt) = items[0].action {
             XCTAssertFalse(writePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             XCTAssertFalse(writePrompt.hasSuffix("\n"))

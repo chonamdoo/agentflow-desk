@@ -471,9 +471,13 @@ impl StructuredCheckpoint {
         if max_bytes == 0 {
             return RedactedText::redact("");
         }
+        let full = RedactedText::redact(&self.render_raw(false));
+        if full.len() <= max_bytes {
+            return full;
+        }
         let mut working = self.clone();
         loop {
-            let redacted = RedactedText::redact(&working.render_raw());
+            let redacted = RedactedText::redact(&working.render_raw(true));
             if redacted.len() <= max_bytes {
                 return redacted;
             }
@@ -484,7 +488,7 @@ impl StructuredCheckpoint {
         }
     }
 
-    fn render_raw(&self) -> String {
+    fn render_raw(&self, compact: bool) -> String {
         let mut out = String::new();
         out.push_str(STRUCTURED_CHECKPOINT_FORMAT_VERSION);
         out.push('\n');
@@ -492,29 +496,38 @@ impl StructuredCheckpoint {
         let prefix_val = self.static_prefix_sha256.as_deref().unwrap_or("none");
         out.push_str(&format!("static_prefix_sha256: {prefix_val}\n"));
 
-        write_section(&mut out, SECTION_GOAL, &self.goal);
+        write_section(&mut out, SECTION_GOAL, &self.goal, compact);
         write_section(
             &mut out,
             SECTION_CONSTRAINTS_DECISIONS,
             &self.constraints_and_decisions,
+            compact,
         );
         write_section(
             &mut out,
             SECTION_CURRENT_STATE_EVIDENCE,
             &self.current_state_and_evidence,
+            compact,
         );
         write_section(
             &mut out,
             SECTION_OPEN_RISKS_NEXT_STEPS,
             &self.open_risks_and_next_steps,
+            compact,
         );
         write_section(
             &mut out,
             SECTION_FILE_IDENTIFIER_ANCHORS,
             &self.file_and_identifier_anchors,
+            compact,
         );
         if !self.earlier_summary.is_empty() {
-            write_section(&mut out, SECTION_EARLIER_SUMMARY, &self.earlier_summary);
+            write_section(
+                &mut out,
+                SECTION_EARLIER_SUMMARY,
+                &self.earlier_summary,
+                compact,
+            );
         }
         out.trim_end().to_string()
     }
@@ -1144,6 +1157,22 @@ fn enforce_section_caps(cp: &mut StructuredCheckpoint) {
     }
 }
 
+fn is_user_correction(line: &str) -> bool {
+    let Some((seq, text)) = line
+        .strip_prefix("[user #")
+        .and_then(|rest| rest.split_once("] "))
+    else {
+        return false;
+    };
+    let marker = text
+        .split([' ', '.', ':', '!', '。', '：', ','])
+        .next()
+        .unwrap_or_default();
+    seq.parse::<i64>().is_ok()
+        && (matches!(marker, "정정" | "정정할게" | "정정할게요" | "정정합니다")
+            || text.to_ascii_lowercase().starts_with("correction:"))
+}
+
 fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
     if !cp.earlier_summary.is_empty() {
         cp.earlier_summary.remove(0);
@@ -1163,6 +1192,14 @@ fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
         .position(|anchor| !looks_like_file_line_anchor(anchor))
     {
         cp.file_and_identifier_anchors.remove(pos);
+        return true;
+    }
+    if let Some(pos) = cp
+        .current_state_and_evidence
+        .iter()
+        .position(|line| !line.starts_with("[failure #") && !is_user_correction(line))
+    {
+        cp.current_state_and_evidence.remove(pos);
         return true;
     }
     if let Some(pos) = cp
@@ -1200,11 +1237,13 @@ fn evict_lowest_priority_entry(cp: &mut StructuredCheckpoint) -> bool {
     false
 }
 
-fn write_section(out: &mut String, heading: &str, entries: &[String]) {
-    out.push('\n');
+fn write_section(out: &mut String, heading: &str, entries: &[String], compact: bool) {
+    if !compact {
+        out.push('\n');
+    }
     out.push_str(heading);
     out.push('\n');
-    if entries.is_empty() {
+    if entries.is_empty() && !compact {
         out.push_str("- (none)\n");
         return;
     }

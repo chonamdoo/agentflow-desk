@@ -3,8 +3,14 @@ import CoreGraphics
 enum GeneratedAgentFlowShell {
     static let darkDrawer: (UInt8, UInt8, UInt8, UInt8) = (22, 28, 38, 255)
     static let darkCanvas: (UInt8, UInt8, UInt8, UInt8) = (16, 20, 28, 255)
+    static let darkMintSoft: (UInt8, UInt8, UInt8, UInt8) = (19, 61, 57, 255)
+    static let darkMintInk: (UInt8, UInt8, UInt8, UInt8) = (124, 231, 207, 255)
+    static let darkQuietInk: (UInt8, UInt8, UInt8, UInt8) = (214, 223, 237, 255)
     static let lightDrawer: (UInt8, UInt8, UInt8, UInt8) = (246, 248, 251, 255)
     static let lightCanvas: (UInt8, UInt8, UInt8, UInt8) = (255, 255, 255, 255)
+    static let lightMintSoft: (UInt8, UInt8, UInt8, UInt8) = (222, 247, 240, 255)
+    static let lightMintInk: (UInt8, UInt8, UInt8, UInt8) = (8, 104, 91, 255)
+    static let lightQuietInk: (UInt8, UInt8, UInt8, UInt8) = (52, 67, 91, 255)
     static let drawerShadow: (UInt8, UInt8, UInt8, UInt8) = (6, 23, 49, 34)
     static let tabletMinWidth: CGFloat = 600
     static let tabHeight: CGFloat = 49

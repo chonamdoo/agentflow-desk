@@ -198,18 +198,18 @@ struct HomeStartSection: View {
             if showStarters {
                 VStack(spacing: AgentFlowSpace.u2) {
                     ForEach(items) { item in
-                        let iconTint = starterTintColor(for: item.iconTone, palette: palette)
+                        let tile = item.iconTone.colors(in: palette)
                         Button {
                             onSelectStarter(item)
                         } label: {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                    .fill(iconTint.opacity(isDark ? 0.14 : 0.12))
+                                    .fill(tile.background)
                                     .frame(width: AgentFlowComponentSize.avatarMd, height: AgentFlowComponentSize.avatarMd)
                                     .overlay {
                                         Image(systemName: item.systemImage)
                                             .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
-                                            .foregroundStyle(iconTint)
+                                            .foregroundStyle(tile.foreground)
                                     }
                                     .accessibilityHidden(true)
                                 Text(item.title)
@@ -241,17 +241,21 @@ struct HomeStartSection: View {
         }
         .frame(maxWidth: .infinity)
     }
+}
 
-    private func starterTintColor(for tone: HomeStarterItem.IconTone, palette: AgentFlowPalette) -> Color {
-        switch tone {
+extension HomeStarterItem.IconTone {
+    func colors(in palette: AgentFlowPalette) -> (background: Color, foreground: Color) {
+        switch self {
         case .accent:
-            return palette.accent
+            return (palette.tileBg, palette.tileFg)
         case .done:
-            return palette.done
+            return (palette.mintSoft, palette.mintInk)
+        case .neutral:
+            return (palette.s2, palette.quietInk)
         case .running:
-            return palette.running
+            return (palette.s2, palette.running)
         case .ember:
-            return palette.ember
+            return (palette.s2, palette.ember)
         }
     }
 }

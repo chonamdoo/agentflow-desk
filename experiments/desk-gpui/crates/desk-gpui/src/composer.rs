@@ -1930,6 +1930,7 @@ pub(crate) fn composer_probe_id(card: &impl gpui::Element) -> Option<&'static st
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ComposerLayout {
     pub full: bool,
+    pub inline_tools: bool,
     pub percent: bool,
     pub model: bool,
 }
@@ -1945,6 +1946,7 @@ impl ComposerLayout {
     pub fn for_width(width: f32) -> Self {
         Self {
             full: width >= layout::FULL,
+            inline_tools: width >= layout::INLINE_TOOLS,
             percent: width >= layout::PERCENT,
             model: width >= layout::MODEL,
         }
@@ -1961,7 +1963,6 @@ impl ComposerLayout {
             .min_w(px(0.))
             .max_w_full()
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(if self.full {
@@ -1970,12 +1971,70 @@ impl ComposerLayout {
                 space::S0_5U
             }))
     }
+    pub fn extras(self, folded: bool) -> Div {
+        div()
+            .min_w_0()
+            .max_w_full()
+            .flex()
+            .items_center()
+            .gap(px(layout::ACTION_GAP))
+            .when(folded, |d| d.flex_wrap())
+    }
+    pub fn tools(
+        self,
+        button: impl IntoElement,
+        extras: Div,
+        folded: bool,
+        open: bool,
+        palette: &'static ThemePalette,
+        pick: Option<impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>,
+    ) -> (Div, Option<Div>) {
+        let strip = div()
+            .flex_1()
+            .min_w(px(self.button()))
+            .max_w_full()
+            .flex()
+            .items_center()
+            .gap(px(layout::ACTION_GAP))
+            .child(button);
+        if !folded {
+            return (strip.child(extras), None);
+        }
+        let tray = open.then(|| {
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(layout::INSET))
+                .pb(px(space::S1U))
+                .child(extras.when_some(pick, |d, pick| {
+                    d.child(
+                        div()
+                            .id("composer-pick-file")
+                            .tab_index(0)
+                            .rounded(px(radius::MD))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .bg(rgb(palette.s2))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(Hsla::transparent_black())
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .cursor_pointer()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .whitespace_nowrap()
+                            .on_click(pick)
+                            .child("파일 추가"),
+                    )
+                }))
+        });
+        (strip, tray)
+    }
     pub fn toolbar(self) -> Div {
         div()
             .w_full()
             .min_w(px(0.))
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(if self.full { space::S2U } else { space::S0_5U }))
@@ -2021,6 +2080,10 @@ impl ComposerLayout {
         );
         div()
             .id("thread-context-toggle")
+            .tab_index(0)
+            .border_1()
+            .border_color(Hsla::transparent_black())
+            .focus(|s| s.border_color(rgb(palette.ring)))
             .relative()
             .child(
                 gpui::canvas(
@@ -2072,6 +2135,7 @@ impl ComposerLayout {
                             .filter(|_| display.stale || !self.percent),
                     ),
             )
+            .when(!self.full, |d| d.child("컨텍스트"))
             .when(self.percent, |d| {
                 d.child(percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%")))
             })
@@ -2388,13 +2452,35 @@ pub fn render_attachment_chips(
     Some(strip)
 }
 
+pub(crate) trait ComposerToolHost: Sized + 'static {
+    fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool;
+    fn choose_attachment(&mut self, cx: &mut Context<Self>);
+
+    fn activate_composer_tools(&mut self, folded: bool, cx: &mut Context<Self>) {
+        if !folded {
+            self.choose_attachment(cx);
+            return;
+        }
+        let open = self.prepare_tool_tray(cx);
+        *open = !*open;
+        cx.notify();
+    }
+}
+
 pub(crate) fn render_attach_button(
     id: &'static str,
     layout: ComposerLayout,
     palette: &'static ThemePalette,
     disabled: bool,
+    tray: Option<bool>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let expanded = tray == Some(true);
+    let hint = match tray {
+        Some(true) => "도구 펼쳐짐 · 닫기 (Esc)",
+        Some(false) => "도구 접힘 · 파일과 도구 열기",
+        None => "파일 추가",
+    };
     let mut btn = div()
         .id(id)
         .flex_shrink_0()
@@ -2403,19 +2489,26 @@ pub(crate) fn render_attach_button(
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line))
+        .when(expanded, |d| {
+            d.bg(rgb(palette.s3)).border_color(palette.active_border())
+        })
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(crate::ui_components::build_room_hint_tooltip(
-            "추가", palette,
-        ))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
         .child(icon_svg(
-            IconName::Plus,
+            if expanded {
+                IconName::Close
+            } else {
+                IconName::Plus
+            },
             component_size::ICON_LG,
             Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
         ));
     if !disabled {
         btn = btn
+            .tab_index(0)
+            .focus(|s| s.border_color(rgb(palette.ring)))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette.s3)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
