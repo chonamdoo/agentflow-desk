@@ -396,8 +396,12 @@ class StateJourneyRealServerAvdTest {
             waitForScrollableText("앱 정보", 10_000L)
             composeRule.onNode(hasText("앱 정보")).performScrollTo().assertIsDisplayed()
             composeRule.onNode(hasText("후속 제안 표시")).assertExists()
+            composeRule.waitUntil(10_000L) {
+                composeRule.onAllNodesWithTag("reply-style-unavailable").fetchSemanticsNodes().size == 1
+            }
+            composeRule.waitForIdle()
             listOf("개인 답장 예문", "예문 저장", "모두 삭제하고 철회").forEach {
-                composeRule.onAllNodesWithText(it).assertCountEquals(0)
+                composeRule.onAllNodesWithText(it, substring = true, useUnmergedTree = true).assertCountEquals(0)
             }
         }
     }
