@@ -147,6 +147,16 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       const picker = page.getByTestId("settings-section-picker");
       await picker.selectOption("providers");
       await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+      const shortcut = page
+        .getByTestId("provider-accounts-section")
+        .getByText("모델 설정", { exact: true });
+      await expect(shortcut).toBeVisible();
+      expect((await shortcut.boundingBox())?.height).toBeGreaterThanOrEqual(43.5);
+      await shortcut.tap();
+      if (await picker.locator('option[value="utility"]').count()) {
+        await page.getByRole("menuitem", { name: "이미지 생성" }).tap();
+      }
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("이미지 생성");
       await picker.selectOption("about");
       await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
 

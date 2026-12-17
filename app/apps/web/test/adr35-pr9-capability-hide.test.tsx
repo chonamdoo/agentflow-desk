@@ -839,6 +839,32 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     });
   });
 
+  it("only offers the utility model shortcut when its settings page is available", async () => {
+    useLocaleStore.getState().setLanguage("ko");
+    const disabled = makeClientWithPr9Capabilities(false);
+    const first = renderWithClient(<SettingsPage section="providers" />, disabled.client, {
+      withRouter: true,
+    });
+    await disabled.waitLoaded();
+    const direct = await screen.findByRole("link", { name: "모델 설정" });
+    expect(direct.getAttribute("href")).toBe("/settings/images");
+    expect(screen.queryByText("이미지와 보조 모델")).toBeNull();
+    first.unmount();
+
+    const enabled = makeClientWithPr9Capabilities(true);
+    renderWithClient(<SettingsPage section="providers" />, enabled.client, { withRouter: true });
+    await enabled.waitLoaded();
+    const trigger = await screen.findByRole("button", { name: "모델 설정" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    for (const [name, section] of [
+      ["이미지 생성", "images"],
+      ["유틸리티 모델", "utility"],
+    ]) {
+      const link = await screen.findByRole("menuitem", { name });
+      expect(link.getAttribute("href")).toBe(`/settings/${section}`);
+    }
+  });
+
   it("hides prFeedback row, UtilitySettings, settings rail/picker utility entry, and command palette utility entry when disabled", async () => {
     useLocaleStore.getState().setLanguage("ko");
     const disabled = makeClientWithPr9Capabilities(false);

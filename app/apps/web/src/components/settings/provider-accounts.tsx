@@ -15,6 +15,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
@@ -25,8 +31,11 @@ import {
   useProviderAccountsList,
   useProviderUsageLimits,
 } from "@/lib/api/provider-accounts-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { AddAccountDialog } from "./add-account-dialog";
-import { SettingsSection } from "./settings-ui";
+import { SettingRow, SettingsSection } from "./settings-ui";
 
 function shellQuoteEnvValue(val: string): string {
   if (val.length === 0) {
@@ -107,6 +116,57 @@ export function formatProviderAccountMutationError(error: unknown, fallback: str
       : `구독 로그인 또는 손상된 설정을 가진 봇의 소유자 전용 대화 설정 때문에 계정을 변경할 수 없습니다${botSuffix}.`;
   }
   return error instanceof Error ? error.message : fallback;
+}
+
+function ModelSettingsRow() {
+  const { t } = useI18n();
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const utility = isCapabilityAvailable(capabilities, "settings.utility_model");
+  return (
+    <SettingRow
+      label={t(utility ? "settings.providers.mediaModels" : "settings.nav.images")}
+      help={t(utility ? "settings.providers.mediaModelsHelp" : "settings.desc.images")}
+    >
+      {utility ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+            >
+              {t("settings.providers.modelSettings")}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-max">
+            {(["images", "utility"] as const).map((section) => (
+              <DropdownMenuItem
+                asChild
+                key={section}
+                className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+              >
+                <Link to="/settings/$section" params={{ section }} replace>
+                  {t(section === "images" ? "settings.nav.images" : "settings.nav.utility")}
+                </Link>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        <Button
+          asChild
+          variant="outline"
+          size="sm"
+          className="pointer-coarse:min-h-[var(--sz-control-lg)]"
+        >
+          <Link to="/settings/$section" params={{ section: "images" }} replace>
+            {t("settings.providers.modelSettings")}
+          </Link>
+        </Button>
+      )}
+    </SettingRow>
+  );
 }
 
 export function ProviderAccountsSettings() {
@@ -191,6 +251,7 @@ export function ProviderAccountsSettings() {
     <>
       <SettingsSection testId="provider-accounts-section" title="계정">
         <SubscriptionStrip bundle />
+        <ModelSettingsRow />
         <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
           <div className="flex flex-wrap items-center gap-[var(--s2u)]">
             <div className="min-w-0 flex-1">
@@ -222,7 +283,7 @@ export function ProviderAccountsSettings() {
           ) : accounts.length === 0 ? (
             <p className="text-xs text-muted-foreground">등록된 프로바이더 계정이 없습니다.</p>
           ) : (
-            <ul className="space-y-[var(--s2u)]" data-testid="provider-accounts-list">
+            <ul className="divide-y divide-line" data-testid="provider-accounts-list">
               {accounts.map((item, idx) => {
                 const { account, status } = item;
                 const quota = isBOff
@@ -232,7 +293,7 @@ export function ProviderAccountsSettings() {
                   <li
                     key={account.id}
                     data-testid={`provider-account-row-${account.id}`}
-                    className="@container/account flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-lg border border-border bg-card px-[var(--s3_5u)] py-[var(--s2_5u)]"
+                    className="@container/account flex flex-wrap items-center justify-between gap-[var(--s3u)] py-[var(--s2_5u)]"
                   >
                     <div className="flex min-w-0 flex-1 basis-full items-center gap-[var(--s3u)] @xl/account:basis-0">
                       <ProviderMark provider={account.providerKind} className="size-5 shrink-0" />
