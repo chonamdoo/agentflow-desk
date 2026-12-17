@@ -94,13 +94,19 @@ pub(super) async fn sample(
     tokio::time::timeout(Duration::from_millis(3200), async {
         let mut first: Option<(ScreencastFrame, f64)> = None;
         loop {
-            let CdpEvent::Frame(frame) = events.recv().await.map_err(|_| no_video())? else {
-                continue;
+            let frame = match events.recv().await {
+                Ok(CdpEvent::Frame(frame)) => frame,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    first = None;
+                    continue;
+                }
+                Err(_) => return Err(no_video()),
             };
             let Some(time) = frame_time(&frame, tab) else {
                 continue;
             };
-            if age(time)? > Duration::from_millis(500) {
+            if !age(time).is_ok_and(|a| a <= Duration::from_millis(500)) {
                 continue;
             }
             if let Some((ref earlier, start)) = first {
@@ -145,7 +151,13 @@ async fn request(images: &[&ScreencastFrame], previous: Option<Move>) -> Option<
     {
         return None;
     }
-    let mut content:Vec<_>=images.iter().map(|f|json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",f.media_type,f.data)}})).collect();
+    let mut content: Vec<_> = images
+        .iter()
+        .map(|frame| {
+            let url = format!("data:{};base64,{}", frame.media_type, frame.data);
+            json!({"type":"image_url","image_url":{"url":url}})
+        })
+        .collect();
     let context = if images.len() == 2 {
         "The two game frames are in time order. Compare motion and act on the second frame."
     } else {

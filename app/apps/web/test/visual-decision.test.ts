@@ -1,4 +1,4 @@
-import type { BrowserServerMessage } from "@codeden/contracts";
+import { BrowserServerMessage } from "@codeden/contracts";
 import { afterEach, expect, it, vi } from "vitest";
 import { runBoxing, runVisualDecision } from "@/components/workbench/browser/visual-decision";
 import type { BrowserChannel } from "@/lib/api/feature-apis";
@@ -251,4 +251,26 @@ it("requires a new live observation after each receipt and honours cancellation"
   f.cancel.abort();
   await expect(f.result).rejects.toMatchObject({ name: "AbortError" });
   expect(f.close).toHaveBeenCalledOnce();
+});
+
+it("requires a prediction and ordered video only for JPEG observations", () => {
+  const image = {
+    type: "decision.observed",
+    observationId,
+    tabId: "t1",
+    mediaType: "image/jpeg",
+    prediction: "jab",
+    data: "AA==",
+    validForMs: 1000,
+  };
+  const video = { from: 1, to: 1.3, ageMs: 700 };
+  expect(BrowserServerMessage.safeParse({ ...image, video }).success).toBe(true);
+  for (const invalid of [
+    image,
+    { ...image, video, prediction: undefined },
+    { ...image, video, mediaType: "image/png" },
+    { ...image, video: { ...video, to: 0.9 } },
+  ]) {
+    expect(BrowserServerMessage.safeParse(invalid).success).toBe(false);
+  }
 });

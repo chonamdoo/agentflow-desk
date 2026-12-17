@@ -179,7 +179,17 @@ impl LiveCdpClient {
                 .find(|t| t.session_id == observation.session)
                 .map(|t| t.tab_id.clone())
                 .ok_or_else(stale)?;
-            let (first, last) = boxing::sample(self, &tab).await?;
+            let visibility = |enabled: bool| {
+                self.send(
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({"enabled":enabled}),
+                    Some(observation.session.clone()),
+                )
+            };
+            visibility(true).await?;
+            let pair = boxing::sample(self, &tab).await;
+            visibility(false).await?;
+            let (first, last) = pair?;
             let age = boxing::age(last.metadata.timestamp.ok_or_else(stale)?)?;
             observation.started = Instant::now().checked_sub(age).ok_or_else(stale)?;
             observation.freshness = Duration::from_millis(2200);
@@ -192,7 +202,14 @@ impl LiveCdpClient {
         observation.digest = Sha256::digest(frame.data.as_bytes()).into();
         if matches!(mode, Some("local" | "live")) {
             let images: Vec<_> = prior.iter().chain(std::iter::once(&frame)).collect();
-            observation.prediction = Some(boxing::infer(&images, previous).await?);
+            let remaining = observation
+                .freshness
+                .saturating_sub(observation.started.elapsed());
+            observation.prediction = Some(
+                tokio::time::timeout(remaining, boxing::infer(&images, previous))
+                    .await
+                    .map_err(|_| stale())??,
+            );
             observation.check(&*self.shared.lock().await)?;
         }
         let mut result = json!({"type":"decision.observed","observationId":observation.id,

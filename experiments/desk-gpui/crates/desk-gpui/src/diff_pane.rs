@@ -235,6 +235,7 @@ pub struct DiffPane {
     pub browser: Entity<QaBrowserPanel>,
     pub workbench_git: Entity<WorkbenchGitPane>,
     workbench_git_dirty: bool,
+    live_enabled: bool,
     live_runtime: Option<Arc<tokio::runtime::Runtime>>,
     live_stop: Option<tokio::sync::oneshot::Sender<()>>,
     live_serial: u64,
@@ -320,6 +321,7 @@ impl DiffPane {
             browser,
             workbench_git,
             workbench_git_dirty: false,
+            live_enabled: std::env::var_os("AFDESK_BOXING_URL").is_some(),
             live_runtime: None,
             live_stop: None,
             live_serial: 0,
@@ -682,7 +684,14 @@ impl DiffPane {
         client: Option<desk_protocol::DeskClient>,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_live();
+        if !self
+            .workbench_client
+            .as_ref()
+            .zip(client.as_ref())
+            .is_some_and(|(old, new)| old.gate().same_connection(new.gate()))
+        {
+            self.cancel_live();
+        }
         self.workbench_client = client;
         self.sync_workbench_git(cx);
     }
@@ -737,22 +746,32 @@ impl DiffPane {
         let serial = self.live_serial;
         let (stop, cancelled) = tokio::sync::oneshot::channel();
         let (done, result) = tokio::sync::oneshot::channel();
+        let (progress, mut steps) = tokio::sync::mpsc::channel(8);
         self.live_stop = Some(stop);
         runtime.spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancelled => (),
-                count = client.play_live_game(&session, |_| {}) => { let _ = done.send(count); }
+                count = client.play_live_game(&session, |event| { let _ = progress.try_send(event); }) => { let _ = done.send(count); }
             }
         });
         cx.spawn(async move |this, cx| {
+            while let Some(step) = steps.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.live_serial == serial {
+                        this.live_status =
+                            format!(" · {}/8 · 입력 {}회", step["step"], step["sent"]);
+                        cx.notify();
+                    }
+                });
+            }
             let status = result.await.unwrap_or(Err("disconnected"));
             let _ = this.update(cx, |this, cx| {
                 if this.live_serial == serial {
                     this.live_stop.take();
                     this.live_status = match status {
                         Ok(n) => format!(" · 입력 {n}회"),
-                        Err(e) => format!(" · 중단 {e}"),
+                        Err(e) => format!("{} · 중단 {e}", this.live_status),
                     };
                     cx.notify();
                 }
@@ -768,13 +787,11 @@ impl DiffPane {
     ) -> Option<gpui::Stateful<gpui::Div>> {
         self.session_id.as_ref()?;
         self.live_runtime.as_ref()?;
-        if self.workbench_client.as_ref()?.config().is_remote_attach()
-            || std::env::var_os("AFDESK_BOXING_URL").is_none()
-        {
+        if self.workbench_client.as_ref()?.config().is_remote_attach() || !self.live_enabled {
             return None;
         }
         let label = if self.live_stop.is_some() {
-            "세션 복싱 입력 취소".to_owned()
+            format!("세션 복싱 입력 취소{}", self.live_status)
         } else {
             format!("세션 복싱 영상 제어 · 최대 8회{}", self.live_status)
         };

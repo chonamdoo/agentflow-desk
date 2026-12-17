@@ -162,7 +162,7 @@ export function VisualDecisionPanel({
       const reason = error instanceof Error ? error.message : "";
       if (game) {
         if (reason === "video_unavailable") {
-          setStatus(ko ? "새 영상 프레임 대기 시간 초과" : "Fresh video frames unavailable");
+          setStatus(ko ? "새 영상 프레임을 확인할 수 없습니다" : "Fresh video frames unavailable");
           return;
         }
         if (reason === "game_inactive") {
