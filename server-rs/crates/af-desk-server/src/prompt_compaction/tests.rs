@@ -1481,3 +1481,117 @@ fn clipped_json_does_not_erase_prior_goal_across_compaction() {
         assert!(body.len() <= CONVERSATION_SUMMARY_MAX_BYTES);
     }
 }
+
+#[test]
+fn repeated_compaction_keeps_decision_reasons_and_refreshes_pending_approval() {
+    let db = short_conversation_with_approval();
+    let load = || super::load_live_open_item_refs(&db, "bot-recent-open", "conv-short", 4).unwrap();
+    let old = load();
+    let keep = "Constraint: Keep key K because old saves depend on it";
+    let reject = "Constraint: Do not retry migration M because legacy readers fail";
+    let paired = |summary: &str| {
+        let entries = parse_structured_checkpoint(summary).constraints_and_decisions;
+        [keep, reject]
+            .iter()
+            .all(|pair| entries.iter().any(|entry| entry.contains(pair)))
+    };
+    let message = |seq, role: &str, content: &str| CompactionMessage {
+        seq,
+        role: role.to_owned(),
+        content: content.to_owned(),
+        tool_events: vec![],
+    };
+    let mut messages = vec![message(1, "user", keep), message(2, "user", reject)];
+    messages.push(message(
+        3,
+        "assistant",
+        &json!({"password":"private-sample-value"}).to_string(),
+    ));
+    for (seq, role, kind, has_result) in [
+        (4, "assistant", "tool_use", false),
+        (5, "tool", "tool_result", true),
+    ] {
+        let mut item = message(seq, role, "이전 저장 키 검사");
+        item.tool_events.push(CompactionToolEvent {
+            call_id: Some("read_key".into()),
+            kind: kind.into(),
+            tool_name: "read_file".into(),
+            status: if has_result { "succeeded" } else { "pending" }.into(),
+            error_code: None,
+            file_location: None,
+            has_result,
+        });
+        messages.push(item);
+    }
+    assert_eq!(adjust_cutoff_for_tool_pair_boundary(&messages, 5), 4);
+    for seq in 6..100 {
+        messages.push(message(
+            seq,
+            "assistant",
+            &format!("기록 {seq} {}", "다음 작업 ".repeat(16)),
+        ));
+    }
+    let first = compact_structured_checkpoint(None, &messages, None, 8192).render_bounded(8192);
+    assert!(paired(&first));
+    assert!(!first.contains("private-sample-value"));
+    assert!(!paired(
+        &first.replace(" because old saves depend on it", "")
+    ));
+    assert!(!paired(
+        &first
+            .replace("old saves depend on it", "TEMP_REASON")
+            .replace("legacy readers fail", "old saves depend on it")
+            .replace("TEMP_REASON", "legacy readers fail")
+    ));
+    db.with_conn(|conn| {
+        conn.execute("UPDATE bot_approvals SET status='approved' WHERE approval_id='appr-recent-3'",[])?;
+        conn.execute("INSERT INTO bot_approvals (approval_id,bot_id,run_id,action_id,action_class,reversible,tainted,payload_sha256,policy_epoch,status,created_at,expires_at)
+            SELECT 'appr-new',bot_id,run_id,'act-new',action_class,reversible,tainted,payload_sha256,policy_epoch,'pending',1003,expires_at FROM bot_approvals WHERE approval_id='appr-recent-3'",[])?;
+        conn.execute("INSERT INTO bot_chat_messages (message_id,conversation_id,bot_id,seq,role,content,linked_approval_id,created_at)
+            VALUES ('sm-new','conv-short','bot-recent-open',3,'assistant','PRIVATE_BODY','appr-new',1003)",[])?;
+        Ok(())
+    }).unwrap();
+    let next = compact_structured_checkpoint(
+        Some(&first),
+        &[message(100, "assistant", "작업이 끝났습니다")],
+        None,
+        8192,
+    );
+    let second = next.render_bounded(8192);
+    assert!(paired(&second));
+    let fresh = load();
+    let check = |items: &[LiveOpenItemRef], summary: &str| {
+        let handoff = render_handoff_summary_block(items, summary);
+        handoff.contains("approval appr-new (msg #3): state=pending")
+            && handoff.contains("approval appr-recent-3 (msg #2): state=approved")
+            && handoff.matches("state=pending").count() == 1
+            && !handoff.contains("PRIVATE_BODY")
+    };
+    assert_eq!(old.len(), 1);
+    assert_eq!(fresh.len(), 2);
+    assert!(!check(&old, &first));
+    let mut stale = fresh.clone();
+    stale.extend(old);
+    assert!(!check(&stale, &second));
+    assert!(check(&fresh, &first));
+    assert!(check(&fresh, &second));
+    let inside_korean = second
+        .char_indices()
+        .find(|(_, c)| ('가'..='힣').contains(c))
+        .expect("Korean checkpoint text")
+        .0
+        + 1;
+    assert!(!second.is_char_boundary(inside_korean));
+    for limit in [0, 1, 127, 255, 511, inside_korean, 8192] {
+        let bounded = next.render_bounded(limit);
+        assert!(!bounded.contains("private-sample-value"));
+        assert!(bounded.len() <= limit);
+        assert!(inspect_text_clean(&bounded).is_ok());
+    }
+    eprintln!(
+        "bytes {} -> {} -> {}, K/old saves + !M/legacy readers, pending X -> Y, rejected missing/swapped/stale",
+        messages.iter().map(|m| m.content.len()).sum::<usize>(),
+        first.len(),
+        second.len()
+    );
+}
