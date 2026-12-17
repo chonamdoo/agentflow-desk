@@ -55,7 +55,6 @@ final class WorkspaceRealServerUITests: XCTestCase {
             XCTAssertEqual(left.midY, right.midY, accuracy: 1)
         }
         XCTAssertTrue(rects.allSatisfy { $0.minY >= composer.frame.maxY + 11 })
-        print("HOME_SHELL composer=\(composer.frame) tabs=\(rects)")
         print("HOME_GEOMETRY width=\(app.frame.width) last=\(last.frame.maxY) input=\(input.frame.minY) plus=\(tools.frame.width)x\(tools.frame.height)")
         capture("home")
         tools.tap()

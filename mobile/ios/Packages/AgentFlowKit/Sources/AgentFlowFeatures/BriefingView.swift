@@ -138,6 +138,7 @@ public struct BriefingView: View {
                         .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
                 } else if state.messages.isEmpty {
                     idleCanvas(
+                        width: proxy.size.width,
                         minHeight: max(0, proxy.size.height),
                         boardState: boardState,
                         orchestratorState: state,
@@ -163,7 +164,7 @@ public struct BriefingView: View {
                 }
             }
         }
-        .screenBackground(palette)
+        .background(palette.homeCanvas.ignoresSafeArea())
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
                 title: isConnected && projects != nil ? state.selectedProjectName ?? "프로젝트 선택" : "AgentFlow",
@@ -183,7 +184,7 @@ public struct BriefingView: View {
                 projectFocus: $targetButtonFocused,
                 targetDisabled: state.isSending
             )
-            .background(palette.bg)
+            .background(palette.homeCanvas)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u0_5) {
@@ -336,7 +337,7 @@ public struct BriefingView: View {
                     onSubmit: submitPrompt
                 )
             }
-            .background(palette.bg)
+            .background(palette.homeCanvas)
             .sheet(isPresented: $browsingMaterials, onDismiss: {
                 if let id = orchestrator.state.selectedProjectId,
                    connection.state.activeProfile != nil,
@@ -497,6 +498,7 @@ public struct BriefingView: View {
     }
 
     private func idleCanvas(
+        width: CGFloat,
         minHeight: CGFloat,
         boardState: BoardState,
         orchestratorState: OrchestratorState,
@@ -530,6 +532,7 @@ public struct BriefingView: View {
                     idlePill: idlePill,
                     onTapPill: handlePillAction,
                     onSelectStarter: handleStarterItem,
+                    width: width,
                     compactHeight: compact,
                     onOpenBots: composerFocused ? nil : onOpenBots
                 )

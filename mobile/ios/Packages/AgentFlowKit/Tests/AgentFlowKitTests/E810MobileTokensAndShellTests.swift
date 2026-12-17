@@ -16,6 +16,8 @@ final class E810MobileTokensAndShellTests: XCTestCase {
     }
 
     func testPaletteMatchesSharedMobileTokens() {
+        XCTAssertEqual(hex(AgentFlowPalette.dark.drawerSurface), "#161c26")
+        XCTAssertEqual(hex(AgentFlowPalette.light.drawerSurface), "#f6f8fb")
         XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#10141c")
         XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#19212d")
         XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#202938")
@@ -49,6 +51,23 @@ final class E810MobileTokensAndShellTests: XCTestCase {
             AgentFlowPalette.light.agents.map { hex($0) },
             ["#4f6eb7", "#007a94", "#a23860", "#525c70", "#ab4111", "#4b7118", "#806300"]
         )
+    }
+
+    func testMobileShellGeometryAtCompactAndRegularWidths() {
+        XCTAssertEqual(hex(AgentFlowPalette.dark.homeCanvas), "#10141c")
+        XCTAssertEqual(hex(AgentFlowPalette.light.homeCanvas), "#ffffff")
+        XCTAssertEqual(AgentFlowLayout.tabBarTopPadding + AgentFlowLayout.composerBottomInset, 11)
+        XCTAssertEqual(AgentFlowLayout.tabBarItemHeight, 49)
+        XCTAssertEqual(AgentFlowLayout.tabBarItemGap, 2)
+        XCTAssertEqual(AgentFlowLayout.tabBarInset, 6)
+        XCTAssertEqual(AgentFlowLayout.composerHeight, 111)
+        XCTAssertEqual(AgentFlowLayout.composerHorizontalInset, 13)
+        XCTAssertEqual(AgentFlowLayout.statusDotDiameter, 11)
+        XCTAssertEqual(AgentFlowLayout.starterHeight, 60)
+        XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 320), 20)
+        XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 390), 21.45, accuracy: 0.01)
+        XCTAssertEqual(AgentFlowLayout.startHeadingLineHeight(width: 390), 28.96, accuracy: 0.01)
+        XCTAssertEqual(AgentFlowLayout.startHeadingSize(width: 768), 26)
     }
 
     func testE810RadiusAndLayoutShellConstants() {

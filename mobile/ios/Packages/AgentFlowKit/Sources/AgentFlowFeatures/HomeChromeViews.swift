@@ -80,8 +80,8 @@ struct HomeTopChrome: View {
                     .overlay {
                         Circle()
                             .fill(estopActive ? palette.failed : pillTint)
-                            .frame(width: AgentFlowSpace.u2, height: AgentFlowSpace.u2)
-                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowBorder.hairline))
+                            .frame(width: AgentFlowLayout.statusDotDiameter, height: AgentFlowLayout.statusDotDiameter)
+                            .overlay(Circle().strokeBorder(palette.s2, lineWidth: AgentFlowLayout.statusDotBorder))
                             .offset(x: AgentFlowSpace.u2, y: AgentFlowSpace.u2)
                     }
                     .contentShape(Circle())
@@ -95,7 +95,7 @@ struct HomeTopChrome: View {
         .padding(.bottom, AgentFlowSpace.u1)
         .background(
             LinearGradient(
-                colors: [palette.bg.opacity(0.92), palette.bg.opacity(0)],
+                colors: [palette.homeCanvas.opacity(0.92), palette.homeCanvas.opacity(0)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -111,6 +111,7 @@ struct HomeStartSection: View {
     let idlePill: HomeConnectionPillState?
     let onTapPill: (HomeConnectionPillAction) -> Void
     let onSelectStarter: (HomeStarterItem) -> Void
+    var width: CGFloat = 0
     var compactHeight = false
     var onOpenBots: (() -> Void)?
 
@@ -126,7 +127,8 @@ struct HomeStartSection: View {
                     .padding(.bottom, AgentFlowSpace.u1)
                     .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
-                    .font(AgentFlowFont.display)
+                    .font(.system(size: AgentFlowLayout.startHeadingSize(width: width), weight: .bold))
+                    .frame(minHeight: AgentFlowLayout.startHeadingLineHeight(width: width))
                     .foregroundStyle(palette.fg)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -748,7 +750,8 @@ struct HomeQuickAccessSheet: View {
         let matches = ProjectDirectory.matches(projects, query: query)
         GeometryReader { bounds in
             ZStack(alignment: .leading) {
-                Color.black.opacity(AgentFlowOpacity.scrim)
+                Color.clear
+                    .contentShape(Rectangle())
                     .ignoresSafeArea()
                     .onTapGesture(perform: onClose)
                     .accessibilityHidden(true)
@@ -883,6 +886,7 @@ struct HomeQuickAccessSheet: View {
                 .frame(maxHeight: .infinity)
                 .background(
                     palette.drawerSurface.clipShape(UnevenRoundedRectangle(bottomTrailingRadius: AgentFlowLayout.drawerRadius, topTrailingRadius: AgentFlowLayout.drawerRadius))
+                        .shadow(color: AgentFlowLayout.drawerShadow, radius: AgentFlowLayout.drawerShadowRadius, x: AgentFlowLayout.drawerShadowOffsetX)
                         .ignoresSafeArea()
                 )
                 .accessibilityAction(.escape, onClose)

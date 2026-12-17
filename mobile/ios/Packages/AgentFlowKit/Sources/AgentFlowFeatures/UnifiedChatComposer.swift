@@ -518,7 +518,7 @@ struct UnifiedChatComposer: View {
         }
         .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
         .padding(.top, AgentFlowSpace.u1)
-        .padding(.bottom, AgentFlowSpace.u2)
+        .padding(.bottom, AgentFlowLayout.composerBottomInset)
         .onChange(of: usageSource?.profile) { _, _ in
             pendingTool = nil
             showingTools = false

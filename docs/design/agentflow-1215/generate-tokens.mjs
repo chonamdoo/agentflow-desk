@@ -100,13 +100,49 @@ const keySource = /^const keys=\(\)=>Object\.keys\(window\.afDesignTokens\[dev\.
 const visibleKeys = "const keys=()=>Object.keys(window.afDesignTokens[dev.value][theme.value]).filter(id=>id!=='border_focus')";
 if ([...html.matchAll(keySource)].length !== 1) throw new Error("Expected one gallery key list");
 const generated = html.replace(block, () => output).replace(keySource, () => visibleKeys);
+const iosShell = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowShell.swift", import.meta.url);
+const mobileShell = read("mobile-shell");
+const shellKeys = [
+  "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
+  "composerHeight", "composerHorizontalInset", "composerTabGap", "iosStartCardHeight",
+  "startHeadingSize", "startHeadingMax", "startHeadingWidthPermille", "startHeadingLinePercent",
+  "statusDotSize", "statusDotBorder", "drawerShadowOffsetX", "drawerShadowBlur"
+];
+const shadowBytes = ["Red", "Green", "Blue", "AlphaByte"].map(channel => {
+  const value = mobileShell["drawerShadow" + channel];
+  if (!Number.isInteger(value) || value < 0 || value > 255) throw new Error("Invalid drawer shadow " + channel);
+  return value;
+});
+function swiftRGBA(name, bytes) {
+  return "    static let " + name + ": (UInt8, UInt8, UInt8, UInt8) = (" + bytes.join(", ") + ")";
+}
+function swiftColor(theme, name, key) {
+  const value = tokens.iOS[theme][key];
+  if (!/^#[0-9a-f]{6}$/i.test(value)) throw new Error("Invalid " + key + " color for " + theme);
+  const rgb = Buffer.from(value.slice(1), "hex");
+  return swiftRGBA(theme + name, [...rgb, 255]);
+}
+function swiftSize(key) {
+  const size = measurements(mobileShell[key]);
+  if (mobileShell[key] <= 0) throw new Error("Invalid mobile shell dimension " + key);
+  return "    static let " + key + ": CGFloat = " + size;
+}
+const swiftShell = [
+  "import CoreGraphics", "", "enum GeneratedAgentFlowShell {",
+  ...["dark", "light"].flatMap(theme => [
+    swiftColor(theme, "Drawer", "sidebar"),
+    swiftColor(theme, "Canvas", "canvas")
+  ]),
+  swiftRGBA("drawerShadow", shadowBytes), ...shellKeys.map(swiftSize), "}", ""
+].join("\n");
 const args = process.argv.slice(2);
 if (!args.length) {
   writeFileSync(target, generated);
+  writeFileSync(iosShell, swiftShell);
 } else if (args.length === 1 && args[0] === "--check") {
   const entries = readdirSync(new URL("./", target), { recursive: true }).filter(n => n.endsWith(".html"));
   if (entries.length !== 1 || entries[0] !== "index.html") throw new Error("Expected a single design gallery");
-  if (html !== generated) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
+  if (html !== generated || readFileSync(iosShell, "utf8") !== swiftShell) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
   for (const name of ["afVariables", "mountProjectRail", "mountAgentSidebar", "mountComposerCandidates", "mountFinalComposer", "reviewRender", "openScreen"]) {
     const definition = "function " + name + "(";
     const start = html.indexOf(definition);
