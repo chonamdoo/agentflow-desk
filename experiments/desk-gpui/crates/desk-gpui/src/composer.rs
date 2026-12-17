@@ -2016,7 +2016,9 @@ impl ComposerLayout {
                             .text_color(rgb(palette.fg))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
-                            .focus(|s| s.border_1().border_color(rgb(palette.ring)))
+                            .border_1()
+                            .border_color(Hsla::transparent_black())
+                            .focus(|s| s.border_color(rgb(palette.ring)))
                             .cursor_pointer()
                             .px(px(space::S2U))
                             .py(px(space::S1U))
@@ -2079,7 +2081,9 @@ impl ComposerLayout {
         div()
             .id("thread-context-toggle")
             .tab_index(0)
-            .focus(|s| s.border_1().border_color(rgb(palette.ring)))
+            .border_1()
+            .border_color(Hsla::transparent_black())
+            .focus(|s| s.border_color(rgb(palette.ring)))
             .relative()
             .child(
                 gpui::canvas(
@@ -2448,13 +2452,35 @@ pub fn render_attachment_chips(
     Some(strip)
 }
 
+pub(crate) trait ComposerToolHost: Sized + 'static {
+    fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool;
+    fn choose_attachment(&mut self, cx: &mut Context<Self>);
+
+    fn activate_composer_tools(&mut self, folded: bool, cx: &mut Context<Self>) {
+        if !folded {
+            self.choose_attachment(cx);
+            return;
+        }
+        let open = self.prepare_tool_tray(cx);
+        *open = !*open;
+        cx.notify();
+    }
+}
+
 pub(crate) fn render_attach_button(
     id: &'static str,
     layout: ComposerLayout,
     palette: &'static ThemePalette,
     disabled: bool,
+    tray: Option<bool>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let expanded = tray == Some(true);
+    let hint = match tray {
+        Some(true) => "도구 펼쳐짐 · 닫기 (Esc)",
+        Some(false) => "도구 접힘 · 파일과 도구 열기",
+        None => "파일 추가",
+    };
     let mut btn = div()
         .id(id)
         .flex_shrink_0()
@@ -2463,14 +2489,19 @@ pub(crate) fn render_attach_button(
         .bg(rgb(palette.s2))
         .border_1()
         .border_color(rgba(palette.line))
+        .when(expanded, |d| {
+            d.bg(rgb(palette.s3)).border_color(palette.active_border())
+        })
         .flex()
         .items_center()
         .justify_center()
-        .tooltip(crate::ui_components::build_room_hint_tooltip(
-            "추가", palette,
-        ))
+        .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
         .child(icon_svg(
-            IconName::Plus,
+            if expanded {
+                IconName::Close
+            } else {
+                IconName::Plus
+            },
             component_size::ICON_LG,
             Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
         ));

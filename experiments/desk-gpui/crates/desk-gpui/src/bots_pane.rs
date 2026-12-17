@@ -56,12 +56,13 @@ use crate::bot_avatars::{
     resolve_bot_avatar,
 };
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState, CursorBlink,
-    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
-    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
-    compose_prompt_with_attachments, compute_wrapped_caret, hit_test_wrapped_lines,
-    merge_prefill_text, paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
+    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
+    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
+    clipboard_item_images, compose_prompt_with_attachments, compute_wrapped_caret,
+    hit_test_wrapped_lines, merge_prefill_text, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_attachment_chips,
+    render_composer_card, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -5237,18 +5238,6 @@ impl BotsPane {
         )
     }
 
-    pub(crate) fn activate_composer_tools(&mut self, folded: bool, cx: &mut Context<Self>) {
-        if folded {
-            self.close_model_picker(cx);
-            self.close_room_reply_picker(cx);
-            self.context_panel_for = None;
-            self.composer_tools_open = !self.composer_tools_open;
-            cx.notify();
-        } else {
-            self.open_attachment_picker(cx);
-        }
-    }
-
     fn usage_button(
         &self,
         layout: crate::composer::ComposerLayout,
@@ -9394,6 +9383,19 @@ impl gpui::Element for BotsSearchInputHook {
 fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
     let clamped = raw.floor_char_boundary(raw_offset.min(raw.len()));
     raw[..clamped].replace('\n', " ↵ ").len()
+}
+
+impl ComposerToolHost for BotsPane {
+    fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
+        self.close_model_picker(cx);
+        self.close_room_reply_picker(cx);
+        self.context_panel_for = None;
+        &mut self.composer_tools_open
+    }
+
+    fn choose_attachment(&mut self, cx: &mut Context<Self>) {
+        self.open_attachment_picker(cx);
+    }
 }
 
 impl Render for BotsPane {
@@ -13865,6 +13867,7 @@ impl BotsPane {
                 layout,
                 palette,
                 disabled && !folded,
+                folded.then_some(self.composer_tools_open),
                 move |_, cx| {
                     pane_for_room_attach.update(cx, |this, cx| {
                         this.activate_composer_tools(folded, cx);
@@ -14557,6 +14560,7 @@ impl BotsPane {
             layout,
             palette,
             disabled && !folded,
+            folded.then_some(self.composer_tools_open),
             move |_, cx| {
                 pane_for_attach.update(cx, |this, cx| {
                     this.activate_composer_tools(folded, cx);

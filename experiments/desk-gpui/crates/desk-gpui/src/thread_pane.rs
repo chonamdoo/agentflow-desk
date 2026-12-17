@@ -38,12 +38,12 @@ use gpui::{
 };
 
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState, CursorBlink,
-    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
-    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
-    compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
-    remove_composer_attachment, render_attach_button, render_attachment_chips,
-    render_composer_card, visual_vertical_move_utf8,
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
+    ComposerToolHost, CursorBlink, add_composer_attachments, add_composer_clipboard_images,
+    build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
+    clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
+    paint_wrapped_selection, remove_composer_attachment, render_attach_button,
+    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
@@ -6705,6 +6705,18 @@ fn centered_reading_row(content: impl IntoElement) -> Div {
         )
 }
 
+impl ComposerToolHost for ThreadPane {
+    fn prepare_tool_tray(&mut self, cx: &mut Context<Self>) -> &mut bool {
+        self.close_model_picker(cx);
+        self.context_panel_expanded = false;
+        &mut self.composer_tools_open
+    }
+
+    fn choose_attachment(&mut self, cx: &mut Context<Self>) {
+        self.open_attachment_picker(cx);
+    }
+}
+
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.text_selection.borrow_mut().begin_frame();
@@ -7570,18 +7582,18 @@ impl Render for ThreadPane {
             .extras(folded)
             .when(folded, |d| d.children(usage.take()));
         let (left, tray) = layout.tools(
-            render_attach_button("thread-attach-btn", layout, palette, false, move |_, cx| {
-                pane_for_attach.update(cx, |this, cx| {
-                    if folded {
-                        this.close_model_picker(cx);
-                        this.context_panel_expanded = false;
-                        this.composer_tools_open = !this.composer_tools_open;
-                        cx.notify();
-                    } else {
-                        this.open_attachment_picker(cx);
-                    }
-                });
-            }),
+            render_attach_button(
+                "thread-attach-btn",
+                layout,
+                palette,
+                false,
+                folded.then_some(self.composer_tools_open),
+                move |_, cx| {
+                    pane_for_attach.update(cx, |this, cx| {
+                        this.activate_composer_tools(folded, cx);
+                    });
+                },
+            ),
             extras,
             folded,
             self.composer_tools_open,

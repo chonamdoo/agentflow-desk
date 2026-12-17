@@ -13,8 +13,8 @@ use gpui::{
 
 use crate::bots_pane::{BotListItemView, BotRunItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
 use crate::composer::{
-    ComposerBuffer, ComposerDragState, build_composer_text_runs, compute_wrapped_caret,
-    hit_test_wrapped_lines,
+    ComposerBuffer, ComposerDragState, ComposerToolHost, build_composer_text_runs,
+    compute_wrapped_caret, hit_test_wrapped_lines,
 };
 use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::theme::{ThemeMode, ThemePalette};
