@@ -15,6 +15,7 @@ import com.agentflow.mobile.domain.repository.ReviewProjectOption
 import com.agentflow.mobile.domain.repository.ReviewSaveOutcome
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -87,6 +88,10 @@ class ReviewConfigViewModel @Inject constructor(
         job?.cancel()
         _state.value = ReviewConfigUiState(hostId = host?.id, writable = writable)
         if (host != null) loadOverview(host, refresh = false)
+    }
+
+    fun leave(entry: String) {
+        if (entry == this.entry) this.entry = null
     }
 
     private fun loadOverview(host: HostProfile, refresh: Boolean) {
@@ -203,18 +208,21 @@ class ReviewConfigViewModel @Inject constructor(
         if (!snapshot.canSave) return
         job?.cancel()
         _state.update { it.copy(saving = true, saveError = null, savedRevision = null) }
-        job = viewModelScope.launch {
+        val launched = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             try {
-                persist(host, projectId, draft)
+                persist(host, projectId, draft, self)
             } finally {
-                _state.update { if (it.saving) it.copy(saving = false) else it }
+                if (job === self) _state.update { if (it.saving) it.copy(saving = false) else it }
             }
         }
+        job = launched
+        launched.start()
     }
 
-    private suspend fun persist(host: HostProfile, projectId: String, draft: ReviewPolicyDraft) {
+    private suspend fun persist(host: HostProfile, projectId: String, draft: ReviewPolicyDraft, self: Job?) {
         val gate = repository.overview(host)
-        if (!sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
+        if (job !== self || !sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
         val overview = gate.getOrNull()
         if (overview == null || !overview.capabilityAvailable) {
             _state.update {
@@ -228,7 +236,7 @@ class ReviewConfigViewModel @Inject constructor(
             return
         }
         val result = repository.save(host, projectId, draft)
-        if (!sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
+        if (job !== self || !sameHost(this@ReviewConfigViewModel.host, host) || _state.value.selectedProjectId != projectId) return
         result.onSuccess { outcome ->
             when (outcome) {
                 is ReviewSaveOutcome.Saved -> if (outcome.status.policy?.slots.isNullOrEmpty() || outcome.status.parseIssues.isNotEmpty()) {
