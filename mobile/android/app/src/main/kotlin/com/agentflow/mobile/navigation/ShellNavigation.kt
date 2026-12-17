@@ -16,7 +16,7 @@ internal data class ShellUiState(
 
 internal fun shellUiState(current: NavKey, pendingConfirmCount: Int) =
     ShellUiState(
-        tab = if (current is AppDestination.Projects) TopLevelTab.PROJECTS else TopLevelTab.entries.firstOrNull { it.destination == current },
+        tab = TopLevelTab.entries.firstOrNull { it.destination == current },
         pendingConfirmCount = pendingConfirmCount,
         showingBots = current == AppDestination.Bots,
     )

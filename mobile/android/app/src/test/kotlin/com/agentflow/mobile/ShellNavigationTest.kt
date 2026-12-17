@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.model.NotificationDeepLinkTarget
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.navigation.AppDestination
+import com.agentflow.mobile.navigation.ProjectStart
 import com.agentflow.mobile.navigation.ShellAction
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.navigation.dispatchShell
@@ -241,6 +242,31 @@ class ShellNavigationTest {
         val target = compose.onNode(isSelectable() and hasText("프로젝트"))
         target.assertIsDisplayed().performClick()
         target.assertIsSelected()
+        for (tool in listOf(
+            AppDestination.Schedules,
+            AppDestination.Projects(ProjectStart.NEW_CHAT),
+            AppDestination.Projects(ProjectStart.TASK),
+            AppDestination.Projects(ProjectStart.CHANGES),
+        )) {
+            compose.runOnIdle { stack.dispatchShell(ShellAction.Open(tool)) }
+            compose.onAllNodes(isSelectable()).assertCountEquals(0)
+            compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
+            target.assertIsDisplayed().assertIsSelected()
+        }
+        compose.runOnIdle {
+            stack.dispatchShell(ShellAction.Open(AppDestination.Settings()))
+            stack.dispatchShell(ShellAction.Open(AppDestination.Projects(ProjectStart.MANAGE)))
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        restore.emulateSavedInstanceStateRestore()
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle {
+            stack.dispatchShell(ShellAction.Back)
+            assertEquals(AppDestination.Settings(), stack.last())
+        }
+        compose.onAllNodes(isSelectable()).assertCountEquals(0)
+        compose.runOnIdle { stack.dispatchShell(ShellAction.Back) }
+        target.assertIsDisplayed().assertIsSelected()
         if (tablet) {
             compose.onNodeWithText("봇").performClick().assertIsSelected().performClick()
         } else {

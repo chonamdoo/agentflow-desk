@@ -125,7 +125,7 @@ sealed interface AppDestination : NavKey {
 }
 
 @Serializable
-enum class ProjectStart { LIST, NEW_CHAT, TASK, CHANGES }
+enum class ProjectStart { LIST, NEW_CHAT, TASK, CHANGES, MANAGE }
 
 @Serializable
 enum class SettingsStart { INDEX, FLOW, CHANNELS }

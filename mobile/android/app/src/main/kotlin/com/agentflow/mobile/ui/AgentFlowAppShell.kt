@@ -27,6 +27,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
@@ -654,8 +655,13 @@ fun AgentFlowAppShell(
                         onResumeSession = sessionRecoveryViewModel::resume,
                     )
                     }
-                    if (activeHost == null || snapshot == null || !realtimeConnected) evidence()
-                    else key(activeHost.id) {
+                    if (route.start == ProjectStart.CHANGES || activeHost == null || snapshot == null || !realtimeConnected) {
+                        if (route.start == ProjectStart.LIST) evidence()
+                        else Column(Modifier.fillMaxSize()) {
+                            BackHeader(onBack = ::pop)
+                            Box(Modifier.weight(1f)) { evidence() }
+                        }
+                    } else key(activeHost.id) {
                         WorkspaceScreen(
                             start = route.start,
                             host = activeHost,
@@ -672,7 +678,8 @@ fun AgentFlowAppShell(
                             onSession = openSession,
                             onEvidence = { push(AppDestination.EvidenceDetail(it)) },
                             onModels = projectSessionViewModel::loadModels,
-                            allWork = evidence,
+                            onBack = ::pop,
+                            onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
                         )
                     }
                 }
@@ -1171,7 +1178,7 @@ fun AgentFlowAppShell(
                         onQuietRange = settingsViewModel::setQuietRange,
                         onDisplayMode = settingsViewModel::setDisplayMode,
                         onFollowUps = settingsViewModel::setFollowUps,
-                        onProjects = { push(AppDestination.Projects()) },
+                        onProjects = { push(AppDestination.Projects(ProjectStart.MANAGE)) },
                         onSchedules = { push(AppDestination.Schedules) },
                         onBots = { push(AppDestination.BotCatalog) },
                         writable = allowEdit,
