@@ -20,6 +20,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
+import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
@@ -1045,6 +1046,12 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
                 </span>
               }
               subtitle={t("pm.subtitle")}
+            />
+            <PreviousSessionFailure
+              project={project}
+              lang={lang}
+              blockKind={locked ? "auth_locked" : null}
+              draftEpoch={epoch}
             />
             <SuggestionGrid
               draftKey={draftKey}
