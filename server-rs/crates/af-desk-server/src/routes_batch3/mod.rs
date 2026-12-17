@@ -18,6 +18,7 @@ pub mod room_summary;
 pub mod sessions_inbox_orch;
 pub mod studios_smalls;
 pub mod studios_workbench_factory;
+pub(crate) mod subagent_stop;
 pub mod voice;
 
 use std::collections::{BTreeMap, HashMap};
@@ -1133,6 +1134,22 @@ pub async fn try_handle_batch3_with_headers(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
+
+    if let Some(parent) = subagent_stop::parent_id(method, decoded_path) {
+        let writable = crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+            || ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
+        return Some(
+            subagent_stop::reject(
+                ctx.db,
+                parent,
+                crate::approved_recall::recall_scope_for_request(ctx),
+                writable.then_some(ctx.body),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+            .await,
+        );
+    }
 
     if trimmed == "/recall/memories" || trimmed.starts_with("/recall/memories/") {
         return crate::approved_recall::handle_recall_memories(method, trimmed, ctx).await;

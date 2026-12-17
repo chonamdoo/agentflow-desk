@@ -26,8 +26,8 @@ import {
   useSnapshotData,
 } from "@/lib/queries";
 import {
-  MEMORY_CAPABILITY,
-  QUOTE_CAPABILITY,
+  type RecallSendCheck,
+  recallSendBlock,
   sendableExcludes,
   useQuoteChecks,
   useRecallGate,
@@ -84,12 +84,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     draft.choice.provider ?? project?.defaultProvider ?? agent?.provider,
     !!project,
   );
-  const quoteGate = useRecallGate(QUOTE_CAPABILITY);
-  const memoryGate = useRecallGate(MEMORY_CAPABILITY);
+  const quoteGate = useRecallGate("sessions.conversation_quote");
   const quoteRefs = draft.quoteRefs ?? [];
-  const quoteChecks = useQuoteChecks(quoteRefs, quoteGate);
+  const quoteChecks = useQuoteChecks(quoteRefs);
   const quotesReady = quoteChecks.every((check) => check.state === "ok");
-  const memories = useRecallMemories(projectId, memoryGate.ok);
+  const { gate: memoryGate, memories } = useRecallMemories(projectId);
   const memoryPlan = memories.data?.nextSession;
   const memoryState = memories.isError ? "error" : memories.isSuccess ? "ready" : "loading";
   const wantedExcludes = draft.excludedMemoryIds ?? [];
@@ -99,14 +98,16 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const excludesReady = !memoryGate.ok || wantedExcludes.length === 0 || memoryState === "ready";
   const client = useClient();
   const queryClient = useQueryClient();
-  const verifyRecall = () =>
-    verifyRecallForSend(client, queryClient, {
-      refs: quoteRefs,
-      quoteGate,
-      excludes: wantedExcludes,
-      memoryGate,
-      memoryState,
-    });
+  const check: RecallSendCheck = {
+    refs: quoteRefs,
+    quoteGate,
+    excludes: wantedExcludes,
+    memoryGate,
+    memoryState,
+  };
+  const verifyRecall = quoteGate.ok
+    ? () => verifyRecallForSend(client, queryClient, check)
+    : async () => recallSendBlock(check);
   const start = useStartDraft(projectId, resolved, draft.workKey, policy, {
     quoteRefs,
     excludeMemoryIds,

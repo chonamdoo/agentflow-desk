@@ -502,6 +502,15 @@ impl RustFnVisitor {
         results
     }
 
+    fn resolve_path_or_param(&self, expr: &Expr) -> Vec<String> {
+        let paths = self.resolve_paths(expr);
+        if paths.is_empty() {
+            vec!["{param}".to_string()]
+        } else {
+            paths
+        }
+    }
+
     fn resolve_method_call_paths(&self, mc: &ExprMethodCall) -> Vec<String> {
         let name = mc.method.to_string();
         match name.as_str() {
@@ -627,10 +636,11 @@ impl RustFnVisitor {
                     append_to_all(&mut bases, "/{param}");
                 }
                 if let Some(tail_arg) = mc.args.iter().nth(2)
-                    && let Some(tail_segs) = extract_str_slice_literal(tail_arg)
+                    && let Some(tail) = str_slice_array(tail_arg)
                 {
-                    for seg in tail_segs {
-                        append_to_all(&mut bases, &format!("/{seg}"));
+                    for seg in &tail.elems {
+                        append_to_all(&mut bases, "/");
+                        bases = cartesian_append(bases, &self.resolve_path_or_param(seg));
                     }
                 }
                 bases
@@ -661,7 +671,29 @@ impl RustFnVisitor {
                     _ => vec!["api/bots/{param}".to_string()],
                 }
             }
-            "as_str" | "clone" | "trim" | "to_string" | "path" => self.resolve_paths(&mc.receiver),
+            "unwrap_or_else" => {
+                let Expr::MethodCall(map) = mc.receiver.as_ref() else {
+                    return Vec::new();
+                };
+                if map.method != "map" {
+                    return Vec::new();
+                }
+                let (Some(Expr::Closure(mapped)), Some(Expr::Closure(fallback))) =
+                    (map.args.first(), mc.args.first())
+                else {
+                    return Vec::new();
+                };
+                let mut nested = Self::new(&self.source_file, &self.env);
+                for ident in mapped.inputs.iter().filter_map(extract_pat_ident) {
+                    nested.env.remove(&ident);
+                }
+                let mut paths = nested.resolve_path_or_param(&mapped.body);
+                paths.extend(self.resolve_path_or_param(&fallback.body));
+                dedup_strings(paths)
+            }
+            "as_str" | "clone" | "trim" | "to_string" | "to_owned" | "path" => {
+                self.resolve_paths(&mc.receiver)
+            }
             "as_deref" => self.resolve_paths(&mc.receiver),
             "map_err" => self.resolve_paths(&mc.receiver),
             _ => Vec::new(),
@@ -1074,14 +1106,16 @@ fn extract_path_segments_mut_target(expr: &Expr) -> Option<String> {
     }
 }
 
+fn str_slice_array(expr: &Expr) -> Option<&syn::ExprArray> {
+    match expr {
+        Expr::Reference(r) => str_slice_array(&r.expr),
+        Expr::Array(arr) => Some(arr),
+        _ => None,
+    }
+}
+
 fn extract_str_slice_literal(expr: &Expr) -> Option<Vec<String>> {
-    let inner = match expr {
-        Expr::Reference(r) => r.expr.as_ref(),
-        other => other,
-    };
-    let Expr::Array(arr) = inner else {
-        return None;
-    };
+    let arr = str_slice_array(expr)?;
     let mut out = Vec::new();
     for elem in &arr.elems {
         match elem {

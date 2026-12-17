@@ -1,0 +1,219 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
+use http::StatusCode;
+use serde_json::{Value, json};
+
+use super::{TEST_TOKEN, TestServer, pair_device_with_scope, send_http};
+
+async fn rejection(port: u16, path: &str, bearer: Option<&str>, body: Value) -> (u16, String) {
+    let (status, reply) = send_http(port, "POST", path, bearer, Some(&body)).await;
+    (
+        status.as_u16(),
+        reply["error"]["code"]
+            .as_str()
+            .expect("error code")
+            .to_owned(),
+    )
+}
+
+async fn create_parent(server: &TestServer, body: Value) -> String {
+    let workspace = server.root.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let mut input = json!({"cwd": workspace, "provider":"codex", "role":"worker"});
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    let (status, result) = send_http(
+        server.port(),
+        "POST",
+        "/api/sessions",
+        Some(TEST_TOKEN),
+        Some(&input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    result["sessionId"].as_str().unwrap().to_owned()
+}
+
+async fn snapshot(port: u16, id: &str) -> Value {
+    let (status, body) = send_http(
+        port,
+        "GET",
+        &format!("/api/sessions/{id}/snapshot"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+fn child<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
+    snapshot["items"]
+        .as_array()?
+        .iter()
+        .map(|entry| &entry["item"])
+        .find(|item| item["kind"] == "subagent" && item["childThreadId"] == id)
+}
+
+async fn wait_for(port: u16, id: &str, state: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = snapshot(port, id).await;
+            if child(&current, "first").is_some_and(|c| c["status"] == state)
+                && child(&current, "sibling").is_some()
+                && (state != "completed" || current["session"]["status"] == "idle")
+            {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("subagent snapshot")
+}
+
+#[tokio::test]
+async fn subagent_stop_rejects_in_contract_order_without_interrupting_the_parent() {
+    let server = TestServer::start("subagent-stop").await;
+    let port = server.port();
+    let cli = server.root.join("fake-codex");
+    let gate = server.root.join("release");
+    let script = r#"#!/bin/sh
+echo invoked >> "$0.calls"
+printf '%s\n' '{"type":"thread.started","thread_id":"root"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"spawn-a","type":"collab_agent_tool_call","tool":"spawn_agent","status":"completed","receiver_thread_ids":["first"],"agents_states":{"first":{"status":"running"}}}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"spawn-b","type":"collab_agent_tool_call","tool":"spawn_agent","status":"completed","receiver_thread_ids":["sibling"],"agents_states":{"sibling":{"status":"running"}}}}'
+ticks=0
+while [ ! -f "$(dirname "$0")/release" ] && [ "$ticks" -lt 300 ]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+printf '%s\n' '{"type":"item.completed","item":{"id":"wait-a","type":"collab_agent_tool_call","tool":"wait","status":"completed","receiver_thread_ids":["first"],"agents_states":{"first":{"status":"completed"}}}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"end","type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#;
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    server.srv.set_test_provider_bin(Some(cli.clone()));
+    let viewer = pair_device_with_scope(port, "viewer", None, "mobile:readonly").await;
+    let owner = Some(TEST_TOKEN);
+    let readonly = Some(viewer.token.as_str());
+    let absent = "/api/sessions/missing/subagents/stop";
+    assert_eq!(
+        rejection(port, absent, None, json!({})).await,
+        (401, "unauthorized".to_owned())
+    );
+    for who in [owner, readonly] {
+        assert_eq!(
+            rejection(port, absent, who, json!({})).await,
+            (404, "subagent_not_found".to_owned())
+        );
+    }
+    assert_eq!(
+        rejection(port, "/api/sessions/missing/interrupt", readonly, json!({})).await,
+        (403, "forbidden".to_owned())
+    );
+    let other = create_parent(&server, json!({})).await;
+    let blocked = create_parent(&server, json!({"autonomy":"read_only"})).await;
+    assert_eq!(
+        rejection(
+            port,
+            &format!("/api/sessions/{blocked}/subagents/stop"),
+            owner,
+            json!({})
+        )
+        .await,
+        (403, "forbidden".to_owned())
+    );
+    let id = create_parent(&server, json!({"text":"start"})).await;
+    let path = format!("/api/sessions/{id}/subagents/stop");
+    let before = wait_for(port, &id, "in_progress").await;
+    let first = child(&before, "first").unwrap();
+    assert!(first.get("controlId").is_none() && first.get("controllable").is_none());
+    let body = json!({"itemId": first["id"], "controlId":"unissued"});
+    assert_eq!(
+        rejection(port, &path, readonly, json!({})).await,
+        (403, "forbidden".to_owned())
+    );
+    for malformed in [
+        json!({"itemId":first["id"]}),
+        json!([first["id"], "unissued"]),
+        json!({"itemId":first["id"], "controlId":" "}),
+        json!({"itemId":first["id"], "controlId":"unissued", "extra":true}),
+    ] {
+        assert_eq!(
+            rejection(port, &path, owner, malformed).await,
+            (400, "invalid_request".to_owned())
+        );
+    }
+    assert_eq!(
+        rejection(
+            port,
+            &format!("/api/sessions/{other}/subagents/stop"),
+            owner,
+            body.clone()
+        )
+        .await,
+        (404, "subagent_not_found".to_owned())
+    );
+    assert_eq!(
+        rejection(
+            port,
+            &path,
+            owner,
+            json!({"itemId":"absent", "controlId":"unissued"})
+        )
+        .await,
+        (404, "subagent_not_found".to_owned())
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            rejection(port, &path, owner, body.clone()).await,
+            (409, "subagent_not_controllable".to_owned())
+        );
+    }
+    let after = snapshot(port, &id).await;
+    for key in ["items", "threads", "turns"] {
+        assert_eq!(after[key], before[key]);
+    }
+    fs::write(gate, "").unwrap();
+    let settled = wait_for(port, &id, "completed").await;
+    let sibling = child(&settled, "sibling").unwrap();
+    assert_eq!(sibling["status"], "in_progress");
+    assert_eq!(
+        rejection(
+            port,
+            &path,
+            owner,
+            json!({"itemId":sibling["id"], "controlId":"unissued"})
+        )
+        .await,
+        (409, "subagent_not_controllable".to_owned())
+    );
+    assert_eq!(
+        rejection(port, &path, owner, body).await,
+        (409, "subagent_stale".to_owned())
+    );
+    let (status, _) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/current",
+        readonly,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        rejection(port, absent, readonly, json!({})).await,
+        (401, "unauthorized".to_owned())
+    );
+    assert_eq!(
+        fs::read_to_string(cli.with_extension("calls")).unwrap(),
+        "invoked\n"
+    );
+    server.stop().await;
+}

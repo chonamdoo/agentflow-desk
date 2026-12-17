@@ -1249,8 +1249,7 @@ fn evaluate_pending_drift(
 }
 
 fn endpoint_guarded(inv: &ClientGuardInventory, call: &ClientHttpCall, cap_id: &str) -> bool {
-    inv.audit_endpoint(&call.client, &call.method, &call.path, cap_id)
-        .is_guarded()
+    inv.endpoint_is_guarded(&call.client, &call.method, &call.path, cap_id)
 }
 
 async fn create_fixture_project(port: u16, root: &Path, name: &str) -> (String, String) {
@@ -1519,6 +1518,10 @@ async fn g1_client_server_wiring_and_capability_gate() {
         ("GET", "/api/qa/browser/sessions/{param}/screenshot"),
         ("GET", "/api/qa/mobile/devices/{param}/{param}/screenshot"),
         ("GET", "/api/bots/{param}/computer/stream"),
+        ("GET", "/api/bots/{param}/pages"),
+        ("GET", "/api/bots/{param}/pages/{param}/bundle"),
+        ("POST", "/api/bots/rooms/{param}/delivery-status"),
+        ("POST", "/api/bots/rooms/{param}/resume-delivery"),
         ("POST", "/api/orchestration/home/project-request"),
         (
             "POST",
@@ -1628,6 +1631,38 @@ async fn g1_client_server_wiring_and_capability_gate() {
     if let Err(msg) = evaluate_pending_drift(&observed_failures, &pending) {
         panic!("{msg}");
     }
+}
+
+#[test]
+fn gpui_optional_and_conditional_paths_keep_unknown_ids_and_broken_routes() {
+    let src = r#"
+        impl Client {
+            fn send(&self, page: Option<&str>, room: &str, token: Option<&str>) {
+                let id = "outer";
+                let tail = page.map(|id| format!("items/{id}/missing"))
+                    .unwrap_or_else(|| "items".to_owned());
+                let url = self.bot_scoped_url(id, Some(&tail))?;
+                self.authorized_request(Method::GET, url)?;
+                let action = if let Some(t) = token { use_token(t); "retry" } else { "status" };
+                let url = self.build_room_url("api/rooms", Some(room), &[action, room, id])?;
+                self.authorized_request(Method::POST, url)?;
+            }
+        }
+    "#;
+    let calls = af_adr_lint::wiring_inventory::extract_rust_calls(src, "client.rs").unwrap();
+    let routes: BTreeSet<_> = calls
+        .iter()
+        .map(|c| (c.method.as_str(), c.path.as_str()))
+        .collect();
+    assert_eq!(
+        routes,
+        BTreeSet::from([
+            ("GET", "/api/bots/{param}/items"),
+            ("GET", "/api/bots/{param}/items/{param}/missing"),
+            ("POST", "/api/rooms/{param}/retry/{param}/outer"),
+            ("POST", "/api/rooms/{param}/status/{param}/outer"),
+        ])
+    );
 }
 
 #[test]

@@ -182,8 +182,69 @@ fn collect_file_exports(
     }
 }
 
+fn client_methods(pf: &mut ParsedWebFile, web_fns: &mut BTreeMap<FnKey, Vec<Site>>) {
+    let mut i = 0;
+    while i < pf.toks.len() {
+        let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) else {
+            i += 1;
+            continue;
+        };
+        i = next;
+        if name != "createHttpClient" {
+            continue;
+        }
+        let body = &pf.toks[start..end];
+        for stmt in split_top_level(body, b';', false) {
+            if tok_ident(stmt, 0) != Some("return") || !tok_punct(stmt, 1, b'{') {
+                continue;
+            }
+            let Some(close) = matching_delim(stmt, 1, b'{', b'}') else {
+                continue;
+            };
+            for section in split_top_level(&stmt[2..close], b',', false) {
+                let Some(group) = tok_ident(section, 0) else {
+                    continue;
+                };
+                if !tok_punct(section, 1, b':') || !tok_punct(section, 2, b'{') {
+                    continue;
+                }
+                let Some(last) = matching_delim(section, 2, b'{', b'}') else {
+                    continue;
+                };
+                for field in split_top_level(&section[3..last], b',', false) {
+                    let Some(method) = tok_ident(field, 0) else {
+                        continue;
+                    };
+                    if !tok_punct(field, 1, b':')
+                        || parse_arrow_fn_span(field, 2, field.len()).is_none()
+                    {
+                        continue;
+                    }
+                    let range = field[0].offset..=field[field.len() - 1].offset;
+                    pf.calls.retain(|(c, off)| {
+                        if !range.contains(off) {
+                            return true;
+                        }
+                        add_sites(
+                            web_fns,
+                            "<http-client>",
+                            format!("{group}.{method}"),
+                            vec![(
+                                c.line,
+                                CallTarget::Http(c.method.clone(), c.path.clone()),
+                                vec![],
+                            )],
+                        );
+                        false
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn analyze_web_file(
-    pf: ParsedWebFile,
+    mut pf: ParsedWebFile,
     rel_path: &str,
     all_paths: &BTreeSet<String>,
     exports: &ExportGraph,
@@ -191,6 +252,9 @@ fn analyze_web_file(
 ) {
     let is_jsx_file = rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx");
     let (imports, ns_imports) = parse_ts_imports(&pf.toks, rel_path, all_paths, exports);
+    if rel_path.ends_with("/api/http-client.ts") {
+        client_methods(&mut pf, web_fns);
+    }
     let keyed_calls = pf
         .calls
         .into_iter()
@@ -224,6 +288,7 @@ fn analyze_web_file(
             local_handlers: BTreeSet::new(),
             is_component,
             is_jsx_file,
+            in_query: false,
         };
         ctx.scan_block_or_expr(body, true);
         let sites = std::mem::take(&mut ctx.tr.sites);
@@ -369,7 +434,9 @@ fn parse_ts_imports(
         let Some(WebTokKind::Str(spec)) = s.get(fp + 1).map(|t| &t.kind) else {
             continue;
         };
-        let Some(res) = resolve_ts_import(rel_path, spec, all_paths) else {
+        let Some(res) = resolve_ts_import(rel_path, spec, all_paths)
+            .or_else(|| (spec == "@tanstack/react-query").then(|| spec.clone()))
+        else {
             continue;
         };
         let clause = &s[1..fp];
@@ -586,13 +653,15 @@ fn parse_top_web_fn(toks: &[WebTok], mut k: usize) -> Option<(String, usize, usi
 enum WebVal {
     Val(CapVal),
     NullableState(CapRef),
+    Gate(CapRef),
+    ClientGroup(String),
 }
 
 impl WebVal {
     fn into_cap(self) -> Option<CapVal> {
         match self {
             Self::Val(v) => Some(v),
-            Self::NullableState(_) => None,
+            Self::NullableState(_) | Self::Gate(_) | Self::ClientGroup(_) => None,
         }
     }
 }
@@ -622,6 +691,7 @@ struct WebCtx<'a> {
     local_handlers: BTreeSet<String>,
     is_component: bool,
     is_jsx_file: bool,
+    in_query: bool,
 }
 
 impl WebCtx<'_> {
@@ -703,6 +773,35 @@ impl WebCtx<'_> {
                 .eval_cap(&toks[open + 1..toks.len() - 1])
                 .map(WebVal::Val);
         }
+        if toks.len() == 3 && is_member_dot(toks, 1) {
+            if tok_ident(toks, 0) == Some("client") {
+                return Some(WebVal::ClientGroup(tok_ident(toks, 2)?.into()));
+            }
+            if tok_ident(toks, 2) == Some("ok")
+                && let Some(WebVal::Gate(cap)) = self.eval_web(&toks[..1])
+            {
+                return Some(WebVal::Val(CapVal::single(cap, true)));
+            }
+        }
+        if toks.len() == 4
+            && tok_ident(toks, 0) == Some("useRecallGate")
+            && !self
+                .scopes
+                .iter()
+                .any(|scope| scope.contains_key("useRecallGate"))
+            && tok_punct(toks, 1, b'(')
+            && tok_punct(toks, 3, b')')
+            && (self.file.ends_with("/lib/recall.ts")
+                || self
+                    .imports
+                    .get("useRecallGate")
+                    .is_some_and(|(file, sym)| {
+                        file.ends_with("/lib/recall.ts") && sym == "useRecallGate"
+                    }))
+            && let Some(id) = str_lit(&toks[2..3])
+        {
+            return Some(WebVal::Gate(CapRef::Wire(id)));
+        }
         if let Some(val) = match_ts_cap_expr(toks) {
             return Some(val);
         }
@@ -737,7 +836,7 @@ impl WebCtx<'_> {
             let (cap, nullable) = match recv {
                 WebVal::Val(CapVal::State(cap)) => (cap, is_opt_chain),
                 WebVal::NullableState(cap) => (cap, true),
-                WebVal::Val(CapVal::Bool(..)) => return None,
+                _ => return None,
             };
             if nullable && lit == "unavailable" {
                 return None;
@@ -766,6 +865,40 @@ impl WebCtx<'_> {
         }
     }
 
+    fn is_query_import(&self, name: &str) -> bool {
+        self.imports
+            .get(name)
+            .is_some_and(|(module, sym)| module == "@tanstack/react-query" && sym == name)
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
+    }
+
+    fn scan_query(&mut self, toks: &[WebTok]) -> Option<usize> {
+        if self.tr.in_handler
+            || !self.in_query
+            || !self.is_query_import("skipToken")
+            || !tok_punct(toks, 1, b':')
+        {
+            return None;
+        }
+        let end = find_top_level_stop(toks, 2, b",", false);
+        let expr = &toks[2..end];
+        let (q, c) = find_top_level_ternary(expr)?;
+        if c + 2 != expr.len()
+            || tok_ident(expr, c + 1) != Some("skipToken")
+            || parse_arrow_fn_span(expr, q + 1, c).is_none()
+        {
+            return None;
+        }
+        let guard = self.eval_cap(&expr[..q])?;
+        self.scan_block(&expr[..q], true);
+        let (active, _) = CapVal::claims(
+            Some(guard),
+            Some(super::cap_guards::UnavailableUiBehavior::Disabled),
+        );
+        self.scan_claimed(active, &expr[q + 1..c]);
+        Some(end)
+    }
+
     fn scan_block(&mut self, toks: &[WebTok], is_root: bool) {
         if !is_root {
             self.scopes.push(BTreeMap::new());
@@ -779,6 +912,10 @@ impl WebCtx<'_> {
                 && let Some(n) = self.try_var_decl(toks, i)
             {
                 i = n;
+            } else if tok_ident(toks, i) == Some("queryFn")
+                && let Some(n) = self.scan_query(&toks[i..])
+            {
+                i += n;
             } else if tok_ident(toks, i) == Some("return") && !is_prop_access(toks, i) {
                 let end = find_stmt_end(toks, i + 1);
                 self.scan_block_or_expr(&toks[i + 1..end], false);
@@ -819,6 +956,17 @@ impl WebCtx<'_> {
                 self.scan_block_or_expr(rhs, false);
                 web_scope_assign(&mut self.scopes, name.into(), val);
                 i = (end + usize::from(tok_punct(toks, end, b';'))).min(toks.len());
+            } else if let Some(group) = tok_ident(toks, i)
+                && is_prop_access(toks, i)
+                && is_member_dot(toks, i + 1)
+                && let Some(member) = tok_ident(toks, i + 2)
+                && call_open_after_callee(toks, i + 2).is_some()
+            {
+                self.tr.emit(
+                    self.lex.line_of_offset(toks[i].offset),
+                    CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
+                );
+                i += 1;
             } else if let Some(ns) = tok_ident(toks, i)
                 && !is_prop_access(toks, i)
                 && is_member_dot(toks, i + 1)
@@ -829,6 +977,12 @@ impl WebCtx<'_> {
                 self.take_http_at(&toks[i + 2]);
                 let line = self.lex.line_of_offset(toks[i].offset);
                 self.emit_ns_web(line, ns, member);
+                if let Some(WebVal::ClientGroup(group)) = self.eval_web(&toks[i..i + 1]) {
+                    self.tr.emit(
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("{group}.{member}"), false),
+                    );
+                }
                 self.scan_block(&toks[open + 1..close], true);
                 i = close + 1;
             } else if let Some(name) = tok_ident(toks, i)
@@ -838,7 +992,12 @@ impl WebCtx<'_> {
             {
                 let line = self.lex.line_of_offset(toks[i].offset);
                 self.emit_web(line, name);
+                let outer_query = self.in_query;
+                if matches!(name, "useQuery" | "useQueries") && self.is_query_import(name) {
+                    self.in_query = true;
+                }
                 self.scan_block(&toks[open + 1..close], true);
+                self.in_query = outer_query;
                 i = close + 1;
             } else {
                 i += 1;

@@ -745,6 +745,9 @@ impl DeskClient {
     files.insert(
         "experiments/desk-gpui/crates/desk-gpui/src/controller.rs".into(),
         r#"
+fn unrelated_callback(start_terminal: impl FnOnce()) {
+    start_terminal();
+}
 impl BackendController {
     pub fn start_terminal(&self) {
         self.client.run_terminal();
@@ -785,6 +788,10 @@ impl Toolbar {
         .into(),
     );
 
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze gpui");
+    assert!(inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty"));
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "search.vector"));
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/no-entry", "terminal.pty"));
     let audit =
         verify_unavailable_ui_guards(&files, "gpui", "POST", "/api/terminal/run", "terminal.pty")
             .expect("all three GPUI entry points should be guarded");
@@ -932,6 +939,7 @@ impl PanelB {
         .into(),
     );
     let inv = analyze_sources_guard_inventory(&gpui).expect("analyze gpui m5");
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty"));
     let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
     assert!(
         !audit.is_guarded(),
@@ -1554,6 +1562,10 @@ export const MemoPanel = React.memo(({ caps }: Props) => {
         .into(),
     );
 
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web");
+    assert!(inv.endpoint_is_guarded("web", "POST", "/api/terminal/run", "terminal.pty"));
+    assert!(!inv.endpoint_is_guarded("web", "POST", "/api/terminal/run", "search.vector"));
+    assert!(!inv.endpoint_is_guarded("web", "POST", "/api/no-entry", "terminal.pty"));
     let audit =
         verify_unavailable_ui_guards(&files, "web", "POST", "/api/terminal/run", "terminal.pty")
             .expect("all seven Web entry points should be guarded");
@@ -1904,4 +1916,126 @@ export function GoodItemsDisabledNotAvailable({ caps }: Props) {
             "{good} must pass via barrel namespace import: {audit:?}"
         );
     }
+}
+
+#[test]
+fn cap_guard_gpui_optional_element_requires_visibility_guard() {
+    let source = r#"
+impl DeskClient {
+    async fn fetch_card(&self) {
+        let url = self.config.http_url("api/card")?;
+        self.authorized_request(Method::GET, url)?;
+    }
+}
+impl Pane {
+    fn render_card(&self) -> Option<gpui::Div> {
+        if !self.is_capability_available(CapabilityId::SessionsApprovedRecall) {
+            return None;
+        }
+        Some(div().on_click(move |_, _, _| self.client.fetch_card()))
+    }
+}
+"#;
+    let guarded = |src: &str| {
+        let files = BTreeMap::from([(
+            "experiments/desk-gpui/crates/desk-gpui/src/pane.rs".into(),
+            src.to_owned(),
+        )]);
+        analyze_sources_guard_inventory(&files)
+            .expect("optional card")
+            .endpoint_is_guarded("gpui", "GET", "/api/card", "sessions.approved_recall")
+    };
+    assert!(guarded(source));
+    assert!(guarded(&source.replace("gpui::Div", "Div")));
+    assert!(!guarded(&source.replace("gpui::Div", "String")));
+    assert!(!guarded(
+        &source.replace("SessionsApprovedRecall", "SessionsConversationQuote")
+    ));
+    assert!(!guarded(&source.replace(
+        "!self.is_capability_available(CapabilityId::SessionsApprovedRecall)",
+        "false"
+    )));
+}
+
+#[test]
+fn web_client_methods_require_matching_usable_guards_on_every_caller() {
+    let api = r#"
+export function createHttpClient() {
+  return { notes: {
+     list: () => fetch("/api/notes"),
+     add: () => fetch("/api/notes", { method: "POST" }),
+  }};
+}"#;
+    let hook = r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+export function useNotes() {
+  const gate = useRecallGate("notes.available");
+  const on = gate.ok && client.notes !== undefined;
+  return useQuery({ queryFn: on ? () => client.notes.list() : skipToken });
+}"#;
+    let ui = r#"
+import { useRecallGate } from "./lib/recall";
+export function Page() {
+  const gate = useRecallGate("notes.write");
+  const notes = client.notes;
+  return <div><button disabled={!gate.ok} onClick={() => notes.add()} /></div>;
+}"#;
+    let check = |hook: &str, ui: &str, get, post| {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/lib/recall.ts".into(), hook.into()),
+            ("src/Page.tsx".into(), ui.into()),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        for (verb, cap, expected) in [
+            ("GET", "notes.available", get),
+            ("POST", "notes.write", post),
+        ] {
+            let audit = inv.audit_endpoint("web", verb, "/api/notes", cap);
+            assert_eq!(audit.is_guarded(), expected, "{audit:?}");
+            assert_eq!(
+                inv.endpoint_is_guarded("web", verb, "/api/notes", cap),
+                expected
+            );
+        }
+    };
+    check(hook, ui, true, true);
+    check(
+        &hook.replace("skipToken }", "client.notes.list }"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        &hook.replace("notes.available", "notes.write"),
+        ui,
+        false,
+        true,
+    );
+    check(hook, &ui.replace("!gate.ok", "false"), true, false);
+    check(
+        hook,
+        &format!("{ui}\nfunction sibling() {{ client.notes.add(); }}"),
+        true,
+        false,
+    );
+    check(
+        &hook.replace("@tanstack/react-query", "./unknown"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        &hook.replace("return useQuery", "const skipToken = fn; return useQuery"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        hook,
+        &ui.replace("</div>", "<button onClick={() => notes.add()} /></div>"),
+        true,
+        false,
+    );
+    check("", "", false, false);
 }

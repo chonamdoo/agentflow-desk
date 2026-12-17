@@ -27,8 +27,7 @@ struct Host {
     cycle: Option<u64>,
     origin: Option<Origin>,
     project: Option<String>,
-    quote: bool,
-    memory: bool,
+    caps: Option<Capabilities>,
 }
 
 fn selection(
@@ -100,19 +99,29 @@ enum Page {
     Memories(RecallMemories),
 }
 
-enum Operation {
-    Search(ServerTranscriptSearchQuery),
-    Source(String, String),
+type RecallResult = Result<Result<Page, DeskError>, tokio::task::JoinError>;
+
+fn recall_page(result: RecallResult) -> Page {
+    match result {
+        Ok(Ok(page)) => page,
+        Ok(Err(error)) => Page::Notice(detail(&error)),
+        Err(_) => Page::Notice(offline_search_error_message()),
+    }
+}
+
+fn recall_allowed(caps: Option<&Capabilities>, required: CapabilityId, revoked: bool) -> bool {
+    !revoked && is_capability_available(caps, required)
+}
+
+enum MemoryOperation {
     Approve(QuoteRef),
     List(Option<String>, Vec<String>),
     Revoke(String),
 }
 
-impl Operation {
-    async fn run(self, client: DeskClient) -> Result<Page, DeskError> {
+impl MemoryOperation {
+    async fn execute_memory(self, client: DeskClient) -> Result<Page, DeskError> {
         match self {
-            Self::Search(q) => client.search_owner_transcripts(&q).await.map(Page::Hits),
-            Self::Source(sid, iid) => client.owner_source(&sid, &iid).await.map(Page::Source),
             Self::Approve(reference) => {
                 let result = client.approve_recall_memory(&reference).await?;
                 if result.memory.status != MemoryStatus::Active {
@@ -246,8 +255,7 @@ impl GlobalSearchModal {
                 cycle,
                 origin,
                 project,
-                quote,
-                memory,
+                caps: caps.cloned(),
             }),
             ..Default::default()
         };
@@ -271,7 +279,7 @@ impl GlobalSearchModal {
             pane.sync_recall_access(cycle, quote, memory, cx)
         });
         if let Some(host) = &self.recall.host
-            && ((quote, memory) != (host.quote, host.memory) || host.client(cx).is_none())
+            && ((quote, memory) != capabilities(host.caps.as_ref()) || host.client(cx).is_none())
         {
             self.recall = Recall::default();
             cx.notify();
@@ -284,33 +292,73 @@ impl GlobalSearchModal {
         cx.notify();
     }
 
-    fn perform(&mut self, operation: Operation, cx: &mut Context<Self>) {
+    fn begin_recall(
+        &mut self,
+        required: CapabilityId,
+        cx: &mut Context<Self>,
+    ) -> Option<(Host, DeskClient, Arc<()>)> {
         if self.memory_change_pending || self.recall.request.is_some() {
-            return;
+            return None;
         }
-        self.debounce_task = None;
-        self.gen_state.cancel_active_query();
-        let Some(host) = self.recall.host.as_ref() else {
-            return;
-        };
+        let host = self.recall.host.as_ref()?;
+        if !recall_allowed(
+            host.caps.as_ref(),
+            required,
+            self.gen_state.is_auth_revoked(),
+        ) {
+            return None;
+        }
         let Some(client) = host.client(cx) else {
             self.notice(offline_search_error_message(), cx);
-            return;
+            return None;
         };
-        let revoked = match &operation {
-            Operation::Revoke(id) => Some((host.clone(), id.clone())),
-            _ => None,
-        };
-        let changing = matches!(operation, Operation::Approve(_) | Operation::Revoke(_));
-        self.memory_change_pending = changing;
+        self.debounce_task = None;
+        self.gen_state.cancel_active_query();
         self.recall.completed = None;
-        let task = host.backend.runtime.spawn(operation.run(client));
         let key = Arc::new(());
         self.recall.request = Some(key.clone());
         self.selected_index = 0;
         self.recall.page = Some(Page::Loading);
         self.scroll_handle.set_offset(Point::default());
         cx.notify();
+        Some((host.clone(), client, key))
+    }
+
+    fn finish_recall(&mut self, key: &Arc<()>, cx: &mut Context<Self>) -> bool {
+        if !self
+            .recall
+            .request
+            .as_ref()
+            .is_some_and(|k| Arc::ptr_eq(k, key))
+        {
+            return false;
+        }
+        self.recall.request = None;
+        if self
+            .recall
+            .host
+            .as_ref()
+            .and_then(|h| h.client(cx))
+            .is_none()
+        {
+            self.notice(offline_search_error_message(), cx);
+            return false;
+        }
+        true
+    }
+
+    fn perform_memory(&mut self, operation: MemoryOperation, cx: &mut Context<Self>) {
+        let Some((host, client, key)) = self.begin_recall(CapabilityId::SessionsApprovedRecall, cx)
+        else {
+            return;
+        };
+        let changing = !matches!(operation, MemoryOperation::List(..));
+        let revoked = match &operation {
+            MemoryOperation::Revoke(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.memory_change_pending = changing;
+        let task = host.backend.runtime.spawn(operation.execute_memory(client));
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -318,46 +366,48 @@ impl GlobalSearchModal {
                 if changing {
                     this.memory_change_pending = false;
                     if result.as_ref().is_ok_and(|outcome| outcome.is_ok())
-                        && let Some((host, id)) = &revoked
+                        && let Some(id) = &revoked
                     {
                         rebuild_error = host.remove_revoked(id, cx).err();
                     }
                     cx.notify();
                 }
-                if !this
-                    .recall
-                    .request
-                    .as_ref()
-                    .is_some_and(|k| Arc::ptr_eq(k, &key))
-                {
-                    return;
-                }
-                this.recall.request = None;
-                if this
-                    .recall
-                    .host
-                    .as_ref()
-                    .and_then(|h| h.client(cx))
-                    .is_none()
-                {
-                    this.notice(offline_search_error_message(), cx);
+                if !this.finish_recall(&key, cx) {
                     return;
                 }
                 if let Some(message) = rebuild_error {
                     this.notice(message, cx);
                     return;
                 }
-                this.recall.page = Some(match result {
-                    Ok(Ok(Page::Notice(message))) if changing => {
-                        this.list_memories(cx);
-                        this.recall.completed = Some(message);
-                        return;
-                    }
-                    Ok(Ok(page)) => page,
-                    Ok(Err(error)) => Page::Notice(detail(&error)),
-                    Err(_) => Page::Notice(offline_search_error_message()),
-                });
+                if changing && let Ok(Ok(Page::Notice(message))) = result {
+                    this.list_memories(cx);
+                    this.recall.completed = Some(message);
+                    return;
+                }
+                this.recall.page = Some(recall_page(result));
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn perform_quote<F>(&mut self, execute: impl FnOnce(DeskClient) -> F, cx: &mut Context<Self>)
+    where
+        F: std::future::Future<Output = Result<Page, DeskError>> + Send + 'static,
+    {
+        let Some((host, client, key)) =
+            self.begin_recall(CapabilityId::SessionsConversationQuote, cx)
+        else {
+            return;
+        };
+        let task = host.backend.runtime.spawn(execute(client));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.finish_recall(&key, cx) {
+                    this.recall.page = Some(recall_page(result));
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -373,7 +423,7 @@ impl GlobalSearchModal {
             .recall_selection()
             .map(|s| s.exclusions().to_vec())
             .unwrap_or_default();
-        self.perform(Operation::List(host.project.clone(), excluded), cx)
+        self.perform_memory(MemoryOperation::List(host.project.clone(), excluded), cx)
     }
 
     fn select_recall(
@@ -381,17 +431,24 @@ impl GlobalSearchModal {
         quote: Option<QuoteRef>,
         toggle: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(host) = self.recall.host.as_ref() else {
-            return;
+            return false;
         };
+        let (quote_enabled, memory_enabled) = capabilities(host.caps.as_ref());
+        if self.gen_state.is_auth_revoked()
+            || (quote.is_some() && !quote_enabled)
+            || (toggle.is_some() && !memory_enabled)
+        {
+            return false;
+        }
         let Some(origin) = &host.origin else {
             self.notice("대화를 먼저 선택하세요.", cx);
-            return;
+            return false;
         };
         if host.client(cx).is_none() {
             self.notice(offline_search_error_message(), cx);
-            return;
+            return false;
         }
         let current = host.pane.read(cx).recall_selection();
         let mut excluded = current.map(|s| s.exclusions().to_vec()).unwrap_or_default();
@@ -409,20 +466,22 @@ impl GlobalSearchModal {
         }
         let next = match selection(quotes, excluded) {
             Ok(next) => next,
-            Err(message) => return self.notice(message, cx),
+            Err(message) => {
+                self.notice(message, cx);
+                return false;
+            }
         };
         if !host.pane.update(cx, |pane, cx| {
             pane.choose_recall(host.generation, origin, next, cx)
         }) {
             self.notice("현재 대화에서는 선택할 수 없어요.", cx);
-            return;
+            return false;
         }
-        if toggled {
-            self.list_memories(cx);
-        } else {
+        if !toggled {
             self.recall.cancel();
             (self.callbacks.on_close)();
         }
+        true
     }
 
     pub(super) fn recall_actions(
@@ -441,7 +500,7 @@ impl GlobalSearchModal {
         if self.memory_change_pending {
             return Some(row.child("승인 기억을 변경하고 있어요…"));
         }
-        if h.quote {
+        if is_capability_available(h.caps.as_ref(), CapabilityId::SessionsConversationQuote) {
             row = row.child(
                 render_filter_pill(
                     "recall-owned",
@@ -458,7 +517,7 @@ impl GlobalSearchModal {
         } else {
             row = row.child("내 발화 인용 미지원");
         }
-        if h.memory {
+        if is_capability_available(h.caps.as_ref(), CapabilityId::SessionsApprovedRecall) {
             row = row.child(
                 render_filter_pill("recall-list", "승인 기억 관리", false, palette)
                     .on_click(cx.listener(|this, _, _, cx| this.list_memories(cx))),
@@ -485,7 +544,7 @@ impl GlobalSearchModal {
         };
         if self.memory_change_pending
             || self.gen_state.is_auth_revoked()
-            || !host.quote
+            || !is_capability_available(host.caps.as_ref(), CapabilityId::SessionsConversationQuote)
             || host.client(cx).is_none()
             || mods.platform
             || mods.control
@@ -510,11 +569,9 @@ impl GlobalSearchModal {
                     && !mods.alt
                     && let Some(hit) = results.hits.get(self.selected_index)
                 {
-                    self.perform(
-                        Operation::Source(
-                            hit.message.session_id.clone(),
-                            hit.message.item_id.clone(),
-                        ),
+                    self.open_owner_source(
+                        hit.message.session_id.clone(),
+                        hit.message.item_id.clone(),
                         cx,
                     );
                 } else {
@@ -529,7 +586,7 @@ impl GlobalSearchModal {
                         Some(Chat::Existing(_))
                     ) =>
             {
-                self.use_source(false, cx);
+                self.quote_source(cx);
             }
             _ => return false,
         }
@@ -545,7 +602,22 @@ impl GlobalSearchModal {
         query.project_id = self.project_filter.clone();
         query.include_archived = Some(self.include_archived);
         query.cursor = cursor;
-        self.perform(Operation::Search(query), cx)
+        self.perform_quote(
+            move |client| async move {
+                client
+                    .search_owner_transcripts(&query)
+                    .await
+                    .map(Page::Hits)
+            },
+            cx,
+        )
+    }
+
+    fn open_owner_source(&mut self, session: String, item: String, cx: &mut Context<Self>) {
+        self.perform_quote(
+            move |client| async move { client.owner_source(&session, &item).await.map(Page::Source) },
+            cx,
+        )
     }
 
     fn recall_origin_label(&self, sid: &str) -> String {
@@ -637,10 +709,7 @@ impl GlobalSearchModal {
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.perform(
-                                                Operation::Source(sid.clone(), iid.clone()),
-                                                cx,
-                                            )
+                                            this.open_owner_source(sid.clone(), iid.clone(), cx)
                                         },
                                     )),
                                 ),
@@ -673,12 +742,15 @@ impl GlobalSearchModal {
                     ) {
                         actions = actions.child(
                             render_filter_pill("recall-quote", "이번만 인용 ⌥↩", false, palette)
-                                .on_click(cx.listener(|this, _, _, cx| this.use_source(false, cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.quote_source(cx))),
                         );
                     } else {
                         actions = actions.child("기존 대화에서만 인용할 수 있어요.");
                     }
-                    if host.memory {
+                    if is_capability_available(
+                        host.caps.as_ref(),
+                        CapabilityId::SessionsApprovedRecall,
+                    ) {
                         actions = actions.child(
                             render_filter_pill(
                                 "recall-approve",
@@ -686,12 +758,18 @@ impl GlobalSearchModal {
                                 false,
                                 palette,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.use_source(true, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.approve_source(cx))),
                         );
                     }
                     body = body.child(actions);
                 }
                 Some(Page::Memories(result)) => {
+                    if !is_capability_available(
+                        host.caps.as_ref(),
+                        CapabilityId::SessionsApprovedRecall,
+                    ) {
+                        return body;
+                    }
                     let excluded = host
                         .pane
                         .read(cx)
@@ -752,7 +830,9 @@ impl GlobalSearchModal {
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            this.select_recall(None, Some(id.clone()), cx)
+                                            if this.select_recall(None, Some(id.clone()), cx) {
+                                                this.list_memories(cx);
+                                            }
                                         },
                                     )),
                                 );
@@ -767,7 +847,10 @@ impl GlobalSearchModal {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.perform(Operation::Revoke(revoke_id.clone()), cx)
+                                        this.perform_memory(
+                                            MemoryOperation::Revoke(revoke_id.clone()),
+                                            cx,
+                                        )
                                     },
                                 )),
                             );
@@ -788,14 +871,28 @@ impl GlobalSearchModal {
         build_global_search_card_shell(palette, header, div(), viewport, footer)
     }
 
-    fn use_source(&mut self, approve: bool, cx: &mut Context<Self>) {
+    fn current_quote(&mut self, cx: &mut Context<Self>) -> Option<QuoteRef> {
         let Some(Page::Source(source)) = self.recall.page.as_ref() else {
-            return;
+            return None;
         };
         match source.quote_ref() {
-            Ok(reference) if approve => self.perform(Operation::Approve(reference), cx),
-            Ok(reference) => self.select_recall(Some(reference), None, cx),
-            Err(err) => self.notice(detail(&err), cx),
+            Ok(reference) => Some(reference),
+            Err(err) => {
+                self.notice(detail(&err), cx);
+                None
+            }
+        }
+    }
+
+    fn approve_source(&mut self, cx: &mut Context<Self>) {
+        if let Some(reference) = self.current_quote(cx) {
+            self.perform_memory(MemoryOperation::Approve(reference), cx);
+        }
+    }
+
+    fn quote_source(&mut self, cx: &mut Context<Self>) {
+        if let Some(reference) = self.current_quote(cx) {
+            self.select_recall(Some(reference), None, cx);
         }
     }
 }
@@ -803,6 +900,35 @@ impl GlobalSearchModal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recall_dispatch_requires_own_capability_and_live_session() {
+        use desk_protocol::{CAPABILITIES_SCHEMA, CapabilityState, CapabilityUnavailableReason};
+        let memory = CapabilityId::SessionsApprovedRecall;
+        let quote = CapabilityId::SessionsConversationQuote;
+        let mut caps = Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items: [(quote.id().into(), CapabilityState::Available)].into(),
+        };
+        assert!(!recall_allowed(None, memory, false));
+        assert!(recall_allowed(Some(&caps), quote, false));
+        assert!(!recall_allowed(Some(&caps), memory, false));
+        caps.items.insert(
+            memory.id().into(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        );
+        assert!(!recall_allowed(Some(&caps), memory, false));
+        caps.items
+            .insert(memory.id().into(), CapabilityState::Available);
+        caps.items.remove(quote.id());
+        assert!(recall_allowed(Some(&caps), memory, false));
+        assert!(!recall_allowed(Some(&caps), quote, false));
+        assert!(!recall_allowed(Some(&caps), memory, true));
+        caps.schema += 1;
+        assert!(!recall_allowed(Some(&caps), memory, false));
+    }
 
     #[test]
     fn recall_revocation_removes_only_selected_id_and_rotates_request_key() {
