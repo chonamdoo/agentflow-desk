@@ -13,6 +13,8 @@ enum GeneratedAgentFlowShell {
     static let lightQuietInk: (UInt8, UInt8, UInt8, UInt8) = (52, 67, 91, 255)
     static let drawerShadow: (UInt8, UInt8, UInt8, UInt8) = (6, 23, 49, 34)
     static let tabletMinWidth: CGFloat = 600
+    static let projectSplitMinWidth: CGFloat = 720
+    static let projectListWidth: CGFloat = 320
     static let tabHeight: CGFloat = 49
     static let tabHorizontalInset: CGFloat = 14
     static let tabGap: CGFloat = 2
