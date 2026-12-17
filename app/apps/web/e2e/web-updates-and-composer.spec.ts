@@ -16,15 +16,7 @@ async function expectChevronInset(control: Locator) {
   const arrow = control.locator(":scope > svg:last-child");
   await expect(arrow).toBeVisible();
   await arrow.evaluate(async (icon) => {
-    const transitions = document.getAnimations().filter((animation) => {
-      const effect = animation.effect;
-      return (
-        effect instanceof KeyframeEffect &&
-        effect.target?.contains(icon) &&
-        Number.isFinite(effect.getComputedTiming().endTime)
-      );
-    });
-    await Promise.allSettled(transitions.map((animation) => animation.finished));
+    await Promise.allSettled(icon.getAnimations().map((animation) => animation.finished));
   });
   const { inset, clipped, overlap } = await arrow.evaluate((icon) => {
     const parent = icon.parentElement;
@@ -275,6 +267,8 @@ test.describe("Web update flow and reply composer (#1045)", () => {
         await expect(primary).toHaveCSS("color", themeColor(theme, "action_ink"));
         const details = page.getByTestId("web-update-notes-details");
         const summary = details.locator("summary");
+        const chevron = summary.locator(":scope > svg:last-child");
+        await expect(chevron).toHaveCSS("rotate", "none");
         await expectChevronInset(summary);
         await expectCardFits(card);
         await expectKeyboardRing(summary, ring);
@@ -283,6 +277,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
         const link = details.getByRole("link");
         await expect(link).toHaveCSS("color", ink);
         await expectKeyboardRing(link, ring);
+        await expect(chevron).toHaveCSS("rotate", "90deg");
         await expectChevronInset(summary);
         await expectCardFits(card);
         await page.keyboard.press("Shift+Tab");
