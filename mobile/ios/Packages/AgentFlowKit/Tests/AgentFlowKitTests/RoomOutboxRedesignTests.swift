@@ -353,6 +353,50 @@ final class RoomOutboxRedesignTests: XCTestCase {
         XCTAssertEqual(p2, PendingRoomDelivery(id: "same-req-id", damaged: false, confirmed: false))
     }
 
+    func testReplyProgressRequiresAnAuthorizedReadOfTheSameChain() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "af-room-reply-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let confirmations = InMemoryRoomConfirmationStore()
+        let outbox = RoomOutbox(directory: folder, confirmations: confirmations)
+        let tokenStore = OutboxMemoryTokenStore()
+        let client = AgentFlowAPIClient(session: makeMockSession())
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: client, roomOutbox: outbox)
+        let repo = LiveAgentFlowRepository(apiClient: client, profileStore: profileStore, signer: OutboxStubSigner())
+
+        let profile = try makeProfile(id: "desk-1", url: "https://desk-1.ts.net")
+        try await profileStore.saveProfile(profile, bearerToken: "tok-main")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        let evidence = #"{"chainId":"c","complete":true,"pairs":[{"originMessageId":"q","recipientId":"b","executed":true,"handedOff":false,"replyMessageId":"a"}]}"#
+        OutboxRedesignMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(request.httpMethod, "GET")
+            let parts = url.pathComponents
+            let room = parts[4]
+            var status = 200
+            let body: String
+            if parts.count == 5 {
+                body = #"{"roomId":"\#(room)","name":"readable","activeChainId":"c","replyProgress":\#(evidence)}"#
+            } else {
+                XCTAssertEqual(url.path, "/api/bots/rooms/\(room)/chains/c/reply-progress")
+                switch room {
+                case "denied":
+                    status = 404
+                    body = "{}"
+                case "other": body = #"{"chainId":"other","replyProgress":\#(evidence)}"#
+                case "missing": body = #"{"chainId":"c"}"#
+                default: body = #"{"chainId":"c","replyProgress":\#(evidence)}"#
+                }
+            }
+            return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)), Data(body.utf8))
+        }
+        for id in ["ok", "denied", "other", "missing"] {
+            let room = try await repo.loadRoom(roomId: id).room
+            XCTAssertEqual(room.name, "readable")
+            XCTAssertEqual(room.replyProgress?.label, id == "ok" ? "답장 완료 1/1" : nil)
+        }
+    }
+
     func testCrossRoom409RejectedWithoutDroppingOriginalRoomPendingRecord() async throws {
         let folder = FileManager.default.temporaryDirectory.appending(path: "af-room-409-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

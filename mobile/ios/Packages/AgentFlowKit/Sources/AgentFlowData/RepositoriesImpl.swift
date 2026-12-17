@@ -265,12 +265,26 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         guard dto.room.roomId == roomId else { throw DomainError.invalidInput("다른 방의 응답이에요.") }
+        var room = SurfaceMapper.room(dto.room)
+        if let detail = dto.room.replyProgress, detail.matches(room.activeChainId),
+           let chain = try? encodedSegment(detail.chainId, field: "chainId") {
+            let pinned: RoomReplyEnvelope? = try? await apiClient.get(
+                baseURL: profile.baseURL,
+                path: "/api/bots/rooms/\(encodedRoom)/chains/\(chain)/reply-progress",
+                bearerToken: token
+            )
+            if pinned?.chainId == detail.chainId, let evidence = pinned?.replyProgress,
+               evidence.matches(detail.chainId) {
+                room.replyProgress = evidence
+            }
+        }
+        try Task.checkCancellation()
         let current = try await profileStore.roomCredentials()
         guard current.profile == profile, current.token == token else { throw DomainError.noActiveProfile }
         let delivery = try dto.room.roomSendScope.map {
             try RoomDeliveryKey(profile: profile, token: token, roomId: roomId, scope: $0).context
         }
-        return (SurfaceMapper.room(dto.room), delivery)
+        return (room, delivery)
     }
 
     private func deliveryKey(_ context: RoomDeliveryContext) async throws -> RoomDeliveryKey {
@@ -2307,4 +2321,9 @@ public extension Container {
             )
         }.singleton
     }
+}
+
+private struct RoomReplyEnvelope: Decodable, Sendable {
+    let chainId: String
+    let replyProgress: RoomReplyProgress?
 }

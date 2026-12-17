@@ -914,6 +914,81 @@ pub struct RoomChainSummaryResponse {
     pub room: Option<RoomSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomReplyPair {
+    pub origin_message_id: String,
+    pub recipient_id: String,
+    pub executed: bool,
+    pub handed_off: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reply_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomReplyProgress {
+    pub chain_id: String,
+    pub complete: bool,
+    pub pairs: Vec<RoomReplyPair>,
+}
+
+impl RoomReplyProgress {
+    fn from_detail(detail: &Value, active: Option<&str>) -> Option<Self> {
+        let progress: Self = serde_json::from_value(detail.get("replyProgress")?.clone()).ok()?;
+        let valid = |id: &str| {
+            !id.is_empty()
+                && id.trim() == id
+                && id != "."
+                && id != ".."
+                && id.encode_utf16().count() <= 200
+        };
+        if !valid(&progress.chain_id)
+            || active.is_some_and(|id| id != progress.chain_id)
+            || progress.pairs.is_empty()
+        {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut replies = std::collections::HashSet::new();
+        for pair in &progress.pairs {
+            if !valid(&pair.origin_message_id)
+                || !valid(&pair.recipient_id)
+                || !seen.insert((&pair.origin_message_id, &pair.recipient_id))
+            {
+                return None;
+            }
+            match &pair.reply_message_id {
+                Some(id)
+                    if !valid(id)
+                        || id == &pair.origin_message_id
+                        || !pair.executed
+                        || !replies.insert(id) =>
+                {
+                    return None;
+                }
+                None if progress.complete => return None,
+                _ => {}
+            }
+        }
+        Some(progress)
+    }
+
+    fn from_chain(result: &Value, expected: &str) -> Option<Self> {
+        if result.get("chainId")?.as_str()? != expected {
+            return None;
+        }
+        Self::from_detail(result, Some(expected))
+    }
+
+    pub fn confirmed(&self) -> usize {
+        self.pairs
+            .iter()
+            .filter(|p| p.reply_message_id.is_some())
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
@@ -1561,6 +1636,51 @@ impl DeskClient {
         Ok(env.into_room())
     }
 
+    pub async fn get_room_with_progress(
+        &self,
+        room_id: &str,
+    ) -> Result<(RoomDetail, Option<RoomReplyProgress>), DeskError> {
+        let raw: Value = self
+            .send_room_request(Method::GET, Some(room_id), &[], None, None)
+            .await?;
+        let detail = serde_json::from_value::<RoomDetailOrEnvelope>(raw.clone())?.into_detail();
+        if detail.room.room_id != room_id {
+            return Err(DeskError::Protocol("room id mismatch".into()));
+        }
+        let Some(current) = RoomReplyProgress::from_detail(
+            raw.get("room").unwrap_or(&raw),
+            detail.room.active_chain_id.as_deref(),
+        ) else {
+            return Ok((detail, None));
+        };
+        let chain = &current.chain_id;
+        let progress = self
+            .read_room_reply_progress(room_id, chain)
+            .await
+            .ok()
+            .flatten();
+        Ok((detail, progress))
+    }
+
+    async fn read_room_reply_progress(
+        &self,
+        room_id: &str,
+        chain: &str,
+    ) -> Result<Option<RoomReplyProgress>, DeskError> {
+        let url = self.build_room_url(
+            "api/bots/rooms",
+            Some(room_id),
+            &["chains", chain, "reply-progress"],
+        )?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let value: Value = decode_json_response(response).await?;
+        Ok(RoomReplyProgress::from_chain(&value, chain))
+    }
+
     /// Calls `GET /api/rooms/:roomId`.
     pub async fn get_room(&self, room_id: &str) -> Result<RoomDetail, DeskError> {
         let env: RoomDetailOrEnvelope = self
@@ -1867,6 +1987,55 @@ impl DeskClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_reply_progress_requires_unique_confirmed_pairs_and_matching_chain() {
+        use serde_json::json;
+        let pair = |question: &str, bot: &str, reply: Option<&str>| {
+            json!({
+                "originMessageId":question,"recipientId":bot,"executed":true,
+                "handedOff":true,"replyMessageId":reply
+            })
+        };
+        let mut response = json!({"chainId":"one","replyProgress":{
+            "chainId":"one","complete":false,
+            "pairs":[pair("Q1","A",Some("R2")),pair("Q1","B",None),
+                     pair("Q2","A",Some("R1")),pair("Q2","B",None)]
+        }});
+        let parse = |value: &Value| RoomReplyProgress::from_chain(value, "one");
+        let partial = parse(&response).unwrap();
+        assert_eq!(
+            (partial.confirmed(), partial.pairs.len(), partial.complete),
+            (2, 4, false)
+        );
+        assert!(parse(&json!({"chainId":"one"})).is_none());
+        for (path, value) in [
+            ("/chainId", json!("two")),
+            ("/replyProgress/chainId", json!("two")),
+            ("/replyProgress/pairs/0/recipientId", json!(" B")),
+            ("/replyProgress/pairs/0/originMessageId", json!("..")),
+            ("/replyProgress/complete", json!(true)),
+            ("/replyProgress/pairs/2/originMessageId", json!("Q1")),
+            ("/replyProgress/pairs/2/replyMessageId", json!("R2")),
+            ("/replyProgress/pairs/2/executed", json!(false)),
+        ] {
+            let mut invalid = response.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(parse(&invalid).is_none(), "{path}");
+        }
+        let mut missing = response.clone();
+        missing["replyProgress"]["pairs"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("replyMessageId");
+        assert!(parse(&missing).is_none());
+        response["replyProgress"]["pairs"][1]["replyMessageId"] = json!("R3");
+        response["replyProgress"]["pairs"][3]["replyMessageId"] = json!("R4");
+        assert!(!parse(&response).unwrap().complete);
+        response["replyProgress"]["complete"] = json!(true);
+        let full = parse(&response).unwrap();
+        assert_eq!((full.confirmed(), full.complete), (4, true));
+    }
 
     #[test]
     fn room_summary_and_detail_deserialize_both_member_shapes() {

@@ -4,6 +4,7 @@ import com.agentflow.mobile.domain.repository.HeldExecutionState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomBotHandoff
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
@@ -77,6 +78,9 @@ class RoomThreadViewModel @Inject constructor(
     fun openRoom(roomId: String, cached: RoomSummary? = null) {
         val current = mutableState.value
         val sameRoom = current.roomId == roomId
+        if (sameRoom && current.room?.replyProgress != null) {
+            mutableState.value = current.copy(room = current.room?.copy(replyProgress = null))
+        }
         if (!sameRoom || current.room == null) {
             olderMessagesJob?.cancel()
             mutableState.value = RoomThreadReducer.switchRoom(current, roomId, cached)
@@ -142,7 +146,14 @@ class RoomThreadViewModel @Inject constructor(
             realtimeJob?.cancel()
             realtimeJob = viewModelScope.launch {
                 roomRepository.observeRealtimeEvents().collect { event ->
-                    mutableState.value = RoomThreadReducer.applyRealtime(mutableState.value, event)
+                    val previous = mutableState.value
+                    val updated = RoomThreadReducer.applyRealtime(previous, event)
+                    mutableState.value = updated
+                    if (event is DeskRealtimeEvent.Reconnected ||
+                        (updated !== previous && updated.room !== previous.room)
+                    ) {
+                        refresh()
+                    }
                 }
             }
         }

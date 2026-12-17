@@ -644,8 +644,14 @@ public final class AppStores {
         let botsStore = self.bots
         let roomRepo = container.liveRepository()
         var deliveryChanges: [String: Int] = [:]
+        let roomReads = ConnectionEpoch()
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
             let connection = selfRoomConnection.current
+            switch effect {
+            case .fetchRoom, .fetchCompletedUsage: roomReads.current += 1
+            default: break
+            }
+            let read = roomReads.current
             Task {
                 guard connection == selfRoomConnection.current else {
                     if case let .requestExecution(context, id, request, _) = effect {
@@ -695,7 +701,7 @@ public final class AppStores {
                     await Self.handleFetchCompletedUsageEffect(
                         roomId: roomId,
                         roomRepo: roomRepo,
-                        isCurrent: { connection == selfRoomConnection.current },
+                        isCurrent: { connection == selfRoomConnection.current && read == roomReads.current },
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: dispatch
                     )
@@ -711,6 +717,7 @@ public final class AppStores {
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
                         guard connection == selfRoomConnection.current else { return }
+                        guard read == roomReads.current else { return }
                         guard revision == deliveryChanges[roomId, default: 0] else {
                             dispatch(.refresh)
                             return
@@ -726,6 +733,7 @@ public final class AppStores {
                         dispatch(.deliveryLoaded(roomId: roomId, context: context, pending: pending))
                     } catch {
                         guard connection == selfRoomConnection.current else { return }
+                        guard read == roomReads.current else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), roomId: roomId))
                     }

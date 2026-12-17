@@ -410,7 +410,7 @@ public enum DeskRealtimeFrameParser {
                     workspaceLabel: body.workspaceLabel
                 )
             )
-        case "room.completed":
+        case "room.completed", "room.chain_completed":
             guard let body = decodePayload(RoomCompletedEventPayload.self, from: payload, decoder: decoder) else {
                 return nil
             }
@@ -593,7 +593,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     public func streamRoomEvents(roomId: String) -> AsyncStream<DeskRoomEvent> {
-        streamWebSocketFrames { data, _ in
+        streamWebSocketFrames(onResync: { .resync(roomId: roomId) }) { data, _ in
             DeskRealtimeFrameParser.parseRoomEvents(from: data).filter { $0.roomId == roomId }
         }
     }
