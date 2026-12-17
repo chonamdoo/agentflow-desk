@@ -1196,24 +1196,20 @@ impl CdpConnection {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { return };
-                    let result = tokio::time::timeout(CDP_TIMEOUT, self.execute(&command)).await;
+                    let result = self.execute(&command).await;
                     match result {
-                        Ok(Ok(payload)) => {
+                        Ok(payload) => {
                             let res = payload
                                 .get("result")
                                 .cloned()
                                 .ok_or_else(|| LiveBrowserError::gateway(format!("Browser command failed: {}", command.method)));
                             let _ = command.reply.send(res);
                         }
-                        Ok(Err(err)) if err.code == "stale_observation" => {
+                        Err(err) if err.code == "stale_observation" => {
                             let _ = command.reply.send(Err(err));
                         }
-                        Ok(Err(err)) => {
+                        Err(err) => {
                             let _ = command.reply.send(Err(err));
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = command.reply.send(Err(LiveBrowserError::timeout("Browser command timed out")));
                             return;
                         }
                     }

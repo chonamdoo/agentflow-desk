@@ -110,7 +110,6 @@ impl DecisionFormat {
             (
                 Self::ValidatedText,
                 TurnTransport::OneShotCli {
-                    spawn,
                     dialect: StreamDialect::ClaudeStreamJson,
                     ..
                 },

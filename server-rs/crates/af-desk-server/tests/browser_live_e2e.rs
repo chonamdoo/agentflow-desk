@@ -1309,6 +1309,19 @@ async fn visual_decision_delivers_only_the_current_choice_once() {
     )
     .await;
     assert_eq!(bad["code"], "invalid_visual_decision");
+    let interrupted = decision_msg(&mut ws, observe()).await;
+    other
+        .send(Message::Text(
+            json!({"type":"input","input":{"type":"key.up","key":"Shift","code":"ShiftLeft"}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let barrier = decision_msg(&mut other, json!({"type":"decision.apply"})).await;
+    assert_eq!(barrier["code"], "stale_observation");
+    let stale = decision_msg(&mut ws, apply(&interrupted, right)).await;
+    assert_eq!(stale["code"], "stale_observation");
     let before = decision_msg(&mut ws, observe()).await;
     fixture.arm_otp.notify_one();
     tokio::time::timeout(Duration::from_secs(5), fixture.otp_armed.notified())

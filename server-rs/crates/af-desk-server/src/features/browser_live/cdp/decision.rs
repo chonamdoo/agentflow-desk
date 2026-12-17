@@ -118,9 +118,7 @@ impl LiveCdpClient {
                 reply,
             })
             .map_err(|_| stale())?;
-        tokio::time::timeout(super::CDP_TIMEOUT, ack)
-            .await
-            .map_err(|_| LiveBrowserError::timeout("Key delivery unconfirmed"))?
+        ack.await
             .map_err(|_| LiveBrowserError::gateway("Key delivery unconfirmed"))??;
         Ok(json!({"type":"decision.applied","observationId":id,"sent":true,"choice":choice}))
     }
@@ -134,12 +132,16 @@ pub(super) struct KeyDecision {
 
 impl CdpConnection {
     pub(super) async fn execute(&mut self, command: &CdpCommand) -> LiveBrowserResult<Value> {
+        if let Some(decision) = &command.decision {
+            decision.ticket.check(&*self.shared.lock().await)?;
+        }
+        let frame = tokio::time::timeout(super::CDP_TIMEOUT, self.exchange(command))
+            .await
+            .map_err(|_| LiveBrowserError::timeout("Browser command timed out"))??;
         let Some(decision) = &command.decision else {
-            return self.exchange(command).await;
+            return Ok(frame);
         };
         let ticket = &decision.ticket;
-        ticket.check(&*self.shared.lock().await)?;
-        let frame = self.exchange(command).await?;
         let data = frame["result"]["data"].as_str().ok_or_else(stale)?;
         if <[u8; 32]>::from(Sha256::digest(data.as_bytes())) != ticket.digest {
             return Err(stale());
@@ -152,19 +154,40 @@ impl CdpConnection {
             }
             state.decision_epoch += 1;
         }
-        let mut pending = [Some(self.sequence + 1), Some(self.sequence + 2)];
-        for event in ["rawKeyDown", "keyUp"] {
-            self.sequence += 1;
+        let down_id = self.sequence + 1;
+        let up_id = self.sequence + 2;
+        self.sequence = up_id;
+        let event = |id: u64, kind: &str| {
             let request = json!({
-                "id":self.sequence,"method":"Input.dispatchKeyEvent","sessionId":ticket.session,
-                "params":{"type":event,"key":decision.key,"code":decision.key,
+                "id":id,"method":"Input.dispatchKeyEvent","sessionId":ticket.session,
+                "params":{"type":kind,"key":decision.key,"code":decision.key,
                     "windowsVirtualKeyCode":decision.code,"nativeVirtualKeyCode":decision.code}
             });
-            self.socket
-                .send(Message::Text(request.to_string().into()))
-                .await
-                .map_err(|_| LiveBrowserError::gateway("Key delivery unconfirmed"))?;
-        }
+            Message::Text(request.to_string().into())
+        };
+        let down = self.send_key(event(down_id, "rawKeyDown")).await;
+        let up = self.send_key(event(up_id, "keyUp")).await;
+        down?;
+        up?;
+        tokio::time::timeout(
+            super::CDP_TIMEOUT,
+            self.key_acknowledgements([Some(down_id), Some(up_id)]),
+        )
+        .await
+        .map_err(|_| LiveBrowserError::timeout("Key delivery unconfirmed"))?
+    }
+
+    async fn send_key(&mut self, message: Message) -> LiveBrowserResult<()> {
+        tokio::time::timeout(super::CDP_TIMEOUT, self.socket.send(message))
+            .await
+            .map_err(|_| LiveBrowserError::timeout("Key delivery unconfirmed"))?
+            .map_err(|_| LiveBrowserError::gateway("Key delivery unconfirmed"))
+    }
+
+    async fn key_acknowledgements(
+        &mut self,
+        mut pending: [Option<u64>; 2],
+    ) -> LiveBrowserResult<Value> {
         let mut failed = false;
         while pending.iter().any(Option::is_some) {
             let value = parse_ws_json(self.socket.next().await)?;
