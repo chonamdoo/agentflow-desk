@@ -12,6 +12,11 @@ use desk_protocol::ProviderAccountAuthMode;
 use gpui::{Context, Div, FocusHandle, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 use std::collections::HashMap;
 
+pub(crate) enum SubscriptionFooter {
+    Inline(gpui::Stateful<Div>),
+    Services(Div),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Selection {
     All,
@@ -614,7 +619,26 @@ impl DeskApp {
         visible: usize,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> SubscriptionFooter {
+        self.subscription_focus
+            .rail
+            .retain(|key, _| !key.selected(groups, visible).is_empty());
+        if groups.is_empty() {
+            let status = self.provider_accounts_state.empty_subscription_label();
+            return SubscriptionFooter::Inline(
+                crate::ui_components::render_settings_button(
+                    "subscription-empty-usage",
+                    "내 사용량",
+                    palette,
+                )
+                .px(px(space::S1U))
+                .track_focus(&self.subscription_focus.empty)
+                .tooltip(build_room_hint_tooltip(status, palette))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_session_submode(CenterMode::Reports, window, cx);
+                })),
+            );
+        }
         let mut row = div()
             .id("subscription-strip")
             .flex()
@@ -623,39 +647,6 @@ impl DeskApp {
             .px(px(INSET))
             .pb(px(space::S2U))
             .bg(palette.sidebar_bg());
-        self.subscription_focus
-            .rail
-            .retain(|key, _| !key.selected(groups, visible).is_empty());
-        if groups.is_empty() {
-            return div().flex_shrink_0().child(
-                row.child(
-                    render_row_between()
-                        .h(px(HIT))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(type_scale::UI))
-                                .text_color(rgb(palette.fg3))
-                                .child(self.provider_accounts_state.empty_subscription_label()),
-                        )
-                        .child(
-                            crate::ui_components::render_settings_button(
-                                "subscription-empty-usage",
-                                "내 사용량",
-                                palette,
-                            )
-                            .track_focus(&self.subscription_focus.empty)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.switch_session_submode(CenterMode::Reports, window, cx);
-                                },
-                            )),
-                        ),
-                ),
-            );
-        }
         let mut button = |key: Selection, label: String| {
             let handle = self
                 .subscription_focus
@@ -742,7 +733,7 @@ impl DeskApp {
                     .child(format!("+{n}")),
             );
         }
-        div().child(row).flex_shrink_0()
+        SubscriptionFooter::Services(div().child(row).flex_shrink_0())
     }
 
     pub(super) fn subscription_popup(

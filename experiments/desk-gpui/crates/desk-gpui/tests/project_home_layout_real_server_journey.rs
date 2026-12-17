@@ -19,7 +19,6 @@ use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
 use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
 use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
-#[cfg(feature = "gallery-observe")]
 use crate::theme::ThemeMode;
 use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectTarget;
@@ -572,6 +571,15 @@ async fn assert_empty_project_layout(
                 (f32::from(footer.size.width) + crate::theme::border::HAIRLINE - rail).abs() < 1.
             );
             assert_eq!(footer.size.height, px(55.), "footer without a subscription");
+            let usage = geometry["subscription-empty-usage"];
+            let settings = geometry["sidebar-footer-settings"];
+            assert!(usage.left() >= settings.right() && usage.right() <= footer.right());
+            assert!(usage.top() >= footer.top() && usage.bottom() <= footer.bottom());
+            assert!(usage.size.height >= px(crate::theme::component_size::CONTROL_SM));
+            assert!(usage.size.width >= px(crate::theme::component_size::CONTROL_LG));
+            println!(
+                "FOOTER_EMPTY {width}x{height} footer={footer:?} settings={settings:?} usage={usage:?}"
+            );
         }
         let visible = |key| {
             let b = *geometry
@@ -743,6 +751,86 @@ async fn assert_empty_project_layout(
     .expect("remove layout probe");
 }
 
+async fn assert_subscription_layout(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    runtime: &tokio::runtime::Runtime,
+    client: &DeskClient,
+) {
+    let viewport = size(px(1280.), px(800.));
+    window
+        .update(cx, |_, w, _| w.resize(viewport))
+        .expect("resize for subscription");
+    wait_for_ui(cx, app, "subscription viewport", |cx| {
+        window
+            .update(cx, |_, w, _| w.viewport_size() == viewport)
+            .expect("subscription viewport")
+    })
+    .await;
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    app.update(cx, |app, cx| {
+        app.task_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        });
+        cx.notify();
+    })
+    .expect("track subscription footer");
+    for registered in [false, true] {
+        if registered {
+            let account = runtime
+                .block_on(client.create_provider_account(
+                    &desk_protocol::CreateProviderAccountRequest {
+                        provider_kind: "claude".into(),
+                        label: "Journey".into(),
+                        auth_mode: desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
+                        profile_isolation: Some("isolated_dir".into()),
+                        api_key: None,
+                        endpoint_url: None,
+                        default_model: None,
+                        default_effort: None,
+                    },
+                ))
+                .expect("register isolated subscription");
+            let limits = runtime
+                .block_on(client.get_usage_limits())
+                .expect("read isolated usage");
+            let accounts = runtime
+                .block_on(client.list_provider_accounts())
+                .expect("read isolated accounts");
+            assert!(
+                accounts
+                    .accounts
+                    .iter()
+                    .any(|a| a.account.id == account.account.id)
+            );
+            app.update(cx, |app, cx| {
+                let state = &mut app.provider_accounts_state;
+                state.accounts = accounts.accounts;
+                state.account_list_loaded = Some(true);
+                state.apply_limits(Ok(limits), Instant::now());
+                cx.notify();
+            })
+            .expect("render registered account");
+        }
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            probe.lock().expect("reset footer").clear();
+            app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                .expect("apply theme");
+            settle_and_draw(cx, window).await;
+            let geometry = probe.lock().expect("footer geometry");
+            let footer = geometry["sidebar-footer"];
+            assert_eq!(footer.size.height, px(if registered { 89. } else { 55. }));
+            assert_eq!(
+                geometry.contains_key("subscription-empty-usage"),
+                !registered
+            );
+            println!("FOOTER registered={registered} theme={mode:?} bounds={footer:?}");
+        }
+    }
+}
+
 async fn assert_settings_layout(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -796,6 +884,11 @@ async fn assert_settings_layout(
         sidebar.lock().expect("clear settings geometry").clear();
         settle_and_draw(cx, window).await;
         let footer = sidebar.lock().expect("settings geometry")["sidebar-footer"];
+        assert_eq!(
+            footer.size.height,
+            px(55.),
+            "settings footer without a subscription"
+        );
         assert_eq!(
             footer.size.width + px(crate::theme::border::HAIRLINE),
             px(240.)
@@ -1420,6 +1513,7 @@ pub fn run() {
                 }).expect("inspect selected project notices");
                 assert_empty_project_layout(cx, &app_entity, any_win, &session_a_flow).await;
                 assert_settings_layout(cx, &app_entity, any_win).await;
+                assert_subscription_layout(cx, &app_entity, any_win, &runtime_flow, &client_flow).await;
 
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
