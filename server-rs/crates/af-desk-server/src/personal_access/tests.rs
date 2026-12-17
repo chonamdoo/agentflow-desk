@@ -757,7 +757,7 @@ async fn personal_access_http_apply_style_requires_saved_examples_and_honors_rev
         );
     }
     assert!(outputs.lock().unwrap().is_empty());
-    let counts: (usize, usize, usize, usize) = db
+    let counts: (i64, i64, i64, i64) = db
         .with_conn(|conn| {
             Ok(conn.query_row(
                 "SELECT count(*), count(styled),
@@ -769,7 +769,7 @@ async fn personal_access_http_apply_style_requires_saved_examples_and_honors_rev
             )?)
         })
         .unwrap();
-    let requested = changed.len() + 1;
+    let requested = i64::try_from(changed.len() + 1).unwrap();
     assert_eq!(counts, (requested, 1, requested, requested));
     post(
         &mut sender,
