@@ -29,7 +29,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.heading.about": "기기 · 업데이트",
   "settings.saveError": "설정을 저장하지 못했습니다",
   "settings.nav.general": "일반",
-  "settings.nav.providers": "프로바이더",
+  "settings.nav.providers": "모델 · 계정",
   "settings.nav.connections": "연결·채널",
   "settings.nav.devConfig": "프로바이더별 개발 설정",
   "settings.nav.usage": "사용량",

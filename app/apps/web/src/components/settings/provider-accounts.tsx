@@ -1,9 +1,11 @@
 import type { AccountLoginCommandResponse, ProviderAccountWithStatus } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, KeyRound, Plus, RefreshCw, Terminal, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
+import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -187,28 +189,34 @@ export function ProviderAccountsSettings() {
 
   return (
     <>
-      <SettingsSection
-        testId="provider-accounts-section"
-        title="프로바이더 계정 프로필"
-        description="같은 프로바이더에 개인·회사 계정을 여러 개 연결하고, 각 계정의 격리된 로그인 폴더와 사용량 한도를 따로 추적합니다."
-      >
+      <SettingsSection testId="provider-accounts-section" title="계정">
+        <SubscriptionStrip bundle />
         <div className="space-y-[var(--s3u)] p-[var(--s4u)]">
-          <div className="flex items-center justify-between gap-[var(--s2u)]">
-            <p className="text-xs text-muted-foreground">
-              {hostKind === "cloud_vm"
-                ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
-                : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
-            </p>
+          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+            <div className="min-w-0 flex-1">
+              <div className="t-ui font-medium text-foreground">계정 관리</div>
+              <div className="t-2xs ink3 mt-[var(--s1u)]">
+                {isLoading ? "불러오는 중" : `계정 ${accounts.length}개 · 사용량, 별칭과 자동 전환`}
+              </div>
+            </div>
+            <Button asChild variant="outline" size="sm">
+              <Link to="/reports">내 사용량</Link>
+            </Button>
             <Button
               type="button"
+              variant="outline"
               size="sm"
               data-testid="add-provider-account-btn"
               onClick={() => setAddOpen(true)}
             >
-              <Plus className="mr-1.5 size-3.5" />
-              계정 추가
+              <Plus className="mr-[var(--s1u)] size-[var(--sz-icon-sm)]" /> 계정 추가
             </Button>
           </div>
+          <p className="text-xs text-muted-foreground">
+            {hostKind === "cloud_vm"
+              ? "원격/클라우드 호스트: API 키 기반 계정을 우선 권장합니다."
+              : "격리된 프로필 폴더(0700)를 사용하여 기존 CLI 로그인과 충돌하지 않습니다."}
+          </p>
           {isLoading ? (
             <p className="text-xs text-muted-foreground">계정 목록 불러오는 중…</p>
           ) : accounts.length === 0 ? (

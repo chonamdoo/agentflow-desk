@@ -309,7 +309,14 @@ const roles: { role: Exclude<Role, "worker">; label: string; help: string }[] = 
   { role: "agent", label: "Agent sessions", help: "Default for new coding sessions." },
 ];
 
+const roleCopy = {
+  orchestrator: ["총괄", "홈에서 여러 프로젝트의 요청을 조율합니다."],
+  pm: ["프로젝트 매니저", "프로젝트별로 업무를 맡습니다."],
+  agent: ["에이전트", "새 코딩 대화에서 사용할 모델입니다."],
+} as const;
+
 export function ProviderSettings() {
+  const ko = useI18n().lang === "ko";
   const { settings, update } = useSettings();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const disabledSet = new Set(settings.providers.disabled);
@@ -327,8 +334,62 @@ export function ProviderSettings() {
   return (
     <>
       <SettingsSection
-        title="Installed providers"
-        description="Detected on this machine and reused with their own logins. Disable any provider you don't want offered or auto-selected."
+        title={ko ? "역할별 기본 모델" : "Defaults per role"}
+        description={
+          ko
+            ? "총괄이나 프로젝트 매니저의 프로바이더를 바꾸면 다음 메시지부터 새 대화가 시작됩니다."
+            : "Each role can run on any provider. Changing the provider of the orchestrator or of project managers starts a fresh conversation for them on their next message."
+        }
+      >
+        {roles.map(({ role, label, help }) => {
+          const current = settings.providers[role];
+          const auto = current.provider === "auto";
+          return (
+            <SettingRow
+              key={role}
+              label={ko ? roleCopy[role][0] : label}
+              help={ko ? roleCopy[role][1] : help}
+            >
+              <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
+                <ModelPicker
+                  providers={enabledProviders}
+                  align="end"
+                  placeholder={ko ? "기본 모델" : "Auto"}
+                  value={
+                    auto
+                      ? null
+                      : { provider: current.provider, model: current.model, effort: current.effort }
+                  }
+                  onChange={(next) => update({ providers: { [role]: next } })}
+                  footer={(close) => (
+                    <PickerFooterChoice
+                      active={auto}
+                      onClick={() => {
+                        update({
+                          providers: { [role]: { provider: "auto", model: null, effort: null } },
+                        });
+                        close();
+                      }}
+                    >
+                      {ko
+                        ? "사용 가능한 첫 프로바이더의 기본 모델"
+                        : "Auto: the first ready provider and its default model"}
+                    </PickerFooterChoice>
+                  )}
+                />
+              </div>
+            </SettingRow>
+          );
+        })}
+      </SettingsSection>
+      <ProviderAccountsSettings />
+      <SettingsSection
+        title={ko ? "설치된 프로바이더" : "Installed providers"}
+        description={
+          ko
+            ? "비활성화한 프로바이더는 새 대화와 자동 전환에 사용하지 않습니다."
+            : "Detected on this machine and reused with their own logins. Disable any provider you don't want offered or auto-selected."
+        }
       >
         {providers.map((p) => {
           const availability = providerAvailability(p.id, checks);
@@ -339,9 +400,13 @@ export function ProviderSettings() {
               label={p.displayName}
               help={
                 disabled
-                  ? "Disabled for new sessions, auto-selection and fallbacks."
+                  ? ko
+                    ? "새 대화와 자동 전환에서 제외됩니다."
+                    : "Disabled for new sessions, auto-selection and fallbacks."
                   : availability.ready
-                    ? `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
+                    ? ko
+                      ? `모델 ${p.models.length}개 · 사용 가능`
+                      : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
                     : (availability.detail ?? undefined)
               }
             >
@@ -361,10 +426,10 @@ export function ProviderSettings() {
                 </span>
                 <ProviderMark provider={p.id} className={cn("size-5", disabled && "opacity-40")} />
                 {disabled ? (
-                  <span className="chip t-2xs">Disabled</span>
+                  <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
                 ) : availability.ready ? (
                   <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
-                    Ready
+                    {ko ? "사용 가능" : "Ready"}
                   </span>
                 ) : (
                   <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
@@ -374,7 +439,7 @@ export function ProviderSettings() {
                 <Switch
                   checked={!disabled}
                   onCheckedChange={(checked) => toggleProvider(p.id, checked)}
-                  aria-label={`Enable ${p.displayName}`}
+                  aria-label={ko ? `${p.displayName} 사용` : `Enable ${p.displayName}`}
                   data-testid={`provider-toggle-${p.id}`}
                 />
               </div>
@@ -382,47 +447,19 @@ export function ProviderSettings() {
           );
         })}
       </SettingsSection>
-      <SettingsSection
-        title="Defaults per role"
-        description="Each role can run on any provider. Changing the provider of the orchestrator or of project managers starts a fresh conversation for them on their next message."
-      >
-        {roles.map(({ role, label, help }) => {
-          const current = settings.providers[role];
-          const auto = current.provider === "auto";
-          return (
-            <SettingRow key={role} label={label} help={help}>
-              <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
-                <ModelPicker
-                  providers={enabledProviders}
-                  align="end"
-                  placeholder="Auto"
-                  value={
-                    auto
-                      ? null
-                      : { provider: current.provider, model: current.model, effort: current.effort }
-                  }
-                  onChange={(next) => update({ providers: { [role]: next } })}
-                  footer={(close) => (
-                    <PickerFooterChoice
-                      active={auto}
-                      onClick={() => {
-                        update({
-                          providers: { [role]: { provider: "auto", model: null, effort: null } },
-                        });
-                        close();
-                      }}
-                    >
-                      Auto: the first ready provider and its default model
-                    </PickerFooterChoice>
-                  )}
-                />
-              </div>
-            </SettingRow>
-          );
-        })}
+      <SettingsSection title={ko ? "자동 전환" : "Automatic switching"}>
+        {" "}
         <SettingRow
-          label="Switch provider automatically when a limit is hit"
-          help="When the orchestrator's or a project manager's provider reaches its usage limit, AgentFlow moves them to another ready provider, sends your message again and says so in their chat and the inbox. They move back once the limit has reset. Off: the turn fails and waits for you."
+          label={
+            ko
+              ? "한도 도달 시 프로바이더 자동 전환"
+              : "Switch provider automatically when a limit is hit"
+          }
+          help={
+            ko
+              ? "한도에 도달하면 사용 가능한 프로바이더로 메시지를 다시 보냅니다. 한도가 초기화되면 원래 프로바이더로 돌아갑니다. 끄면 요청이 실패하고 재시도를 기다립니다."
+              : "When the orchestrator's or a project manager's provider reaches its usage limit, AgentFlow moves them to another ready provider, sends your message again and says so in their chat and the inbox. They move back once the limit has reset. Off: the turn fails and waits for you."
+          }
         >
           <Switch
             checked={settings.providers.autoSwitchOnLimit}
@@ -430,7 +467,6 @@ export function ProviderSettings() {
           />
         </SettingRow>
       </SettingsSection>
-      <ProviderAccountsSettings />
       <FailoverChainEditor />
       <ModelVisibilitySettings />
       <CustomModelSettings />

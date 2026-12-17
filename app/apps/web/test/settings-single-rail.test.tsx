@@ -126,9 +126,9 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반"),
     );
-    fireEvent.click(within(rail).getByText("프로바이더"));
+    fireEvent.click(within(rail).getByText("모델 · 계정"));
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
     fireEvent.click(within(rail).getByText("자율 권한"));
     await waitFor(() =>
@@ -152,7 +152,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
     fireEvent.change(picker, { target: { value: "providers" } });
     await waitFor(() =>
-      expect(screen.getByTestId("settings-section-heading").textContent).toBe("프로바이더"),
+      expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
     fireEvent.change(picker, { target: { value: "about" } });
     await waitFor(() =>

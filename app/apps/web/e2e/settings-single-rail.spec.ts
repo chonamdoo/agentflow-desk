@@ -97,7 +97,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await page.getByTestId("settings-exit-btn").click();
     await page.waitForURL((u) => u.pathname === "/");
     await expect(page.getByTestId("ambient-bar")).toBeVisible();
-    await expect(page.getByTestId("ambient-footer")).toBeVisible();
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
+    await expect(page.getByTestId("statusbar-connection")).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });
 
@@ -145,7 +146,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
 
       const picker = page.getByTestId("settings-section-picker");
       await picker.selectOption("providers");
-      await expect(page.getByTestId("settings-section-heading")).toHaveText("프로바이더");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
       await picker.selectOption("about");
       await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
 
