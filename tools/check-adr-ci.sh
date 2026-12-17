@@ -190,6 +190,7 @@ SERVER_TEST_TARGETS=(
   "review_entitlement_race"
   "review_round_parallel_merge_gate"
   "lsp_manager_ls7_e2e"
+  "personal_assist_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -216,6 +217,7 @@ SERVER_LIB_TEST_FILTERS=(
   "policy_shadow"
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
+  "routes_personal_assist::tests::"
 )
 
 G1_SERVER_PKGS=(
