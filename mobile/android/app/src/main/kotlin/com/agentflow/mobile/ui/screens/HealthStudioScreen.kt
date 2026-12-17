@@ -30,7 +30,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
-import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
@@ -62,7 +61,6 @@ import com.agentflow.mobile.core.model.ReproSurface
 import com.agentflow.mobile.core.model.SkillHealthEntry
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.Loadable
-import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.BotHealthFilter
 import com.agentflow.mobile.viewmodel.HealthStudioTab
 import com.agentflow.mobile.viewmodel.HealthStudioUiState
@@ -93,27 +91,27 @@ fun HealthStudioScreen(
     onOpenPairing: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onCloseSettings: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    ScreenList(modifier = modifier.testTag("health-studio-screen"), spacing = AgentFlowSpacing.s3u) {
-        item(key = "header") {
-            BackHeader(
-                onBack = onBack,
-                label = "뒤로",
-                trailing = {
-                    if (connected) {
-                        HeaderActionButton(
-                            icon = DsIcons.Retry,
-                            label = if (state.isRefreshing) "갱신 중" else "새로고침",
-                            contentDescription = "운영 점검 새로고침",
-                            onClick = onRefreshAll,
-                            modifier = Modifier.testTag("health-studio-refresh-btn"),
-                        )
-                    }
-                },
-            )
-        }
-
+    SettingsLayerList(
+        onCloseSettings,
+        modifier,
+        onBack,
+        standaloneLabel = "뒤로",
+        listModifier = Modifier.testTag("health-studio-screen"),
+        action = {
+            if (connected) {
+                HeaderActionButton(
+                    icon = DsIcons.Retry,
+                    label = if (state.isRefreshing) "갱신 중" else "새로고침",
+                    contentDescription = "운영 점검 새로고침",
+                    onClick = onRefreshAll,
+                    modifier = Modifier.testTag("health-studio-refresh-btn"),
+                )
+            }
+        },
+    ) {
         item(key = "title") {
             ScreenTitle(
                 text = "봇·스킬 운영 점검",
@@ -130,7 +128,7 @@ fun HealthStudioScreen(
                     onAction = onOpenPairing,
                 )
             }
-            return@ScreenList
+            return@SettingsLayerList
         }
 
         item(key = "tabs") {

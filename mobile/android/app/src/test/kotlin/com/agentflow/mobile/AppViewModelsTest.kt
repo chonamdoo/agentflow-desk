@@ -732,7 +732,7 @@ class AppViewModelsTest {
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
             val expiry = SessionExpiry()
-            val workspace = WorkspaceRepository(hosts, registry, api, expiry)
+            val workspace = WorkspaceRepository(hosts, registry, api, expiry) { error("메모 조회 없음") }
             val pending = CompletableDeferred<DeskSnapshot>()
             var fetches = 0
             val snapshots = object : DeskSnapshotRepository {
@@ -815,7 +815,7 @@ class AppViewModelsTest {
                 }
                 .build()
             val api = NetworkModule.provideWorkspaceApi(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
-            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry())
+            val workspace = WorkspaceRepository(hosts, registry, api, SessionExpiry()) { error("메모 조회 없음") }
             assertTrue(workspace.search(host, "term", null, null).isFailure)
             assertEquals("p", workspace.edit(host, WorkspaceEdit.Vision("p", "new")).getOrThrow())
             assertEquals(2, server.requestCount)

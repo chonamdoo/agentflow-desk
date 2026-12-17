@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.network.api
 
 import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
+import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.serialization.Serializable
@@ -63,7 +64,25 @@ data class TicketListDto(val tickets: List<TicketDto>)
 @Serializable
 data class TicketDto(val provider: String, val expiresAt: String, val consumedAt: String? = null)
 
+@Serializable
+data class WorkspaceChangeDto(val path: String, val status: String)
+
+@Serializable
+data class WorkspaceStatusDto(
+    val branch: String? = null,
+    val ahead: Int,
+    val behind: Int,
+    val files: List<WorkspaceChangeDto>,
+    val truncated: Boolean,
+)
+
 interface WorkspaceApi {
+    @GET("/api/sessions/{id}")
+    suspend fun session(@Tag host: HostBinding, @Path("id") id: String): Response<SessionDetailResponseDto>
+
+    @GET("/api/sessions/{id}/git/status")
+    suspend fun changes(@Tag host: HostBinding, @Path("id") id: String): Response<WorkspaceStatusDto>
+
     @GET("/api/mcp-marketplace/catalog")
     suspend fun catalog(@Tag host: HostBinding): Response<ConnectionCatalogDto>
 
