@@ -3491,7 +3491,7 @@ fn validate_create_provider_account_profile_input(
         && (rel_components.len() != 2
             || rel_components[0] != "profiles"
             || (body.get("profileDir").is_some_and(|value| !value.is_null())
-                && !explicit_id.is_some_and(|id| id == rel_components[1])))
+                && explicit_id.is_none_or(|id| id != rel_components[1])))
     {
         return Err(ProfileDirError::Invalid(
             "Expected profiles/<account-id>".to_string(),
@@ -3523,10 +3523,10 @@ fn ensure_isolated_profile_dir(
     if isolated_agy
         && (rel_components.len() != 2
             || rel_components[0] != "profiles"
-            || !account
+            || account
                 .get("id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| id == rel_components[1]))
+                .is_none_or(|id| id != rel_components[1]))
     {
         return Err(ProfileDirError::Invalid(
             "Expected profiles/<account-id>".to_string(),

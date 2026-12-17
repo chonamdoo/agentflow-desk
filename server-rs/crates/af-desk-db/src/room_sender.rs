@@ -185,6 +185,13 @@ pub struct HeldRun {
     pub deep_drill: bool,
 }
 
+pub struct HeldActionRequest<'a> {
+    pub room_id: &'a str,
+    pub principal: &'a str,
+    pub client_id: &'a str,
+    pub token: Option<&'a str>,
+}
+
 pub enum HeldAction {
     Missing,
     Blocked,
@@ -231,14 +238,17 @@ impl DeskDb {
 
     pub fn held_action(
         &self,
-        room_id: &str,
-        principal: &str,
-        id: &str,
-        token: Option<&str>,
+        request: HeldActionRequest<'_>,
         sign: impl Fn(&[u8]) -> String,
         authorized: impl Fn(&str) -> bool,
         running: impl Fn() -> bool,
     ) -> Result<HeldAction, DbError> {
+        let HeldActionRequest {
+            room_id,
+            principal,
+            client_id: id,
+            token,
+        } = request;
         self.with_conn(|conn| {
             let decide = |tx: &Connection| {
                 let mut items = holds(tx, room_id)?;

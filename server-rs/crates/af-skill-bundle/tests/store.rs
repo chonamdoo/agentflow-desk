@@ -862,18 +862,21 @@ fn a_release_add_never_publishes_bytes_reached_through_a_swapped_symlink() {
         let stop = Arc::clone(&stop);
         let target = target.clone();
         let secret_path = secret_path.clone();
-        let staging = src.join("references");
+        let staging = dir.path().to_owned();
         thread::spawn(move || {
             let (link, plain) = (staging.join("a.tmp"), staging.join("b.tmp"));
+            let mut swaps = 0usize;
             while !stop.load(Ordering::Relaxed) {
-                let _ = fs::remove_file(&link);
-                if std::os::unix::fs::symlink(&secret_path, &link).is_ok() {
-                    let _ = fs::rename(&link, &target);
-                }
-                if fs::write(&plain, b"benign\n").is_ok() {
-                    let _ = fs::rename(&plain, &target);
+                std::os::unix::fs::symlink(&secret_path, &link).expect("stage link");
+                fs::rename(&link, &target).expect("install link");
+                fs::write(&plain, b"benign\n").expect("stage file");
+                fs::rename(&plain, &target).expect("restore file");
+                swaps += 1;
+                if swaps.is_multiple_of(16) {
+                    thread::sleep(Duration::from_millis(1));
                 }
             }
+            swaps
         })
     };
     let mut published = 0;
@@ -887,7 +890,7 @@ fn a_release_add_never_publishes_bytes_reached_through_a_swapped_symlink() {
         }
     }
     stop.store(true, Ordering::Relaxed);
-    swapper.join().expect("swapper");
+    assert!(swapper.join().expect("swapper") > 0);
     assert!(published > 0, "the race must let some adds through");
 }
 

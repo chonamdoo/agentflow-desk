@@ -336,10 +336,10 @@ async fn run_main_ws(
                             "sessionId":null, "ts":chrono::Utc::now().timestamp_millis()
                         }]
                     });
-                    Pin::new(&mut *ws).start_send(Message::Text(frame.to_string().into()))
+                    Pin::new(&mut *ws).start_send(Message::Text(frame.to_string().into())).is_ok()
                 });
-                if let Some(result) = result
-                    && (result.is_err() || ws.flush().await.is_err())
+                if let Some(sent) = result
+                    && (!sent || ws.flush().await.is_err())
                 {
                     break;
                 }

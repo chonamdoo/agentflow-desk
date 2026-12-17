@@ -256,19 +256,17 @@ async fn guarded<T: Send + 'static>(
     run_db(db, move |db| {
         access.checked(|| {
             let context = access.context();
-            if let Some(account) = account {
-                if af_desk_db::personal_assist::validate_opaque_id(&account, "invalid_account_id")?
+            if let Some(account) = account
+                && af_desk_db::personal_assist::validate_opaque_id(&account, "invalid_account_id")?
                     != context.account_id
-                {
-                    return Err(refused("owner_required"));
-                }
+            {
+                return Err(refused("owner_required"));
             }
-            if let Some(device) = device {
-                if af_desk_db::personal_assist::validate_opaque_id(&device, "invalid_device_id")?
+            if let Some(device) = device
+                && af_desk_db::personal_assist::validate_opaque_id(&device, "invalid_device_id")?
                     != context.device_id
-                {
-                    return Err(refused("device_mismatch"));
-                }
+            {
+                return Err(refused("device_mismatch"));
             }
             action(db, context)
         })
