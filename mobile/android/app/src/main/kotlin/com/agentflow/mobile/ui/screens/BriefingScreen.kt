@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -1695,10 +1696,12 @@ private fun CompactSectionLink(
     }
 }
 
+private const val RECENT_DRAWER_LIMIT = 5
+
 internal fun recentDrawerSessions(projects: List<RegisteredProject>) =
     projects.flatMap { project ->
         project.sessions.filter { !it.isArchived && it.projectId == project.projectId }.map { project to it }
-    }.sortedByDescending { it.second.updatedAtEpochMs }
+    }.sortedByDescending { it.second.updatedAtEpochMs }.take(RECENT_DRAWER_LIMIT)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1757,10 +1760,18 @@ private fun HomeQuickMenuSheet(
         } else {
             MobileActionRow("전체 대화 검색", DsIcons.Search, onClick = onSearch)
         }
-        MobileActionRow("최근 대화", DsIcons.Recent, onClick = { recent = !recent })
+        MobileActionRow(
+            "최근 대화",
+            DsIcons.Recent,
+            modifier = Modifier.semantics { stateDescription = if (recent) "펼쳐짐" else "접힘" },
+        ) { recent = !recent }
         if (recent) {
             val sessions = remember(projects) { recentDrawerSessions(projects) }
-            if (sessions.isEmpty()) SectionLabel("최근 대화 없음")
+            if (sessions.isEmpty()) {
+                Column(Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)) {
+                    SectionLabel("최근 대화 없음")
+                }
+            }
             sessions.forEach { (project, session) ->
                 MobileActionRow(session.title, DsIcons.TabThreads, hint = project.name) {
                     onSession(project, session)
@@ -1783,7 +1794,12 @@ private fun HomeQuickMenuSheet(
             MobileActionRow("새 작업", DsIcons.Task) { onDismiss(); actions.onProjectTool(ProjectStart.TASK) }
         }
         var more by rememberSaveable { mutableStateOf(false) }
-        MobileActionRow("추가 작업", DsIcons.Dots, hint = if (estopActive) "정지 중" else null) { more = !more }
+        MobileActionRow(
+            "추가 작업",
+            DsIcons.Dots,
+            modifier = Modifier.semantics { stateDescription = if (more) "펼쳐짐" else "접힘" },
+            hint = if (estopActive) "정지 중" else null,
+        ) { more = !more }
         if (!more) return@MobileMenuDrawer
         MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)

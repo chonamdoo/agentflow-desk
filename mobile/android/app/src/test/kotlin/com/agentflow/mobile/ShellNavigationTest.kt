@@ -67,6 +67,11 @@ class ShellNavigationTest {
             sessions = persistentListOf(first, first.copy(projectId = "two"), first.copy(status = "archived"), latest),
         )
         assertEquals(listOf(latest, first), recentDrawerSessions(listOf(project)).map { it.second })
+        val projects = (1L..8L).map { index ->
+            val session = first.copy(sessionId = "s$index", projectId = "p$index", updatedAtEpochMs = index)
+            RegisteredProject(session.projectId, session.projectId, sessions = persistentListOf(session))
+        }
+        assertEquals(listOf(8L, 7L, 6L, 5L, 4L), recentDrawerSessions(projects).map { it.second.updatedAtEpochMs })
     }
 
     @Test

@@ -722,7 +722,7 @@ private fun FloatingDockTabItem(
             .border(AgentFlowBorder.hairline, if (selected) tokens.accent else Color.Transparent, itemShape)
             .semantics {
                 this.selected = selected
-                if (tab.badgeCount > 0) tab.badgeDescription?.let { stateDescription = it }
+                if (tab.badgeCount > 0) stateDescription = tab.badgeDescription ?: "${tab.badgeCount}건"
             }
             .clickable(
                 interactionSource = interactionSource,
