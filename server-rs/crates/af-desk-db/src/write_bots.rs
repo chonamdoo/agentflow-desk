@@ -507,7 +507,10 @@ pub(crate) fn validate_memory_body(body: &str) -> Result<String, DbError> {
     Ok(body.to_string())
 }
 
-fn validate_opt_memory_ref(val: Option<&str>, field: &str) -> Result<Option<String>, DbError> {
+pub(crate) fn validate_opt_memory_ref(
+    val: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, DbError> {
     let Some(s) = val else {
         return Ok(None);
     };

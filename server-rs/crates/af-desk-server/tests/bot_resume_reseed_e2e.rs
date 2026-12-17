@@ -2738,6 +2738,20 @@ async fn owner_explicit_unforget_restores_only_selected_memory_behind_capability
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{out}");
     assert_r1420_memory(&fixture, bot_id, false).await;
 
+    let (st, out, _) = fixture
+        .request(
+            Method::POST,
+            R1420_UNFORGET,
+            json!({
+                "fileName": file_name,
+                "items": [{ "botId": bot_id, "noteId": "pick", "status": "active" }]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+    assert_eq!(out["error"]["code"], "invalid_unforget_request");
+    assert_r1420_memory(&fixture, bot_id, false).await;
+
     let (st, preview, raw_preview) = fixture
         .request(
             Method::POST,
