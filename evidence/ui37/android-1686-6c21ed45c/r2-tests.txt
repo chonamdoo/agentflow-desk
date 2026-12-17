@@ -1,0 +1,6 @@
+ActivityDrawerHostTest tests=4 failures=0 errors=0 skipped=0
+ActivitySystemBarsTest tests=6 failures=0 errors=0 skipped=0
+AndroidE2eDefectFixesTest tests=1 failures=0 errors=0 skipped=0
+BriefingHomeGuideMeasurementTest tests=4 failures=0 errors=0 skipped=0
+E810AndroidTokensAndShellMeasurementTest tests=4 failures=0 errors=0 skipped=0
+AgentFlowDesignTokensTest tests=11 failures=0 errors=0 skipped=0

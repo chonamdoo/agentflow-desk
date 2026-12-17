@@ -1,0 +1,9 @@
+# Android #1686 · Android drawer
+- Tested source has byte-identical full diff to commit 6c21ed45c1ee751e21a8c69da2b01c94ce3a61c5 based on 94f5ece831148c2cb5cc7fbc7d069404309a58d6. APK SHA-256 43eee52c544c53bb16b028c89c04c9b30a90bca8cc327cb0c1ece2d21becc72a.
+- Android 14 API 34 arm64, 320dpi, isolated afActDrawer AVD with dedicated loopback af-desk-server. No provider calls.
+- 30 local Android tests passed, zero failed, zero skipped. See r2-tests.txt. API 26, 27, 28, 29, 34 and 35 startup style tests ran under Robolectric.
+- 47 real-app captures validated and listed in captures.md. Portrait 360×740dp, landscape 740×360dp. Both themes. Portrait gesture and 3-button, landscape 3-button. Device lists 2-button mode. 2-button mode was not exercised.
+- On all 12 portrait start, open and closed control states, MainActivity reports statusBarColor=0 navigationBarColor=0. Panel extends behind system bars. Header and footer controls stay within the safe area. Dock gap is 12dp and submit button ends 16dp above the visible IME. Keyboard-owned navigation background excluded from app backdrop checks.
+- Three-button light portrait touch → Escape closes menu. After reopening, portrait → landscape → portrait preserves menu. System back, scrim and close return to home. Search field IME first back hides keyboard. Menu action opens bots in three-button light portrait.
+- Measured icon contrast over background, light / dark, with menu open. Portrait battery 5.0 / 20.63. Portrait navigation icons 5.3969 / 17.0981. Gesture handle 5.6588 / 14.6142. Landscape navigation icons 3.798 / 20.6328. Previous landscape light 1.6168. Values are representative RGB ratios from captures on this AVD.
+- Measurement files: measurements.csv (all captures), bars.csv (12 portrait controls with SHA-256), battery.csv, nav-portrait.csv, nav-icons.csv, PNG, accessibility bounds and insets for the six comparison frames.

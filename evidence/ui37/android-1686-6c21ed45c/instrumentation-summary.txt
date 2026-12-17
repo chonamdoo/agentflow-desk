@@ -1,0 +1,6 @@
+OK (1 test)
+INSTRUMENTATION_CODE: -1
+Verdict True
+scroll light (108, 975, 554, 1021) (112, 1265, 550, 1311)
+scroll dark (108, 975, 554, 1021) (112, 1265, 550, 1311)
+[shell-approvals-v9] server_stopped exit=0

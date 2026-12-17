@@ -1,0 +1,6 @@
+InsetsSource id=c02f0001 type=navigationBars frame=[0,1432][720,1480] visible=true flags=SUPPRESS_SCRIM insetsRoundedCornerFrame=false
+InsetsSource id=3 type=ime frame=[0,0][0,0] visible=false flags= insetsRoundedCornerFrame=false
+InsetsSource id=58930000 type=statusBars frame=[0,0][720,48] visible=true flags= insetsRoundedCornerFrame=false
+mSource=InsetsSource id=58930000 type=statusBars frame=[0,0][720,48] visible=true flags= insetsRoundedCornerFrame=false
+mSource=InsetsSource id=3 type=ime frame=[0,0][0,0] visible=false flags= insetsRoundedCornerFrame=false
+mSource=InsetsSource id=c02f0001 type=navigationBars frame=[0,1432][720,1480] visible=true flags=SUPPRESS_SCRIM insetsRoundedCornerFrame=false

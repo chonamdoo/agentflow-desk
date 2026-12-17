@@ -1,0 +1,1 @@
+MainActivity backgroundColor=ff303030 statusBarColor=0 navigationBarColor=0
