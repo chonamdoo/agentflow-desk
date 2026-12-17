@@ -1,0 +1,17 @@
+captured home-dark
+captured home-light
+captured settings-light
+captured settings-dark
+GPUI query settings closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab trigger closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+captured account-focus-dark
+GPUI enter other closed settings
+captured account-open-dark
+GPUI space other closed settings
+captured account-closed-light
+GPUI space other closed settings
+captured account-open-light

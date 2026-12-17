@@ -1,0 +1,19 @@
+captured loading-dark
+captured blocks-dark
+captured blocks-light
+GPUI tab other closed other
+captured more-focus
+GPUI enter other closed other
+captured more-light
+GPUI down other closed other
+GPUI down other closed other
+GPUI enter other closed other
+captured next-light
+GPUI space other closed other
+captured more-dark
+GPUI down other closed other
+GPUI space other closed other
+captured previous-dark
+GPUI enter other closed other
+GPUI enter other closed other
+captured library-dark

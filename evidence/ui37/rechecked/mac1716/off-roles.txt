@@ -1,0 +1,28 @@
+captured home-dark
+captured home-light
+captured settings-light
+captured settings-dark
+GPUI query settings closed settings
+GPUI tab other closed settings
+GPUI tab other closed settings
+GPUI tab trigger closed settings
+GPUI shift-tab other closed settings
+GPUI shift-tab other closed settings
+GPUI enter other closed settings
+captured role-picker-dark
+GPUI down other closed settings
+captured role-next-dark
+GPUI escape other closed settings
+captured role-closed-dark
+GPUI space other closed settings
+captured role-picker-light
+GPUI escape other closed settings
+GPUI enter other closed settings
+GPUI down other closed settings
+GPUI enter other closed settings
+captured role-selected-light
+selection changed True provider claude
+GPUI space other closed settings
+GPUI up other closed settings
+GPUI space other closed settings
+restored auto

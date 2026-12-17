@@ -1,0 +1,37 @@
+test model_picker::tests::ui_labels_use_provider_copy_without_legacy_noun ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_omits_navigation_on_empty_decks ... ok
+test model_picker::tests::parses_discovery_status_error_and_ultra_effort_label ... ok
+test model_picker::tests::parses_providers_and_clamps_effort_safely ... ok
+test icons::tests::every_icon_resolves_to_valid_svg_bytes ... ok
+test model_picker::tests::effort_label_ko_maps_known_tiers_and_preserves_unknown_future_tiers ... ok
+test model_picker::tests::formats_trigger_label_with_and_without_effort ... ok
+test settings_pane::tests::settings_role_choice_is_explicit_and_rejects_stale_entries ... ok
+test subscription_rail::tests::subscription_rail_popup_uses_more_space_without_covering_the_anchor ... ok
+test subscription_rail::tests::subscription_rail_reserves_overflow_only_when_needed ... ok
+test subscription_rail::tests::subscription_rail_tab_stays_inside_the_popup_in_both_directions ... ok
+test icons::tests::list_returns_all_icons_and_unknown_path_returns_none ... ok
+test model_picker::tests::normalize_selection_rejects_missing_providers_even_without_a_model ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_is_local_to_each_deck_and_leaves_other_cards_intact ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_menu_separates_equal_titles_and_ignores_static_cards ... ok
+test provider_accounts_view::tests::subscription_rail_compact_management_keeps_errors_and_live_checks_visible ... ok
+test bots_pane::bot_pages_view::tests::slide_selection_clamps_the_visible_row_label_and_both_directions_after_shrink ... ok
+test ui_components::choice_menu::tests::choice_menu_keyboard_wraps_and_handles_disappearing_entries ... ok
+test tests::workspace_content_stored_pages_leave_other_capability_warnings_intact ... ok
+test icons::tests::bot_character_uses_small_master_under_22px_and_seven_shapes_above ... ok
+test subscription_rail::tests::subscription_rail_preserves_five_hour_precedence_and_unknowns ... ok
+test theme::tests::subscription_rail_selection_and_headings_keep_contrast_in_both_modes ... ok
+test subscription_rail::tests::subscription_rail_summary_prefers_active_then_default_across_services ... ok
+test theme::tests::workspace_content_navigation_uses_shared_surface_and_readable_ink ... ok
+test model_picker::tests::filters_hidden_models_and_merges_custom_models_cleanly ... ok
+test theme::tests::workspace_content_settings_separate_navigation_target_and_row_metrics ... ok
+test tests::workspace_content_models_keep_navigation_when_the_toolbar_cannot_show_it ... ok
+test tests::workspace_content_caps_settings_without_a_visible_navigation_rail ... ok
+test provider_accounts_view::tests::subscription_rail_groups_only_visible_subscriptions_prioritizing_active_account ... ok
+test model_picker::tests::popover_connect_shortcut_renders_for_empty_or_unauthenticated_providers ... ok
+test tests::settings_shortcuts_ssot_matches_live_app_keybindings_g77 ... ok
+test model_picker::tests::popover_refresh_header_resolves_active_provider_in_dark_and_light_themes ... ok
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 916 filtered out; finished in 0.01s
+test subscriptions_are_listed_with_provider_mode_and_label_before_account_management ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.36s
+test stored_slides_round_trip_in_order_only_for_the_selected_bot ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.35s
