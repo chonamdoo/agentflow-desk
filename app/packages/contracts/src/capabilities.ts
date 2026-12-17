@@ -73,6 +73,7 @@ export const CapabilityId = z.enum([
   "providers.anthropic_messages",
   "providers.openai_responses",
   "providers.google_generate_content",
+  "bots.memory_restore_review",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

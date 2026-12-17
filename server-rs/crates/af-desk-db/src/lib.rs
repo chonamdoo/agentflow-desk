@@ -28,6 +28,7 @@ pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
 pub mod lsp_install_intents;
+pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;

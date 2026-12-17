@@ -1428,6 +1428,12 @@ gates:
   3. 미결 `bot_approvals` 및 대기 action ticket을 전량 `void` 처리한다.
   4. 진행 중(`pending`/`claimed`) credential 사용 기록과 실행 중(`executing`) `side_effect = 1` 스텝을 `uncertain`으로 표기하고, 해당 비종결 `bot_runs`를 `NEEDS_YOU`로 전이한다.
   5. 모든 `routines`를 `paused`로 전환한다.
+- **철회 기억의 복원 미리보기와 소유자 항목별 복구 (`#1420` 선택지 (가), Phase 1 서버 전용).**
+  - **기본은 철회 유지.** 오프라인 복원(`restore_backup_offline`)은 허용 목록을 받지 않는다. 운영 `bot_memory_tombstones`를 모두 보존하고(`memoryTombstoneSanitization.preservedTombstones`) 철회된 기억은 0건 되살린다. 철회 해제는 아래 복구 동작 하나뿐이다.
+  - **미리보기 `POST /api/bots/backups/memory-restore/preview`.** 본문은 `fileName` 또는 `backupId` 하나다. 서버는 백업 파일을 읽기 전용으로 열고, 운영 DB의 묘비 중 운영 노트가 없고 봇이 있으며 백업에 노트가 있는 항목만 돌려준다. 응답은 `200 { items: [{ botId, noteId, backupRev, tombstoneRev, forgottenAt, status, provenance, titlePreview, bodyPreview, bodySha256 }], defaultAction: "keep_forgotten" }`다. `titlePreview`(80자)·`bodyPreview`(160자)는 비밀 가림(`af-redact`) 뒤 자른 값이며 원문 비밀을 싣지 않는다. 운영 DB와 백업 파일을 바꾸지 않는다.
+  - **항목별 복구 `POST /api/bots/backups/memory-restore/unforget`.** 본문은 `fileName` 또는 `backupId` 하나와 `items: [{ botId, noteId }]`(1–64개, 중복은 하나로 본다)다. 다른 필드는 `400 invalid_unforget_request`다. 한 `BEGIN IMMEDIATE` 트랜잭션에서 고른 항목마다 묘비를 지우고 백업 노트를 `rev = MAX(backupRev, tombstoneRev) + 1`로 넣고 `memory_generation`을 올리고 `bot.memory.changed`(`action: "unforget"`)를 남긴다. 고른 항목 중 하나라도 묘비·백업 노트가 없거나 운영 노트가 이미 있으면 `409 unforget_not_eligible`, 백업 노트가 저장 시 비밀 검사·길이 검사를 통과하지 못하면 `400 secret_detected` 등 저장 경로와 같은 코드, 활성 한도를 넘으면 `409 active_limit_exceeded`로 전체를 거절하고 0건을 바꾼다. 응답은 `200 { restored: [{ botId, noteId, rev, clearedTombstoneRev, memoryGeneration }], keptForgotten }`다.
+  - **복구 뒤.** 복구한 노트는 `/memory`, `/memory/pack`, 다음 턴 전달에 나타나고 서버 재시작 뒤에도 남는다. 고르지 않은 철회 노트는 그대로 묘비를 유지하며 같은 `noteId` 쓰기는 `409 note_forgotten`이다.
+  - **권한과 표지.** 두 경로는 §28 `bots.memory_restore_review` 표지 뒤에 있다. 표지가 `disabled`이면 `503 capability_unavailable`로 0건을 바꾼다. 표지를 통과해도 로컬 Desk 소유자 세션(`desktop_owner:`, `Local` 진입)만 허용한다. 모바일 표준·읽기 전용 토큰은 `403`, 철회·무효 토큰은 인증 단계의 `401`이며 모두 0건을 바꾼다. `host_mode`가 `Normal`이 아니면 기존 복원과 같은 `409`다.
 - **재해 복구 사본과 Desk 백업의 구분, 헤드리스 호스트 결속·모드·`adopt` (#135).**
   - **사본 두 가지의 구분.** (가) **재해 복구 사본**은 데이터 볼륨(`/data`: 저장소·원장·af 상태 뿌리·Desk home) 전체의 KMS 암호화 EBS 시점 스냅숏이며 `vault`·쿠키·WAL·설치 토큰이 모두 포함되므로 비밀이 든 사본으로 다룬다. (나) **Desk 백업**은 위 `<home>/agentflow.db`의 `VACUUM INTO` 스냅숏이며 기본값은 `vault`·쿠키·WAL을 제외한다.
   - **결속과 부팅 가드 모드.** 헤드리스 호스트(`headlessHost` 플래그)는 루트 볼륨의 `/var/lib/afdesk/binding.json`에 `{machineId, dataVolumeSerial}`을 저장하고, 부팅 가드가 `/data`를 읽기 전용으로 먼저 올린 뒤 `/run/afdesk/mode`(tmpfs, 부팅마다 비어 시작)에 모드를 정한다:
@@ -1675,6 +1681,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - `projects.materials`(`CapabilityId::ProjectsMaterials`, B1, `#1194`, §46.1): 정적 라우트 게이트 `GET /api/projects/**/materials` 및 `GET /api/projects/**/materials/**`.
   - `sessions.material_ref_guard`(`CapabilityId::SessionsMaterialRefGuard`, B3, `#1194`, §46.2): 공용 기존 전송 경로 5종(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `POST /api/orchestration/home/project-request`, `POST /api/bots/:id/messages`, `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`) 핸들러 조건 게이트(`materialRef` 지정 시에만 `503 capability_unavailable`; `materialRef` 미지정 일반 전송은 무영향).
   - `bots.result_checklists`(`CapabilityId::BotsResultChecklists`, B2, `#1194`, §46.3): 정적 라우트 게이트 `GET /api/bots/**/result-checklists/**` 및 `PATCH /api/bots/**/result-checklists/**`.
+- **철회 기억 복구 표지 (`#1420` 선택지 (가), §26.4, `NotBuilt == 0` 래칫 준수).** `bots.memory_restore_review`(`CapabilityId::BotsMemoryRestoreReview`)는 정적 라우트 게이트 `POST /api/bots/backups/memory-restore/preview`와 `POST /api/bots/backups/memory-restore/unforget`을 닫는다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며, 소유자 설정 `settings.json`의 `bots.memoryRestoreReview`가 `true`일 때만 `available`이다. Phase 2 화면이 나오기 전까지 클라이언트는 이 표지로 화면을 가린다.
 - **직접 API 런타임 표지 (`#1386`, `#1394`, §26.6, `NotBuilt == 0` 래칫 준수).** 직접 API 런타임마다 표지 id 하나를 `CapabilityId`에 등록한다: `providers.anthropic_messages`(`anthropic-messages`), `providers.openai_responses`(`openai-responses`), `providers.google_generate_content`(`google-generate-content`). 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `routes: []`다. 해당 하네스의 바인딩 저장과 모델 호출 시작은 표지가 `available`일 때만 허용한다. 바인딩 저장은 §26.6의 저장 순서 (2)에서 `503 capability_unavailable`로 거절하고, 모델 호출 시작은 §30.2 순서 3에서 닫는다. 표지는 서버 구현과 검증이 끝나고 전용 키 파일이 OS 키체인 마스터 키로 열려 있을 때만 `available`이 되며 키체인에 접근할 수 없거나 전용 파일을 복호화할 수 없으면 `reason: "missing_dependency"`다(§26.6). 소유자 `httpEndpointHosts` 등록은 소유자 설정이므로 표지 조건이 아니고 미등록은 §26.6의 `409 direct_api_host_not_allowed`다. `items`에 이 표지 id가 없거나 모르는 런타임 id이면 "없음"으로 닫는다(클라이언트 규칙).
 
 ---
@@ -2418,6 +2425,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-17, 설계 변경 (§26.4 철회 기억 복원 미리보기·소유자 항목별 복구, §28 `bots.memory_restore_review`, `#1420` 선택지 (가))
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.4에 "철회 기억의 복원 미리보기와 소유자 항목별 복구"를 더했다. 오프라인 복원의 기본은 묘비 전부 보존·되살림 0건으로 그대로 둔다. 읽기 전용 미리보기 `POST /api/bots/backups/memory-restore/preview`(비밀 가림 미리보기, DB·백업 무변경)와 소유자 명시 허용 목록 복구 `POST /api/bots/backups/memory-restore/unforget`(한 트랜잭션, 고른 항목만 묘비 해제, 하나라도 부적격이면 전체 거절)을 정했다. §28에 표지 `bots.memory_restore_review`(기본 `disabled`, 설정 `bots.memoryRestoreReview`로만 열림)를 더했다 | 백업에 남은 철회 기억을 소유자가 보고 항목별로만 되살리게 하되, 기본 철회 유지와 소유자 전용 경계를 약하게 하지 않으려고(`#817` 후속). Phase 2 화면은 이 개정에 포함하지 않는다 | `af-protocol`, `af-desk-db`, `af-desk-server`, `app/packages/contracts`, 생성 TS 계약 |
 
 ### 2026-12-17, 설계 변경 (§27.5 만료 경계의 회복 보고를 한 트랜잭션으로 — 모델 13 `expiry_boundary_atomic`, `#1435` 선택지 (가))
 
