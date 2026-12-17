@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
 import {
@@ -45,6 +45,7 @@ function makeBot(overrides?: Partial<BotRosterItem>): BotRosterItem {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", () => {
@@ -74,18 +75,58 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
         onPick={vi.fn()}
       />
     );
+    const resize = new EventTarget();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly notify: () => void) {}
+        observe(element: Element) {
+          if (element.getAttribute("role") === "listbox")
+            resize.addEventListener("resize", this.notify);
+        }
+        disconnect() {
+          resize.removeEventListener("resize", this.notify);
+        }
+      },
+    );
     const { rerender } = render(popup(0));
     const list = screen.getByRole("listbox");
-    Object.defineProperty(list, "clientHeight", { value: 88 });
-    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 50, 160, 88));
+    let height = 88;
+    let contentHeight = 352;
+    Object.defineProperty(list, "scrollHeight", { get: () => contentHeight });
+    Object.defineProperty(list, "clientHeight", { get: () => height });
+    vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, 50, 160, height),
+    );
     const rows = screen.getAllByRole("option");
     for (const [index, row] of rows.entries()) {
       vi.spyOn(row, "getBoundingClientRect").mockImplementation(
-        () => new DOMRect(0, 50 + 44 * index - list.scrollTop, 160, 44),
+        () => new DOMRect(0, 50 + 44 * index - list.scrollTop - (352 - contentHeight), 160, 44),
       );
     }
     rerender(popup(7));
     expect(list.scrollTop).toBe(264);
+    height = 176;
+    list.scrollTop = 176;
+    fireEvent.scroll(list);
+    resize.dispatchEvent(new Event("resize"));
+    height = 132;
+    resize.dispatchEvent(new Event("resize"));
+    expect(list.scrollTop).toBe(220);
+    contentHeight = 308;
+    list.scrollTop = 176;
+    fireEvent.scroll(list);
+    height = 88;
+    resize.dispatchEvent(new Event("resize"));
+    expect(list.scrollTop).toBe(220);
+    contentHeight = 352;
+    resize.dispatchEvent(new Event("resize"));
+    expect(list.scrollTop).toBe(264);
+    list.scrollTop = 30;
+    fireEvent.scroll(list);
+    height = 132;
+    resize.dispatchEvent(new Event("resize"));
+    expect(list.scrollTop).toBe(30);
     rerender(popup(0));
     expect(list.scrollTop).toBe(0);
   });
@@ -245,6 +286,8 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
   it("places 작업 흐름 in Sidebar primary nav and CodingWorkflowSettingsCard at top of SettingsPage", async () => {
     const client = createMockClient();
     await client.updateSettings({ appearance: { language: "ko" } });
+    const previousLanguage = useLocaleStore.getState().language;
+    onTestFinished(() => useLocaleStore.getState().setLanguage(previousLanguage));
     useLocaleStore.getState().setLanguage("ko");
     renderWithClient(
       <div>

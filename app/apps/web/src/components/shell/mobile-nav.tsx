@@ -95,7 +95,7 @@ export function MobileBottomNav({ activeTab }: { activeTab?: MobileTabId | null 
     <nav
       aria-label={t("nav.navigation")}
       data-testid="mobile-bottom-nav"
-      className="shrink-0 md:hidden"
+      className="mobile-bottom-nav shrink-0 md:hidden"
     >
       <div data-testid="mobile-bottom-nav-pill">
         <Link

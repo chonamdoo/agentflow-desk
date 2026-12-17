@@ -13,6 +13,8 @@ export function useVisibleSelection<T extends HTMLElement>() {
     const controller = new AbortController();
     let current: HTMLElement | undefined;
     let position = 0;
+    let height = 0;
+    let contentHeight = 0;
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(reveal);
 
     function stop() {
@@ -43,6 +45,8 @@ export function useVisibleSelection<T extends HTMLElement>() {
       }
       current = container;
       position = current.scrollTop;
+      height = current.clientHeight;
+      contentHeight = current.scrollHeight;
     }
 
     const options = { signal: controller.signal, passive: true, capture: true };
@@ -52,7 +56,14 @@ export function useVisibleSelection<T extends HTMLElement>() {
     viewport.addEventListener(
       "scroll",
       (event) => {
-        if (current && event.target === current && current.scrollTop !== position) stop();
+        if (
+          current &&
+          event.target === current &&
+          current.clientHeight === height &&
+          current.scrollHeight === contentHeight &&
+          current.scrollTop !== position
+        )
+          stop();
       },
       options,
     );

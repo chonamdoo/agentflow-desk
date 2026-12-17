@@ -1948,6 +1948,8 @@
   }
   @variant compact-navigation {
     .set {
+      --set-head-h: calc(var(--sz-control-lg) + var(--s2_5u));
+      --set-section-gap: var(--s6u);
       display: flex;
       flex-direction: column;
     }
@@ -1955,7 +1957,15 @@
       padding: 0 var(--s2u);
     }
     .set-body {
-      padding: var(--s5u) var(--s5u) var(--s8u);
+      padding: calc(var(--s5u) + var(--s0_5u)) var(--s5u) var(--s8u);
+    }
+    .set-heading {
+      font-size: var(--set-compact-title);
+      line-height: var(--set-compact-line);
+    }
+    .set-subtitle {
+      margin-top: var(--s1_5u);
+      line-height: var(--set-compact-title);
     }
   }
 
@@ -3377,6 +3387,9 @@
   --shell-inset: calc(var(--s1u) - var(--shell-stroke));
   --shell-filter-control: calc(var(--sz-control-md) + var(--s0_5u));
   --set-section-gap: calc(var(--s6u) + var(--s1u));
+  --set-compact-title: calc((var(--t-display) + var(--t-h2)) / 2);
+  --set-compact-line: calc(var(--lh-display) - var(--s0_5u));
+  --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
   --shell-child-gap: calc(var(--s2u) + var(--shell-stroke));
   --paper: var(--bg);
@@ -3435,7 +3448,7 @@
     height: calc(var(--s2u) - var(--shell-stroke));
   }
 
-  [data-e810-shell="true"] [data-testid="mobile-bottom-nav"] {
+  [data-e810-shell="true"] .mobile-bottom-nav {
     --nav-gutter: var(--s3_5u);
     padding: 0 var(--nav-gutter) max(var(--nav-gutter), env(safe-area-inset-bottom));
     background: var(--bg);
@@ -3476,7 +3489,7 @@
     font-weight: 600;
   }
 
-  [data-settings-shell="true"] [data-testid="mobile-bottom-nav"] {
+  [data-settings-shell="true"] .mobile-bottom-nav {
     display: none;
     @variant compact-navigation {
       display: block;
@@ -3484,7 +3497,7 @@
   }
 
   @variant short-phone {
-    [data-e810-shell="true"] [data-testid="mobile-bottom-nav"] {
+    [data-e810-shell="true"] .mobile-bottom-nav {
       display: none;
     }
   }
@@ -3837,7 +3850,7 @@
   }
   .model-field {
     width: 100%;
-    min-width: calc(var(--sz-control-lg) * 3 - var(--s2u));
+    min-width: calc(var(--sz-control-lg) * 3 - var(--s2u) + var(--shell-stroke));
     min-height: var(--sz-composer-compact-button);
     gap: var(--s3u);
     justify-content: space-between;
@@ -3845,6 +3858,18 @@
     font-weight: 400;
     padding-inline: var(--s3u);
     border-radius: var(--r-md);
+  }
+  @variant compact-navigation {
+    .set-list .set-option {
+      min-height: var(--sz-control-lg);
+      padding-block: var(--set-compact-row-inset);
+    }
+    .set-list .set-label {
+      font-size: var(--t-body);
+    }
+    .set-list .model-field {
+      min-height: var(--sz-control-lg);
+    }
   }
   @media (pointer: coarse) {
     .button-field,

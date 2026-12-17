@@ -205,6 +205,13 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
         continue;
       }
       await expect(picker).toHaveValue("providers");
+      await expect(picker).toHaveCSS("height", "44px");
+      const roles = page.getByTestId("settings-default-roles");
+      await expect(roles.locator(".set-option").first()).toHaveCSS("height", "71px");
+      await expect(roles.locator('button[data-composer-picker="model"]').first()).toHaveCSS(
+        "height",
+        "44px",
+      );
       await picker.selectOption("general");
       await expect(page.getByTestId("settings-section-heading")).toHaveText("일반");
       await picker.selectOption("providers");

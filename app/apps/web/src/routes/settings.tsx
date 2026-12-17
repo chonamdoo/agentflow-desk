@@ -637,7 +637,7 @@ export function SettingsPage({ section }: { section: string }) {
             </Button>
             <select
               aria-label={t("settings.sectionPicker")}
-              className="in h-[var(--sz-control-md)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)] pointer-coarse:h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+              className="in min-h-[var(--sz-control-lg)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)]"
               value={active?.id}
               onChange={(e) =>
                 void navigate({
