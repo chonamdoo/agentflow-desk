@@ -281,30 +281,83 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertNil(calmItems.first { $0.id == .halt }?.badgeText)
     }
 
-    func testRootShellTabBarAutoHidesOnKeyboardAndBotThread() {
-        XCTAssertTrue(
-            RootShellVisibility.shouldShowTabBar(keyboardVisible: false, selectedTab: .home, botsPath: [])
-        )
-        XCTAssertFalse(
-            RootShellVisibility.shouldShowTabBar(keyboardVisible: true, selectedTab: .home, botsPath: [])
-        )
-        XCTAssertTrue(
-            RootShellVisibility.shouldShowTabBar(keyboardVisible: false, selectedTab: .bots, botsPath: [.botCatalog])
-        )
-        XCTAssertFalse(
-            RootShellVisibility.shouldShowTabBar(
-                keyboardVisible: false,
-                selectedTab: .bots,
-                botsPath: [.botThread(botId: "b1", botName: "코딩봇", runId: nil)]
-            )
-        )
-        XCTAssertTrue(
-            RootShellVisibility.shouldShowTabBar(
-                keyboardVisible: false,
-                selectedTab: .home,
-                botsPath: [.botThread(botId: "b1", botName: "코딩봇", runId: nil)]
-            )
-        )
+    @MainActor
+    func testOnlyActiveTabRootShowsTabsAndKeyboardHidesThem() {
+        let layout = AgentFlowTabLayout(isTablet: true, width: 600)
+        let routes: [AppRoute] = [
+            .schedules, .settings, .workflowSettings, .connectionSettings, .notifications,
+            .usage, .healthStudio, .botCatalog, .approval(approvalId: "a"), .qaList,
+            .botThread(botId: "b", botName: "봇", runId: nil), .roomDetail(roomId: "r", roomName: "방"),
+            .projectSession(sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
+        ]
+        for tab in AppTab.allCases {
+            let router = AppRouter()
+            router.selectedTab = tab == .home ? .projects : .home
+            router.push(.notifications)
+            router.selectedTab = tab
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
+            XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .hidden)
+            for route in routes {
+                router.push(route)
+                XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .hidden, "\(tab) / \(route)")
+                router.push(.appUpdates)
+                router.pop()
+                XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .hidden)
+                router.pop()
+                XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .tabs)
+                XCTAssertEqual(router.selectedTab, tab)
+            }
+        }
+    }
+
+    @MainActor
+    func testCompactBotsReturnToPresentingPathAfterChatAndResize() {
+        let tablet = AgentFlowTabLayout(isTablet: true, width: 600)
+        let compact = AgentFlowTabLayout(isTablet: true, width: 599)
+        let landscape = AgentFlowTabLayout(isTablet: false, width: 844)
+        for origin in AgentFlowTabLayout.phone.destinations {
+            let router = AppRouter()
+            router.selectedTab = origin
+            router.push(.settings)
+            router.selectedTab = .bots
+            router.selectedTab = .bots
+            XCTAssertEqual(router.shellVisibility(layout: tablet, keyboardVisible: false), .tabs)
+            router.push(.botThread(botId: "b", botName: "봇", runId: nil))
+            XCTAssertEqual(router.shellVisibility(layout: compact, keyboardVisible: false), .hidden)
+            router.pop()
+            for layout in [compact, landscape, .phone] {
+                XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: false), .botsBack)
+                XCTAssertEqual(router.shellVisibility(layout: layout, keyboardVisible: true), .botsBack)
+            }
+            router.pop()
+            XCTAssertEqual(router.selectedTab, origin)
+            XCTAssertTrue(router.isShowingSettings)
+            XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+            router.closeSettings()
+            XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .tabs)
+        }
+    }
+
+    @MainActor
+    func testSessionCreationReplacesOnlyVisibleFormAndCancelReturnsToOrigin() {
+        let form = AppRoute.newProjectSession(projectId: "p", projectName: "프로젝트")
+        let chat = AppRoute.projectSession(sessionId: "s", projectName: "프로젝트", initialTitle: "작업")
+        for tab in [AppTab.home, .projects] {
+            let router = AppRouter()
+            router.selectedTab = tab
+            router.push(form)
+            XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .hidden)
+            router.pop()
+            router.replace(form, with: chat)
+            XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .tabs)
+            router.push(form)
+            router.replace(form, with: chat)
+            XCTAssertEqual(router.homePath, tab == .home ? [chat] : [])
+            XCTAssertEqual(router.projectsPath, tab == .projects ? [chat] : [])
+            router.pop()
+            XCTAssertEqual(router.selectedTab, tab)
+            XCTAssertEqual(router.shellVisibility(layout: .phone, keyboardVisible: false), .tabs)
+        }
     }
 
     @MainActor

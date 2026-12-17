@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class StateJourneyRealServerUITests: XCTestCase {
@@ -76,12 +77,27 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state != .runningForeground)
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
-        XCTAssertTrue(app.buttons["main-tab-home"].waitForExistence(timeout: 10))
         XCTAssertTrue(botText.waitForExistence(timeout: 10))
-
+        let schedules = app.buttons["bots-open-schedules"]
+        XCTAssertTrue(schedules.waitForExistence(timeout: 5))
+        if !schedules.isHittable { app.swipeUp() }
+        schedules.tap()
+        let scheduleBar = app.navigationBars["예약 스케줄"]
+        XCTAssertTrue(scheduleBar.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).firstMatch.exists)
+        scheduleBar.buttons["BackButton"].tap()
+        XCTAssertTrue(schedules.waitForExistence(timeout: 5))
         let homeTab = app.buttons["main-tab-home"].firstMatch
-        XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
-        homeTab.tap()
+        if UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 600 {
+            XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
+            homeTab.tap()
+        } else {
+            XCTAssertFalse(homeTab.exists)
+            let back = app.buttons["bots-back-button"]
+            XCTAssertTrue(back.waitForExistence(timeout: 5))
+            back.tap()
+            XCTAssertTrue(homeTab.waitForExistence(timeout: 5))
+        }
         let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 10), "Home composer field (home-composer-field) must exist")
         XCTAssertTrue(composer.isHittable, "Home composer field must be hittable")

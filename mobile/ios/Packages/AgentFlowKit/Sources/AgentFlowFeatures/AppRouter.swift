@@ -1,5 +1,6 @@
 import AgentFlowAGUI
 import AgentFlowData
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import Factory
 import Foundation
@@ -42,7 +43,12 @@ public enum AppRoute: Hashable, Sendable {
 @MainActor
 @Observable
 public final class AppRouter {
-    public var selectedTab: AppTab = .home
+    private var botsOrigin: AppTab = .home
+    public var selectedTab: AppTab = .home {
+        didSet {
+            if selectedTab == .bots && oldValue != .bots { botsOrigin = oldValue }
+        }
+    }
     public var homePath: [AppRoute] = []
     public var confirmationsPath: [AppRoute] = []
     public var projectsPath: [AppRoute] = []
@@ -72,12 +78,27 @@ public final class AppRouter {
         self[keyPath: selectedPath] = path
     }
 
+    func shellVisibility(layout: AgentFlowTabLayout, keyboardVisible: Bool) -> RootShellVisibility {
+        guard self[keyPath: selectedPath].isEmpty else { return .hidden }
+        guard layout.destinations.contains(selectedTab) else { return .botsBack }
+        return keyboardVisible ? .hidden : .tabs
+    }
+
     public func push(_ route: AppRoute) {
-        switch selectedTab {
-        case .home: homePath.append(route)
-        case .confirmations: confirmationsPath.append(route)
-        case .projects: projectsPath.append(route)
-        case .bots: botsPath.append(route)
+        self[keyPath: selectedPath].append(route)
+    }
+
+    func replace(_ expected: AppRoute, with route: AppRoute) {
+        guard self[keyPath: selectedPath].last == expected else { return }
+        let index = self[keyPath: selectedPath].count - 1
+        self[keyPath: selectedPath][index] = route
+    }
+
+    func pop() {
+        if !self[keyPath: selectedPath].isEmpty {
+            self[keyPath: selectedPath].removeLast()
+        } else if selectedTab == .bots {
+            selectedTab = botsOrigin
         }
     }
 

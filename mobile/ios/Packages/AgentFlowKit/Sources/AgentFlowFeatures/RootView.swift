@@ -31,9 +31,43 @@ public struct RootView: View {
         }
     }
 
+    private func botStack(visibility: RootShellVisibility) -> some View {
+        let back: (() -> Void)? = visibility == .botsBack ? { router.pop() } : nil
+        return NavigationStack(path: $router.botsPath) {
+            ThreadsView(
+                bots: stores.bots,
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active,
+                onBack: back,
+                onOpenBot: { bot in
+                    stores.bots.send(.selectBot(bot.id))
+                    router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
+                },
+                onOpenRoom: { room in
+                    router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
+                },
+                onOpenSchedules: {
+                    router.botsPath.append(.schedules)
+                },
+                onOpenCatalog: {
+                    router.botsPath.append(.botCatalog)
+                },
+                onOpenHealthStudio: {
+                    router.botsPath.append(.healthStudio)
+                },
+                onDeleteBot: { botId in
+                    stores.bots.send(.deleteBot(botId: botId))
+                },
+                onPair: { router.isPairingPresented = true }
+            )
+            .navigationDestination(for: AppRoute.self, destination: destination)
+        }
+    }
+
     private func shell(layout: AgentFlowTabLayout) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
+        let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
         return VStack(spacing: 0) {
             Group {
                 switch router.selectedTab {
@@ -82,8 +116,7 @@ public struct RootView: View {
                             onOpenHalt: { router.push(.halt) },
                             onOpenSettings: { router.push(.settings) },
                             onNewSession: { project in
-                                router.selectedTab = .projects
-                                router.projectsPath = [.newProjectSession(projectId: project.id, projectName: project.name)]
+                                router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             },
                             onOpenBots: {
                                 router.botsPath = []
@@ -150,43 +183,12 @@ public struct RootView: View {
                         .navigationDestination(for: AppRoute.self, destination: destination)
                     }
                 case .bots:
-                    NavigationStack(path: $router.botsPath) {
-                        ThreadsView(
-                            bots: stores.bots,
-                            connection: stores.connection,
-                            estopActive: stores.halt.state.estop.active,
-                            onOpenBot: { bot in
-                                stores.bots.send(.selectBot(bot.id))
-                                router.botsPath.append(.botThread(botId: bot.id, botName: bot.displayName, runId: bot.activeRunId))
-                            },
-                            onOpenRoom: { room in
-                                router.botsPath.append(.roomDetail(roomId: room.id, roomName: room.name))
-                            },
-                            onOpenSchedules: {
-                                router.botsPath.append(.schedules)
-                            },
-                            onOpenCatalog: {
-                                router.botsPath.append(.botCatalog)
-                            },
-                            onOpenHealthStudio: {
-                                router.botsPath.append(.healthStudio)
-                            },
-                            onDeleteBot: { botId in
-                                stores.bots.send(.deleteBot(botId: botId))
-                            },
-                            onPair: { router.isPairingPresented = true }
-                        )
-                        .navigationDestination(for: AppRoute.self, destination: destination)
-                    }
+                    botStack(visibility: visibility)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !router.isShowingSettings, RootShellVisibility.shouldShowTabBar(
-                keyboardVisible: keyboardVisible,
-                selectedTab: router.selectedTab,
-                botsPath: router.botsPath
-            ) {
+            if visibility == .tabs {
                 AgentFlowTabBar(
                     selection: router.selectedTab,
                     layout: layout,
@@ -434,11 +436,9 @@ public struct RootView: View {
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)
-                    if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
-                        router.projectsPath.removeLast()
-                    }
-                    router.push(
-                        .projectSession(
+                    router.replace(
+                        .newProjectSession(projectId: projectId, projectName: projectName),
+                        with: .projectSession(
                             sessionId: created.id,
                             projectName: projectName,
                             initialTitle: created.title
@@ -706,14 +706,7 @@ public struct RootView: View {
                 qaNodeOnline: stores.qa.state.nodeOnline,
                 pendingApprovals: stores.inbox.state.approvals,
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
-                onDismiss: {
-                    switch router.selectedTab {
-                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
-                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
-                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
-                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
-                    }
-                }
+                onDismiss: router.pop
             )
         case .stopHandoff(let runId, let exitCode):
             RemoteStopHandoffView(
@@ -752,14 +745,7 @@ public struct RootView: View {
             AppUpdateView(
                 store: stores.appUpdates,
                 isOnline: stores.networkReachability.isOnline,
-                onDismissAfterDefer: {
-                    switch router.selectedTab {
-                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
-                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
-                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
-                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
-                    }
-                }
+                onDismissAfterDefer: router.pop
             )
         case .designReference(let reference):
             switch reference {
