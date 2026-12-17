@@ -495,3 +495,64 @@ async fn factory_tick_enforces_daily_budget_pause_and_clears_on_budget_increase(
 
     sb.shutdown().await;
 }
+
+#[tokio::test]
+async fn local_usage_follows_enabled_accounts_without_a_quota_probe() {
+    let paths = ensure_paths();
+    let providers = SUPPORTED_PROVIDERS
+        .into_iter()
+        .map(|kind| (kind.to_string(), FakeProviderSpec::default()))
+        .collect();
+    let cfg = SandboxLaunchConfig::minimal("local-usage", &paths, providers);
+    let sb = OutOfProcessSandbox::start(cfg)
+        .await
+        .expect("start sandbox");
+    let id = "local-usage";
+    let (created, _) = sb
+        .request(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "providerKind": "ollama",
+                "label": "Local",
+                "authMode": "local_none",
+                "enabled": true
+            })),
+        )
+        .await
+        .expect("create local account");
+    assert_eq!(created, StatusCode::CREATED);
+    for enabled in [true, false] {
+        if !enabled {
+            let (updated, _) = sb
+                .request(
+                    Method::PATCH,
+                    &format!("/api/provider-accounts/{id}"),
+                    Some(json!({"enabled": false})),
+                )
+                .await
+                .expect("disable local account");
+            assert_eq!(updated, StatusCode::OK);
+        }
+        let (status, limits) = sb
+            .request(Method::GET, "/api/usage/limits", None)
+            .await
+            .expect("usage snapshot");
+        assert_eq!(status, StatusCode::OK);
+        assert!(limits["windows"].is_array());
+        let summary = &limits["summary"];
+        assert_eq!(summary["refreshAfterSeconds"], 60);
+        let rows: Vec<_> = summary["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter(|row| row["accountId"] == id)
+            .collect();
+        assert_eq!(rows.len(), usize::from(enabled));
+        if let Some(local) = rows.first() {
+            assert_eq!(local["state"], "unmetered");
+            assert_eq!(local.get("remainingPercent"), Some(&Value::Null));
+        }
+    }
+}
