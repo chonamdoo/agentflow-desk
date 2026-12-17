@@ -144,6 +144,11 @@ class ProjectHome1193RealServerE2eTest {
         assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
         drawer.performTouchInput { click() }
         waitForTag("home-drawer-heading", timeoutMs = 10_000L)
+        val rootBounds = composeRule.onRoot().getUnclippedBoundsInRoot()
+        val panelBounds = composeRule.onNodeWithTag("mobile-menu-sheet", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals(rootBounds.top, panelBounds.top)
+        assertEquals(rootBounds.bottom, panelBounds.bottom)
+        assertTrue(panelBounds.right < rootBounds.right)
         composeRule.onNodeWithContentDescription("전체 검색").assertIsDisplayed()
         composeRule.onNodeWithText("새 대화").assertIsDisplayed()
         composeRule.onNodeWithText("최근 대화").assertIsDisplayed()

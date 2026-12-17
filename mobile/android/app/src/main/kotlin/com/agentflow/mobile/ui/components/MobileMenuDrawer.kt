@@ -45,6 +45,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.contentDescription
@@ -72,9 +74,16 @@ internal fun MobileMenuDrawer(
         var focused by remember { mutableStateOf(false) }
         val metrics = AgentFlowDrawerMetrics
         BoxWithConstraints {
+            val sheetBounds = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
+            Box(
+                sheetBounds.graphicsLayer {
+                    if (size.height > 0f) {
+                        scaleY = 1f + 2f * metrics.panelShadow.radius.toPx() / size.height
+                    }
+                }.dropShadow(RectangleShape, metrics.panelShadow),
+            )
             ModalDrawerSheet(
-                modifier = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
-                    .dropShadow(RectangleShape, metrics.panelShadow)
+                modifier = sheetBounds.testTag("mobile-menu-sheet")
                     .focusRequester(panel).onFocusChanged { focused = it.isFocused }.focusable(),
                 drawerShape = RectangleShape,
                 drawerContainerColor = colors.menuBackground,
