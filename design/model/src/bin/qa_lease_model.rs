@@ -33,7 +33,8 @@ struct Cfg13 {
     clock_jump: bool,
     cancel_ack_before_reap: bool,
     cancel_ack_drop_unsettled: bool,
-    stale_lease_closes_interrupted: bool,
+    expiry_boundary_atomic: bool,
+    expiry_boundary_accepts_any: bool,
     gate_loss_reports_interrupted: bool,
     stale_report_acks_cancel: bool,
 }
@@ -55,7 +56,8 @@ impl Default for Cfg13 {
             clock_jump: false,
             cancel_ack_before_reap: false,
             cancel_ack_drop_unsettled: false,
-            stale_lease_closes_interrupted: false,
+            expiry_boundary_atomic: true,
+            expiry_boundary_accepts_any: false,
             gate_loss_reports_interrupted: false,
             stale_report_acks_cancel: true,
         }
@@ -248,23 +250,49 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
             t,
         );
     }
-    if c.lease_expiry && up && h == 4 && rw == 0 && att == RN && hs == 0 && res == 0 {
+    if up && h == 4 && rw == 0 && att == RN && hs == 0 && res == 0 && ev == 1 {
         let mut t = *s;
-        t[0] = UK;
-        if cq == 1 && c.stale_report_acks_cancel {
+        t[1] = 0;
+        t[2] = 0;
+        t[4] = 2;
+        prog(
+            "N:evidence_missing 등 비일시 4xx 가 3회 상한에 닿음 → 저널을 report_rejected_4xx 로 닫음(#1508)"
+                .to_string(),
+            t,
+        );
+    }
+    if c.lease_expiry && up && h == 4 && rw == 0 && att == RN && hs == 0 && res == 0 {
+        let recovery_shape = (jres == 4 || jres == 6)
+            && (cq == 0 || c.recovery_ignores_cancel)
+            && !c.reject_recovery;
+        let mut t = *s;
+        if c.expiry_boundary_atomic && (recovery_shape || c.expiry_boundary_accepts_any) {
+            if !(jres == 4 && cq == 0) {
+                o.borrow_mut().push(Step {
+                    label: "검사".to_string(),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("Q6 임대가 만료된 뒤의 결과가 기록됐다"),
+                });
+            }
+            t[7] = jres;
+            t[12] = jres;
+            t[0] = RP;
+            t[3] = 3;
+            prog(
+                "N:BLOCKED(interrupted) 회복 보고 → S 가 커밋 시점 만료를 같은 트랜잭션에서 미확인으로 내리고 회복 예외로 기록, ack 를 보냄(#1435)"
+                    .to_string(),
+                t,
+            );
+        } else if cq == 1 && c.stale_report_acks_cancel {
+            t[0] = UK;
             t[1] = 6;
             prog(
                 "N:결과 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease + cancelRequested → 저널에 CancelAcking"
                     .to_string(),
                 t,
             );
-        } else if (jres == 4 || jres == 6) && !c.stale_lease_closes_interrupted {
-            prog(
-                "N:BLOCKED(interrupted) 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease → Reporting 유지, 회복 보고로 재전송"
-                    .to_string(),
-                t,
-            );
         } else {
+            t[0] = UK;
             t[1] = 0;
             t[2] = 0;
             t[4] = 2;
@@ -703,7 +731,7 @@ fn main() -> ExitCode {
         false,
     );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg13, &str, &[&str], &[&str]); 16] = [
+    let muts: [(Cfg13, &str, &[&str], &[&str]); 17] = [
         (
             Cfg13 {
                 requeue_running: true,
@@ -824,11 +852,20 @@ fn main() -> ExitCode {
         ),
         (
             Cfg13 {
-                stale_lease_closes_interrupted: true,
+                expiry_boundary_atomic: false,
                 ..Cfg13::default()
             },
-            "qa_stale_lease_closes_interrupted 커밋 시점 만료 409 에 BLOCKED(interrupted) 저널을 닫음(#1504 시점 코드)",
+            "qa_expiry_boundary_rejects_recovery 커밋 시점 만료 running 의 회복 BLOCKED(interrupted) 를 409 stale_lease 로 거절(#1435 전 코드)",
             &["Q4"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                expiry_boundary_accepts_any: true,
+                ..Cfg13::default()
+            },
+            "qa_expiry_boundary_accepts_any 커밋 시점 만료 running 을 내리고 회복이 아닌 결과까지 기록",
+            &["Q6"],
             &[],
         ),
         (
