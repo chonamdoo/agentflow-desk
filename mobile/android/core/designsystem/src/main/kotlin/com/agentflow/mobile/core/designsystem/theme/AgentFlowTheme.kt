@@ -175,6 +175,8 @@ object AgentFlowStartMetrics {
     val panelTop = AgentFlowSpacing.s2u
     val panelBottom = AgentFlowSpacing.s3u
     val groupGap = AgentFlowSpacing.s3u
+    val logoGap = AgentFlowSpacing.s3_5u
+    val directoryGap = AgentFlowSpacing.s1u
     val referenceHeader = AgentFlowLegacySpacing.dp56
     val referenceComposerGap = AgentFlowLegacySpacing.dp3
     val logo = BuildConfig.START_LOGO.dp

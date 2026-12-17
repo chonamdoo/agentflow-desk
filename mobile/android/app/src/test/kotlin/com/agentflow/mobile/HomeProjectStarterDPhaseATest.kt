@@ -264,7 +264,9 @@ class HomeProjectStarterDPhaseATest {
             darkTheme = isDark
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("home-loading-state").assertCountEquals(0)
-            composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed()
+            val welcome = composeRule.onNodeWithTag("home-welcome-header").getUnclippedBoundsInRoot()
+            val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(60f, (title.top - welcome.top).value, 0.5f)
             composeRule.onNodeWithText("내 봇과 그룹").assertIsDisplayed()
             composeRule.onAllNodesWithTag("home-starter-hint").assertCountEquals(0)
 

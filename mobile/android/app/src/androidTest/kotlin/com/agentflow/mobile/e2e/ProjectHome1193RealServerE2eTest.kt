@@ -177,6 +177,8 @@ class ProjectHome1193RealServerE2eTest {
             val text = composeRule.onNodeWithText("글 다듬기", useUnmergedTree = true).getUnclippedBoundsInRoot()
             val stacked = AgentFlowStartMetrics.stacked(activity.resources.configuration.screenWidthDp)
             val heading = composeRule.onNodeWithTag("home-welcome-header", useUnmergedTree = true).getUnclippedBoundsInRoot()
+            val title = composeRule.onNodeWithText("무엇을 도와드릴까요?").getUnclippedBoundsInRoot()
+            assertEquals(60f, (title.top - heading.top).value, 0.5f)
             assertTrue(start.top >= heading.bottom + AgentFlowStartMetrics.groupGap - 0.5.dp)
             val labelOffset = (text.top - start.top).value
             assertTrue(if (stacked) labelOffset >= 60f else labelOffset < 58f)

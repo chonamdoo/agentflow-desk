@@ -30,7 +30,7 @@ class AgentFlowStartArrangement(
         val bottom = bars.getBottom(this) +
             (AgentFlowComposerMetrics.topGap + metrics.panelBottom - metrics.referenceComposerGap).toPx()
         val title = metrics.heading(widthDp) * metrics.headingLineRatio
-        val welcome = (metrics.logo + AgentFlowSpacing.s3_5u + AgentFlowSpacing.s1u +
+        val welcome = (metrics.logo + metrics.logoGap + metrics.directoryGap +
             AgentFlowComponentSize.controlMd + AgentFlowSpacing.s4u).toPx() + title.toPx()
         val cardTop = ((totalSize + bottom - top + welcome - sizes[1]) / 2).roundToInt()
         val leading = sizes[0] + spacing.roundToPx()

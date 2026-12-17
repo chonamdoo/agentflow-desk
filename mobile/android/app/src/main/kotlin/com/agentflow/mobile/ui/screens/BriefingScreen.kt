@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -850,9 +851,9 @@ private fun HomeIdleCanvas(
             }
             .maxByOrNull { (_, session) -> session.updatedAtEpochMs }
     }
-    val arrangement = if (showStarters && selectedProject == null && heroStatusPill == null &&
+    val neutralStart = showStarters && selectedProject == null && heroStatusPill == null &&
         attentionSection == null && recentSession == null && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
-    ) {
+    val arrangement = if (neutralStart) {
         AgentFlowStartArrangement(
             config.screenWidthDp,
             tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp),
@@ -929,20 +930,30 @@ private fun HomeIdleCanvas(
                     .padding(top = AgentFlowSpacing.s4u, bottom = AgentFlowSpacing.s1u)
                     .testTag("home-welcome-header"),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalArrangement = if (neutralStart) Arrangement.Top else Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                val headingSize = AgentFlowStartMetrics.heading(LocalConfiguration.current.screenWidthDp)
+                val headingSize = AgentFlowStartMetrics.heading(config.screenWidthDp)
+                val lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio
                 BrandLogo(size = AgentFlowStartMetrics.logo)
-                Text(
-                    text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontSize = headingSize,
-                        lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio,
-                        fontWeight = FontWeight.Bold,
-                    ),
-                    color = tokens.fg,
-                    textAlign = TextAlign.Center,
-                )
+                val titleSlot = if (neutralStart) {
+                    val height = with(LocalDensity.current) { lineHeight.toDp() } + AgentFlowStartMetrics.directoryGap
+                    Modifier.padding(top = AgentFlowStartMetrics.logoGap).heightIn(min = height)
+                } else {
+                    Modifier
+                }
+                Box(titleSlot) {
+                    Text(
+                        text = selectedProject?.name ?: "무엇을 도와드릴까요?",
+                        modifier = if (neutralStart) Modifier.fillMaxWidth() else Modifier,
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontSize = headingSize,
+                            lineHeight = lineHeight,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = tokens.fg,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 if (selectedProject != null) {
                     Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
                 } else {
