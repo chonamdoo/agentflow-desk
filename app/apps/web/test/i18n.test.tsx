@@ -1,3 +1,4 @@
+import type { Snapshot } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { SuggestionMenu } from "@/components/composer/suggestion-menu";
@@ -9,8 +10,10 @@ import { AmbientTopBar } from "@/components/shell/ambient-bar";
 import { CommandPalette } from "@/components/shell/command-palette";
 import { LiveEffects } from "@/components/shell/live-effects";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { SidebarHistory } from "@/components/shell/sidebar/sidebar-footer";
 import { SideChatPanel } from "@/components/workbench/side-chat-panel";
 import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { MESSAGES, type MessageKey, t, translate } from "@/lib/i18n";
 import { HomePage } from "@/routes/home";
 import { InboxPage } from "@/routes/inbox";
@@ -139,6 +142,52 @@ describe("Settings language selector and persistence", () => {
 });
 
 describe("Shell and page controls", () => {
+  it("waits for recent conversations and labels links even when titles are blank", async () => {
+    const base = createMockClient();
+    const pending = Promise.withResolvers<Snapshot>();
+    renderWithClient(
+      <SidebarHistory />,
+      { ...base, getSnapshot: () => pending.promise },
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Recent conversations" }));
+    expect(await screen.findByText("Loading conversations…")).toBeTruthy();
+    expect(screen.queryByText("No recent conversations")).toBeNull();
+    const first = makeSession({
+      id: "first",
+      role: "agent",
+      provider: "claude",
+      title: "  ",
+      purpose: "Plan a release",
+      workKey: "task:first",
+      status: "idle",
+    });
+    const second = { ...first, id: "second", title: "", purpose: " " };
+    pending.resolve({ ...(await base.getSnapshot()), sessions: [first, second] });
+    expect((await screen.findByRole("link", { name: "Plan a release" })).getAttribute("href")).toBe(
+      "/sessions/first",
+    );
+    expect(screen.getByRole("link", { name: "Untitled conversation" }).getAttribute("href")).toBe(
+      "/sessions/second",
+    );
+  });
+
+  it("distinguishes an unavailable snapshot from an empty history", async () => {
+    renderWithClient(
+      <SidebarHistory />,
+      {
+        ...createMockClient(),
+        getSnapshot: async () => {
+          throw new Error("offline");
+        },
+      },
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Recent conversations" }));
+    expect(await screen.findByText("Unable to load conversations")).toBeTruthy();
+    expect(screen.queryByText("No recent conversations")).toBeNull();
+  });
+
   it("toggles language from SidebarFooter and translates Sidebar navigation", async () => {
     const base = createMockClient();
     const updateSettings = vi.fn(base.updateSettings.bind(base));

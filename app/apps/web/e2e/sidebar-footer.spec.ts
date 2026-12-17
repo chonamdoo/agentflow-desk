@@ -46,6 +46,7 @@ test("sidebar groups settings, recent conversations and utilities above subscrip
     await expect(history.getByText("최근 대화 없음")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(recent).toBeFocused();
+    await expect(more.getByRole("status")).toHaveCount(0);
     const actions = await openSidebarActions(page);
     await expect(actions.getByRole("status")).toContainText("러너 disconnected");
     await expect(more).toHaveAccessibleDescription("러너 disconnected");

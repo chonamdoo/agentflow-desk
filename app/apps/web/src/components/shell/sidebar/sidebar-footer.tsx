@@ -35,7 +35,7 @@ const panelClass =
   "max-h-[var(--radix-popover-content-available-height)] max-w-[var(--radix-popover-content-available-width)] gap-[var(--s0_5u)] overflow-y-auto p-[var(--s1_5u)]";
 
 function RecentSessions({ close }: { close: () => void }) {
-  const { data } = useSnapshot();
+  const { data, isError } = useSnapshot();
   const { t } = useI18n();
   const recent = data?.sessions
     .filter((session) => session.role === "agent" && !session.archivedAt)
@@ -49,12 +49,20 @@ function RecentSessions({ close }: { close: () => void }) {
           <Button key={session.id} variant="ghost" className={actionClass} asChild>
             <Link to="/sessions/$sessionId" params={{ sessionId: session.id }} onClick={close}>
               <StatusDot status={session.status} />
-              <span className="truncate">{session.title ?? session.purpose}</span>
+              <span className="truncate">
+                {session.title?.trim() || session.purpose.trim() || t("footer.untitledRecent")}
+              </span>
             </Link>
           </Button>
         ))
       ) : (
-        <span className="px-[var(--s3u)] py-[var(--s2u)] text-fg3">{t("footer.emptyRecent")}</span>
+        <span role="status" className="px-[var(--s3u)] py-[var(--s2u)] text-fg3">
+          {recent
+            ? t("footer.emptyRecent")
+            : isError
+              ? t("footer.failedRecent")
+              : t("footer.loadingRecent")}
+        </span>
       )}
     </>
   );
@@ -218,9 +226,12 @@ export function SidebarFooter({
           >
             <Ellipsis className="size-[calc(var(--sz-icon-md)+var(--shell-stroke))]" />
             {tone !== "done" && (
-              <span role="status" className="absolute top-0 right-0 inline-flex" title={detail}>
+              <span
+                aria-hidden="true"
+                className="absolute top-0 right-0 inline-flex"
+                title={detail}
+              >
                 <StatusDot tone={tone} />
-                <span className="sr-only">{label}</span>
               </span>
             )}
           </Button>
