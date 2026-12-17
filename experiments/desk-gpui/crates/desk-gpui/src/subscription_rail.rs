@@ -397,7 +397,7 @@ impl DeskApp {
             .flex_col()
             .w_full()
             .child(
-                row("이미지 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
+                row("이미지와 보조 모델", "생성 및 요약에 사용할 모델".into()).child(
                     button("settings-image-model", "모델 설정").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.choose_settings_page(
@@ -483,8 +483,8 @@ impl DeskApp {
             .items_center()
             .gap(px(space::S3U))
             .px(px(space::S2U))
-            .py(px(space::S1U))
-            .min_h(px(component_size::COMPOSER_COMPACT_BUTTON))
+            .py(px(space::S2U))
+            .min_h(px(component_size::CONTROL_LG))
             .rounded(px(radius::MD))
             .cursor_pointer()
             .track_focus(&self.subscription_focus.trigger)
@@ -552,38 +552,17 @@ impl DeskApp {
                 .flex_col()
                 .when_some(summary_account(&services), |d, (meter, description)| {
                     d.child(
-                        render_row_between()
-                            .py(px(space::S3U))
-                            .gap(px(space::S2U))
-                            .border_b_1()
-                            .border_color(rgba(palette.line))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S1U))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(type_scale::BODY))
-                                            .child(meter.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(description),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg2))
-                                    .child("구독"),
-                            ),
+                        crate::ui_components::render_settings_detail_row(
+                            meter.label.clone(),
+                            description,
+                            palette,
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child("구독"),
+                        ),
                     )
                 })
                 .child(
