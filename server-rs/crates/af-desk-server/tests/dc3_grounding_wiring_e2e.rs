@@ -215,7 +215,12 @@ async fn t8_bot_genui_http_grounds_against_project_dir_and_canonical_bot_id() {
 
 #[tokio::test]
 async fn t8_session_bot_handoff_turn_grounds_against_session_read_root() {
-    let reply = format!("고르세요\n```a2ui\n{}\n```", decision_block());
+    let mut rejected = decision_block();
+    rejected["content"]["options"][0]["title"] = json!("<script>");
+    let reply = format!(
+        "고르세요\n```a2ui\n{}\n```\n```a2ui\n{rejected}\n```",
+        decision_block()
+    );
     let fx = Fx::start(&codex_reply_lines(&reply)).await;
     let project_id = fx
         .create_project_bound_bot("bot-dc3-handoff", "dc3-handoff")
@@ -271,6 +276,19 @@ async fn t8_session_bot_handoff_turn_grounds_against_session_read_root() {
         &entry["block"]["content"]["options"][0]["impact"],
     );
     assert_eq!(entry["block"]["kind"], "choice_list");
+    let surface = &entry["a2ui"];
+    assert_eq!(surface["dataModel"]["unverifiedText"], "ghost file");
+    let nodes = surface["components"].as_array().expect("choice nodes");
+    let node = |id: &str| nodes.iter().find(|n| n["id"] == id).expect("node");
+    assert_eq!(node("list")["children"], json!(["a", "b"]));
+    assert_eq!(node("cl_a_impact_0")["text"], "영향 범위: real line");
+    assert_eq!(node("confirm")["action"]["event"]["name"], "choice.submit");
+    let fallback = &item["genuiBlocks"][1];
+    assert_eq!(
+        fallback["block"]["content"]["options"][0]["title"],
+        "<script>"
+    );
+    assert!(fallback.get("a2ui").is_none());
 }
 
 #[tokio::test]

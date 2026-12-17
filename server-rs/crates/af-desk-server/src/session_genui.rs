@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -21,9 +21,6 @@ use crate::decision_grounding_scalars::{admit_genui_block, fence_closes};
 
 pub const A2UI_CATALOG_ID: &str = af_protocol::a2ui_express::A2UI_CATALOG_ID;
 pub const MAX_UNVERIFIED_TEXT_CHARS: usize = 4_000;
-const RESERVED_COMPONENT_IDS: [&str; 8] = [
-    "root", "col", "title", "list", "unv_head", "unv_list", "rec", "confirm",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2uiFence {
@@ -136,29 +133,30 @@ fn options_container(block: &Value) -> Option<(&Map<String, Value>, &'static str
     })
 }
 
-fn claim_components(
-    option_id: &str,
-    option: &Map<String, Value>,
-    children: &mut Vec<String>,
-    components: &mut Vec<Value>,
-) {
+fn choice_literal(value: &str) -> String {
+    Value::String(value.to_owned())
+        .to_string()
+        .replace('<', "\\u003c")
+}
+
+fn choice_texts(id: &str, option: &Map<String, Value>, title: &str) -> Vec<(String, String)> {
+    let mut texts = vec![(format!("t_{id}"), title.to_string())];
+    if let Some(sub) =
+        non_empty_str_field(option, "subtitle").or_else(|| non_empty_str_field(option, "detail"))
+    {
+        texts.push((format!("s_{id}"), sub.to_string()));
+    }
     for (field, label) in [("impact", "영향 범위"), ("pros", "장점"), ("cons", "단점")] {
         let Some(claims) = option.get(field).and_then(Value::as_array) else {
             continue;
         };
         for (n, claim) in claims.iter().enumerate() {
-            let Some(text) = claim.get("text").and_then(Value::as_str) else {
-                continue;
-            };
-            let id = format!("cl_{option_id}_{field}_{n}");
-            children.push(id.clone());
-            components.push(json!({
-                "id": id,
-                "component": "Text",
-                "text": format!("{label}: {text}")
-            }));
+            if let Some(text) = claim.get("text").and_then(Value::as_str) {
+                texts.push((format!("cl_{id}_{field}_{n}"), format!("{label}: {text}")));
+            }
         }
     }
+    texts
 }
 
 pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
@@ -168,14 +166,11 @@ pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
         .unwrap_or_default()
         .to_string();
     let options = container.get(options_key)?.as_array()?;
-    let mut used: HashSet<String> = RESERVED_COMPONENT_IDS
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let mut option_ids = Vec::new();
-    let mut option_components = Vec::new();
-    let mut option_titles: Vec<(String, String)> = Vec::new();
-    for option in options {
+    let mut aliases = HashMap::new();
+    let mut rows = Vec::new();
+    let mut declarations = Vec::new();
+    let mut option_titles = Vec::new();
+    for (index, option) in options.iter().enumerate() {
         let obj = option.as_object()?;
         let id = non_empty_str_field(obj, "id")?.to_string();
         let option_title = non_empty_str_field(obj, "title")
@@ -184,40 +179,31 @@ pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
                 || strip_untrusted_control_and_bidi_chars(&id, false),
                 ToString::to_string,
             );
-        let subtitle =
-            non_empty_str_field(obj, "subtitle").or_else(|| non_empty_str_field(obj, "detail"));
-        let mut column_children = vec![format!("t_{id}")];
-        let mut local = vec![json!({
-            "id": format!("t_{id}"), "component": "Text", "text": option_title
-        })];
-        if let Some(sub) = subtitle {
-            column_children.push(format!("s_{id}"));
-            local.push(json!({
-                "id": format!("s_{id}"), "component": "Text", "text": sub
-            }));
+        let row = format!("row{index}");
+        let col = format!("column{index}");
+        let picker = format!("picker{index}");
+        let mut children = Vec::new();
+        let mut labels = Vec::new();
+        for (original, text) in choice_texts(&id, obj, &option_title) {
+            let name = format!("text{index}_{}", children.len());
+            aliases.insert(name.clone(), original);
+            labels.push(format!("{name} = Text({})", choice_literal(&text)));
+            children.push(name);
         }
-        claim_components(&id, obj, &mut column_children, &mut local);
-        let mut ids = vec![id.clone(), format!("c_{id}"), format!("pick_{id}")];
-        ids.extend(column_children.iter().cloned());
-        if ids.iter().any(|candidate| !used.insert(candidate.clone())) {
-            return None;
-        }
-        option_components.push(json!({
-            "id": id, "component": "Row",
-            "children": [format!("c_{id}"), format!("pick_{id}")]
-        }));
-        option_components.push(json!({
-            "id": format!("c_{id}"), "component": "Column", "children": column_children
-        }));
-        option_components.extend(local);
-        option_components.push(json!({
-            "id": format!("pick_{id}"), "component": "ChoicePicker",
-            "optionId": id, "value": { "@path": "/selectedChoice" }
-        }));
-        option_titles.push((id.clone(), option_title));
-        option_ids.push(id);
+        declarations.push(format!("{row} = Row([{col}, {picker}])"));
+        declarations.push(format!("{col} = Column([{}])", children.join(", ")));
+        declarations.extend(labels);
+        declarations.push(format!(
+            "{picker} = ChoicePicker(optionId={}, value=$/selectedChoice)",
+            choice_literal(&id)
+        ));
+        aliases.insert(col, format!("c_{id}"));
+        aliases.insert(picker, format!("pick_{id}"));
+        aliases.insert(row.clone(), id.clone());
+        rows.push(row);
+        option_titles.push((id, option_title));
     }
-    if option_ids.is_empty() {
+    if rows.is_empty() {
         return None;
     }
     let unverified = container
@@ -248,54 +234,76 @@ pub fn choice_list_a2ui_surface(block: &Value) -> Option<Value> {
         })
         .unwrap_or_default();
 
-    let mut components = vec![
-        json!({ "id": "root", "component": "Card", "child": "col" }),
-        json!({
-            "id": "col", "component": "Column",
-            "children": ["title", "list", "unv_head", "unv_list", "rec", "confirm"]
-        }),
-        json!({ "id": "title", "component": "Text", "text": { "@path": "/title" } }),
-        json!({ "id": "list", "component": "List", "children": option_ids }),
-    ];
-    components.extend(option_components);
-    components.extend([
-        json!({
-            "id": "unv_head", "component": "Text",
-            "text": { "@call": "if", "args": {
-                "condition": { "@call": "length", "args": {
-                    "value": { "@path": "/unverified" }, "min": 1
-                } },
-                "then": "[미확인]",
-                "else": ""
-            } }
-        }),
-        json!({
-            "id": "unv_list", "component": "Text",
-            "text": { "@call": "formatString", "args": { "value": "${/unverifiedText}" } }
-        }),
-        json!({ "id": "rec", "component": "Text", "text": { "@path": "/recommendationText" } }),
-        json!({
-            "id": "confirm", "component": "Button",
-            "label": "선택",
-            "enabled": { "@call": "required", "args": { "value": { "@path": "/selectedChoice" } } },
-            "action": { "event": {
-                "name": "choice.submit",
-                "context": { "selected": { "@path": "/selectedChoice" } }
-            } }
-        }),
-    ]);
-    Some(json!({
-        "catalogId": A2UI_CATALOG_ID,
-        "root": "root",
-        "components": components,
-        "dataModel": {
-            "title": title,
-            "selectedChoice": "",
-            "unverified": unverified,
-            "unverifiedText": unverified_text,
-            "recommendationText": recommendation_text,
+    let source = format!(
+        r#"<a2ui>
+$/title = {}
+$/selectedChoice = ""
+$/unverified = {}
+$/unverifiedText = ""
+$/recommendationText = {}
+root = Card(col)
+col = Column([title, list, unv_head, unv_list, rec, confirm])
+title = Text($/title)
+list = List([{}])
+{}
+unv_head = Text(?if(?length($/unverified, 1), "[미확인]", ""))
+unv_list = Text(?formatString("${{/unverifiedText}}"))
+rec = Text($/recommendationText)
+confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("choice.submit", {{selected: $/selectedChoice}}))
+</a2ui>"#,
+        choice_literal(&title),
+        unverified.to_string().replace('<', "\\u003c"),
+        choice_literal(&recommendation_text),
+        rows.join(", "),
+        declarations.join("\n")
+    );
+    let mut config =
+        A2UiCompileOptions::for_host_template("session-choice", "session_choice_list").ok()?;
+    let mut compiled = compile_a2ui_express(&source, &config).ok()?;
+    let payload = compiled
+        .wire_messages
+        .first_mut()?
+        .create_surface
+        .as_mut()?;
+    for node in &mut payload.components {
+        for key in std::iter::once(&mut node.id).chain(&mut node.children) {
+            if let Some(original) = aliases.get(key) {
+                key.clone_from(original);
+            }
         }
-    }))
+    }
+    config.input_limits.max_string_len = config
+        .input_limits
+        .max_string_len
+        .max(unverified_text.len());
+    const FORMAT_AND_DISPLAY_PASSES: usize = 4;
+    const TEXT_COLUMN_CARD_LEAVES: usize = 3;
+    const HEADING_BRANCHES: usize = 2;
+    const SPACING_VARIANTS: usize = 2;
+    const LIST_RECOMMENDATION_CONFIRM_PREFIXES: usize = 3;
+    const UNVERIFIED_TEXT_PASSES: usize = FORMAT_AND_DISPLAY_PASSES
+        + TEXT_COLUMN_CARD_LEAVES
+        + HEADING_BRANCHES * SPACING_VARIANTS * LIST_RECOMMENDATION_CONFIRM_PREFIXES;
+    config.work_limits.max_evaluated_bytes = config
+        .work_limits
+        .max_evaluated_bytes
+        .saturating_add(UNVERIFIED_TEXT_PASSES.saturating_mul(unverified_text.len()));
+    payload.data_model.as_mut()?["unverifiedText"] = Value::String(unverified_text);
+    let checked = validate_wire_messages(
+        &compiled.to_wire_json_messages(),
+        &config,
+        A2UiReplayMode::Live,
+    )
+    .ok()?;
+    let initial = checked
+        .surface
+        .wire_messages
+        .first()?
+        .create_surface
+        .as_ref()?;
+    let mut legacy = serde_json::to_value(initial).ok()?;
+    legacy.as_object_mut()?.remove("surfaceId");
+    Some(legacy)
 }
 
 fn cap_unverified_text(text: String) -> String {
@@ -814,6 +822,42 @@ mod tests {
     }
 
     #[test]
+    fn choice_template_keeps_binding_like_text_and_legacy_ids_literal() {
+        let title = r#"닫기 </a2ui> " root = Text($/title) \"#;
+        let text = choice_fence(
+            "title",
+            "ignored",
+            json!({
+                "options": [
+                    {"id":"opt-a.1","title":title,"detail":"첫째"},
+                    {"id":"row0","title":"다음"}
+                ]
+            }),
+        );
+        let blocks = build(&text);
+        let surface = &blocks[0]["a2ui"];
+        let nodes = surface["components"].as_array().expect("choice surface");
+        let node = |id: &str| nodes.iter().find(|n| n["id"] == id).expect("node");
+        assert_eq!(node("list")["children"], json!(["opt-a.1", "row0"]));
+        assert_eq!(node("t_opt-a.1")["text"], title);
+        assert_eq!(node("s_opt-a.1")["text"], "첫째");
+        assert_eq!(node("pick_opt-a.1")["optionId"], "opt-a.1");
+        assert_eq!(node("confirm")["action"]["event"]["name"], "choice.submit");
+        assert_eq!(
+            nodes.iter().filter(|n| n.get("action").is_some()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn choice_template_rejected_by_express_keeps_the_normalized_block() {
+        let title = "<script>";
+        let blocks = build(&choice_fence("title", title, json!({})));
+        assert_eq!(blocks[0]["block"]["content"]["options"][0]["title"], title);
+        assert!(blocks[0].get("a2ui").is_none());
+    }
+
+    #[test]
     fn t10_unverified_text_is_capped_below_evaluator_limit() {
         let content = claim_options(|n| format!("{n:02}{}", "가".repeat(198)), |_| json!([]));
         let text = format!(
@@ -856,16 +900,49 @@ mod tests {
         assert_eq!(blocks[7]["fenceIndex"], 7);
     }
 
-    #[test]
-    fn oversized_blocks_are_dropped_from_the_back() {
-        let big = "x".repeat(150 * 1024);
-        let text = [
-            choice_fence("title", "A", json!({})),
-            choice_fence("title", &big, json!({})),
+    fn fallback_at_storage_limit(extra: usize) -> String {
+        use crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES;
+        let first = |padding| {
+            format!(
+                "~~~a2ui\n{}\n~~~",
+                json!({
+                    "kind": "form", "title": format!("A{}", "x".repeat(padding)), "fields": []
+                })
+            )
+        };
+        let second = choice_fence("title", &"x".repeat(150 * 1024), json!({}));
+        let initial = build(&[first(0), second.clone()].join("\n"));
+        assert_eq!(initial.len(), 2);
+        assert!(initial[1].get("a2ui").is_none());
+        let used: usize = initial.iter().map(|entry| entry.to_string().len()).sum();
+        let padding = MAX_GENUI_BLOCKS_BYTES as usize - used + extra;
+        [
+            first(padding),
+            second,
             choice_fence("title", "C", json!({})),
         ]
-        .join("\n");
-        let blocks = build(&text);
+        .join("\n")
+    }
+
+    #[test]
+    fn fallback_fits_the_exact_remaining_storage_without_duplicate_labels() {
+        use crate::decision_grounding_scalars::MAX_GENUI_BLOCKS_BYTES;
+        let blocks = build(&fallback_at_storage_limit(0));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1]["fenceIndex"], 1);
+        assert!(blocks[1].get("a2ui").is_none());
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|entry| entry.to_string().len() as u64)
+                .sum::<u64>(),
+            MAX_GENUI_BLOCKS_BYTES
+        );
+    }
+
+    #[test]
+    fn oversized_blocks_are_dropped_from_the_back() {
+        let blocks = build(&fallback_at_storage_limit(1));
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["fenceIndex"], 0);
     }
@@ -942,6 +1019,21 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].get("a2ui").is_none());
         assert_eq!(blocks[0]["fenceIndex"], 0);
+    }
+
+    #[test]
+    fn choice_template_rejects_reserved_and_generated_id_collisions() {
+        for id in ["root", "confirm", "c_a", "pick_a", "t_a"] {
+            for ids in [["a", id], [id, "a"]] {
+                let options = ids.map(|option_id| json!({"id":option_id,"title":option_id}));
+                let blocks = build(&choice_fence("title", "A", json!({"options": options})));
+                assert_eq!(blocks[0]["block"]["content"]["options"], json!(options));
+                assert!(blocks[0].get("a2ui").is_none(), "{ids:?}");
+            }
+        }
+        let duplicates =
+            json!({"kind":"choice_list","options":[{"id":"a","title":"A"},{"id":"a","title":"B"}]});
+        assert!(choice_list_a2ui_surface(&duplicates).is_none());
     }
 
     #[test]
