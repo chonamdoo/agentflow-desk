@@ -26,6 +26,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.intOrNull
+import com.agentflow.mobile.domain.repository.ProjectGit
+import com.agentflow.mobile.domain.repository.TerminalEntry
 import kotlinx.serialization.json.putJsonObject
 import retrofit2.Response
 
@@ -120,6 +123,22 @@ class WorkspaceRepository @Inject constructor(
         api.flows(binding, bot).value().workflows.map {
             if (it.botId != bot) throw Rejected("봇이 바뀌었습니다. 목록을 새로 고치세요.")
             com.agentflow.mobile.domain.repository.BotFlow(it.name, it.description, it.enabled)
+        }
+    }
+
+    override suspend fun gitStatus(host: HostProfile, session: String) = request(host) { binding ->
+        val status = api.gitStatus(binding, session).value()
+        ProjectGit(status.branch, status.ahead, status.behind, status.files.map { it.status + "  " + it.path }, status.truncated)
+    }
+
+    override suspend fun terminalHistory(host: HostProfile, project: String, session: String) = request(host) { binding ->
+        val data = api.sessionHistory(binding, session).value()
+        if (data.session?.id != session || data.session?.projectId != project) throw Rejected("대화와 프로젝트를 확인하세요.")
+        data.items.mapNotNull {
+            if (it.sessionId != session) return@mapNotNull null
+            val event = it.item as? JsonObject ?: return@mapNotNull null
+            if ((event["type"] as? JsonPrimitive)?.content != "command_execution") return@mapNotNull null
+            TerminalEntry(it.createdAt, (event["exit_code"] as? JsonPrimitive)?.intOrNull)
         }
     }
 

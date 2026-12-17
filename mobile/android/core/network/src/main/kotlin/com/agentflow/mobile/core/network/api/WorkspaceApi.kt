@@ -63,6 +63,18 @@ data class TicketListDto(val tickets: List<TicketDto>)
 @Serializable
 data class TicketDto(val provider: String, val expiresAt: String, val consumedAt: String? = null)
 
+@Serializable
+data class GitStatusDto(
+    val branch: String? = null,
+    val ahead: Int,
+    val behind: Int,
+    val files: List<GitFileDto>,
+    val truncated: Boolean,
+)
+
+@Serializable
+data class GitFileDto(val path: String, val status: String)
+
 interface WorkspaceApi {
     @GET("/api/mcp-marketplace/catalog")
     suspend fun catalog(@Tag host: HostBinding): Response<ConnectionCatalogDto>
@@ -81,6 +93,12 @@ interface WorkspaceApi {
 
     @GET("/api/bots/{botId}/workflows")
     suspend fun flows(@Tag host: HostBinding, @Path("botId") bot: String): Response<com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto>
+
+    @GET("/api/sessions/{id}/git/status")
+    suspend fun gitStatus(@Tag host: HostBinding, @Path("id") session: String): Response<GitStatusDto>
+
+    @GET("/api/sessions/{id}")
+    suspend fun sessionHistory(@Tag host: HostBinding, @Path("id") session: String): Response<com.agentflow.mobile.core.network.dto.SessionDetailResponseDto>
 
     @GET("/api/images/engines")
     suspend fun imageEngines(@Tag host: HostBinding): Response<ImageEnginesDto>

@@ -31,6 +31,9 @@ data class ChannelTicket(val provider: String, val expiresAt: String, val used: 
 
 data class BotFlow(val name: String, val description: String, val enabled: Boolean)
 
+data class ProjectGit(val branch: String?, val ahead: Int, val behind: Int, val changes: List<String>, val truncated: Boolean)
+data class TerminalEntry(val time: String?, val exitCode: Int?)
+
 interface Workspace {
     suspend fun catalog(host: HostProfile): Result<List<CatalogTool>>
     suspend fun installs(host: HostProfile): Result<List<InstalledTool>>
@@ -38,6 +41,8 @@ interface Workspace {
     suspend fun tickets(host: HostProfile): Result<List<ChannelTicket>>
     suspend fun flowRuns(host: HostProfile): Result<List<com.agentflow.mobile.core.model.WorkflowRunSummary>>
     suspend fun flows(host: HostProfile, bot: String): Result<List<BotFlow>>
+    suspend fun gitStatus(host: HostProfile, session: String): Result<ProjectGit>
+    suspend fun terminalHistory(host: HostProfile, project: String, session: String): Result<List<TerminalEntry>>
     suspend fun imageEngines(host: HostProfile): Result<List<ImageEngine>>
     suspend fun search(host: HostProfile, query: String, project: String?, cursor: String?): Result<WorkspacePage<TranscriptHit>>
     suspend fun archive(host: HostProfile, project: String, cursor: String?): Result<WorkspacePage<ProjectSessionSummary>>

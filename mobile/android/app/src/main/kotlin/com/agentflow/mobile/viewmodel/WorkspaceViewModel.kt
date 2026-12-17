@@ -43,6 +43,10 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun flows(host: HostProfile, bot: String) = repository.flows(host, bot)
 
+    suspend fun gitStatus(host: HostProfile, session: String) = repository.gitStatus(host, session)
+
+    suspend fun terminalHistory(host: HostProfile, project: String, session: String) = repository.terminalHistory(host, project, session)
+
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit): Result<String> {

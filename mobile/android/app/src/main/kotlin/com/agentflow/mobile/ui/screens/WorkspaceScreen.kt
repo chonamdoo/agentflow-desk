@@ -59,7 +59,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class ProjectList(val label: String) { ALL("전체"), RECENT("최근"), PINNED("고정") }
-private enum class ProjectTab(val label: String) { OVERVIEW("개요"), TASKS("작업 · PR"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"), PM("담당 PM") }
+private enum class ProjectTab(val label: String) { OVERVIEW("개요"), TASKS("작업 · PR"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("Git · 터미널"), PM("담당 PM") }
 internal enum class ProjectForm(val label: String) {
     ADD("프로젝트 추가"), NAME("프로젝트 이름 변경"), START("새 작업"), RENAME("대화 이름 변경"),
     ARCHIVE("대화 보관"), RESTORE("대화 복원"), ENV("프로젝트 환경"), DISCONNECT("GitHub 연결 해제"), VISION("프로젝트 비전"),
@@ -220,6 +220,8 @@ internal fun WorkspaceScreen(
                                     SettingsRow("활성 대화 ${project.sessions.size}개", onClick = { tab = ProjectTab.TASKS })
                                     SettingsRow("보관함", onClick = { tab = ProjectTab.ARCHIVE })
                                     SettingsRow("프로젝트 비전", onClick = { show(ProjectForm.VISION) })
+                                    ProjectNote(host, project)
+                                    SettingsRow("Git · 터미널", subtitle = "Git 상태와 터미널 기록", onClick = { tab = ProjectTab.GIT })
                                     if (writable) {
                                         TextButton({ apply(WorkspaceEdit.Pin(project.projectId, !project.pinned)) }, enabled = !busy) {
                                             Text(if (project.pinned) "고정 해제" else "프로젝트 고정")
@@ -265,6 +267,7 @@ internal fun WorkspaceScreen(
                                 TextButton({ show(ProjectForm.ENV) }, enabled = writable && !busy) { Text("환경 편집") }
                             }
                             ProjectTab.GIT -> item {
+                                key(host, project.projectId) { GitTerminal(host, project, workspace) }
                                 SettingsRow("GitHub", subtitle = if (project.githubConnected) "연결됨" else "연결 안 됨")
                                 TextButton({ apply(WorkspaceEdit.Git(project.projectId, false)) }, enabled = writable && !busy) { Text("원격 저장소 다시 확인") }
                                 if (project.githubConnected) TextButton({ show(ProjectForm.DISCONNECT) }, enabled = writable && !busy) { Text("연결 해제") }
