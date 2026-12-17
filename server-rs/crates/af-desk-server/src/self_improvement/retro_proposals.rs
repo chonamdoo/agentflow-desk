@@ -3218,4 +3218,6 @@ mod tests {
             "prop_legacy_untyped"
         );
     }
+
+    mod recurrence;
 }
