@@ -1,0 +1,41 @@
+﻿테마,표시,상태,요소,x,y,폭,높이
+light,시안,기본,composer af-box af-entry mh-box,13,649.2,364,111
+light,시안,기본,mh-add,22,707.2,44,44
+light,시안,기본,modelToggle mh-model,74,707.2,147.09,44
+light,시안,기본,send mh-go,324,707.2,44,44
+light,normal,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+light,normal,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+light,normal,ACTIONS1710,모델,74.0,672.67,81.67,44.0
+light,normal,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+light,normal,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+light,normal,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+light,normal,DRAFT1710,모델,74.0,454.67,81.67,44.0
+light,normal,DRAFT1710,전송,324.0,454.67,44.0,44.0
+light,ax,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+light,ax,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+light,ax,ACTIONS1710,모델,74.0,672.67,44.0,44.0
+light,ax,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+light,ax,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+light,ax,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+light,ax,DRAFT1710,모델,74.0,454.67,44.0,44.0
+light,ax,DRAFT1710,전송,324.0,454.67,44.0,44.0
+dark,시안,기본,composer af-box af-entry mh-box,13,649.2,364,111
+dark,시안,기본,mh-add,22,707.2,44,44
+dark,시안,기본,modelToggle mh-model,74,707.2,147.09,44
+dark,시안,기본,send mh-go,324,707.2,44,44
+dark,normal,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+dark,normal,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+dark,normal,ACTIONS1710,모델,74.0,672.67,81.67,44.0
+dark,normal,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+dark,normal,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+dark,normal,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+dark,normal,DRAFT1710,모델,74.0,454.67,81.67,44.0
+dark,normal,DRAFT1710,전송,324.0,454.67,44.0,44.0
+dark,ax,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+dark,ax,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+dark,ax,ACTIONS1710,모델,74.0,672.67,44.0,44.0
+dark,ax,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+dark,ax,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+dark,ax,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+dark,ax,DRAFT1710,모델,74.0,454.67,44.0,44.0
+dark,ax,DRAFT1710,전송,324.0,454.67,44.0,44.0
