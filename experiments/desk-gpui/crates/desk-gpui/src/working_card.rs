@@ -4,6 +4,10 @@ use crate::theme::{component_size, dim};
 use crate::ui_components::render_column_tight_clamped;
 use std::sync::Arc;
 
+use desk_protocol::{
+    ItemStatus, LiveStreamSupport, SubagentChildProjection, SubagentControlCoordinator,
+    SubagentParentProjection, SubagentReturnBreadcrumb, SubagentStopContext,
+};
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString,
     Styled, div, prelude::*, px, rgb, rgba,
@@ -1541,6 +1545,347 @@ pub fn render_working_room_observed(
         .child(body)
 }
 
+pub type SubagentChildHandler = Arc<dyn Fn(String, &mut gpui::App)>;
+pub type SubagentParentHandler = Arc<dyn Fn(&mut gpui::App)>;
+
+#[derive(Clone, Default)]
+pub struct SubagentPanelCallbacks {
+    pub on_open_child: Option<SubagentChildHandler>,
+    pub on_stop_child: Option<SubagentChildHandler>,
+    pub on_return_parent: Option<SubagentParentHandler>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentRowRenderModel {
+    pub child_thread_id: String,
+    pub parent_thread_id: String,
+    pub title: String,
+    pub status_label: &'static str,
+    pub tool_summary: String,
+    pub tool_lines: Vec<String>,
+    pub shows_stop_button: bool,
+    pub is_stopping: bool,
+    pub observation_only: bool,
+}
+
+const SUBAGENT_TOOL_LINES_MAX: usize = 5;
+
+pub fn subagent_status_label_ko(status: ItemStatus) -> &'static str {
+    match status {
+        ItemStatus::InProgress => "실행 중",
+        ItemStatus::Completed => "완료",
+        ItemStatus::Failed => "실패",
+        ItemStatus::Cancelled => "중단됨",
+        ItemStatus::Declined => "거절됨",
+        ItemStatus::Unknown => "미확인",
+    }
+}
+
+pub fn subagent_support_label_ko(support: LiveStreamSupport) -> &'static str {
+    match support {
+        LiveStreamSupport::Supported => "실시간 연동",
+        LiveStreamSupport::Unsupported => "실시간 미지원",
+        LiveStreamSupport::Unknown => "서버 지원 미확인",
+    }
+}
+
+pub fn build_subagent_row_model(
+    child: &SubagentChildProjection,
+    ctx: &SubagentStopContext,
+    is_stopping: bool,
+) -> SubagentRowRenderModel {
+    let tool_count = child
+        .stats
+        .as_ref()
+        .and_then(|s| s.tool_uses)
+        .map(|n| n as usize)
+        .unwrap_or(child.tool_calls.len());
+    let latest = child
+        .latest_activity
+        .as_deref()
+        .or(child.summary.as_deref())
+        .unwrap_or("활동 대기");
+    let tool_summary = if tool_count > 0 {
+        format!("도구 {tool_count}건 · {latest}")
+    } else {
+        latest.to_string()
+    };
+    let shows_stop_button = !is_stopping && child.shows_stop_control(ctx);
+    SubagentRowRenderModel {
+        child_thread_id: child.child_thread_id.clone(),
+        parent_thread_id: child.parent_thread_id.clone(),
+        title: child.title.clone(),
+        status_label: if is_stopping {
+            "중지 요청됨"
+        } else {
+            subagent_status_label_ko(child.status)
+        },
+        tool_summary,
+        tool_lines: child
+            .tool_calls
+            .iter()
+            .rev()
+            .take(SUBAGENT_TOOL_LINES_MAX)
+            .rev()
+            .map(|t| format!("{} · {}", subagent_status_label_ko(t.status), t.summary))
+            .collect(),
+        shows_stop_button,
+        is_stopping,
+        observation_only: child.control.is_observation_only(),
+    }
+}
+
+pub fn build_subagent_panel_models(
+    coordinator: &SubagentControlCoordinator,
+    ctx: &SubagentStopContext,
+) -> Vec<SubagentRowRenderModel> {
+    coordinator
+        .projection()
+        .children
+        .iter()
+        .map(|child| {
+            build_subagent_row_model(child, ctx, coordinator.is_stopping(&child.child_thread_id))
+        })
+        .collect()
+}
+
+pub fn render_subagent_return_banner(
+    breadcrumb: &SubagentReturnBreadcrumb,
+    callbacks: &SubagentPanelCallbacks,
+    palette: &ThemePalette,
+) -> Div {
+    let mut back_btn = div()
+        .id("subagent-return-parent-btn")
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(palette.fg))
+        .cursor_pointer()
+        .child("부모 대화로 돌아가기");
+    if let Some(cb) = callbacks.on_return_parent.clone() {
+        back_btn = back_btn.on_click(move |_, _, cx| cb(cx));
+    }
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!("부모 · {}", breadcrumb.parent_title)),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(breadcrumb.child_title.clone()),
+                ),
+        )
+        .child(back_btn)
+}
+
+pub fn render_subagent_panel(
+    projection: &SubagentParentProjection,
+    rows: &[SubagentRowRenderModel],
+    breadcrumb: Option<&SubagentReturnBreadcrumb>,
+    callbacks: &SubagentPanelCallbacks,
+    palette: &ThemePalette,
+) -> Div {
+    let mut root = div()
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .overflow_hidden()
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .p(px(space::S3U))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2U));
+
+    if let Some(crumb) = breadcrumb {
+        root = root.child(render_subagent_return_banner(crumb, callbacks, palette));
+    }
+
+    let header = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(format!(
+                    "하위 작업 {}건 · 부모 {}",
+                    rows.len(),
+                    projection.parent_title
+                )),
+        )
+        .child(
+            div()
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.s2))
+                .text_size(px(type_scale::XS3))
+                .text_color(rgb(palette.fg3))
+                .child(subagent_support_label_ko(projection.provider_support)),
+        );
+    root = root.child(header);
+
+    for (ix, row) in rows.iter().enumerate() {
+        let mut card = div()
+            .id(("subagent-child-row", ix))
+            .w_full()
+            .min_w_0()
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S2U));
+
+        let mut left = div()
+            .id(("subagent-open-child", ix))
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U))
+            .cursor_pointer()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS3))
+                            .text_color(rgb(palette.fg3))
+                            .child(row.status_label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .child(row.tool_summary.clone()),
+            );
+        if let Some(cb) = callbacks.on_open_child.clone() {
+            let cid = row.child_thread_id.clone();
+            left = left.on_click(move |_, _, cx| cb(cid.clone(), cx));
+        }
+        card = card.child(left);
+
+        if row.shows_stop_button {
+            let (bg, border_c, fg) = danger_pill_colors(palette);
+            let mut stop_btn = div()
+                .id(("subagent-stop-btn", ix))
+                .px(px(space::S2U))
+                .py(px(space::S1U))
+                .rounded(px(radius::SM))
+                .bg(bg)
+                .border_1()
+                .border_color(border_c)
+                .text_size(px(type_scale::XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .cursor_pointer()
+                .child("멈추기");
+            if let Some(cb) = callbacks.on_stop_child.clone() {
+                let cid = row.child_thread_id.clone();
+                stop_btn = stop_btn.on_click(move |_, _, cx| cb(cid.clone(), cx));
+            }
+            card = card.child(stop_btn);
+        } else if row.observation_only {
+            card = card.child(
+                div()
+                    .px(px(space::S1_5U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s1))
+                    .text_size(px(type_scale::XS3))
+                    .text_color(rgb(palette.fg3))
+                    .child("관찰 전용"),
+            );
+        }
+
+        root = root.child(card);
+
+        let is_open = breadcrumb.is_some_and(|c| c.child_thread_id == row.child_thread_id);
+        if is_open && !row.tool_lines.is_empty() {
+            let mut tools = div()
+                .id(("subagent-child-tools", ix))
+                .w_full()
+                .min_w_0()
+                .pl(px(space::S3U))
+                .flex()
+                .flex_col()
+                .gap(px(space::S0_5U));
+            for line in &row.tool_lines {
+                tools = tools.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(line.clone()),
+                );
+            }
+            root = root.child(tools);
+        }
+    }
+
+    root
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2117,5 +2462,195 @@ mod tests {
 
         let non_auth = default_failed_note_with_code(Some("cli_error"), Some("token expired"));
         assert_eq!(non_auth.lead.as_deref(), Some("명령이 실패했습니다."));
+    }
+
+    #[test]
+    fn subagent_panel_hides_controls_for_observation_only_and_preserves_parent_return_across_themes()
+     {
+        use desk_protocol::{
+            Item, ItemRecord, Session, SessionSnapshot, SubagentAutonomyLevel, Thread,
+            ToolCallItemFields, ToolKind,
+        };
+        use serde_json::json;
+
+        let session: Session = serde_json::from_value(json!({
+            "id": "s-c22",
+            "projectId": "p-1",
+            "provider": "claude",
+            "role": "agent",
+            "status": "running",
+            "title": "부모 세션",
+            "autonomy": "supervised"
+        }))
+        .expect("parse test session");
+
+        let snap = SessionSnapshot {
+            seq: 1,
+            session,
+            project_archived: false,
+            threads: vec![
+                Thread {
+                    id: "thr-root".to_string(),
+                    session_id: "s-c22".to_string(),
+                    parent_thread_id: None,
+                    parent_item_id: None,
+                    title: Some("부모 세션".to_string()),
+                    agent_type: None,
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+                Thread {
+                    id: "thr-obs".to_string(),
+                    session_id: "s-c22".to_string(),
+                    parent_thread_id: Some("thr-root".to_string()),
+                    parent_item_id: Some("sub-obs".to_string()),
+                    title: Some("관찰 자식".to_string()),
+                    agent_type: Some("research".to_string()),
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+                Thread {
+                    id: "thr-ctrl".to_string(),
+                    session_id: "s-c22".to_string(),
+                    parent_thread_id: Some("thr-root".to_string()),
+                    parent_item_id: Some("sub-ctrl".to_string()),
+                    title: Some("제어 자식".to_string()),
+                    agent_type: Some("worker".to_string()),
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+            ],
+            turns: Vec::new(),
+            items: vec![
+                ItemRecord {
+                    session_id: "s-c22".to_string(),
+                    thread_id: "thr-root".to_string(),
+                    turn_id: "t-1".to_string(),
+                    position: 1,
+                    item: serde_json::from_value(json!({
+                        "id": "sub-obs",
+                        "kind": "subagent",
+                        "status": "in_progress",
+                        "childThreadId": "thr-obs",
+                        "description": "관찰 자식"
+                    }))
+                    .expect("obs subagent"),
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                    updated_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+                ItemRecord {
+                    session_id: "s-c22".to_string(),
+                    thread_id: "thr-root".to_string(),
+                    turn_id: "t-1".to_string(),
+                    position: 2,
+                    item: serde_json::from_value(json!({
+                        "id": "sub-ctrl",
+                        "kind": "subagent",
+                        "status": "in_progress",
+                        "childThreadId": "thr-ctrl",
+                        "description": "제어 자식",
+                        "controllable": true,
+                        "controlSessionId": "s-child-ctrl"
+                    }))
+                    .expect("ctrl subagent"),
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                    updated_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+                ItemRecord {
+                    session_id: "s-c22".to_string(),
+                    thread_id: "thr-ctrl".to_string(),
+                    turn_id: "t-1".to_string(),
+                    position: 3,
+                    item: Item::ToolCall(Box::new(ToolCallItemFields {
+                        id: "tc-1".to_string(),
+                        status: ItemStatus::Completed,
+                        tool_name: "read".to_string(),
+                        tool_kind: ToolKind::FileRead,
+                        title: Some("src/main.rs 읽기".to_string()),
+                        input: None,
+                        output: None,
+                        error: None,
+                        duration_ms: Some(40),
+                        command: None,
+                        cwd: None,
+                        exit_code: None,
+                        path: None,
+                        query: None,
+                        url: None,
+                        server: None,
+                        tool: None,
+                        action: None,
+                        changes: None,
+                    })),
+                    created_at: "2026-12-13T00:00:00Z".to_string(),
+                    updated_at: "2026-12-13T00:00:00Z".to_string(),
+                },
+            ],
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+
+        let mut coord = SubagentControlCoordinator::from_snapshot(
+            &snap,
+            LiveStreamSupport::Supported,
+            SubagentAutonomyLevel::Supervised,
+        );
+        let ctx = SubagentStopContext {
+            session_id: "s-c22".to_string(),
+            parent_thread_id: "thr-root".to_string(),
+            parent_autonomy: SubagentAutonomyLevel::Supervised,
+            is_read_only_client: false,
+            auth_revoked: false,
+            connected: true,
+        };
+        let rows = build_subagent_panel_models(&coord, &ctx);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].shows_stop_button);
+        assert!(rows[0].observation_only);
+        assert!(rows[1].shows_stop_button);
+        assert!(!rows[1].observation_only);
+        assert!(rows[1].tool_summary.contains("도구 1건"));
+
+        let wrong_parent = SubagentStopContext {
+            parent_thread_id: "thr-other-parent".to_string(),
+            ..ctx.clone()
+        };
+        let wrong_rows = build_subagent_panel_models(&coord, &wrong_parent);
+        assert!(wrong_rows.iter().all(|r| !r.shows_stop_button));
+
+        let readonly_ctx = SubagentStopContext {
+            is_read_only_client: true,
+            ..ctx.clone()
+        };
+        let ro_rows = build_subagent_panel_models(&coord, &readonly_ctx);
+        assert!(ro_rows.iter().all(|r| !r.shows_stop_button));
+
+        let crumb = coord.open_child("thr-ctrl").expect("open child");
+        let callbacks = SubagentPanelCallbacks::default();
+        for palette in [&DARK_PALETTE, &LIGHT_PALETTE] {
+            let mut panel =
+                render_subagent_panel(coord.projection(), &rows, Some(&crumb), &callbacks, palette);
+            let style = panel.style();
+            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
+        }
+
+        for label in [
+            subagent_status_label_ko(ItemStatus::InProgress),
+            subagent_status_label_ko(ItemStatus::Completed),
+            subagent_status_label_ko(ItemStatus::Failed),
+            subagent_status_label_ko(ItemStatus::Cancelled),
+            subagent_status_label_ko(ItemStatus::Declined),
+            subagent_support_label_ko(LiveStreamSupport::Supported),
+            subagent_support_label_ko(LiveStreamSupport::Unsupported),
+            subagent_support_label_ko(LiveStreamSupport::Unknown),
+        ] {
+            let lower = label.to_ascii_lowercase();
+            for forbidden in ADR0005_FORBIDDEN_WORKING_TOKENS {
+                assert!(
+                    !lower.contains(forbidden),
+                    "forbidden copy token {forbidden} found in {label}"
+                );
+            }
+        }
     }
 }

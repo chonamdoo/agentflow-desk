@@ -515,6 +515,7 @@ fn verify_desk_app_auth_required_wiring(
                     project_archived: false,
                     project_id: None,
                     last_user_prompt: None,
+                    subagents: None,
                 }),
             },
             &session_slot,
@@ -578,6 +579,7 @@ fn verify_desk_app_auth_required_wiring(
                     project_archived: false,
                     project_id: None,
                     last_user_prompt: None,
+                    subagents: None,
                 }),
             },
             &session_slot,
@@ -686,6 +688,7 @@ fn verify_desk_app_auth_required_wiring(
                     project_archived: false,
                     project_id: None,
                     last_user_prompt: None,
+                    subagents: None,
                 }),
             },
             &session_slot,
@@ -845,6 +848,7 @@ fn resolved_thread_loaded(
             project_archived: false,
             project_id: None,
             last_user_prompt: None,
+            subagents: None,
         }),
     }
 }

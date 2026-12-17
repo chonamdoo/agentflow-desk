@@ -197,6 +197,37 @@ pub struct ErrorItemFields {
     pub file_evidence: Option<std::sync::Arc<crate::file_evidence::FileEvidence>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentStats {
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    #[serde(default, alias = "toolCalls")]
+    pub tool_uses: Option<u64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentItemFields {
+    pub id: String,
+    pub status: ItemStatus,
+    pub child_thread_id: String,
+    #[serde(default)]
+    pub agent_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub stats: Option<SubagentStats>,
+    #[serde(default)]
+    pub controllable: Option<bool>,
+    #[serde(default)]
+    pub control_session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoticeItemFields {
@@ -253,7 +284,6 @@ impl Item {
         }
     }
 
-    /// Returns the raw `kind` tag string for display badges.
     pub fn kind_name(&self) -> &str {
         match self {
             Self::UserMessage(_) => "user_message",
@@ -265,6 +295,24 @@ impl Item {
             Self::Notice(_) => "notice",
             Self::Other(val) => val.get("kind").and_then(Value::as_str).unwrap_or("unknown"),
         }
+    }
+
+    pub fn as_subagent(&self) -> Option<SubagentItemFields> {
+        let Self::Other(val) = self else {
+            return None;
+        };
+        if !val
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+        {
+            return None;
+        }
+        let parsed: SubagentItemFields = serde_json::from_value(val.clone()).ok()?;
+        if parsed.id.trim().is_empty() || parsed.child_thread_id.trim().is_empty() {
+            return None;
+        }
+        Some(parsed)
     }
 }
 
