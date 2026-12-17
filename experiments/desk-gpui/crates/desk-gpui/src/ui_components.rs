@@ -1846,6 +1846,16 @@ pub fn render_secondary_button(
     render_secondary_button_frame(id, palette).child(label.into())
 }
 
+pub(crate) fn render_settings_button(
+    id: &'static str,
+    title: &'static str,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    render_secondary_button(id, title, palette)
+        .tab_index(0)
+        .focus(|style| style.border_color(palette.active_border()))
+}
+
 pub fn render_segmented_toggle_group(palette: &ThemePalette) -> Div {
     div()
         .flex()

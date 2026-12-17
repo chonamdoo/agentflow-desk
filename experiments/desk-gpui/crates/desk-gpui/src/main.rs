@@ -18277,7 +18277,7 @@ impl DeskApp {
             .border_t_1()
             .border_color(rgba(palette.line))
             .child(
-                ui_components::render_secondary_button(
+                ui_components::render_settings_button(
                     "settings-workspace",
                     "작업으로 돌아가기",
                     palette,
@@ -18294,7 +18294,7 @@ impl DeskApp {
                     .child("설정"),
             )
             .child(
-                ui_components::render_secondary_button("settings-rail-find", "설정 검색", palette)
+                ui_components::render_settings_button("settings-rail-find", "설정 검색", palette)
                     .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
             );
         let parallel_review_ok = desk_protocol::is_capability_available(
@@ -18331,12 +18331,12 @@ impl DeskApp {
                     .rounded(px(radius::MD))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(if page == link.page {
-                        palette.running
+                        palette.action_bg
                     } else {
                         palette.fg
                     }))
                     .when(page == link.page, |d| {
-                        d.bg(palette.tint_bg(palette.running))
+                        d.bg(palette.tint_bg(palette.action_bg))
                     })
                     .when(page != link.page, |d| d.hover(|s| s.bg(rgb(palette.s2))))
                     .focus(|s| s.border_1().border_color(palette.active_border()))
@@ -18379,7 +18379,7 @@ impl DeskApp {
             .border_color(rgba(palette.line))
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
                 row.child(
-                    ui_components::render_secondary_button("settings-back", "돌아가기", palette)
+                    ui_components::render_settings_button("settings-back", "돌아가기", palette)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_session_submode(this.last_workspace_mode, window, cx);
                         })),
@@ -18400,7 +18400,7 @@ impl DeskApp {
             )
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
                 row.child(
-                    ui_components::render_secondary_button("settings-find", "설정 검색", palette)
+                    ui_components::render_settings_button("settings-find", "설정 검색", palette)
                         .on_click(cx.listener(|this, _, _, cx| this.find_settings(cx))),
                 )
             });
@@ -18510,7 +18510,7 @@ impl DeskApp {
                         div()
                             .pt(px(space::S3U))
                             .text_size(px(type_scale::BODY))
-                            .text_color(rgb(palette.running))
+                            .text_color(rgb(palette.action_bg))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("계정"),
                     )

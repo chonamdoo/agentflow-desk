@@ -249,7 +249,7 @@ exit 1
 }
 
 #[tokio::test]
-async fn subscriptions_are_listed_without_a_probe_before_account_management() {
+async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_management() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

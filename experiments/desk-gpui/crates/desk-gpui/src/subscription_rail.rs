@@ -298,6 +298,26 @@ fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &Them
     block.when(!account.windows.is_empty(), |d| d.child(limits))
 }
 
+fn summary_account(services: &[Service]) -> Option<(&StatusBarQuotaMeter, &'static str)> {
+    services
+        .iter()
+        .flat_map(|service| {
+            service.accounts.iter().map(move |meter| {
+                let key = Some(meter.account_key.as_str());
+                let (priority, description) = if service.active.as_deref() == key {
+                    (0, "현재 대화에서 사용 중")
+                } else if service.default.as_deref() == key {
+                    (1, "기본 계정")
+                } else {
+                    (2, "구독 계정")
+                };
+                (priority, meter, description)
+            })
+        })
+        .min_by_key(|(priority, _, _)| *priority)
+        .map(|(_, meter, description)| (meter, description))
+}
+
 impl Service {
     fn ring_color(&self, palette: &ThemePalette) -> u32 {
         let current = self.accounts.first().and_then(primary);
@@ -336,13 +356,10 @@ impl DeskApp {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let button = |id: &'static str, title: &'static str| {
-            render_secondary_button(id, title, palette)
-                .tab_index(0)
-                .focus(|style| style.border_color(palette.active_border()))
-        };
+        let button = |id, title| crate::ui_components::render_settings_button(id, title, palette);
         let label = |title: &'static str, hint: String| {
             div()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(space::S1U))
@@ -535,55 +552,48 @@ impl DeskApp {
                     .child(format!("+{}", services.len() - 3)),
             );
         }
-        let selected = services.first()?.accounts.first()?;
-        let label = selected.label.clone();
-        let description = if services[0].active.as_deref() == Some(selected.account_key.as_str()) {
-            "현재 대화에서 사용 중"
-        } else if services[0].default.as_deref() == Some(selected.account_key.as_str()) {
-            "기본 계정"
-        } else {
-            "구독 계정"
-        };
         let anchor = self.subscription_anchor.clone();
         Some(
             div()
                 .flex()
                 .flex_shrink_0()
                 .flex_col()
-                .child(
-                    render_row_between()
-                        .py(px(space::S3U))
-                        .gap(px(space::S2U))
-                        .border_b_1()
-                        .border_color(rgba(palette.line))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S1U))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(type_scale::BODY))
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .child(description),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.fg2))
-                                .child("구독"),
-                        ),
-                )
+                .when_some(summary_account(&services), |d, (meter, description)| {
+                    d.child(
+                        render_row_between()
+                            .py(px(space::S3U))
+                            .gap(px(space::S2U))
+                            .border_b_1()
+                            .border_color(rgba(palette.line))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(type_scale::BODY))
+                                            .child(meter.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .child(description),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .child("구독"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -897,6 +907,38 @@ impl DeskApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscription_rail_summary_prefers_active_then_default_across_services() {
+        let service = |key: &str| Service {
+            id: key.into(),
+            title: key.into(),
+            default: None,
+            active: None,
+            accounts: Vec::new(),
+        };
+        let meter = |key: &str| StatusBarQuotaMeter {
+            account_key: key.into(),
+            ..Default::default()
+        };
+        let mut services = [service("empty"), service("first"), service("second")];
+        assert!(summary_account(&services).is_none());
+        services[1].accounts.push(meter("fallback"));
+        services[2].accounts = vec![meter("other"), meter("active"), meter("default")];
+        let chosen =
+            |groups: &[Service]| summary_account(groups).map(|(m, d)| (m.account_key.clone(), d));
+        assert_eq!(chosen(&services), Some(("fallback".into(), "구독 계정")));
+        services[2].default = Some("default".into());
+        assert_eq!(chosen(&services), Some(("default".into(), "기본 계정")));
+        services[1].default = Some("fallback".into());
+        services[2].active = Some("active".into());
+        assert_eq!(
+            chosen(&services),
+            Some(("active".into(), "현재 대화에서 사용 중"))
+        );
+        services[2].active = Some("missing".into());
+        assert_eq!(chosen(&services), Some(("fallback".into(), "기본 계정")));
+    }
+
     #[test]
     fn subscription_rail_popup_uses_more_space_without_covering_the_anchor() {
         let (top, bottom, height) = popup_position(640., 0., Some((484., 525.)));

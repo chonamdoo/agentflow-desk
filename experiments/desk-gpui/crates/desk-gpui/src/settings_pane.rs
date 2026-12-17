@@ -3568,7 +3568,7 @@ impl SettingsPane {
             div()
                 .text_size(px(type_scale::BODY))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.running))
+                .text_color(rgb(palette.action_bg))
                 .child(title),
         );
         for (role, label, help) in roles {
