@@ -127,6 +127,13 @@ class FourTabShellRealServerE2eTest {
             openProjectTab("생각 정리")
             waitForText("프로젝트 메모", 10_000L)
             composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("project-note-close").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("project-note").assertDoesNotExist()
+            openProjectTab("생각 정리")
+            composeRule.onNodeWithTag("project-note").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("project-note-close").performClick()
+            composeRule.waitForIdle()
             openProjectTab("Git · 터미널")
             composeRule.onNodeWithText("터미널 기록").performScrollTo().performClick()
             composeRule.waitUntil(10_000L) {

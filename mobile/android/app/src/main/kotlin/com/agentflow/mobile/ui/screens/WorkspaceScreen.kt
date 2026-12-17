@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -28,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
+import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
@@ -178,6 +181,20 @@ internal fun WorkspaceScreen(
             }
             if (selected != null) {
                 key(host, scope, selected, online) {
+                    var showNote by remember { mutableStateOf(false) }
+                    if (showNote && project != null) {
+                        @OptIn(ExperimentalMaterial3Api::class)
+                        AgentFlowModalBottomSheet(onDismissRequest = { showNote = false }) {
+                            TextButton({ showNote = false }, Modifier.testTag("project-note-close")) { Text("닫기") }
+                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                                when {
+                                    !online -> Text("연결한 뒤 다시 확인하세요.")
+                                    MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
+                                    else -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
+                                }
+                            }
+                        }
+                    }
                     ScreenList(Modifier.weight(1f)) {
                         item { BackHeader(onBack = { open(null) }, label = "프로젝트 목록") }
                         if (project == null) {
@@ -192,14 +209,16 @@ internal fun WorkspaceScreen(
                                 TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
                                 TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
                             }
-                            WorkspaceChoices(ProjectTab.entries, tab, { it.label }, { tab = it }, Modifier.testTag("project-detail-chip-row"))
+                            WorkspaceChoices(ProjectTab.entries, tab, { it.label }, {
+                                if (it == ProjectTab.NOTE) showNote = true else tab = it
+                            }, Modifier.testTag("project-detail-chip-row"))
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
                         }
                         when (tab) {
                             ProjectTab.OVERVIEW -> {
                                 item {
                                     SettingsRow("활성 대화 ${project.sessions.size}개", onClick = { tab = ProjectTab.TASKS })
-                                    SettingsRow("생각 정리", subtitle = "이 기기의 프로젝트 메모", onClick = { tab = ProjectTab.NOTE })
+                                    SettingsRow("생각 정리", subtitle = "이 기기의 프로젝트 메모", onClick = { showNote = true })
                                     SettingsRow("Git · 터미널", subtitle = "Git 상태와 명령 기록", onClick = { tab = ProjectTab.RECORDS })
                                     SettingsRow("보관함", onClick = { tab = ProjectTab.ARCHIVE })
                                     SettingsRow("프로젝트 비전", onClick = { show(ProjectForm.VISION) })
@@ -235,11 +254,11 @@ internal fun WorkspaceScreen(
                                     items(evidence, key = { "run:${it.runId}" }) { run -> SettingsRow(run.title, onClick = { onEvidence(run.runId) }) }
                                 }
                             }
-                            ProjectTab.NOTE, ProjectTab.RECORDS -> item {
+                            ProjectTab.NOTE -> Unit
+                            ProjectTab.RECORDS -> item {
                                 when {
                                     !online -> Text("연결한 뒤 다시 확인하세요.")
                                     MobileScope.fromWire(scope) != MobileScope.fromWire(host.scope) -> Text("연결 권한을 확인하세요.")
-                                    tab == ProjectTab.NOTE -> WorkspaceNote(workspace.noteEditor(host, project.projectId), writable)
                                     else -> SessionRecords(host, project, workspace)
                                 }
                             }
