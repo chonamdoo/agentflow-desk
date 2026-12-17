@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTouchHeightIsEqualTo
+import androidx.compose.ui.test.assertTouchWidthIsEqualTo
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
@@ -15,10 +18,13 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -49,6 +55,16 @@ class HomeTopChromeRealServerE2eTest {
                 .assertIsDisplayed()
                 .assertWidthIsAtLeast(44.dp)
                 .assertHeightIsAtLeast(44.dp)
+                .performClick()
+            waitForContentDescription("메뉴 닫기", timeoutMs = 5_000L)
+            composeRule.onNodeWithContentDescription("메뉴 닫기")
+                .assertIsDisplayed()
+                .assertTouchWidthIsEqualTo(48.dp)
+                .assertTouchHeightIsEqualTo(48.dp)
+            composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertDoesNotExist()
+            composeRule.onRoot().performKeyInput { pressKey(Key.Escape) }
+            waitForContentDescription("빠른 메뉴 열기", timeoutMs = 5_000L)
+            composeRule.onNodeWithContentDescription("메뉴 닫기").assertDoesNotExist()
         }
     }
 

@@ -16,6 +16,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -37,6 +38,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
+import com.agentflow.mobile.ui.components.ActivityDrawerHost
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CancellationException
@@ -114,6 +116,46 @@ class BriefingHomeGuideMeasurementTest {
             ),
         ),
     )
+
+    @Test
+    fun menuSurvivesRestorationButClosesOnHostChangeOrExpiredAuth() {
+        var home by mutableStateOf(loadedHome())
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ActivityDrawerHost(blocked = false) {
+                    BriefingScreen(
+                        home = home,
+                        state = BriefingUiState(),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_734_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                    )
+                }
+            }
+        }
+        val open = composeRule.onNodeWithContentDescription("빠른 메뉴 열기")
+        val close = composeRule.onNodeWithContentDescription("메뉴 닫기")
+        open.performClick()
+        close.assertIsDisplayed()
+        restoration.emulateSavedInstanceStateRestore()
+        close.assertIsDisplayed()
+        composeRule.runOnIdle { home = home.copy(activeHost = home.activeHost?.copy(id = "host-2")) }
+        close.assertDoesNotExist()
+        open.performClick()
+        close.assertIsDisplayed()
+        composeRule.runOnIdle { home = home.copy(authExpired = true) }
+        close.assertDoesNotExist()
+    }
 
     @Test
     fun homeGuideIsolatesSelectedProjectChecksTouchTargetsAndFillsBothExamplesWithFocusAndNoSend() {

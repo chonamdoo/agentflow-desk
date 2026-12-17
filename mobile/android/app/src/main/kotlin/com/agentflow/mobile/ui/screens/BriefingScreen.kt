@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -225,7 +226,9 @@ fun BriefingScreen(
         approvalsAuthoritative = approvalsAuthoritative,
     )
 
-    var showQuickMenu by rememberSaveable { mutableStateOf(false) }
+    var showQuickMenu by key(home.activeHost, home.authExpired) {
+        rememberSaveable { mutableStateOf(false) }
+    }
     var showFiles by rememberSaveable { mutableStateOf(false) }
     var showStarterProjectPicker by rememberSaveable { mutableStateOf(false) }
     var starterPickerOpener by remember { mutableStateOf<FocusRequester?>(null) }
