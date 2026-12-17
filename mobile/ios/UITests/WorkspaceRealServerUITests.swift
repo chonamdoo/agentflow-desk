@@ -3,6 +3,27 @@ import XCTest
 
 extension XCUIApplication {
     @MainActor
+    var settingsBack: XCUIElement {
+        navigationBars.buttons.matching(NSPredicate(format: "identifier != 'settings-close'")).firstMatch
+    }
+
+    @MainActor
+    func verifySettingsChrome(detail: Bool) {
+        let controls = navigationBars.buttons
+        let close = controls["settings-close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while Date() < deadline, close.frame.width < 44 || close.frame.height < 44 {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        XCTAssertTrue(close.isHittable)
+        XCTAssertGreaterThanOrEqual(close.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(close.frame.height, 44)
+        XCTAssertEqual(controls.count, detail ? 2 : 1)
+        XCTAssertFalse(buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).firstMatch.exists)
+    }
+
+    @MainActor
     func openBotsFromHomeDrawer() {
         let home = buttons["main-tab-home"]
         XCTAssertTrue(home.waitForExistence(timeout: 15))
@@ -141,6 +162,125 @@ final class WorkspaceRealServerUITests: XCTestCase {
     }
 
     @MainActor
+    func testSettingsDetailReturnsToListWithOneBackTap() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let drawer = app.buttons["home-drawer-button"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: 15))
+        drawer.tap()
+        let settings = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '설정'")).firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        let accounts = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '모델과 계정'")).firstMatch
+        XCTAssertTrue(accounts.waitForExistence(timeout: 5))
+        accounts.tap()
+        XCTAssertTrue(app.staticTexts["역할별 기본 모델"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["설정 목록"].exists)
+        app.verifySettingsChrome(detail: true)
+        app.settingsBack.tap()
+        XCTAssertTrue(accounts.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["설정 찾기"].exists)
+        accounts.tap()
+        XCTAssertTrue(app.staticTexts["역할별 기본 모델"].waitForExistence(timeout: 5))
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5))
+        start.press(forDuration: 0.1, thenDragTo: end)
+        XCTAssertTrue(accounts.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["설정 찾기"].exists)
+        app.verifySettingsChrome(detail: false)
+        app.buttons["settings-close"].tap()
+        XCTAssertTrue(drawer.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["main-tab-home"].isHittable)
+    }
+
+    @MainActor
+    func testSettingsDrawerShortcutReturnsToSettingsIndex() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let drawer = app.buttons["home-drawer-button"]
+        XCTAssertTrue(drawer.waitForExistence(timeout: 15))
+        drawer.tap()
+        let shortcut = app.buttons["home-drawer-connections"]
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 5))
+        if !shortcut.isHittable { app.swipeUp() }
+        shortcut.tap()
+        XCTAssertTrue(app.buttons["연결 탐색"].waitForExistence(timeout: 10))
+        app.verifySettingsChrome(detail: true)
+        app.settingsBack.tap()
+        XCTAssertTrue(app.textFields["설정 찾기"].waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: false)
+    }
+
+    @MainActor
+    func testSettingsDetailClosesToConfirmations() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let tab = app.buttons["main-tab-confirmations"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 15))
+        tab.tap()
+        let open = app.buttons["설정"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        let accounts = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '모델과 계정'")).firstMatch
+        XCTAssertTrue(accounts.waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: false)
+        accounts.tap()
+        XCTAssertTrue(app.staticTexts["역할별 기본 모델"].waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: true)
+        app.buttons["settings-close"].tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertTrue(tab.isHittable)
+        XCTAssertFalse(app.textFields["설정 찾기"].exists)
+    }
+
+    @MainActor
+    func testProjectScratchpadAndTruncatedGitStatus() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let projects = app.buttons["main-tab-projects"].firstMatch
+        XCTAssertTrue(projects.waitForExistence(timeout: 15))
+        projects.tap()
+        let chooser = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '프로젝트 선택' OR label == '프로젝트 전환'")).firstMatch
+        XCTAssertTrue(chooser.waitForExistence(timeout: 10))
+        chooser.tap()
+        let project = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'project-choice-' AND label CONTAINS 'atlas-api'")).firstMatch
+        XCTAssertTrue(project.waitForExistence(timeout: 10), "변경 파일 1,001개가 있는 격리 프로젝트 atlas-api가 필요합니다.")
+        project.tap()
+        let note = app.buttons["project-local-note"].firstMatch
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        note.tap()
+        let text = app.textViews["다음에 살펴볼 내용"]
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        text.tap()
+        text.typeText("Plan")
+        app.buttons["저장"].tap()
+        app.buttons["작업과 PR"].firstMatch.tap()
+        XCTAssertFalse(note.exists)
+        app.buttons["개요"].firstMatch.tap()
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        note.tap()
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        XCTAssertEqual(text.value as? String, "Plan")
+        text.tap()
+        text.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.03)).tap()
+        text.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Plan".count))
+        XCTAssertEqual(text.value as? String ?? "", "")
+        app.buttons["저장"].tap()
+        note.tap()
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        XCTAssertEqual(text.value as? String ?? "", "")
+        app.buttons["취소"].tap()
+        app.buttons["project-session-inspection"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["있음 (일부만 확인)"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["main"].exists)
+        XCTAssertTrue(app.staticTexts["0개"].exists)
+    }
+
+    @MainActor
     func testDisabledUtilityModelIsAbsentFromSettingsAndSearch() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -157,7 +297,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["이미지 엔진"].waitForExistence(timeout: 15))
         let utility = NSPredicate(format: "label CONTAINS '보조 모델'")
         XCTAssertFalse(app.descendants(matching: .any).matching(utility).firstMatch.exists)
-        app.buttons["설정 목록"].tap()
+        app.settingsBack.tap()
         XCTAssertTrue(images.waitForExistence(timeout: 5))
         XCTAssertFalse(images.label.contains("보조 모델"))
         let search = app.textFields["설정 찾기"]

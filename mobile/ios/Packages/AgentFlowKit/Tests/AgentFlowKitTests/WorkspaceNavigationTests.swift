@@ -5,8 +5,118 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class WorkspaceNavigationTests: XCTestCase {
+    @MainActor
+    func testNotesSurviveTabChangesButRejectPreviousConnectionWrites() throws {
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let profile = RemoteHostProfile(id: "local", label: "Desk", baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:4317")))
+        let disconnected = DirectoryScope(connection.state)
+        connection.send(.pairingSucceeded(profile, attemptId: 0))
+        let current = DirectoryScope(connection.state)
+        let notes = ProjectNotes()
+        notes.select(current)
+        notes.save("Plan", for: "atlas", in: current)
+        notes.select(current)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "Plan")
+        XCTAssertEqual(notes.value(for: "other", in: current), "")
+        let oldEditor = notes.editor(for: "atlas", in: current)
+        notes.select(disconnected)
+        notes.save("late", for: "atlas", in: current)
+        notes.select(current)
+        let newEditor = notes.editor(for: "atlas", in: current)
+        XCTAssertNotEqual(oldEditor, newEditor)
+        notes.save("stale", from: oldEditor)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "")
+        notes.save("new", from: newEditor)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "new")
+        notes.save("Plan", for: "atlas", in: current)
+        notes.save("", for: "atlas", in: current)
+        XCTAssertEqual(notes.value(for: "atlas", in: current), "")
+    }
+
     private func project(_ index: Int, name: String? = nil) -> ProjectSummary {
         ProjectSummary(id: "p\(index)", name: name ?? "workspace-\(index)", path: "/project/\(index)", activeSessions: 0, needsYouCount: 0, cardState: .idle)
+    }
+
+    @MainActor
+    func testRepeatedSettingsFromAccountAlertsCloseBackToThePresentingRoute() {
+        let router = AppRouter()
+        router.selectedTab = .projects
+        router.push(.notifications)
+        router.push(.connectionSettings)
+        router.push(.settings)
+        router.push(.settings)
+        router.closeSettings()
+        XCTAssertEqual(router.projectsPath, [.notifications])
+        XCTAssertEqual(router.selectedTab, .projects)
+    }
+
+    @MainActor
+    func testClosingSettingsRestoresOnlyItsPresentingTabAndPath() {
+        for tab in AppTab.allCases {
+            for route in [AppRoute.settings, .connectionSettings, .workflowSettings] {
+                let router = AppRouter()
+                router.selectedTab = tab
+                router.push(.notifications)
+                router.push(route)
+                XCTAssertTrue(router.isShowingSettings)
+                let other: AppTab = tab == .home ? .projects : .home
+                router.selectedTab = other
+                XCTAssertFalse(router.isShowingSettings)
+                router.closeSettings()
+                router.selectedTab = tab
+                XCTAssertTrue(router.isShowingSettings)
+                router.closeSettings()
+                XCTAssertEqual(router.selectedTab, tab)
+                XCTAssertFalse(router.isShowingSettings)
+                router.closeSettings()
+                XCTAssertEqual(router.homePath, tab == .home ? [.notifications] : [])
+                XCTAssertEqual(router.projectsPath, tab == .projects ? [.notifications] : [])
+                XCTAssertEqual(router.botsPath, tab == .bots ? [.notifications] : [])
+                XCTAssertEqual(router.confirmationsPath, tab == .confirmations ? [.notifications] : [])
+            }
+        }
+    }
+
+    @MainActor
+    func testSettingsListAndDetailShareOneRequestAndRejectLateFailureAfterRetry() async throws {
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317"))
+        let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
+        let connection = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        connection.send(.pairingSucceeded(host, attemptId: 0))
+        let loader = SettingsModelLoader()
+        let original = SettingsModelLoader.Request(connection.state, background: false, retry: 0)
+        let retry = SettingsModelLoader.Request(connection.state, background: false, retry: 1)
+        let value = try JSONDecoder().decode(WorkspaceClient.ModelSettings.self, from: Data(#"{"settings":{}}"#.utf8))
+        let began = expectation(description: "목록 조회 시작")
+        var release: CheckedContinuation<Void, Never>?
+        let list = loader.start(original, connection: connection) {
+            await withCheckedContinuation { continuation in
+                release = continuation
+                began.fulfill()
+            }
+            throw DomainError.unauthorized
+        }
+        await fulfillment(of: [began], timeout: 2)
+        guard let release else { list.cancel(); return XCTFail("목록 조회가 시작되지 않았습니다.") }
+        let detail = loader.start(original, connection: connection) {
+            XCTFail("목록과 상세가 한 번씩 조회했습니다.")
+            return value
+        }
+        XCTAssertEqual(list, detail)
+        await loader.start(retry, connection: connection) { value }.value
+        release.resume()
+        await list.value
+        XCTAssertTrue(list.isCancelled)
+        XCTAssertFalse(connection.state.requiresRepair)
+        XCTAssertNil(loader.result(for: original))
+        guard case .loaded = loader.result(for: retry) else { return XCTFail("재시도 성공이 이전 실패로 덮였습니다.") }
+        let background = SettingsModelLoader.Request(connection.state, background: true, retry: 1)
+        await loader.start(background, connection: connection) {
+            XCTFail("백그라운드에서 요청을 전송했습니다.")
+            return value
+        }.value
+        XCTAssertNil(loader.result(for: retry))
+        guard case .failed = loader.result(for: background) else { return XCTFail("이전 계정 정보가 남았습니다.") }
     }
 
     @MainActor

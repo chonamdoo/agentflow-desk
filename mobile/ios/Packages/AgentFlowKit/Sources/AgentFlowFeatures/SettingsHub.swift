@@ -41,7 +41,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .general: "테마 · 표시 언어 · 후속 제안"
         case .notifications: "알림 권한 · 조용한 시간 · 음성 입력"
         case .shortcuts: "키보드로 검색하고 닫기"
-        case .accounts: "계정 추가 · 제공자 · 대체 계정"
+        case .accounts: "역할별 기본 모델 · 구독 · 대체 계정"
         case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
         case .approvedMemory: "다음 대화 지속 기억 · 원문 확인 · 철회 · 감사 기록"
         case .images: "이미지 생성 엔진 · 일일 한도"
@@ -73,15 +73,100 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+@Observable
+final class SettingsModelLoader {
+    struct Request: Equatable {
+        let session: WorkspaceRequest
+        let profile: RemoteHostProfile?
+        let scope: DirectoryScope
+        let healthy: Bool?
+        let retry: Int
+
+        init(_ state: ConnectionState, background: Bool, retry: Int) {
+            session = WorkspaceRequest(state)
+            profile = state.requiresRepair || background ? nil : state.activeProfile
+            scope = DirectoryScope(state)
+            healthy = state.health?.ok
+            self.retry = retry
+        }
+    }
+
+    enum Outcome {
+        case loaded(WorkspaceClient.ModelSettings)
+        case failed(String)
+    }
+
+    private var current: Request?
+    private var outcome: Outcome?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    deinit { task?.cancel() }
+
+    func result(for request: Request) -> Outcome? {
+        current == request ? outcome : nil
+    }
+
+    @discardableResult
+    func start(
+        _ request: Request,
+        connection: ConnectionStore,
+        fetch: @escaping @MainActor () async throws -> WorkspaceClient.ModelSettings
+    ) -> Task<Void, Never> {
+        if request == current, let task { return task }
+        task?.cancel()
+        current = request
+        outcome = nil
+        let next = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, self?.current == request, request.scope == DirectoryScope(connection.state) else { return }
+            do {
+                guard request.profile != nil else { throw DomainError.noActiveProfile }
+                let value = try await fetch()
+                guard !Task.isCancelled, self?.current == request,
+                      request.scope == DirectoryScope(connection.state), request.session.accepts(connection) else { return }
+                self?.outcome = .loaded(value)
+            } catch {
+                guard !Task.isCancelled, self?.current == request,
+                      request.scope == DirectoryScope(connection.state), request.session.accepts(connection, error: error) else { return }
+                self?.outcome = .failed((error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요.")
+            }
+        }
+        task = next
+        return next
+    }
+}
+
+private struct SettingsCloseAction: ToolbarContent {
+    let close: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            closeItem.sharedBackgroundVisibility(.hidden)
+        } else {
+            closeItem
+        }
+    }
+
+    private var closeItem: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            AgentFlowCircleIconButton(
+                systemName: "xmark",
+                accessibilityLabel: "설정 닫기",
+                accessibilityIdentifier: "settings-close",
+                action: close
+            )
+            .keyboardShortcut("w", modifiers: .command)
+        }
+    }
+}
+
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
     @State private var query = ""
     @State private var page: DeskPreference?
-    @State private var models: WorkspaceClient.ModelSettings?
-    @State private var failure: String?
+    @State private var loader = SettingsModelLoader()
     @State private var retry = 0
-    @State private var loadedRequest: ModelRequest?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
 
@@ -91,93 +176,65 @@ struct SettingsHub: View {
         _page = State(initialValue: initialPage)
     }
 
-    private struct ModelRequest: Equatable {
-        let session: WorkspaceRequest
-        let profile: RemoteHostProfile?
-        let instanceId: String?
-        let healthy: Bool?
-        let retry: Int
-    }
-
     var body: some View {
         let connection = settings.connection
-        let state = connection.state
-        let request = ModelRequest(
-            session: WorkspaceRequest(state),
-            profile: state.requiresRepair || scenePhase == .background ? nil : state.activeProfile,
-            instanceId: state.health?.instanceId, healthy: state.health?.ok, retry: retry
-        )
-        let images = ImagePreferences(
-            settings: loadedRequest == request ? models : nil,
-            failure: loadedRequest == request ? failure : nil,
-            retry: { retry += 1 }
-        )
+        let request = SettingsModelLoader.Request(connection.state, background: scenePhase == .background, retry: retry)
+        let images = ImagePreferences(outcome: loader.result(for: request)) { retry += 1 }
         let matches = DeskPreference.matches(
             query,
             utilityModelAvailable: images.utilityModelAvailable,
             parallelReviewAvailable: images.parallelReviewAvailable
         )
         let palette = AgentFlowPalette.resolved(for: scheme)
-        Group {
-            if let page {
-                settings.focused(
-                    on: page,
-                    router: router,
-                    images: images,
-                    onSelectPage: { self.page = $0 }
-                )
-                    .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
-                        Button { self.page = nil } label: {
-                            Label("설정 목록", systemImage: "chevron.left").frame(minHeight: 44)
-                        }
-                        .padding(.horizontal)
-                        .keyboardShortcut(.cancelAction)
-                    }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                        WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
-                            if matches.count == 1, let first = matches.first { select(first) }
-                        }
-                        if matches.isEmpty {
-                            EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
-                        }
-                        ForEach(DeskPreference.Group.allCases, id: \.self) { group in
-                            let rows = matches.filter { $0.group == group }
-                            if !rows.isEmpty {
-                                SectionHeading(text: group.rawValue)
-                                VStack(spacing: 0) {
-                                    ForEach(rows) { item in
-                                        Button { select(item) } label: {
-                                            NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
-                                        }
-                                        .buttonStyle(TactileCardButtonStyle())
-                                        if item != rows.last { Divider() }
-                                    }
+        ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                WorkspaceSearchField(text: $query, prompt: "설정 찾기") {
+                    if matches.count == 1, let first = matches.first { select(first) }
+                }
+                if matches.isEmpty {
+                    EmptyStateCard(title: "검색 결과가 없습니다", detail: "다른 설정 이름을 입력하세요.", actionTitle: "검색어 지우기") { query = "" }
+                }
+                ForEach(DeskPreference.Group.allCases, id: \.self) { group in
+                    let rows = matches.filter { $0.group == group }
+                    if !rows.isEmpty {
+                        SectionHeading(text: group.rawValue)
+                        VStack(spacing: 0) {
+                            ForEach(rows) { item in
+                                Button { select(item) } label: {
+                                    NavRowLabel(title: item.title(utilityModelAvailable: images.utilityModelAvailable), subtitle: item.detail)
                                 }
-                                .agentFlowCard()
+                                .buttonStyle(TactileCardButtonStyle())
+                                if item != rows.last { Divider() }
                             }
                         }
-                    }.padding(AgentFlowSpace.u4).padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+                        .agentFlowCard()
+                    }
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .navigationTitle("설정")
-                .screenBackground(palette)
-            }
+            }.padding(AgentFlowSpace.u4)
         }
-        .task(id: request) {
-            models = nil
-            failure = nil
-            loadedRequest = request
-            do {
-                guard request.profile != nil, let client = state.workspace else { throw DomainError.noActiveProfile }
-                let result = try await client.modelSettings()
-                guard request.session.accepts(connection) else { return }
-                models = result
-            } catch {
-                guard request.session.accepts(connection, error: error) else { return }
-                failure = (error as? DomainError)?.userFacingMessageKo ?? "Desk 연결을 확인하세요."
-            }
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle("설정")
+        .screenBackground(palette)
+        .navigationBarBackButtonHidden()
+        .toolbar { SettingsCloseAction(close: router.closeSettings) }
+        .navigationDestination(item: $page) { detail in
+            settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
+                .navigationBarBackButtonHidden(false)
+                .toolbar { SettingsCloseAction(close: router.closeSettings) }
+                .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
+                .onKeyPress(.escape) {
+                    page = nil
+                    return .handled
+                }
+        }
+        .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
+    }
+
+    private func loadModels(for request: SettingsModelLoader.Request) {
+        let connection = settings.connection
+        loader.start(request, connection: connection) {
+            guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+            return try await client.modelSettings()
         }
     }
 
@@ -199,6 +256,12 @@ struct PreferenceControls: View {
     @AppStorage("home.showSuggestions") private var suggestions = true
     @State private var adding = false
 
+    private func roleName(_ option: WorkspaceClient.ModelSettings.UtilityOptions?) -> String {
+        let parts = [option?.provider, option?.model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let label = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+        return label.isEmpty ? "지정 안 됨" : label
+    }
+
     @ViewBuilder var body: some View {
         switch page {
         case .general:
@@ -213,9 +276,33 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
+            SectionHeading(text: "역할별 기본 모델")
+            if let roles = images.settings?.roles {
+                KeyValueCard(rows: [
+                    ("총괄", roleName(roles.orchestrator)),
+                    ("프로젝트 매니저", roleName(roles.pm))
+                ])
+                Text("기본 모델은 데스크톱에서 변경할 수 있습니다.").font(.footnote)
+            } else if let failure = images.failure {
+                EmptyStateCard(title: "기본 모델을 불러올 수 없습니다", detail: failure, actionTitle: "다시 시도", action: images.retry)
+            } else if images.settings == nil {
+                ProgressView("기본 모델 읽는 중")
+            } else {
+                Text("역할별 모델 정보가 없습니다.")
+            }
             if let failover {
+                SectionHeading(text: "계정")
+                if failover.state.hasLoadedSnapshot && failover.state.snapshot.accounts.isEmpty {
+                    Text("등록된 계정이 없습니다.")
+                }
                 ForEach(failover.state.snapshot.accounts) { account in
-                    LabeledContent(account.displayLabel, value: "\(account.provider.displayName) · \(account.enabled ? "사용 중" : "꺼짐")")
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        Text(account.displayLabel).font(.headline)
+                        Text([account.provider.displayName, account.isSubscriptionCli ? "구독" : nil, account.enabled ? "사용 중" : "꺼짐"]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.footnote)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
                 Button { adding = true } label: { Label("계정 추가", systemImage: "plus").frame(minHeight: 44) }
                     .disabled(!connection.state.canEditWorkspace)
@@ -298,6 +385,15 @@ struct ImagePreferences: View {
     let settings: WorkspaceClient.ModelSettings?
     let failure: String?
     let retry: () -> Void
+
+    init(outcome: SettingsModelLoader.Outcome?, retry: @escaping () -> Void) {
+        switch outcome {
+        case .loaded(let value): (settings, failure) = (value, nil)
+        case .failed(let message): (settings, failure) = (nil, message)
+        case nil: (settings, failure) = (nil, nil)
+        }
+        self.retry = retry
+    }
 
     var utilityModelAvailable: Bool { settings?.utilityModelAvailable == true }
     var parallelReviewAvailable: Bool { settings?.parallelReviewAvailable == true }

@@ -10,6 +10,7 @@ public struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable private var router: AppRouter
+    @State private var projectNotes = ProjectNotes()
     @State private var keyboardVisible = false
     @State private var workProjectId: String?
     @AppStorage("desk.appearance") private var appearance = "system"
@@ -23,6 +24,10 @@ public struct RootView: View {
     public var body: some View {
         GeometryReader { geometry in
             shell(layout: AgentFlowTabLayout(windowWidth: geometry.size.width))
+        }
+        .environment(projectNotes)
+        .onChange(of: DirectoryScope(stores.connection.state), initial: true) { _, scope in
+            projectNotes.select(scope)
         }
     }
 
@@ -177,7 +182,7 @@ public struct RootView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if RootShellVisibility.shouldShowTabBar(
+            if !router.isShowingSettings, RootShellVisibility.shouldShowTabBar(
                 keyboardVisible: keyboardVisible,
                 selectedTab: router.selectedTab,
                 botsPath: router.botsPath
