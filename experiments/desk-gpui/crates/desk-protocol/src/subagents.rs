@@ -166,6 +166,7 @@ pub struct SubagentParentProjection {
     pub session_id: String,
     pub parent_title: String,
     pub root_thread_id: String,
+    snapshot_seq: u64,
     pub provider_support: LiveStreamSupport,
     pub parent_autonomy: SubagentAutonomyLevel,
     pub parent_tool_calls: Vec<SubagentChildToolSummary>,
@@ -378,6 +379,7 @@ impl SubagentParentProjection {
             session_id,
             parent_title,
             root_thread_id,
+            snapshot_seq: snapshot.seq,
             provider_support,
             parent_autonomy,
             parent_tool_calls,
@@ -474,6 +476,7 @@ impl SubagentControlCoordinator {
                 }
             }
             self.pending_stop_children.clear();
+            self.projection.snapshot_seq = 0;
         }
         self.connected = connected;
     }
@@ -555,12 +558,18 @@ impl SubagentControlCoordinator {
     }
 
     pub fn invalidate_sent_control(&mut self, plan: &Arc<SubagentStopPlan>) -> bool {
+        if self.projection.session_id != plan.session_id {
+            return false;
+        }
+        self.expired_controls
+            .insert(plan.control_id.trim().to_owned());
         if !self.stop_failed(plan) {
             return false;
         }
-        self.expired_controls.insert(plan.control_id.clone());
         if let Some(child) = self.projection.children.iter_mut().find(|child| {
-            child.item_id == plan.item_id && child.child_thread_id == plan.child_thread_id
+            child.item_id == plan.item_id
+                && child.child_thread_id == plan.child_thread_id
+                && child.control.control_id().map(str::trim) == Some(plan.control_id.trim())
         }) {
             child.control = SubagentControlCapability::ObservationOnly;
         }
@@ -592,6 +601,9 @@ impl SubagentControlCoordinator {
             self.active_child_thread_id = None;
             self.pending_stop_children.clear();
         } else {
+            if next.snapshot_seq < self.projection.snapshot_seq {
+                return;
+            }
             for child in &mut next.children {
                 if child
                     .control
@@ -602,7 +614,7 @@ impl SubagentControlCoordinator {
                 }
             }
             self.pending_stop_children.retain(|cid, plan| {
-                next.child(cid).is_some_and(|c| {
+                let retained = next.child(cid).is_some_and(|c| {
                     c.status == ItemStatus::InProgress
                         && c.parent_thread_id == plan.parent_thread_id
                         && c.control.control_id().map(str::trim) == Some(plan.control_id.trim())
@@ -610,7 +622,12 @@ impl SubagentControlCoordinator {
                             .projection
                             .child(cid)
                             .is_some_and(|old| old.item_id == c.item_id)
-                })
+                });
+                if !retained {
+                    self.expired_controls
+                        .insert(plan.control_id.trim().to_owned());
+                }
+                retained
             });
             if let Some(active_cid) = self.active_child_thread_id.as_deref()
                 && next.child(active_cid).is_none()
@@ -923,6 +940,53 @@ mod tests {
     }
 
     #[test]
+    fn subagent_delayed_stop_error_retires_only_the_original_control() {
+        let snapshot = |seq, control: &str| SessionSnapshot {
+            seq,
+            session: make_session("parent", "parent"),
+            project_archived: false,
+            threads: vec![make_thread("parent", "root", None, "root")],
+            turns: Vec::new(),
+            items: vec![make_subagent_record(
+                "parent",
+                "root",
+                "child",
+                "in_progress",
+                "child",
+                None,
+                Some(control),
+            )],
+            work_items: Vec::new(),
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        };
+        let projection = |seq, control: &str| {
+            SubagentParentProjection::from_snapshot(
+                &snapshot(seq, control),
+                LiveStreamSupport::Supported,
+                SubagentAutonomyLevel::Supervised,
+            )
+        };
+        let ctx = base_ctx("parent", "root");
+        let mut coord = SubagentControlCoordinator::from_projection(projection(1, "first"));
+        let previous = coord.request_stop_child("child", &ctx).unwrap();
+        coord.reconcile_projection(projection(2, "second"));
+        assert!(!coord.invalidate_sent_control(&previous));
+        coord.reconcile_projection(projection(1, "first"));
+        let current = coord.request_stop_child("child", &ctx).unwrap();
+        assert_eq!(current.control_id, "second");
+        assert!(!coord.invalidate_sent_control(&previous));
+        assert!(coord.is_stopping("child"));
+        coord.reconcile_projection(projection(3, "first"));
+        assert_eq!(
+            coord.request_stop_child("child", &ctx),
+            Err(SubagentStopDenial::ObservationOnly)
+        );
+        assert_eq!(coord.side_effect_count(), 2);
+    }
+
+    #[test]
     fn subagent_replay_preserves_activity_without_exposing_the_live_control() {
         let item = make_subagent_record(
             "parent",
@@ -943,6 +1007,18 @@ mod tests {
         assert_eq!(body["description"], "description");
         assert!(body.get("controlId").is_none());
         assert!(body.get("controllable").is_none());
+        let raw = Item::Other(json!({
+            "kind": " SUBAGENT ",
+            "control_id": "stale",
+            "control_session_id": "legacy",
+            "controlSessionId": "legacy",
+            "description": "activity"
+        }));
+        let saved = serde_json::to_value(raw).unwrap();
+        assert_eq!(
+            saved["Other"],
+            json!({"kind":" SUBAGENT ","description":"activity"})
+        );
     }
 
     #[test]

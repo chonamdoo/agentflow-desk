@@ -260,10 +260,16 @@ fn serialize_other_item<S: serde::Serializer>(
         && record
             .get("kind")
             .and_then(Value::as_str)
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("subagent"))
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("subagent"))
     {
         let mut filtered = record.clone();
-        for name in ["controlId", "controllable", "controlSessionId"] {
+        for name in [
+            "controlId",
+            "control_id",
+            "controllable",
+            "controlSessionId",
+            "control_session_id",
+        ] {
             filtered.remove(name);
         }
         filtered.serialize(serializer)
