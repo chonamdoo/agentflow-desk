@@ -111,6 +111,21 @@ fn update_pending(
     Ok(())
 }
 
+fn record_draft_outcome(
+    tx: &mut rusqlite::Transaction<'_>,
+    account: &str,
+    request: &str,
+    outcome: SignalOutcome,
+    at: i64,
+) -> Result<(), DbError> {
+    let mut signals = tx.savepoint()?;
+    if record_on_conn(&signals, account, request, outcome, at, at).is_err() {
+        signals.rollback()?;
+    }
+    signals.commit()?;
+    Ok(())
+}
+
 struct Stored {
     request_id: String,
     session_id: String,
@@ -225,10 +240,8 @@ impl DeskDb {
                 "expired" => return Ok(DraftResult::Expired),
                 "pending" => {
                     let active = running(&row.request_id);
-                    if !active
-                        || !row.generations_match
-                        || at >= row.created_at.saturating_add(DRAFT_LIFETIME_MS)
-                    {
+                    let timed_out = at >= row.created_at.saturating_add(DRAFT_LIFETIME_MS);
+                    if !active || !row.generations_match || timed_out {
                         let status = if active { "cancelled" } else { "store_failed" };
                         if tx
                             .execute("UPDATE personal_reply_drafts SET status=?1,closed_at_ms=?2,input_mac=NULL
@@ -236,6 +249,15 @@ impl DeskDb {
                             != 1
                         {
                             return Err(store_error());
+                        }
+                        if active && row.generations_match && timed_out {
+                            record_draft_outcome(
+                                tx,
+                                &scope.account_id,
+                                &row.request_id,
+                                SignalOutcome::Cancelled,
+                                at,
+                            )?;
                         }
                         return Ok(if active {
                             DraftResult::Cancelled
@@ -309,24 +331,7 @@ impl DeskDb {
                 _ => (SignalOutcome::Failed, None),
             };
             update_pending(tx, job, kind.as_str(), at, text.as_deref())?;
-            {
-                let mut signals = tx.savepoint()?;
-                if record_on_conn(
-                    &signals,
-                    &job.scope.account_id,
-                    &job.request_id,
-                    kind,
-                    at,
-                    at,
-                )
-                .is_ok()
-                {
-                    signals.commit()?;
-                } else {
-                    signals.rollback()?;
-                    signals.commit()?;
-                }
-            }
+            record_draft_outcome(tx, &job.scope.account_id, &job.request_id, kind, at)?;
             if !still_current() {
                 return Err(DbError::Forbidden {
                     code: "owner_required",
