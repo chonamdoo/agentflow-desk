@@ -4675,6 +4675,22 @@ pub async fn handle(
                     .await,
             );
         }
+        (&Method::POST, "/backups/memory-restore/preview") => {
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_preview_backup_forgotten_memory(
+                    ctx, &b1,
+                )
+                .await,
+            );
+        }
+        (&Method::POST, "/backups/memory-restore/unforget") => {
+            return Some(
+                crate::routes_batch3::bot_backups_onboarding::handle_unforget_backup_memory(
+                    ctx, &b1,
+                )
+                .await,
+            );
+        }
         _ => {}
     }
 

@@ -1813,6 +1813,16 @@ impl ServerFixture {
         path: &str,
         body: Value,
     ) -> (StatusCode, Value, String) {
+        self.request_with_token(TOKEN, method, path, body).await
+    }
+
+    async fn request_with_token(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value, String) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -1826,14 +1836,15 @@ impl ServerFixture {
         } else {
             Bytes::from(body.to_string())
         };
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header("host", format!("127.0.0.1:{port}"))
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {TOKEN}"))
-            .body(Full::new(payload))
-            .expect("request");
+            .header("content-type", "application/json");
+        if !token.is_empty() {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let req = builder.body(Full::new(payload)).expect("request");
         let resp = sender.send_request(req).await.expect("send");
         let status = resp.status();
         let raw = resp
@@ -2542,4 +2553,251 @@ async fn claude_direct_memory_injection_revocation_and_offline_restore_parity_e2
 #[tokio::test]
 async fn codex_direct_memory_injection_revocation_and_offline_restore_parity_e2e() {
     assert_direct_memory_revocation_survives_offline_restore("codex", "exec\nresume\n").await;
+}
+
+const R1420_KEEP: &str = "R1420_KEEP_SENTINEL";
+const R1420_PICK: &str = "R1420_PICK_SENTINEL";
+const R1420_STAY: &str = "R1420_STAY_SENTINEL";
+const R1420_PREVIEW: &str = "/api/bots/backups/memory-restore/preview";
+const R1420_UNFORGET: &str = "/api/bots/backups/memory-restore/unforget";
+
+fn enable_memory_restore_review(data_dir: &Path) {
+    let path = data_dir.join("settings.json");
+    let mut settings = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    settings["bots"] = json!({ "memoryRestoreReview": true });
+    fs::write(&path, settings.to_string()).expect("write settings");
+}
+
+async fn pair_fixture_mobile_token(fixture: &ServerFixture, scope: &str, device: &str) -> String {
+    let (st, issued, _) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({ "allowLoopback": true, "scope": scope }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged, _) = fixture
+        .request_with_token(
+            "",
+            Method::POST,
+            "/api/auth/pair/exchange",
+            json!({
+                "code": issued["code"],
+                "deviceName": device,
+                "platform": "android",
+                "env": issued["environmentId"],
+                "scope": scope
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("sessionToken")
+        .to_string()
+}
+
+async fn assert_r1420_memory(fixture: &ServerFixture, bot_id: &str, expect_pick: bool) {
+    for path in [
+        format!("/api/bots/{bot_id}/memory"),
+        format!("/api/bots/{bot_id}/memory/pack"),
+    ] {
+        let (st, _, raw) = fixture.request(Method::GET, &path, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {raw}");
+        assert!(raw.contains(R1420_KEEP), "{path}: {raw}");
+        assert_eq!(raw.contains(R1420_PICK), expect_pick, "{path}: {raw}");
+        assert!(!raw.contains(R1420_STAY), "{path}: {raw}");
+    }
+    let (st, body, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/bots/{bot_id}/memory"),
+            json!({ "noteId": "stay", "title": "Stay", "body": R1420_STAY }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "note_forgotten");
+}
+
+#[tokio::test]
+async fn owner_explicit_unforget_restores_only_selected_memory_behind_capability_and_owner_gate() {
+    let root = std::env::temp_dir().join(format!("r1420-{}", uuid::Uuid::new_v4()));
+    let logs = root.join("cli-logs");
+    fs::create_dir_all(&logs).expect("create cli logs");
+    let script = claude_or_codex_logging_script(&logs, "r1420");
+    let bot_id = "bot-r1420";
+    let fixture = ServerFixture::start_with_script(root.clone(), &script).await;
+    fixture
+        .server
+        .set_test_disk_free_bytes(Some(4 * 1024 * 1024 * 1024));
+
+    let (st, created, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": "R1420 Bot",
+                "role": "researcher",
+                "executionMode": "single_pass"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, patched, _) = fixture
+        .request(
+            Method::PATCH,
+            &format!("/api/bots/{bot_id}"),
+            json!({ "agentHarness": "claude" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    for (note_id, body) in [
+        ("keep", R1420_KEEP),
+        ("pick", R1420_PICK),
+        ("stay", R1420_STAY),
+    ] {
+        let (st, out, _) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/memory"),
+                json!({ "noteId": note_id, "title": note_id, "body": body }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{note_id}: {out}");
+    }
+    let (st, backup, _) = fixture
+        .request(Method::POST, "/api/bots/backups", json!({}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{backup}");
+    let file_name = backup["fileName"].as_str().expect("fileName").to_string();
+    for note_id in ["pick", "stay"] {
+        let (st, out, _) = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/bots/{bot_id}/memory/{note_id}?expectedRev=1"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+    }
+    let unforget_pick = json!({
+        "fileName": file_name,
+        "items": [{ "botId": bot_id, "noteId": "pick" }]
+    });
+
+    for (path, body) in [
+        (R1420_PREVIEW, json!({ "fileName": file_name })),
+        (R1420_UNFORGET, unforget_pick.clone()),
+    ] {
+        let (st, out, _) = fixture.request(Method::POST, path, body).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {out}");
+        assert_eq!(out["error"]["code"], "capability_unavailable");
+        assert_eq!(out["error"]["capability"], "bots.memory_restore_review");
+        assert_eq!(out["error"]["reason"], "disabled");
+    }
+    assert_r1420_memory(&fixture, bot_id, false).await;
+
+    enable_memory_restore_review(&root.join("data"));
+    let ro_token = pair_fixture_mobile_token(&fixture, "mobile:readonly", "R1420-RO").await;
+    let std_token = pair_fixture_mobile_token(&fixture, "mobile:standard", "R1420-Std").await;
+    for token in [&ro_token, &std_token] {
+        for (path, body) in [
+            (R1420_PREVIEW, json!({ "fileName": file_name })),
+            (R1420_UNFORGET, unforget_pick.clone()),
+        ] {
+            let (st, out, _) = fixture
+                .request_with_token(token, Method::POST, path, body)
+                .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {out}");
+        }
+    }
+    let (st, revoked, _) = fixture
+        .request_with_token(
+            &std_token,
+            Method::DELETE,
+            "/api/mobile/devices/current",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+    let (st, out, _) = fixture
+        .request_with_token(
+            &std_token,
+            Method::POST,
+            R1420_UNFORGET,
+            unforget_pick.clone(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{out}");
+    assert_r1420_memory(&fixture, bot_id, false).await;
+
+    let (st, out, _) = fixture
+        .request(
+            Method::POST,
+            R1420_UNFORGET,
+            json!({
+                "fileName": file_name,
+                "items": [{ "botId": bot_id, "noteId": "pick", "status": "active" }]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{out}");
+    assert_eq!(out["error"]["code"], "invalid_unforget_request");
+    assert_r1420_memory(&fixture, bot_id, false).await;
+
+    let (st, preview, raw_preview) = fixture
+        .request(
+            Method::POST,
+            R1420_PREVIEW,
+            json!({ "fileName": file_name }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{raw_preview}");
+    assert_eq!(preview["defaultAction"], "keep_forgotten");
+    let listed: Vec<&str> = preview["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["noteId"].as_str())
+        .collect();
+    assert_eq!(listed, vec!["pick", "stay"], "{raw_preview}");
+    assert!(!raw_preview.contains(R1420_KEEP), "{raw_preview}");
+    assert_r1420_memory(&fixture, bot_id, false).await;
+
+    let (st, restored, raw_restored) = fixture
+        .request(Method::POST, R1420_UNFORGET, unforget_pick.clone())
+        .await;
+    assert_eq!(st, StatusCode::OK, "{raw_restored}");
+    assert_eq!(restored["restored"].as_array().map(Vec::len), Some(1));
+    assert_eq!(restored["restored"][0]["noteId"], "pick");
+    assert_eq!(restored["keptForgotten"], 1);
+    assert_r1420_memory(&fixture, bot_id, true).await;
+
+    let (st, again, _) = fixture
+        .request(Method::POST, R1420_UNFORGET, unforget_pick)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["error"]["code"], "unforget_not_eligible");
+
+    send_direct_bot_turn(&fixture, bot_id, "r1420 turn 1", 1).await;
+    let args1 = fs::read_to_string(logs.join("args-1.txt")).expect("args 1");
+    assert!(args1.contains(R1420_PICK), "{args1}");
+    assert!(args1.contains(R1420_KEEP), "{args1}");
+    assert!(!args1.contains(R1420_STAY), "{args1}");
+
+    let root = fixture.stop().await;
+    let fixture = ServerFixture::start_with_script(root, &script).await;
+    assert_r1420_memory(&fixture, bot_id, true).await;
+    send_direct_bot_turn(&fixture, bot_id, "r1420 turn after restart", 2).await;
+    let args2 = fs::read_to_string(logs.join("args-2.txt")).expect("args 2");
+    assert!(args2.contains(R1420_PICK), "{args2}");
+    assert!(!args2.contains(R1420_STAY), "{args2}");
+    fixture.finish().await;
 }
