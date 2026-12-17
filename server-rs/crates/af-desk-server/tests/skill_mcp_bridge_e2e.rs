@@ -1724,3 +1724,70 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
         Some(2)
     );
 }
+
+#[tokio::test]
+async fn behavior_requests_deliver_the_reviewed_qa_procedure_in_the_matching_turn() {
+    let release = find_reviewed_release("qa", "1.1.0").unwrap().unwrap();
+    let body = std::str::from_utf8(release.raw_skill_md).unwrap();
+    let reference = release
+        .files
+        .iter()
+        .find(|(path, _)| *path == "references/behavior-verification.md")
+        .unwrap();
+    let reference = std::str::from_utf8(reference.1).unwrap();
+    for provider in ["claude", "codex", "agy"] {
+        let tmp = TempDirGuard::new("af-qa-procedure");
+        let data_dir = tmp.root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let ws = create_rust_workspace(&tmp.root);
+        let (db, mut session) = open_test_db_with_session(&data_dir, &ws, provider);
+        for (prompt, expected) in [
+            ("이거 검증해줘", true),
+            ("테스트해봐", true),
+            ("테스트 코드 작성해줘", false),
+            ("왜 검증해?", false),
+        ] {
+            let prepared = prepare_session_turn_context_with_skill_mcp_options(
+                &db,
+                &data_dir,
+                &session,
+                &ws.display().to_string(),
+                prompt,
+                SkillMcpSessionOptions {
+                    permission: ResolvedPermission::from_parts(
+                        ToolProfile::WriteWorker,
+                        TurnPermissionPolicy::Supervised,
+                        false,
+                    ),
+                    af_bin_override: Some(PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"))),
+                    afdesk_b_off: false,
+                    af_b_off: false,
+                },
+            )
+            .await;
+            assert!(prepared.skill_mcp.is_some(), "{provider}");
+            af_desk_server::agent_instructions::persist_session_skill_receipts(
+                &data_dir,
+                &session.id,
+                &prepared.loaded_receipt,
+            )
+            .unwrap();
+            session.resume_token = Some(format!("{provider}-resumed"));
+            let delivered = format!(
+                "{}\n{}",
+                prepared.instructions.as_deref().unwrap_or_default(),
+                prepared.effective_prompt
+            );
+            assert_eq!(
+                delivered.matches(body).count(),
+                usize::from(expected),
+                "{provider}: {prompt}"
+            );
+            assert_eq!(
+                delivered.matches(reference).count(),
+                usize::from(expected),
+                "{provider}: {prompt}"
+            );
+        }
+    }
+}

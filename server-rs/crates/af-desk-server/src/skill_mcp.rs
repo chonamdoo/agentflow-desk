@@ -536,6 +536,20 @@ pub(crate) fn reviewed_session_skill(
     (!release.raw_skill_md.is_empty() && release.release.tree.sha256 == tree).then_some(release)
 }
 
+pub(crate) fn behavior_qa_procedure(skill: &ResolvedAutoSkill) -> Option<String> {
+    if skill.id != "qa" {
+        return None;
+    }
+    let release = reviewed_session_skill(skill)?;
+    let path = "references/behavior-verification.md";
+    let (_, reference) = release.files.iter().find(|(rel, _)| *rel == path)?;
+    let body = std::str::from_utf8(release.raw_skill_md).ok()?;
+    let guide = std::str::from_utf8(reference).ok()?;
+    Some(format!(
+        "\n\nApply the attached qa procedure and behavior checks to this request only. Use the project's acceptance criteria. Report observed evidence separately from any verification you could not perform.\n\nqa/SKILL.md\n{body}\n\nqa/{path}\n{guide}"
+    ))
+}
+
 pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     data_dir: &Path,
     af_bin: &Path,
