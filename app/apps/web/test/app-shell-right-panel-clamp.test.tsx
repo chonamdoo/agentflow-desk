@@ -131,6 +131,16 @@ describe("AppShell right panel width clamping", () => {
     await waitFor(() => expect(screen.getByTestId("right-sheet")).toBeTruthy());
   });
 
+  it("restores the responsive panel ratio after resetting a custom width", async () => {
+    useLayoutStore.setState({ rightWidth: 500, sidebarWidth: null, sidebarCollapsed: false });
+    await renderShell(1280);
+    const separator = await screen.findByRole("separator", { name: "Resize panel" });
+    expect(separator.getAttribute("aria-valuenow")).toBe("500");
+    fireEvent.doubleClick(separator);
+    expect(useLayoutStore.getState().rightWidth).toBeNull();
+    await waitFor(() => expect(separator.getAttribute("aria-valuenow")).toBe("394"));
+  });
+
   it("clamps inline right panel width so chat retains at least 320px", async () => {
     useLayoutStore.setState({ rightWidth: 700, sidebarWidth: 268, sidebarCollapsed: false });
     await renderShell(1000);
