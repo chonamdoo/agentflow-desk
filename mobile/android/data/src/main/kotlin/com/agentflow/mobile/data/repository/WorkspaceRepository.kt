@@ -7,6 +7,9 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.CatalogTool
+import com.agentflow.mobile.domain.repository.InstalledTool
+import com.agentflow.mobile.domain.repository.ChannelTicket
 import com.agentflow.mobile.domain.repository.ImageEngine
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.TranscriptHit
@@ -85,6 +88,28 @@ class WorkspaceRepository @Inject constructor(
         val doc = api.vision(it, project).value()
         if (doc.projectId != project) throw Rejected("프로젝트가 바뀌었습니다.")
         doc.vision
+    }
+
+    override suspend fun catalog(host: HostProfile) = request(host) { binding ->
+        api.catalog(binding).value().entries.map {
+            CatalogTool(it.id, it.titleKo.ifBlank { it.name }, it.summaryKo, it.publisher, it.transport, it.riskTier)
+        }
+    }
+
+    override suspend fun installs(host: HostProfile) = request(host) { binding ->
+        api.installs(binding).value().installs.map {
+            InstalledTool(it.installId, it.catalogId, it.titleKo.ifBlank { it.name }, it.enabled, it.lastTestOk, it.targetBotIds.size)
+        }
+    }
+
+    override suspend fun connectors(host: HostProfile) = request(host) { binding ->
+        api.connectors(binding).value().connectors.filter { entry ->
+            com.agentflow.mobile.core.model.ExternalConnectorKind.entries.any { it.wire == entry.kind.trim().lowercase() }
+        }.map(DeskMappers::mapConnectorHealth)
+    }
+
+    override suspend fun tickets(host: HostProfile) = request(host) { binding ->
+        api.tickets(binding).value().tickets.map { ChannelTicket(it.provider, it.expiresAt, it.consumedAt != null) }
     }
 
     override suspend fun imageEngines(host: HostProfile) = request(host) { binding ->
