@@ -112,6 +112,17 @@ class WorkspaceRepository @Inject constructor(
         api.tickets(binding).value().tickets.map { ChannelTicket(it.provider, it.expiresAt, it.consumedAt != null) }
     }
 
+    override suspend fun flowRuns(host: HostProfile) = request(host) { binding ->
+        api.flowRuns(binding).value().workflows.map { DeskMappers.mapWorkflowRun(it) }
+    }
+
+    override suspend fun flows(host: HostProfile, bot: String) = request(host) { binding ->
+        api.flows(binding, bot).value().workflows.map {
+            if (it.botId != bot) throw Rejected("봇이 바뀌었습니다. 목록을 새로 고치세요.")
+            com.agentflow.mobile.domain.repository.BotFlow(it.name, it.description, it.enabled)
+        }
+    }
+
     override suspend fun imageEngines(host: HostProfile) = request(host) { binding ->
         val response = api.imageEngines(binding).value()
         response.engines.map { engine ->
