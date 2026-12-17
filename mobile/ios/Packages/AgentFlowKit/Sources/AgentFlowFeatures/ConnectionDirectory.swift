@@ -298,8 +298,7 @@ struct ChannelIndex {
 private struct ConnectionCard: View {
     let entry: ChannelIndex.Entry
     @Environment(\.colorScheme) private var scheme
-
-    static var inset: CGFloat { AgentFlowSpace.u3_5 + AgentFlowBorder.hairline }
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var symbol: String {
         switch entry.category {
@@ -316,7 +315,8 @@ private struct ConnectionCard: View {
             HStack(spacing: AgentFlowSpace.u2_5) {
                 Image(systemName: symbol)
                     .font(.title3)
-                    .frame(width: AgentFlowComponentSize.composerButton, height: AgentFlowComponentSize.composerButton)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(minWidth: AgentFlowComponentSize.composerButton, minHeight: AgentFlowComponentSize.composerButton)
                     .agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.sm)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -335,7 +335,7 @@ private struct ConnectionCard: View {
         }
         .multilineTextAlignment(.leading)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(Self.inset)
+        .padding(AgentFlowLayout.connectionCardInset)
         .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(palette.fg)
         .agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.md)
@@ -343,7 +343,6 @@ private struct ConnectionCard: View {
         .accessibilityElement(children: .combine)
     }
 
-    @Environment(\.dynamicTypeSize) private var typeSize
     private var accessibilitySize: Bool { typeSize.isAccessibilitySize }
 
     private func action(_ palette: AgentFlowPalette) -> some View {
@@ -399,7 +398,7 @@ private struct ChannelBrowser: View {
                     }.id(scope)
                 default: search
                 }
-            }.padding(ConnectionCard.inset)
+            }.padding(AgentFlowLayout.connectionCardInset)
         }
         .scrollDismissesKeyboard(.interactively)
         .screenBackground(AgentFlowPalette.resolved(for: scheme))

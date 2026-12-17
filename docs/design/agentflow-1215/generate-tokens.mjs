@@ -104,7 +104,7 @@ const iosShell = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/Agen
 const mobileShell = read("mobile-shell");
 const shellKeys = [
   "tabletMinWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
-  "composerHeight", "composerHorizontalInset", "composerTabGap", "iosStartCardHeight",
+  "composerHeight", "composerHorizontalInset", "composerTabGap", "connectionCardInset", "iosStartCardHeight",
   "startHeadingSize", "startHeadingMax", "startHeadingWidthPermille", "startHeadingLinePercent",
   "statusDotSize", "statusDotBorder", "drawerShadowOffsetX", "drawerShadowBlur"
 ];

@@ -15,6 +15,7 @@ enum GeneratedAgentFlowShell {
     static let composerHeight: CGFloat = 111
     static let composerHorizontalInset: CGFloat = 13
     static let composerTabGap: CGFloat = 11
+    static let connectionCardInset: CGFloat = 15
     static let iosStartCardHeight: CGFloat = 60
     static let startHeadingSize: CGFloat = 20
     static let startHeadingMax: CGFloat = 26
