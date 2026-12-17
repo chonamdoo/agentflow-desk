@@ -11,6 +11,18 @@ class ConnectionBrowserTest {
     private val installed = InstalledTool("1", "sample", "Sample", false, false, 0)
 
     @Test
+    fun installedToolsCannotBecomeDisconnectedAndEmptyErrorsStayVisible() {
+        val states = listOf(installed, installed.copy(enabled = true, tested = null), installed.copy(tested = true))
+        states.forEach {
+            val all = serviceEntries(listOf(tool), listOf(it), null)
+            assertTrue(DirectoryFilter(state = "미연결").apply(all).isEmpty())
+            assertEquals(it, DirectoryFilter(state = "설치됨").apply(all).single().install)
+        }
+        assertEquals("불러오지 못했습니다.", connectionFailure(Exception()))
+        assertEquals("불러오지 못했습니다.", connectionFailure(Exception(" ")))
+    }
+
+    @Test
     fun failedInventoryDoesNotImplyNotInstalled() {
         assertTrue(serviceEntries(listOf(tool), null, null).isEmpty())
         assertEquals("미설치", serviceEntries(listOf(tool), emptyList(), null).single().status)

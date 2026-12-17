@@ -104,7 +104,7 @@ class WorkspaceRepository @Inject constructor(
 
     override suspend fun connectors(host: HostProfile) = request(host) { binding ->
         api.connectors(binding).value().connectors.filter { entry ->
-            com.agentflow.mobile.core.model.ExternalConnectorKind.entries.any { it.wire == entry.kind.trim().lowercase() }
+            com.agentflow.mobile.core.model.ExternalConnectorKind.entries.any { it.wire == entry.kind.trim().lowercase(java.util.Locale.ROOT) }
         }.map(DeskMappers::mapConnectorHealth)
     }
 

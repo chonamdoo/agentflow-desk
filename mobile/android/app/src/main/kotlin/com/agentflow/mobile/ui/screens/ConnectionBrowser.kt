@@ -1,5 +1,18 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import java.text.DateFormat
+import java.time.Instant
+import java.util.Date
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -50,6 +63,7 @@ internal data class ServiceEntry(
     val account: ConnectorHealthSummary? = null,
     val kind: ExternalConnectorKind? = null,
 ) {
+    val key = account?.let { "account:" + it.id } ?: install?.let { "install:" + it.id } ?: tool?.let { "tool:" + it.id } ?: "kind:" + kind?.name
     val attention = install?.tested == false || account?.state in listOf(ExternalConnectorState.ERROR, ExternalConnectorState.RECONNECTING, ExternalConnectorState.PAUSED)
     val active = (install?.enabled == true && install.tested == true) || account?.state == ExternalConnectorState.CONNECTED
     val status = when {
@@ -103,7 +117,8 @@ internal data class DirectoryFilter(
                 when (state) {
                     "사용 중" -> entry.active
                     "조치 필요" -> entry.attention
-                    "미연결" -> !entry.active
+                    "미연결" -> entry.install == null && (entry.account == null || entry.account.state == ExternalConnectorState.DISCONNECTED)
+                    "설치됨" -> entry.install != null
                     else -> true
                 } && when (source) {
                     "직접 추가" -> entry.install != null && entry.install.catalogId.isBlank()
@@ -113,23 +128,45 @@ internal data class DirectoryFilter(
         }
         return when (order) {
             "이름순" -> matches.sortedBy { it.title.lowercase() }
-            "상태순" -> matches.sortedBy { it.status }
+            "상태순" -> matches.sortedBy { when {
+                it.attention -> 0
+                it.active -> 1
+                it.install != null -> 2
+                else -> 3
+            } }
             else -> matches.sortedByDescending { it.active }
         }
     }
 }
 
 @Composable
-internal fun <T> ChoiceMenu(values: List<T>, title: String, label: (T) -> String, select: (T) -> Unit) {
+internal fun <T> ChoiceMenu(values: List<T>, title: String, label: (T) -> String, category: String = "선택", select: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Column {
-        TextButton({ open = true }) { Text("$title ▾") }
+        TextButton({ open = true }, Modifier.semantics {
+            contentDescription = "$category, $title"
+            role = Role.DropdownList
+        }) {
+            Text("$title ▾", Modifier.clearAndSetSemantics { }, style = MaterialTheme.typography.labelLarge, color = AgentFlowTokens.colors.fg)
+        }
         DropdownMenu(open, { open = false }) {
             values.forEach { item ->
-                DropdownMenuItem({ Text(label(item)) }, { open = false; select(item) })
+                DropdownMenuItem({ ConnectionLabel(label(item)) }, { open = false; select(item) })
             }
         }
     }
+}
+
+internal fun connectionFailure(error: Throwable?) = error?.message?.takeIf { it.isNotBlank() } ?: "불러오지 못했습니다."
+
+private val filterSaver = listSaver<DirectoryFilter, String>(
+    save = { listOf(it.query, it.group.name, it.state, it.source, it.order) },
+    restore = { DirectoryFilter(it[0], ServiceGroup.valueOf(it[1]), it[2], it[3], it[4]) },
+)
+
+@Composable
+private fun ConnectionLabel(value: String) {
+    Text(value, color = AgentFlowTokens.colors.fg2, style = MaterialTheme.typography.bodyMedium)
 }
 
 @Composable
@@ -143,10 +180,10 @@ internal fun ConnectionBrowser(
     close: () -> Unit,
     modifier: Modifier,
 ) {
-    var tab by remember { mutableStateOf("목록") }
-    var filter by remember { mutableStateOf(DirectoryFilter()) }
-    var selected by remember { mutableStateOf<ServiceEntry?>(null) }
-    var manual by remember { mutableStateOf(false) }
+    var tab by rememberSaveable { mutableStateOf("목록") }
+    var filter by rememberSaveable(stateSaver = filterSaver) { mutableStateOf(DirectoryFilter()) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var manual by rememberSaveable { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
     var tools by remember(refresh) { mutableStateOf<Result<List<CatalogTool>>?>(null) }
     var installs by remember(refresh) { mutableStateOf<Result<List<InstalledTool>>?>(null) }
@@ -160,7 +197,13 @@ internal fun ConnectionBrowser(
     LaunchedEffect(refresh, tab) {
         if (tab == "승인 티켓") tickets = workspace.tickets(host)
     }
-    val detail = selected
+    val entries = remember(accounts, tools, installs) {
+        serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull())
+    }
+    val detail = entries.firstOrNull { it.key == selected }
+    LaunchedEffect(entries, selected, tools, accounts, installs) {
+        if (detail == null && tools != null && accounts != null && installs != null) selected = null
+    }
     if (detail != null) {
         ConnectionDetail(detail, projects, bots, { selected = null }, modifier)
         return
@@ -198,12 +241,9 @@ internal fun ConnectionBrowser(
         return
     }
     BackHandler { tab = "목록" }
-    val entries = remember(accounts, tools, installs) {
-        serviceEntries(tools?.getOrNull().orEmpty(), installs?.getOrNull(), accounts?.getOrNull())
-    }
     key(tab) {
         ScreenList(modifier, spacing = AgentFlowSpacing.s2u) {
-            item { BackHeader({ tab = "목록" }, label = "연결 · 채널", trailing = { TextButton({ refresh++ }) { Text("새로 고침") } }) }
+            item { BackHeader({ tab = "목록" }, label = "연결 · 채널", trailing = { TextButton({ refresh++ }) { ConnectionLabel("새로 고침") } }) }
             item {
                 ChoiceStrip(listOf("탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"), tab, { it }, {
                     when (it) {
@@ -217,11 +257,11 @@ internal fun ConnectionBrowser(
                 item { ScreenTitle("승인 티켓", subtitle = "지정한 발신자가 한 번 사용할 수 있습니다.") }
                 item { NoticeBox("발급과 폐기는 데스크톱에서만", "발급하기 전에 발신자와 만료 시간을 확인하세요.") }
                 when {
-                    tickets == null -> item { Text("불러오는 중") }
-                    tickets?.isFailure == true -> item { Text(tickets?.exceptionOrNull()?.message.orEmpty()) }
-                    tickets?.getOrNull().isNullOrEmpty() -> item { Text("표시할 티켓이 없습니다.") }
+                    tickets == null -> item { ConnectionLabel("불러오는 중") }
+                    tickets?.isFailure == true -> item { ConnectionLabel(connectionFailure(tickets?.exceptionOrNull())) }
+                    tickets?.getOrNull().isNullOrEmpty() -> item { ConnectionLabel("표시할 티켓이 없습니다.") }
                     else -> items(tickets?.getOrNull().orEmpty()) { ticket ->
-                        SettingsRow(ticket.provider, subtitle = if (ticket.used) "사용 완료" else "만료 시각 · " + ticket.expiresAt)
+                        SettingsRow(ticket.provider, subtitle = if (ticket.used) "사용 완료" else "만료 시각 · " + runCatching { DateFormat.getDateTimeInstance().format(Date.from(Instant.parse(ticket.expiresAt))) }.getOrDefault(ticket.expiresAt))
                     }
                 }
             } else if (tab == "외부 수신") {
@@ -231,10 +271,14 @@ internal fun ConnectionBrowser(
                 item { SectionLabel("최근 수신 기록") }
                 val received = accounts?.getOrNull()?.filter { it.lastInboundAtEpochMs != null }?.sortedByDescending { it.lastInboundAtEpochMs }
                 if (received.isNullOrEmpty()) item {
-                    Text(accounts?.exceptionOrNull()?.message ?: if (received == null) "불러오는 중" else "수신한 이벤트가 없습니다.")
+                    ConnectionLabel(when {
+                        accounts == null -> "불러오는 중"
+                        accounts?.isFailure == true -> connectionFailure(accounts?.exceptionOrNull())
+                        else -> "수신한 이벤트가 없습니다."
+                    })
                 }
                 items(received.orEmpty()) { record ->
-                    SettingsRow(record.label, subtitle = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(requireNotNull(record.lastInboundAtEpochMs))))
+                    SettingsRow(record.label, subtitle = DateFormat.getDateTimeInstance().format(Date(requireNotNull(record.lastInboundAtEpochMs))))
                 }
             } else {
                 val results = filter.apply(entries)
@@ -249,23 +293,23 @@ internal fun ConnectionBrowser(
                 item { SearchInput("이름이나 제공사 찾기", filter.query, { filter = filter.copy(query = it) }) }
                 item { ChoiceStrip(ServiceGroup.entries, filter.group, { it.title }, { filter = filter.copy(group = it) }) }
                 item {
-                    androidx.compose.foundation.layout.FlowRow {
-                        ChoiceMenu(listOf("추천순", "이름순", "상태순"), filter.order, { it }) { filter = filter.copy(order = it) }
-                        ChoiceMenu(listOf("모든 상태", "사용 중", "조치 필요", "미연결"), filter.state, { it }) { filter = filter.copy(state = it) }
-                        ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }) { filter = filter.copy(source = it) }
+                    FlowRow {
+                        ChoiceMenu(listOf("추천순", "이름순", "상태순"), filter.order, { it }, "정렬") { filter = filter.copy(order = it) }
+                        ChoiceMenu(listOf("모든 상태", "사용 중", "설치됨", "조치 필요", "미연결"), filter.state, { it }, "상태") { filter = filter.copy(state = it) }
+                        ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
                     }
                 }
                 sources.forEach { (name, result) ->
-                    if (result?.isFailure == true) item { NoticeBox(name, result.exceptionOrNull()?.message.orEmpty()) }
+                    if (result?.isFailure == true) item { NoticeBox(name, connectionFailure(result.exceptionOrNull())) }
                 }
                 item { SectionLabel(filter.group.title + " 연결 · " + results.size) }
-                if (sources.any { it.second == null }) item { Text("불러오는 중") }
+                if (sources.any { it.second == null }) item { ConnectionLabel("불러오는 중") }
                 else if (results.isEmpty() && sources.all { it.second?.isSuccess == true }) item {
-                    Text("일치하는 연결이 없습니다")
-                    TextButton({ filter = DirectoryFilter() }) { Text("검색과 필터 지우기") }
+                    ConnectionLabel("일치하는 연결이 없습니다")
+                    TextButton({ filter = DirectoryFilter() }) { ConnectionLabel("검색과 필터 지우기") }
                 }
                 items(results) { entry ->
-                    DsCard { SettingsRow(entry.title, subtitle = entry.group.title + " · " + entry.status + "\n" + entry.detail, onClick = { selected = entry }) }
+                    DsCard { SettingsRow(entry.title, subtitle = entry.group.title + " · " + entry.status + "\n" + entry.detail, onClick = { selected = entry.key }) }
                 }
             }
         }
@@ -288,12 +332,12 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
             entry.account?.let { account -> item { ConnectorHealthCard(account) } }
             entry.tool?.let { tool -> item {
                 DsCard {
-                    Text(tool.publisher + " · " + tool.transport)
-                    Text(tool.summary)
-                    Text(if (tool.risk == "read_only") "읽기 전용" else "변경 전 권한 확인")
+                    ConnectionLabel(tool.publisher + " · " + tool.transport)
+                    ConnectionLabel(tool.summary)
+                    ConnectionLabel(if (tool.risk == "read_only") "읽기 전용" else "변경 전 권한 확인")
                 }
             } }
-            entry.install?.let { install -> item { Text("연결한 봇 · " + install.botCount) } }
+            entry.install?.let { install -> item { ConnectionLabel("연결한 봇 · " + install.botCount) } }
             if (step == null) {
                 if (entry.install == null && entry.account == null) {
                     item {
@@ -301,7 +345,7 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
                         ChoiceMenu(listOf(null) + projects, projectName, { it?.name ?: "홈" }) { project = it?.projectId }
                         SectionLabel("사용할 봇")
                         ChoiceMenu(listOf(null) + bots, botName, { it?.displayName ?: "연결 안 함" }) { bot = it?.botId }
-                        Text("선택은 이 화면에서만 미리 봅니다.")
+                        ConnectionLabel("선택은 이 화면에서만 미리 봅니다.")
                     }
                     item { SecondaryActionButton(if (entry.tool != null) "설치 권한 확인" else "로그인 안내", { step = if (entry.tool != null) "MCP 설치" else "연결 확인" }) }
                 } else {
@@ -309,7 +353,7 @@ private fun ConnectionDetail(entry: ServiceEntry, projects: List<RegisteredProje
                     item { SettingsRow("연결 해제", onClick = { step = "연결 해제" }) }
                 }
             } else {
-                if (entry.install == null && entry.account == null) item { Text("프로젝트 · " + projectName + "\n봇 · " + botName) }
+                if (entry.install == null && entry.account == null) item { ConnectionLabel("프로젝트 · " + projectName + "\n봇 · " + botName) }
                 item {
                     NoticeBox("연결 추가·수정은 데스크톱에서만", when (step) {
                         "연결 해제" -> "연결 관리에서 대상과 연결된 봇을 확인하고 해제하세요. 이 기기에서는 해제되지 않습니다."
