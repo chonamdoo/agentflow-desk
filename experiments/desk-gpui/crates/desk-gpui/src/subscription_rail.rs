@@ -1,4 +1,4 @@
-use super::{CenterMode, DeskApp, STATUS_BAR_HEIGHT_PX};
+use super::{CenterMode, DeskApp};
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, StatusBarQuotaMeter, StatusBarQuotaWindow,
 };
@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Selection {
+    All,
     Provider(String),
     Overflow,
 }
@@ -26,6 +27,7 @@ impl Selection {
                 .map(std::slice::from_ref)
                 .unwrap_or_default(),
             Self::Overflow => &groups[visible..],
+            Self::All => groups,
         }
     }
 }
@@ -238,7 +240,123 @@ fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &Them
     block.when(!account.windows.is_empty(), |d| d.child(limits))
 }
 
+impl Service {
+    fn ring_color(&self, palette: &ThemePalette) -> u32 {
+        let current = self.accounts.first().and_then(primary);
+        let percent = current.and_then(|w| w.remaining_percent);
+        if current.is_some_and(|w| w.is_limited) || percent == Some(0) {
+            palette.failed
+        } else if self
+            .accounts
+            .iter()
+            .flat_map(|a| &a.windows)
+            .any(|w| w.is_warning || w.is_limited)
+        {
+            palette.needs
+        } else {
+            palette.ring
+        }
+    }
+}
+
 impl DeskApp {
+    pub(super) fn settings_subscriptions(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let state = &self.provider_accounts_state;
+        if state.is_b_off {
+            return None;
+        }
+        let mut meters = state.status_bar_meters();
+        let services = groups(
+            state,
+            &mut meters,
+            self.active_session_id
+                .as_ref()
+                .and_then(|id| self.sessions_meta.get(id))
+                .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+        );
+        if services.is_empty() {
+            return None;
+        }
+        let mut row = div()
+            .id("settings-subscriptions")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S3U))
+            .px(px(space::S2U))
+            .py(px(space::S1U))
+            .min_h(px(component_size::COMPOSER_COMPACT_BUTTON))
+            .rounded(px(radius::MD))
+            .cursor_pointer()
+            .tab_stop(true)
+            .hover(|style| style.bg(rgb(palette.s2)))
+            .tooltip(build_room_hint_tooltip(
+                "전체 구독 보기".to_string(),
+                palette,
+            ))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_subscription =
+                    (this.open_subscription != Some(Selection::All)).then_some(Selection::All);
+                cx.notify();
+            }));
+        for service in services.iter().take(3) {
+            let percent = service
+                .accounts
+                .first()
+                .and_then(primary)
+                .and_then(|w| w.remaining_percent);
+            let size = component_size::AVATAR_MD;
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(mark(&service.id))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(size))
+                            .child(div().absolute().size(px(size)).child(usage_ring(
+                                percent.map(f32::from),
+                                service.ring_color(palette),
+                                size,
+                                palette,
+                            )))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::XS3))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(
+                                        percent
+                                            .map(|p| format!("{p}%"))
+                                            .unwrap_or_else(|| "–".into()),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        if services.len() > 3 {
+            row = row.child(format!("+{}", services.len() - 3));
+        }
+        let anchor = self.subscription_anchor.clone();
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .child(row)
+                .on_children_prepainted(move |bounds, _, _| {
+                    anchor.set(bounds.first().copied());
+                }),
+        )
+    }
+
     pub(super) fn subscription_strip(
         &self,
         groups: &[Service],
@@ -261,6 +379,7 @@ impl DeskApp {
                 .id(gpui::SharedString::from(match &key {
                     Selection::Provider(id) => format!("subscription-service-{id}"),
                     Selection::Overflow => "subscription-more".to_string(),
+                    Selection::All => "settings-subscriptions".to_string(),
                 }))
                 .flex()
                 .items_center()
@@ -309,18 +428,7 @@ impl DeskApp {
                 meter.label,
                 group.accounts.len()
             );
-            let color = if current.is_some_and(|w| w.is_limited) || percent == Some(0) {
-                palette.failed
-            } else if group
-                .accounts
-                .iter()
-                .flat_map(|a| &a.windows)
-                .any(|w| w.is_warning || w.is_limited)
-            {
-                palette.needs
-            } else {
-                palette.ring
-            };
+            let color = group.ring_color(palette);
             row =
                 row.child(
                     button(Selection::Provider(group.id.clone()), label)
@@ -349,12 +457,23 @@ impl DeskApp {
     pub(super) fn subscription_popup(
         &self,
         groups: &[Service],
+        footer_height: f32,
         palette: &'static ThemePalette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let bottom = STATUS_BAR_HEIGHT_PX + HIT + space::both_sides(space::S2U);
-        let height = (f32::from(window.viewport_size().height) - bottom - space::S5U).max(0.);
+        let bottom = footer_height + HIT + space::both_sides(space::S2U);
+        let all = self.open_subscription == Some(Selection::All);
+        let anchor = self.subscription_anchor.get().filter(|_| all);
+        let max_y = f32::from(window.viewport_size().height) - footer_height - INSET;
+        let top = anchor
+            .map(|b| (f32::from(b.bottom()) + space::S1U).clamp(INSET, (max_y * 0.5).max(INSET)));
+        let height = top
+            .map_or(
+                f32::from(window.viewport_size().height) - bottom - space::S5U,
+                |y| max_y - y,
+            )
+            .max(0.);
         let width = (f32::from(window.viewport_size().width) - space::both_sides(INSET))
             .min(dim::legacy::D320 + space::both_sides(INSET))
             .max(0.);
@@ -402,8 +521,14 @@ impl DeskApp {
         div()
             .id("subscription-popup")
             .absolute()
-            .bottom(px(bottom))
-            .left(px(INSET))
+            .when_some(top, |d, y| d.top(px(y)))
+            .when(top.is_none(), |d| d.bottom(px(bottom)))
+            .left(px(anchor.map_or(INSET, |b| {
+                f32::from(b.left()).clamp(
+                    INSET,
+                    (f32::from(window.viewport_size().width) - width - INSET).max(INSET),
+                )
+            })))
             .w(px(width))
             .max_h(px(height))
             .occlude()
@@ -445,6 +570,8 @@ impl DeskApp {
                                         div().truncate().font_weight(FontWeight::SEMIBOLD).child(
                                             if single {
                                                 groups[0].title.clone()
+                                            } else if all {
+                                                "구독 서비스별 남은 한도".to_string()
                                             } else {
                                                 "다른 구독".to_string()
                                             },

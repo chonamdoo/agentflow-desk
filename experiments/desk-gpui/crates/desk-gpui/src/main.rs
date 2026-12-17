@@ -355,7 +355,7 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
     },
     SettingsLink {
         group: "작업 공간",
-        title: "모델과 계정",
+        title: "모델 · 계정",
         detail: "기본 모델, 보조 모델, 프로바이더와 계정 추가",
         page: SettingsPage::Native(SettingsTab::Models),
     },
@@ -2323,6 +2323,7 @@ pub struct DeskApp {
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
+    subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
@@ -5124,6 +5125,7 @@ impl DeskApp {
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
+            subscription_anchor: Default::default(),
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -18397,6 +18399,7 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
+                    .children(self.settings_subscriptions(palette, cx))
                     .child(card)
                     .child(self.provider_account_search_input.clone())
             });
@@ -19149,7 +19152,9 @@ impl DeskApp {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    if this.settings_pane.read(cx).app_update.guide_open {
+                    if this.open_subscription.take().is_some() {
+                        cx.notify();
+                    } else if this.settings_pane.read(cx).app_update.guide_open {
                         this.settings_pane
                             .update(cx, |pane, cx| pane.close_app_update_guide(cx));
                     } else {
@@ -19472,7 +19477,7 @@ impl DeskApp {
                 format!("원격 · {dest}")
             }
         } else {
-            status_bar_connection_copy(has_error, self.is_standalone_server).to_string()
+            status_bar_connection_copy(has_error).to_owned()
         };
         let working_count = self.total_working_count();
 
@@ -19735,27 +19740,29 @@ fn build_status_bar_element(
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::legacy::PX7))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .size(px(space::legacy::PX6_5))
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::legacy::T10_5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_secondary))
-                                .whitespace_nowrap()
-                                .child(status_copy),
-                        ),
-                )
+                .when(!status_copy.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::legacy::PX7))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .size(px(space::legacy::PX6_5))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T10_5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.text_secondary))
+                                    .whitespace_nowrap()
+                                    .child(status_copy),
+                            ),
+                    )
+                })
                 .child(meters_strip)
                 .child(refresh_btn)
                 .child(active_usage_btn),
@@ -19909,11 +19916,24 @@ fn resolve_context_label(
     }
 }
 
-fn status_bar_connection_copy(has_error: bool, _is_standalone: bool) -> &'static str {
+fn status_bar_connection_copy(has_error: bool) -> &'static str {
     if has_error {
         "다시 연결 중…"
     } else {
-        "연결됨"
+        ""
+    }
+}
+
+fn status_bar_height(
+    has_notice: bool,
+    confirm_count: usize,
+    working_count: usize,
+    has_meters: bool,
+) -> f32 {
+    if has_notice || confirm_count > 0 || working_count > 0 || has_meters {
+        STATUS_BAR_HEIGHT_PX
+    } else {
+        0.
     }
 }
 
@@ -20720,7 +20740,9 @@ impl Render for DeskApp {
 
         let mut meters = self.provider_accounts_state.status_bar_meters();
         let rail_width = self.workspace_rail_width(viewport_width);
-        let subscriptions = if rail_width > 0. {
+        let models_open = self.center_mode == CenterMode::Settings
+            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
+        let subscriptions = if rail_width > 0. || models_open {
             subscription_rail::groups(
                 &self.provider_accounts_state,
                 &mut meters,
@@ -20733,7 +20755,20 @@ impl Render for DeskApp {
             Vec::new()
         };
         let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
+        let footer_height = status_bar_height(
+            self.server_error.is_some()
+                || !self.surface_state.connection.connected
+                || self.connection_mode.is_remote()
+                || self.bots_estop
+                || self.surface_state.show_quarantine_banner()
+                || self.surface_state.show_boot_hold_banner()
+                || self.refreshing_usage,
+            confirm_count,
+            self.total_working_count(),
+            !meters.is_empty(),
+        );
         if self.root_modal_open()
+            || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || self
                 .open_subscription
                 .as_ref()
@@ -20911,10 +20946,19 @@ impl Render for DeskApp {
                     })
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette, confirm_count, viewport_width, meters, cx));
+            .when(footer_height > 0., |root| {
+                root.child(self.render_status_bar(
+                    palette,
+                    confirm_count,
+                    viewport_width,
+                    meters,
+                    cx,
+                ))
+            });
         if let Some(key) = &self.open_subscription {
             root = root.child(self.subscription_popup(
                 key.selected(&subscriptions, visible),
+                footer_height,
                 palette,
                 window,
                 cx,
@@ -21020,7 +21064,7 @@ impl Render for DeskApp {
             root = root.child(
                 div()
                     .absolute()
-                    .bottom(px(STATUS_BAR_HEIGHT_PX + space::S3U))
+                    .bottom(px(footer_height + space::S3U))
                     .right(px(space::S4U))
                     .child(render_failover_toast(
                         toast,
@@ -22081,12 +22125,25 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_and_diff_visibility_rules_match_adr0005_defaults() {
-        assert_eq!(status_bar_connection_copy(false, true), "연결됨");
-        assert_eq!(status_bar_connection_copy(false, false), "연결됨");
-        assert_eq!(status_bar_connection_copy(true, true), "다시 연결 중…");
-        assert_eq!(status_bar_connection_copy(true, false), "다시 연결 중…");
+    fn status_bar_releases_idle_space_and_preserves_actionable_states() {
+        assert_eq!(status_bar_connection_copy(false), "");
+        assert_eq!(status_bar_connection_copy(true), "다시 연결 중…");
+        assert_eq!(status_bar_height(false, 0, 0, false), 0.);
+        for (notice, inbox, working, meters) in [
+            (true, 0, 0, false),
+            (false, 1, 0, false),
+            (false, 0, 1, false),
+            (false, 0, 0, true),
+        ] {
+            assert_eq!(
+                status_bar_height(notice, inbox, working, meters),
+                STATUS_BAR_HEIGHT_PX
+            );
+        }
+    }
 
+    #[test]
+    fn diff_visibility_rules_match_adr0005_defaults() {
         assert!(should_show_diff_after_load(true, None, 0));
         assert!(should_show_diff_after_load(true, Some(false), 0));
         assert!(!should_show_diff_after_load(false, None, 0));
