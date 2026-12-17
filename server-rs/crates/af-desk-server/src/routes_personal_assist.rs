@@ -57,7 +57,16 @@ pub async fn handle_batch3(
     } else {
         None
     };
-    let mut reply = handle_with_state(method, trimmed_path, &req, state, grant).await?;
+    let mut reply = match grant {
+        Some(Ok(grant))
+            if req.db.personal_assist_ready()
+                && *method == Method::POST
+                && trimmed_path.trim_end_matches('/') == "/personal-assist/drafts" =>
+        {
+            crate::personal_drafts::handle(&req, ctx, grant.for_draft()).await
+        }
+        grant => handle_with_state(method, trimmed_path, &req, state, grant).await?,
+    };
     reply.headers_mut().insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-store"),
@@ -279,7 +288,47 @@ pub(crate) fn retired_signal(actor: &str, host: Option<&str>, skip: bool) -> Res
     } else {
         (StatusCode::FORBIDDEN, "owner_required")
     };
-    json_error_opts(status, code, code, host, skip)
+    let mut response = json_error_opts(status, code, code, host, skip);
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        response
+            .headers_mut()
+            .insert(http::header::ALLOW, http::HeaderValue::from_static(""));
+    }
+    response
+}
+
+pub(crate) fn before_body(
+    method: &Method,
+    trimmed_path: &str,
+    req: &PersonalAssistRequest<'_>,
+    state: State,
+) -> Option<Response<Full<Bytes>>> {
+    let mut reply = if !req.db.personal_assist_ready() {
+        unavailable_response(
+            Capability::PersonalAssistReplyStyle,
+            crate::capability::Reason::MissingDependency,
+            req.csp_host,
+            req.skip_csp,
+        )
+    } else if let State::Unavailable(reason) = state {
+        unavailable_response(
+            Capability::PersonalAssistReplyStyle,
+            reason,
+            req.csp_host,
+            req.skip_csp,
+        )
+    } else if *method == Method::POST
+        && trimmed_path.trim_end_matches('/') == "/personal-assist/signals"
+    {
+        retired_signal(req.actor, req.csp_host, req.skip_csp)
+    } else {
+        return None;
+    };
+    reply.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    Some(reply)
 }
 
 pub(crate) async fn handle_with_state<A: Access>(
@@ -292,13 +341,8 @@ pub(crate) async fn handle_with_state<A: Access>(
     if !is_personal_assist_path(trimmed_path) {
         return None;
     }
-    if let State::Unavailable(reason) = state {
-        return Some(unavailable_response(
-            Capability::PersonalAssistReplyStyle,
-            reason,
-            req.csp_host,
-            req.skip_csp,
-        ));
+    if let Some(rejection) = before_body(method, trimmed_path, req, state) {
+        return Some(rejection);
     }
     let access = match grant {
         Some(Ok(access)) => access,
@@ -309,13 +353,17 @@ pub(crate) async fn handle_with_state<A: Access>(
     let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let db = Arc::clone(req.db);
     let resp = match (method, segments.as_slice()) {
-        (&Method::POST, ["signals"]) => retired_signal(req.actor, req.csp_host, req.skip_csp),
         (&Method::POST, ["suggestions", "evaluate"]) => {
             let EvaluateBody {
                 account_id,
                 device_id,
                 request_id,
             } = try_resp!(parse_body(req));
+            if let Err(err) =
+                af_desk_db::personal_assist::validate_opaque_id(&request_id, "invalid_request_id")
+            {
+                return Some(db_error_response(req, err));
+            }
             let now = now_ms();
             let res = guarded(
                 &db,
@@ -558,10 +606,7 @@ mod tests {
         call_as(db, OWNER, State::Available, method, path, query, body).await
     }
 
-    async fn record_success(db: &Arc<DeskDb>, account: &str, request: &str) {
-        db.record_personal_assist_signal(account, request, "personal_reply", "succeeded", now_ms())
-            .expect("server completion");
-    }
+    use crate::personal_drafts::tests::success as record_success;
 
     async fn evaluate(db: &Arc<DeskDb>, account: &str, device: &str, request: &str) -> Value {
         let (status, body) = call_for(
@@ -589,7 +634,9 @@ mod tests {
         .expect("count")
     }
 
-    const TABLES: [&str; 4] = [
+    const TABLES: [&str; 6] = [
+        "personal_reply_drafts",
+        "personal_assist_server_receipts",
         "personal_assist_signals",
         "personal_assist_feature_prefs",
         "personal_assist_exposures",
@@ -614,6 +661,12 @@ mod tests {
 
     fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
         vec![
+            (
+                Method::POST,
+                "/personal-assist/drafts",
+                None,
+                json!({"clientRequestId":"9af75cb2-27d8-4ad0-aa22-cc3dbc418e72","input":"답장"}),
+            ),
             (
                 Method::POST,
                 "/personal-assist/signals",
@@ -817,25 +870,24 @@ mod tests {
     #[tokio::test]
     async fn daily_cap_and_two_device_claim_over_http() {
         let db = test_db();
-        for id in ["r1", "r2"] {
-            record_success(&db, "acct-a", id).await;
-        }
-        record_success(&db, "acct-b", "rb").await;
+        record_success(&db, "acct-a", "r1").await;
+        let r2 = record_success(&db, "acct-a", "r2").await;
+        let rb = record_success(&db, "acct-b", "rb").await;
         assert_eq!(
-            evaluate(&db, "acct-b", "dev-1", "rb").await["reason"],
+            evaluate(&db, "acct-b", "dev-1", &rb).await["reason"],
             "insufficient_signals"
         );
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-1", "r2").await["reason"],
+            evaluate(&db, "acct-a", "dev-1", &r2).await["reason"],
             "insufficient_signals"
         );
-        record_success(&db, "acct-a", "r3").await;
-        let first = evaluate(&db, "acct-a", "dev-1", "r3").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
+        let first = evaluate(&db, "acct-a", "dev-1", &r3).await;
         assert_eq!(first["decision"], "show", "{first}");
         assert_eq!(first["reused"], false);
         assert_eq!(first["suggestion"]["completedCount"], 3);
         assert_eq!(first["suggestion"]["windowDays"], 7);
-        let second = evaluate(&db, "acct-a", "dev-2", "r3").await;
+        let second = evaluate(&db, "acct-a", "dev-2", &r3).await;
         assert_eq!(
             second,
             json!({ "decision": "none", "reason": "already_claimed" })
@@ -867,9 +919,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["suggestion"]["status"], "shown");
 
-        record_success(&db, "acct-a", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-2", "r4").await,
+            evaluate(&db, "acct-a", "dev-2", &r4).await,
             json!({ "decision": "none", "reason": "daily_cap" })
         );
         assert_eq!(row_count(&db, "personal_assist_exposures", "acct-a"), 1);
@@ -878,13 +930,13 @@ mod tests {
     #[tokio::test]
     async fn concurrent_http_claims_grant_exactly_one_device() {
         let db = test_db();
-        for id in ["r1", "r2", "r3"] {
-            record_success(&db, "acct-a", id).await;
-        }
+        record_success(&db, "acct-a", "r1").await;
+        record_success(&db, "acct-a", "r2").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
         let (a, b, c) = tokio::join!(
-            evaluate(&db, "acct-a", "dev-1", "r3"),
-            evaluate(&db, "acct-a", "dev-2", "r3"),
-            evaluate(&db, "acct-a", "dev-3", "r3"),
+            evaluate(&db, "acct-a", "dev-1", &r3),
+            evaluate(&db, "acct-a", "dev-2", &r3),
+            evaluate(&db, "acct-a", "dev-3", &r3),
         );
         let results = [a, b, c];
         let shown = results.iter().filter(|r| r["decision"] == "show").count();
@@ -902,10 +954,10 @@ mod tests {
     #[tokio::test]
     async fn dismiss_and_opt_out_feedback_block_reexposure() {
         let db = test_db();
-        for id in ["r1", "r2", "r3"] {
-            record_success(&db, "acct-a", id).await;
-        }
-        let first = evaluate(&db, "acct-a", "dev-1", "r3").await;
+        record_success(&db, "acct-a", "r1").await;
+        record_success(&db, "acct-a", "r2").await;
+        let r3 = record_success(&db, "acct-a", "r3").await;
+        let first = evaluate(&db, "acct-a", "dev-1", &r3).await;
         let id = first["suggestion"]["suggestionId"]
             .as_str()
             .expect("id")
@@ -947,16 +999,16 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["code"], "suggestion_closed");
-        record_success(&db, "acct-a", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
         assert_eq!(
-            evaluate(&db, "acct-a", "dev-1", "r4").await,
+            evaluate(&db, "acct-a", "dev-1", &r4).await,
             json!({ "decision": "none", "reason": "cooldown" })
         );
 
-        for id in ["s1", "s2", "s3"] {
-            record_success(&db, "acct-c", id).await;
-        }
-        let card = evaluate(&db, "acct-c", "dev-1", "s3").await;
+        record_success(&db, "acct-c", "s1").await;
+        record_success(&db, "acct-c", "s2").await;
+        let s3 = record_success(&db, "acct-c", "s3").await;
+        let card = evaluate(&db, "acct-c", "dev-1", &s3).await;
         let cid = card["suggestion"]["suggestionId"]
             .as_str()
             .expect("id")
@@ -973,9 +1025,9 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["preferences"]["optedOut"], true);
-        record_success(&db, "acct-c", "s4").await;
+        let s4 = record_success(&db, "acct-c", "s4").await;
         assert_eq!(
-            evaluate(&db, "acct-c", "dev-1", "s4").await["reason"],
+            evaluate(&db, "acct-c", "dev-1", &s4).await["reason"],
             "opted_out"
         );
         let (status, body) = call_for(
@@ -1312,27 +1364,73 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
             assert_eq!(resp["error"]["code"], "invalid_request", "{path} {body}");
         }
+        for (account, request, code) in [
+            ("  ", "r1", "invalid_account_id"),
+            ("acct-a", "r".repeat(129).as_str(), "invalid_request_id"),
+        ] {
+            let (status, resp) = call(
+                &db,
+                Method::POST,
+                "/personal-assist/suggestions/evaluate",
+                None,
+                json!({"accountId": account, "requestId": request, "deviceId": "device"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(resp["error"]["code"], code);
+        }
         assert_eq!(total_rows(&db), 0);
     }
 
     #[tokio::test]
-    async fn retired_signals_never_accept_client_completion_or_parse_the_body() {
+    async fn retired_signal_intake_never_reads_body_or_grants_display_rights() {
         let db = test_db();
-        for body in [
-            json!({"accountId":"acct-a","requestId":"r1","taskKind":"personal_reply","outcome":"succeeded"}),
-            json!({"accountId":" ","requestId":"r1","taskKind":"email","outcome":"succeeded","extra":true}),
-            json!(["acct-a", "r1", "personal_reply", "succeeded"]),
-            Value::Null,
+        for (state, actor, status) in [
+            (
+                State::Unavailable(Reason::Disabled),
+                OWNER,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (State::Available, "mobile:standard", StatusCode::FORBIDDEN),
+            (State::Available, OWNER, StatusCode::METHOD_NOT_ALLOWED),
         ] {
-            let (status, resp) =
-                call(&db, Method::POST, "/personal-assist/signals", None, body).await;
-            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-            assert_eq!(resp["error"]["code"], "method_not_allowed");
+            for body in [
+                b"{".as_slice(),
+                b"",
+                br#"{"taskKind":"personal_reply","outcome":"succeeded"}"#,
+            ] {
+                let req = PersonalAssistRequest {
+                    db: &db,
+                    actor,
+                    raw_query: None,
+                    body,
+                    csp_host: None,
+                    skip_csp: true,
+                };
+                let response = handle_with_state::<TestAccess>(
+                    &Method::POST,
+                    "/personal-assist/signals",
+                    &req,
+                    state,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), status);
+            }
         }
-        assert_eq!(
-            retired_signal("mobile:standard", None, true).status(),
-            StatusCode::FORBIDDEN
-        );
+        for id in ["r1", "r2", "r3"] {
+            let (status, body) = call(
+                &db, Method::POST, "/personal-assist/signals", None,
+                json!({"accountId": "acct-a", "requestId": id, "taskKind": "personal_reply", "outcome": "succeeded"}),
+            ).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(body["error"]["code"], "method_not_allowed");
+            assert_eq!(
+                evaluate(&db, "acct-a", "dev-1", id).await["reason"],
+                "unknown_request"
+            );
+        }
         assert_eq!(total_rows(&db), 0);
     }
 
@@ -1421,17 +1519,22 @@ mod tests {
     async fn feedback_on_expired_unshown_reservation_returns_410_and_keeps_cap_free() {
         let db = test_db();
         let past = now_ms() - af_desk_db::personal_assist::EXPOSURE_LEASE_MS - 60_000;
-        for id in ["r1", "r2", "r3"] {
-            db.record_personal_assist_signal("acct-a", id, "personal_reply", "succeeded", past)
-                .expect("seed");
+        for id in ["r1", "r2"] {
+            record_success(&db, "acct-a", id).await;
         }
+        let request = record_success(&db, "acct-a", "r3").await;
         let stale = match db
-            .evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", past)
+            .evaluate_and_claim_reply_style("acct-a", "dev-1", &request, now_ms())
             .expect("claim")
         {
             SuggestionDecision::Show { suggestion, .. } => suggestion,
             SuggestionDecision::Quiet { reason } => panic!("expected show, got {reason}"),
         };
+        db.with_conn(|conn|{
+            conn.execute("UPDATE personal_assist_exposures SET claimed_at_ms=?1,lease_expires_at_ms=?2 WHERE suggestion_id=?3",
+                (past,past+af_desk_db::personal_assist::EXPOSURE_LEASE_MS,&stale.suggestion_id))?;
+            Ok(())
+        }).unwrap();
         for action in ["dismiss", "opt_out"] {
             let (status, body) = call(
                 &db,
@@ -1458,8 +1561,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["preferences"]["optedOut"], false);
         assert_eq!(body["preferences"]["snoozedUntilMs"], Value::Null);
-        record_success(&db, "acct-a", "r4").await;
-        let next = evaluate(&db, "acct-a", "dev-1", "r4").await;
+        let r4 = record_success(&db, "acct-a", "r4").await;
+        let next = evaluate(&db, "acct-a", "dev-1", &r4).await;
         assert_eq!(next["decision"], "show", "{next}");
     }
 }

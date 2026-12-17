@@ -473,8 +473,9 @@ impl ServerState {
                     }
                 }
                 let migrations_dir = config.migrations_dir.clone();
-                let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
+                let mut opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
+                    opened.start_personal_drafts();
                     opened.recover_pm_swarm_slices_on_restart()?;
                     if config.host_mode == HostMode::Normal {
                         crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
@@ -3112,43 +3113,37 @@ async fn handle_http_request(
         && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")
         && crate::routes_personal_assist::is_personal_assist_path(relative)
     {
-        let response = match crate::routes_personal_assist::reply_style_state() {
-            crate::capability::State::Unavailable(reason) => {
-                Some(crate::capability::unavailable_response(
-                    crate::capability::Capability::PersonalAssistReplyStyle,
-                    reason,
-                    csp_host,
-                    skip_csp,
-                ))
-            }
-            crate::capability::State::Available
-                if parts.method == Method::POST
-                    && relative.trim_end_matches('/') == "/personal-assist/signals" =>
-            {
-                Some(crate::routes_personal_assist::retired_signal(
-                    &auth_parts.actor,
-                    csp_host,
-                    skip_csp,
-                ))
-            }
-            crate::capability::State::Available => {
-                let grant = crate::personal_access::capture(
-                    db,
-                    &state.batch2_state,
-                    &ingress_mode,
-                    &auth_parts.actor,
-                    bearer_token(&parts),
-                );
-                crate::personal_access::admit(
-                    grant,
-                    &mut parts,
-                    relative,
-                    !body.is_end_stream(),
-                    csp_host,
-                    skip_csp,
-                )
-            }
+        let req = crate::routes_personal_assist::PersonalAssistRequest {
+            db,
+            actor: &auth_parts.actor,
+            raw_query: parts.uri.query(),
+            body: &[],
+            csp_host,
+            skip_csp,
         };
+        let response = crate::routes_personal_assist::before_body(
+            &parts.method,
+            relative,
+            &req,
+            crate::routes_personal_assist::reply_style_state(),
+        )
+        .or_else(|| {
+            let grant = crate::personal_access::capture(
+                db,
+                &state.batch2_state,
+                &ingress_mode,
+                &auth_parts.actor,
+                bearer_token(&parts),
+            );
+            crate::personal_access::admit(
+                grant,
+                &mut parts,
+                relative,
+                !body.is_end_stream(),
+                csp_host,
+                skip_csp,
+            )
+        });
         if let Some(mut response) = response {
             response.headers_mut().insert(
                 http::header::CACHE_CONTROL,

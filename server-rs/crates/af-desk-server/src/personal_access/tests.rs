@@ -377,3 +377,254 @@ fn personal_access_local_connections_do_not_share_draft_session_ids() {
     assert_eq!(first.2, second.2);
     assert_eq!(first.3, second.3);
 }
+
+#[tokio::test]
+async fn personal_access_revoke_during_draft_suppresses_result_and_signal() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    let id = &phone.session_id;
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let mobile = || DraftGrant {
+        grant: capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token),
+        )
+        .unwrap(),
+        capability: || State::Available,
+    };
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: "mobile:standard",
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let original = mobile();
+    let draft = crate::personal_drafts::submit(&req, original.clone(), {
+        let owner = owner.clone();
+        let id = id.clone();
+        move |_, _, _, _| {
+            assert!(!owner.decision(&id, Some(false)).unwrap());
+            af_desk_db::personal_drafts::DraftCompletion::Success("discarded".into())
+        }
+    })
+    .await;
+    assert_eq!(draft.status(), StatusCode::FORBIDDEN);
+    assert!(owner.decision(id, Some(true)).unwrap());
+    let retry =
+        crate::personal_drafts::submit(&req, mobile(), |_, _, _, _| panic!("unexpected retry"))
+            .await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    assert!(state.revoke_device(id));
+    let expired =
+        crate::personal_drafts::submit(&req, original, |_, _, _, _| panic!("expired device")).await;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+    let counts=db.with_conn(|c|Ok(c.query_row(
+       "SELECT count(draft),count(input_mac),(SELECT COUNT(*) FROM personal_assist_signals) FROM personal_reply_drafts",[],
+       |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+    )?)).unwrap();
+    assert_eq!(counts, (0, 0, 0));
+}
+
+async fn personal_assist_http(
+    listener: tokio::net::TcpListener,
+    db: Arc<DeskDb>,
+    mut grant: PersonalAssistGrant,
+    capability: State,
+    actor: &'static str,
+) {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    let (stream, _) = listener.accept().await.unwrap();
+    grant.connection = Some(PersonalConnection(Uuid::new_v4()));
+    let service = hyper::service::service_fn(move |wire: hyper::Request<hyper::body::Incoming>| {
+        let db = Arc::clone(&db);
+        let grant = grant.clone();
+        async move {
+            let (parts, body) = wire.into_parts();
+            let path = parts.uri.path().strip_prefix("/api").unwrap();
+            let mut req = PersonalAssistRequest {
+                db: &db,
+                actor,
+                body: &[],
+                raw_query: parts.uri.query(),
+                csp_host: None,
+                skip_csp: true,
+            };
+            if let Some(mut rejection) =
+                crate::routes_personal_assist::before_body(&parts.method, path, &req, capability)
+            {
+                rejection
+                    .headers_mut()
+                    .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                return Ok::<_, std::convert::Infallible>(rejection);
+            }
+            let value = body.collect().await.unwrap().to_bytes();
+            req.body = &value;
+            let response = if path == "/personal-assist/drafts" {
+                let access = DraftGrant {
+                    grant,
+                    capability: || State::Available,
+                };
+                crate::personal_drafts::submit(&req, access, |_, _, _, _| {
+                    af_desk_db::personal_drafts::DraftCompletion::Success("답장".into())
+                })
+                .await
+            } else {
+                handle_with_state(&parts.method, path, &req, capability, Some(Ok(grant)))
+                    .await
+                    .unwrap()
+            };
+            Ok(response)
+        }
+    });
+    hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn personal_access_http_signal_rejected_before_body_without_writes() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+    let (db, b2, owner) = setup();
+    let phone = pair(&b2, "mobile:standard");
+    assert!(owner.decision(&phone.session_id, Some(true)).unwrap());
+    let mobile = capture(
+        &db,
+        &b2,
+        &IngressMode::Local,
+        "mobile:standard",
+        Some(&phone.session_token),
+    )
+    .unwrap();
+    let changes = || db.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    let start = changes();
+    for (state, grant, actor, expected) in [
+        (
+            State::Unavailable(crate::capability::Reason::Disabled),
+            owner.clone(),
+            LOCAL,
+            503,
+        ),
+        (State::Available, mobile, "mobile:standard", 403),
+        (State::Available, owner, LOCAL, 405),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = tokio::spawn(personal_assist_http(
+            listener,
+            db.clone(),
+            grant,
+            state,
+            actor,
+        ));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /api/personal-assist/signals HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 2048\r\nExpect: 100-continue\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut headers = String::new();
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let n = stream.read_line(&mut headers).await.unwrap();
+                assert_ne!(n, 0);
+                if headers.ends_with("\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("read request body before rejecting");
+        assert!(
+            headers.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{headers}"
+        );
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains("cache-control: no-store"));
+        let allow = headers
+            .lines()
+            .find_map(|h| h.strip_prefix("allow:"))
+            .map(str::trim);
+        assert_eq!(allow, (expected == 405).then_some(""));
+        drop(stream);
+        service.await.unwrap();
+        assert_eq!(changes(), start);
+    }
+}
+
+#[tokio::test]
+async fn personal_access_http_drafts_only_new_successes_advance_the_suggestion() {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    async fn post(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let req = hyper::Request::post(format!("/api/personal-assist/{path}"))
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = sender.send_request(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    let (db, _b2, owner) = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let identity = owner.context.clone();
+    let service = tokio::spawn(personal_assist_http(
+        listener,
+        db.clone(),
+        owner,
+        State::Available,
+        LOCAL,
+    ));
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let connection = tokio::spawn(conn);
+    for expected in ["none", "none", "show"] {
+        let request = json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"hello"});
+        let result = post(&mut sender, "drafts", request.clone()).await;
+        assert_eq!(post(&mut sender, "drafts", request).await, result);
+        let evaluation=post(&mut sender,"suggestions/evaluate",json!({
+           "accountId":identity.account_id, "deviceId":identity.device_id,"requestId":result["requestId"]
+        })).await;
+        assert_eq!(evaluation["decision"], expected);
+    }
+    drop(sender);
+    connection.await.unwrap().unwrap();
+    service.await.unwrap();
+    let counts = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*),(SELECT COUNT(*) FROM personal_assist_server_receipts),
+        (SELECT COUNT(*) FROM personal_assist_exposures) FROM personal_assist_signals",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counts, (3, 3, 1));
+}
