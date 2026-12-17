@@ -136,7 +136,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
     const section = page.getByTestId("provider-accounts-section");
     await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
-    const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+    const bundle = section.getByRole("button", { name: /^서비스별 남은 한도 · Codex/ });
     const summary = rail.getByRole("button", { name: /검증 계정/ });
     await expect(summary).toBeInViewport();
     await expect(links.getByRole("link")).toHaveCount(6);
@@ -227,7 +227,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       await back.press("Enter");
       await picker.locator('[data-section="providers"]').click();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
-      const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+      const bundle = section.getByRole("button", { name: /^서비스별 남은 한도 · Codex/ });
       await bundle.click();
       await expect(page.getByRole("dialog").last()).toBeVisible();
       await page.keyboard.press("Escape");
