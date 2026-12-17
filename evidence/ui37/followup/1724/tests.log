@@ -1,0 +1,116 @@
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testChannelDetectionPrioritizesDebugOverSandboxReceipt]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testChannelGuidanceContainsNoArbitraryUrlsOrAutoInstallClaims]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testCommonComposerActionRowKeepsSelectionByToolsAcrossWidths]' passed (0.660 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testCompactRoomPromptKeepsRunningModeAndPrioritizesOwnerQuestion]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testComposerFallbackKeepsExactLineHeights]' passed (0.004 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testComposerGrowsCompleteLinesWithinAvailableHeight]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testComposerModelChipUsesResolvedLabelOrIDWithoutInventingASelection]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testComposerToolGroupsKeepEveryAvailableActionExactlyOnce]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testContextKeyKeepsRoomBotAndConversationWithSameIdentifierSeparate]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testContextUsageSeparatesUnknownAndObservedZero]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testLiveAfDeskServerReplySendReentryAndUpdateMenuBoundary]' passed (0.568 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testModelSheetRetainsEffortChoicesWithOrWithoutStandaloneChip]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testPendingContractCheckerNeverFakesLatestOrExampleVersion]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testReducerBlocksDuplicateChecksDropsLateAndNonCheckingResponsesAndRejectsTargetMismatch]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testReducerSeparatesLastSuccessFromFailureAndScopesDeferralToVersionAndBuild]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testRoomComposerAlignsToolsReplyTargetAndSendWithVoiceInMenu]' passed (0.114 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testRoomOfflineConnectionErrorClassificationAndReplyTargetContextLabels]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testRoomOfflineReconnectSingleButtonSpansFullWidthAndConnectionCircleIs44pt]' passed (0.065 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testSemanticVersionComparatorRejectsEmptySegmentsAndOrdersSemVerPrerelease]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes]' passed (0.003 seconds).
+Test Case '-[AgentFlowKitTests.AppUpdateAndComposerTests testUpdateViewsAndComposerLayoutMeasureCleanlyAcrossThemes]' passed (0.298 seconds).
+	 Executed 21 tests, with 0 failures (0 unexpected) in 1.715 (1.717) seconds
+Test Case '-[AgentFlowKitTests.E810MobileTokensAndShellTests testCommonShellComponentsMeasureAgainstE810MobileDimensions]' passed (0.013 seconds).
+Test Case '-[AgentFlowKitTests.E810MobileTokensAndShellTests testE810RadiusAndLayoutShellConstants]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.E810MobileTokensAndShellTests testMobileShellGeometryAtCompactAndRegularWidths]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.E810MobileTokensAndShellTests testPaletteMatchesSharedMobileTokens]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.E810MobileTokensAndShellTests testStartHeadingScalesAfterClampingAtBothViewportLimits]' passed (0.000 seconds).
+	 Executed 5 tests, with 0 failures (0 unexpected) in 0.014 (0.014) seconds
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testBriefingSyncLoopPollsFastWhileAwaitingAndSlowWhenIdle]' passed (0.023 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testComposerCandidatePanelBoundsInBothThemes]' passed (0.024 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testComposerStateHelperAndQuickActions]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testConnectionPillStatesAndIdleBannerVisibility]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testEditingToALongerSlugDropsTheStalePickedBot]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeGreetingCoversAllHoursInKorean]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeMentionFiltersByServerStateAndUniqueSlugBeforeSearching]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeMentionFollowsSessionBoundariesAndPreservesPrefix]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeMentionOnlyUpdatesDraftUntilExplicitSendAndPreservesProject]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeMentionRechecksIdentityBeforeSendAcrossDraftEditsAndProjectChanges]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeProjectDirectiveParserMatchesWebRules]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeShellViewsConstructCleanly]' passed (0.747 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testHomeTargetShowsOnlySelectedProjectOrReselectionAndPreservesMentionDraft]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testLateBotRepliesRequireTheSameConnection]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testOrchestratorReducerHomeProjectTargetAndConfirmSingleFlight]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testOrchestratorReducerLoadsRealSessionReconcilesPendingAndNeverFakesReply]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testQuickAccessItemsCoverAllDestinationsAndBadges]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.HomeShellUiTests testRootShellTabBarAutoHidesOnKeyboardAndBotThread]' passed (0.000 seconds).
+	 Executed 18 tests, with 0 failures (0 unexpected) in 0.797 (0.798) seconds
+Test Case '-[AgentFlowKitTests.MobileDesignTests testBoardCardMetaLineShowsTtlBiometricWaitAndRetryTime]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testBoardReducerOrdersCardsCountsHumanAttentionAndHidesEmptyChips]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testBotTabTracksTabletWindowWidthAndNeverAppearsOnPhone]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testCardStateAndWaitingLabelsFollowCopyGuide]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testDesignV2PaletteTokensAndWcagBadgeTextFallback]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testEveryStateKindAndTabHasADrawableGlyph]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testEvidenceReducerLoadsOnlyForAfRunsAndNeverMarksVerifiedEarly]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testFaceIdReasonNamesTheAmountWhenTheServerRecordedOne]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testGenUiActivityMapsToBlockAndOtherActivitiesAreIgnored]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testGenUiSubmissionIsAcceptedOnlyWhenServerReturnsApproval]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testHaltStatusIsUnknownUntilServerAnswers]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testHostCheckFetchesEnvironmentAndDeviceListCarriesScopeAndPush]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testMainTabBarExposesThreeDestinationsAndKeepsBotsAsDrawerRoute]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testNotificationsReducerTracksReadStateLocallyAndHidesEmptyFilters]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testPairingComparisonCodeComesFromDesktopSasFormula]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testPairingFailureReasonsMapToDesignCopy]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testQuietHoursWrapsPastMidnightAndRespectsToggle]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testResultCodeLegendCoversEveryAfExitCode]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testServerGenUiSnapshotMapsBlockIdStatusAndRequiredFields]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testSvgPathParserHandlesLinesCurvesArcsAndClose]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileDesignTests testUsageFormatGroupsThousandsAndRoundsCents]' passed (0.000 seconds).
+	 Executed 21 tests, with 0 failures (0 unexpected) in 0.004 (0.005) seconds
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testBotChatRevisionIncrementsAcrossPhases]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testBotLiveStreamViewModelSubscribesToWsProgressEventsAndRejectsLateHeartbeats]' passed (0.395 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testChatFollowWhileReadingAndReturningToBottom]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testComposerModelFormattersGroupProvidersAndResolveEffortLabels]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testDeleteBotRepositoryAndReducerCleanupAndReadonlyGuard]' passed (0.002 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testExecutionModeDecodingAcrossBotListDetailAndTemplates]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testFetchBotMessagesErrorPreservesExistingThreadAndMonotonicRevisionMerge]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testLateProgressHeartbeatsAreStrictlyRejectedAfterCompletionAndFailure]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testPersistedToolEventsAndLegacyToolCallsDecodeNormalizeDedupAndFilterOnBotChatAndRoomMessages]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testProgressHeartbeatsRefreshLivenessAndPreventFalseStallOnLongRuns]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testRoomAndCatalogViewsConstructCleanly]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testRoomDetailReducerHandlesLiveWsEventsFollowUpsAndRejectsLateRoomProgress]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testRoomDtoDecodesCanonicalContractLegacyAliasesAndUnknownMode]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testRoomRepositoryCreatePatchMessageAndStopContracts]' passed (0.004 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testToolActivityStripAndViewsConstructCleanlyWithPersistedActivities]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testUnifiedChatComposerAndModelPickerConstructCleanlyAcrossTargets]' passed (0.028 seconds).
+Test Case '-[AgentFlowKitTests.MobileParityV024Tests testWritingTemplateFromServerCatalogMapsBothSkillsOnce]' passed (0.002 seconds).
+	 Executed 17 tests, with 0 failures (0 unexpected) in 0.438 (0.439) seconds
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testActiveMemberReplyTargetValidationAndReplyButtonGuard]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testAttachmentDraftPreservationSendFailedRestoreAndLateMessageSentSafety]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testCompletedRoomRefreshPreservesDraftAndRejectsStaleTurns]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testDecodesWorkspaceLabelDurationMsDelegatedAfRunIdAndBotWriteMode]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testFetchRoomMessagesPageQueryParamsAndDecoding]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testHaltedDraftRequiresVersionedResumeAndSurvivesAnotherDeviceWinning]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testNarrowComposerStopModeAndRunningRoomLayoutSizeThatFits]' passed (0.445 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testNarrowWidthRoomComposerAndRoomDetailViewMeasureWithoutOverflow]' passed (0.029 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testOwnerMentionsNeverBecomeBotHandoffs]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testPagingWindowPreservedAcrossSendCommitAndStaleLoadOlderToken]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testProjectSessionInterruptReducerAndRepositoryEndpoint]' passed (0.002 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRealtimeRoomMessagePreservesDurationMsThroughMergePolicy]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testReducerPreservesPerRoomDraftAndReplyTargetAcrossSwitchesAndClearsOnSend]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testReducerReplyTargetTransitionsAndDelegatedAfCommit]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testReducerRoomPagingBoundsInitialHistoryAndDeduplicatesPrependedMessages]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRemainingBudgetClampsAtZero]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRepositorySendsReplyTargetPayloadAcrossBotAllAndAuto]' passed (0.008 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRoomCopyTargetFitsSharedControlSize]' passed (0.002 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRoomDetailStoreForwardsReplyTargetToRepository]' passed (0.001 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testRoomReplyTargetPayloadEncodingForBotAllAndAuto]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testStaleRoomGuardsAndPerRoomInFlightTrackingPreventCrossContamination]' passed (0.000 seconds).
+Test Case '-[AgentFlowKitTests.RoomReplyTargetAndDelegationTests testUnifiedChatComposerShowsStopButtonOnlyWhenRunningWithEmptyDraftAndAttachments]' passed (0.000 seconds).
+	 Executed 22 tests, with 0 failures (0 unexpected) in 0.492 (0.494) seconds
+	 Executed 104 tests, with 0 failures (0 unexpected) in 3.461 (3.467) seconds
+	 Executed 104 tests, with 0 failures (0 unexpected) in 3.461 (3.468) seconds
+COMPOSER_LINES_MEASURE h1=24.0 h2=48.0 h3=72.0 h4=96.0 h5=96.0
+IOS_LAYOUT_MEASURE scheme=light stopComposer=375.0x147.0 steerComposer=375.0x147.0 stoppingComposer=375.0x147.0 stopBtn=44x44 botStopComposer=375.0x123.0 runningRoom=375.0x700.0 botThread=375.0x700.0
+IOS_LAYOUT_MEASURE scheme=dark stopComposer=375.0x147.0 steerComposer=375.0x147.0 stoppingComposer=375.0x147.0 stopBtn=44x44 botStopComposer=375.0x123.0 runningRoom=375.0x700.0 botThread=375.0x700.0
+{"event": "af-dev-check", "timestamp": 1797487522, "task": "ios", "lane": "client", "cached": false, "shared": true, "pressure": 1, "exit": 0, "wait_s": 295.976, "run_s": 16.193, "cpu_s": 26.774, "max_rss_bytes": 762757120}

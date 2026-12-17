@@ -1,0 +1,101 @@
+﻿테마,표시,상태,요소,x,y,폭,높이
+light,시안,기본,mh-hamburger,12,4,44,44
+light,시안,기본,mh-project,64,4,262,44
+light,시안,기본,round device live,334,4,44,44
+light,시안,기본,composer af-box af-entry mh-box,13,649.2,364,111
+light,시안,기본,mh-add,22,707.2,44,44
+light,시안,기본,modelToggle mh-model,74,707.2,147.09,44
+light,시안,기본,send mh-go,324,707.2,44,44
+light,시안,TOOLROWS1710,내 봇과 그룹,126.09,267.58,137.8,44
+light,시안,TOOLROWS1710,파일 추가,17,298,356,44
+light,시안,TOOLROWS1710,봇 · 파일 멘션,17,350,356,44
+light,시안,TOOLROWS1710,스킬 호출,17,402,356,44
+light,시안,TOOLROWS1710,음성 입력,17,454,356,44
+light,시안,TOOLROWS1710,내 봇과 그룹,17,523,356,44
+light,시안,TOOLROWS1710,프로젝트에서 시작,17,575,356,44
+light,normal,HEADER1724,메뉴,12.0,51.0,44.0,44.0
+light,normal,HEADER1724,프로젝트 선택,64.0,51.0,262.0,44.0
+light,normal,HEADER1724,기기 상태,334.0,51.0,44.0,44.0
+light,normal,FIELD1724,텍스트 필드,26.0,634.67,338.0,24.0
+light,normal,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+light,normal,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+light,normal,ACTIONS1710,모델,74.0,672.67,102.0,44.0
+light,normal,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+light,normal,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+light,normal,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+light,normal,DRAFT1710,모델,74.0,454.67,102.0,44.0
+light,normal,DRAFT1710,전송,324.0,454.67,44.0,44.0
+light,normal,TOOLROWS1710,파일 추가,17.59,298.65,354.82,46.03
+light,normal,TOOLROWS1710,봇 멘션,17.59,348.52,354.82,46.03
+light,normal,TOOLROWS1710,사진 선택,17.59,398.39,354.82,46.03
+light,normal,TOOLROWS1710,음성 입력,17.59,448.25,354.82,46.03
+light,normal,TOOLROWS1710,내 봇과 그룹,17.59,514.42,354.82,46.03
+light,normal,TOOLROWS1710,프로젝트에서 시작,17.59,564.29,354.82,46.03
+light,ax,HEADER1724,메뉴,12.0,51.0,44.0,44.0
+light,ax,HEADER1724,프로젝트 선택,64.0,51.0,262.0,44.0
+light,ax,HEADER1724,기기 상태,334.0,51.0,44.0,44.0
+light,ax,FIELD1724,텍스트 필드,26.0,602.0,338.0,68.0
+light,ax,ACTIONS1710,입력창,13.0,594.0,364.0,132.0
+light,ax,ACTIONS1710,입력 도구,22.0,674.0,44.0,44.0
+light,ax,ACTIONS1710,모델,74.0,674.0,44.0,44.0
+light,ax,ACTIONS1710,전송,324.0,674.0,44.0,44.0
+light,ax,DRAFT1710,입력창,13.0,376.0,364.0,132.0
+light,ax,DRAFT1710,입력 도구,22.0,456.0,44.0,44.0
+light,ax,DRAFT1710,모델,74.0,456.0,44.0,44.0
+light,ax,DRAFT1710,전송,324.0,456.0,44.0,44.0
+light,ax,TOOLROWS1710,파일 추가,17.59,304.41,354.82,56.26
+light,ax,TOOLROWS1710,봇 멘션,17.59,364.5,354.82,56.26
+light,ax,TOOLROWS1710,사진 선택,17.59,424.6,354.82,56.26
+light,ax,TOOLROWS1710,음성 입력,17.59,484.7,354.82,56.26
+light,ax,TOOLROWS1710,내 봇과 그룹,17.59,561.09,354.82,56.26
+light,ax,TOOLROWS1710,프로젝트에서 시작,17.59,621.19,354.82,56.26
+dark,시안,기본,mh-hamburger,12,4,44,44
+dark,시안,기본,mh-project,64,4,262,44
+dark,시안,기본,round device live,334,4,44,44
+dark,시안,기본,composer af-box af-entry mh-box,13,649.2,364,111
+dark,시안,기본,mh-add,22,707.2,44,44
+dark,시안,기본,modelToggle mh-model,74,707.2,147.09,44
+dark,시안,기본,send mh-go,324,707.2,44,44
+dark,시안,TOOLROWS1710,내 봇과 그룹,126.09,267.58,137.8,44
+dark,시안,TOOLROWS1710,파일 추가,17,298,356,44
+dark,시안,TOOLROWS1710,봇 · 파일 멘션,17,350,356,44
+dark,시안,TOOLROWS1710,스킬 호출,17,402,356,44
+dark,시안,TOOLROWS1710,음성 입력,17,454,356,44
+dark,시안,TOOLROWS1710,내 봇과 그룹,17,523,356,44
+dark,시안,TOOLROWS1710,프로젝트에서 시작,17,575,356,44
+dark,normal,HEADER1724,메뉴,12.0,51.0,44.0,44.0
+dark,normal,HEADER1724,프로젝트 선택,64.0,51.0,262.0,44.0
+dark,normal,HEADER1724,기기 상태,334.0,51.0,44.0,44.0
+dark,normal,FIELD1724,텍스트 필드,26.0,634.67,338.0,24.0
+dark,normal,ACTIONS1710,입력창,13.0,615.0,364.0,111.0
+dark,normal,ACTIONS1710,입력 도구,22.0,672.67,44.0,44.0
+dark,normal,ACTIONS1710,모델,74.0,672.67,102.0,44.0
+dark,normal,ACTIONS1710,전송,324.0,672.67,44.0,44.0
+dark,normal,DRAFT1710,입력창,13.0,397.0,364.0,111.0
+dark,normal,DRAFT1710,입력 도구,22.0,454.67,44.0,44.0
+dark,normal,DRAFT1710,모델,74.0,454.67,102.0,44.0
+dark,normal,DRAFT1710,전송,324.0,454.67,44.0,44.0
+dark,normal,TOOLROWS1710,파일 추가,17.59,298.65,354.82,46.03
+dark,normal,TOOLROWS1710,봇 멘션,17.59,348.52,354.82,46.03
+dark,normal,TOOLROWS1710,사진 선택,17.59,398.39,354.82,46.03
+dark,normal,TOOLROWS1710,음성 입력,17.59,448.25,354.82,46.03
+dark,normal,TOOLROWS1710,내 봇과 그룹,17.59,514.42,354.82,46.03
+dark,normal,TOOLROWS1710,프로젝트에서 시작,17.59,564.29,354.82,46.03
+dark,ax,HEADER1724,메뉴,12.0,51.0,44.0,44.0
+dark,ax,HEADER1724,프로젝트 선택,64.0,51.0,262.0,44.0
+dark,ax,HEADER1724,기기 상태,334.0,51.0,44.0,44.0
+dark,ax,FIELD1724,텍스트 필드,26.0,602.0,338.0,68.0
+dark,ax,ACTIONS1710,입력창,13.0,594.0,364.0,132.0
+dark,ax,ACTIONS1710,입력 도구,22.0,674.0,44.0,44.0
+dark,ax,ACTIONS1710,모델,74.0,674.0,44.0,44.0
+dark,ax,ACTIONS1710,전송,324.0,674.0,44.0,44.0
+dark,ax,DRAFT1710,입력창,13.0,376.0,364.0,132.0
+dark,ax,DRAFT1710,입력 도구,22.0,456.0,44.0,44.0
+dark,ax,DRAFT1710,모델,74.0,456.0,44.0,44.0
+dark,ax,DRAFT1710,전송,324.0,456.0,44.0,44.0
+dark,ax,TOOLROWS1710,파일 추가,17.59,304.41,354.82,56.26
+dark,ax,TOOLROWS1710,봇 멘션,17.59,364.5,354.82,56.26
+dark,ax,TOOLROWS1710,사진 선택,17.59,424.6,354.82,56.26
+dark,ax,TOOLROWS1710,음성 입력,17.59,484.7,354.82,56.26
+dark,ax,TOOLROWS1710,내 봇과 그룹,17.59,561.09,354.82,56.26
+dark,ax,TOOLROWS1710,프로젝트에서 시작,17.59,621.19,354.82,56.26
