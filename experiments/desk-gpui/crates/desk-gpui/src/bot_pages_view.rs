@@ -1,0 +1,464 @@
+use super::*;
+use crate::ui_components::render_secondary_button;
+use desk_protocol::bot_pages::{PageCard, PageView};
+
+pub(super) type PageHandler = Arc<dyn Fn(String, Option<String>, u64) + Send + Sync>;
+
+pub(super) struct Viewer {
+    pub(super) serial: u64,
+    pub(super) page_id: Option<String>,
+    pub(super) result: Option<PageView>,
+    timer: Option<gpui::Task<()>>,
+}
+
+impl Viewer {
+    fn remaining(&self) -> Option<Duration> {
+        match &self.result {
+            Some(PageView::Preview(data)) => data.remaining(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn expire(&mut self) {
+        if self.remaining() == Some(Duration::ZERO) {
+            self.result = Some(PageView::Expired);
+            self.timer = None;
+        }
+    }
+}
+
+impl BotsPane {
+    pub(super) fn open_pages(&mut self, page_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(bot) = self.selected_bot_id().map(str::to_owned) else {
+            return;
+        };
+        if self.active_room_id().is_some() || self.scope_is_unverified() || !self.connected {
+            return;
+        }
+        let Some(load) = self.on_pages.as_ref() else {
+            return;
+        };
+        self.page_serial = self.page_serial.wrapping_add(1);
+        self.page_viewer = Some(Viewer {
+            serial: self.page_serial,
+            page_id: page_id.clone(),
+            result: None,
+            timer: None,
+        });
+        load(bot, page_id, self.page_serial);
+        cx.notify();
+    }
+
+    pub(crate) fn receive_pages(
+        &mut self,
+        bot: &str,
+        serial: u64,
+        result: PageView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_bot_id() != Some(bot)
+            || self.active_room_id().is_some()
+            || self.scope_is_unverified()
+            || !self.connected
+        {
+            return;
+        }
+        let Some(viewer) = self.page_viewer.as_mut().filter(|s| s.serial == serial) else {
+            return;
+        };
+        viewer.result = Some(result);
+        viewer.expire();
+        if let Some(mut remaining) = viewer.remaining() {
+            viewer.timer = Some(cx.spawn(async move |pane, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(remaining.min(Duration::from_secs(1)))
+                        .await;
+                    let next = pane
+                        .update(cx, |pane, cx| {
+                            let current =
+                                pane.page_viewer.as_ref().filter(|v| v.serial == serial)?;
+                            cx.notify();
+                            current.remaining()
+                        })
+                        .ok()
+                        .flatten();
+                    match next {
+                        Some(n) if !n.is_zero() => remaining = n,
+                        _ => break,
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_pages(
+        &self,
+        view: &Viewer,
+        p: &ThemePalette,
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::S4U))
+            .p(px(space::S5U))
+            .rounded(px(radius::LG))
+            .bg(rgb(p.surface_card))
+            .border_1()
+            .border_color(rgba(p.line))
+            .text_size(px(type_scale::BODY))
+            .text_color(rgb(p.fg));
+        let mut heading = "저장 자료";
+        let mut badge = None;
+        let close = render_secondary_button("pages-close", "미리보기 닫기", p).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.page_viewer = None;
+                cx.notify();
+            }),
+        );
+        let mut actions = render_wrap_row().w_auto().max_w_full();
+        if view.page_id.is_some() {
+            actions = actions.child(
+                render_secondary_button("pages-back", "자료 목록", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_pages(None, cx))),
+            );
+        }
+        actions = actions.child(close);
+        match &view.result {
+            None => {
+                heading = "불러오는 중";
+                badge = Some("loading".to_owned());
+                body = body.child("저장된 미리보기를 확인하는 중…").child(actions);
+            }
+            Some(PageView::Library(items)) => {
+                body = body.child(actions);
+                if items.is_empty() {
+                    body = body.child("아직 표시할 내용이 없습니다.");
+                }
+                for (i, (id, label)) in items.iter().enumerate() {
+                    let id = id.to_owned();
+                    body = body.child(
+                        div()
+                            .id(("pages-item", i))
+                            .flex_shrink_0()
+                            .p(px(space::S3U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(p.s2))
+                            .hover(|s| s.bg(rgb(p.s3)))
+                            .cursor_pointer()
+                            .child(label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_pages(Some(id.clone()), cx)
+                            })),
+                    );
+                }
+            }
+            Some(PageView::Expired | PageView::Failed(_)) => {
+                let expired = matches!(view.result, Some(PageView::Expired));
+                let text = match &view.result {
+                    Some(PageView::Expired) => "표시 유효 시간이 지났습니다.".to_owned(),
+                    Some(PageView::Failed(Some(410))) => {
+                        "자료가 만료되거나 철회되었습니다 (HTTP 410).".to_owned()
+                    }
+                    Some(PageView::Failed(Some(status))) => {
+                        format!("미리보기를 열 수 없습니다 (HTTP {status}).")
+                    }
+                    _ => "자료 내용과 연결 상태를 확인해 주세요.".to_owned(),
+                };
+                heading = if expired {
+                    "미리보기 만료"
+                } else {
+                    "표시 차단 · 오류"
+                };
+                let id = view.page_id.clone();
+                let color = if expired { p.needs } else { p.failed };
+                badge = Some(if expired {
+                    "expired".to_owned()
+                } else {
+                    "error".to_owned()
+                });
+                body = body
+                    .child(
+                        div()
+                            .bg(p.tint_bg(color))
+                            .rounded(px(radius::LG))
+                            .p(px(space::S3U))
+                            .text_color(rgb(color))
+                            .child(text),
+                    )
+                    .child(actions.child(
+                        render_secondary_button("pages-retry", "다시 시도", p).on_click(
+                            cx.listener(move |this, _, _, cx| this.open_pages(id.clone(), cx)),
+                        ),
+                    ));
+            }
+            Some(PageView::Preview(preview)) => {
+                heading = "StoredPage · 저장 대시보드 블록 뷰";
+                badge = Some(preview.source_kind.clone());
+                let mut meta = format!(
+                    "{} · 버전 v{} · 읽기 전용",
+                    self.active_bot_title().unwrap_or_default(),
+                    preview.version
+                );
+                if let Some(remaining) = preview.remaining() {
+                    let secs = remaining.as_secs();
+                    meta.push_str(&format!(" · 잔여 유효 {}분 {}초", secs / 60, secs % 60));
+                    actions = actions.child(page_badge("로컬 만료 감시".to_owned(), p.done, p));
+                }
+                body = body.child(
+                    render_wrap_row_between()
+                        .child(
+                            render_fill_column_sm()
+                                .min_w(px(dim::legacy::D200))
+                                .max_w_full()
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::TITLE))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(preview.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .text_color(rgb(p.fg2))
+                                        .child(meta),
+                                ),
+                        )
+                        .child(actions),
+                );
+                if !preview.content.is_empty() {
+                    body = body.child(preview.content.clone());
+                }
+                if preview.cards.is_empty() && preview.content.is_empty() {
+                    body = body.child("아직 표시할 내용이 없습니다.");
+                }
+                for pair in preview
+                    .cards
+                    .chunk_by(|a, b| a.kind != "DataTable" && b.kind != "DataTable")
+                {
+                    for group in pair.chunks(if wide && pair[0].kind != "DataTable" {
+                        2
+                    } else {
+                        1
+                    }) {
+                        body = body.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_shrink_0()
+                                .gap(px(space::S3U))
+                                .children(group.iter().map(|c| render_card(c, p))),
+                        );
+                    }
+                }
+            }
+        }
+        let title = render_wrap_row_between()
+            .text_size(px(type_scale::H2))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(p.fg))
+            .child(heading)
+            .when_some(badge, |d, t| d.child(page_badge(t, p.running, p)));
+        div().size_full().child(
+            div()
+                .id(("pages-scroll", view.serial as usize))
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S5U))
+                        .py(px(space::S6U))
+                        .px(px(if wide {
+                            space::S8U + space::S1U
+                        } else {
+                            space::S4U
+                        }))
+                        .child(title)
+                        .child(body),
+                ),
+        )
+    }
+}
+
+fn page_badge(label: String, color: u32, p: &ThemePalette) -> gpui::Div {
+    div()
+        .text_size(px(type_scale::XS2))
+        .font_weight(FontWeight::SEMIBOLD)
+        .rounded_full()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .text_color(rgb(color))
+        .bg(p.tint_bg(color))
+        .child(label)
+}
+
+fn render_card(card: &PageCard, p: &ThemePalette) -> gpui::Div {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(space::S2U))
+        .p(px(space::S3U))
+        .rounded(px(radius::LG))
+        .bg(rgb(p.bg))
+        .border_1()
+        .border_color(rgba(p.line))
+        .child(
+            render_wrap_row_between()
+                .font_weight(FontWeight::BOLD)
+                .child(card.title.clone())
+                .child(page_badge(card.kind.clone(), p.fg2, p)),
+        );
+    match card.kind.as_str() {
+        "SvgChart" => {
+            let max = card
+                .rows
+                .iter()
+                .filter_map(|r| r[1].parse::<f64>().ok())
+                .map(f64::abs)
+                .fold(0.0, f64::max);
+            let mut bars = render_wrap_row()
+                .justify_center()
+                .items_end()
+                .p(px(space::S3U))
+                .bg(rgb(p.s1))
+                .rounded(px(radius::LG));
+            for (idx, item) in card.rows.iter().enumerate() {
+                let value = item[1].parse::<f64>().unwrap_or_default();
+                let relative = if max > 0.0 {
+                    (value.abs() / max) as f32
+                } else {
+                    0.0
+                };
+                let color = if value < 0.0 {
+                    p.failed
+                } else if idx + 1 == card.rows.len() {
+                    p.done
+                } else {
+                    p.running
+                };
+                bars = bars.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .max_w_full()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .rounded(px(radius::XS))
+                                .bg(rgb(color))
+                                .w(px(space::S7U + space::S1U))
+                                .h(px(relative * space::legacy::PX64)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .child(format!("{} {}", item[0], item[1])),
+                        ),
+                );
+            }
+            panel.child(bars)
+        }
+        "KpiGrid" => {
+            let mut group = render_wrap_row();
+            for item in &card.rows {
+                group = group.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(space::legacy::PX60))
+                        .gap(px(space::S1U))
+                        .p(px(space::S3U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(p.s1))
+                        .border_1()
+                        .border_color(rgba(p.line))
+                        .max_w_full()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::UI))
+                                .text_color(rgb(p.fg2))
+                                .child(item[0].clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::H2))
+                                .font_weight(FontWeight::BOLD)
+                                .child(item[1].clone()),
+                        ),
+                );
+            }
+            panel.child(group)
+        }
+        "Callout" => panel.child(
+            div()
+                .rounded(px(radius::LG))
+                .bg(p.tint_bg(p.running))
+                .p(px(space::S3U))
+                .child(card.rows[0][0].clone()),
+        ),
+        "DataTable" => {
+            for (n, row) in card.rows.iter().enumerate() {
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(space::S2U))
+                        .border_b_1()
+                        .border_color(rgba(p.line))
+                        .p(px(space::S2U))
+                        .text_size(px(type_scale::UI))
+                        .bg(rgb(p.s1))
+                        .when(n == 0, |d| d.bg(rgb(p.s2)).font_weight(FontWeight::BOLD))
+                        .children(row.iter().map(|cell| {
+                            div()
+                                .min_w(px(space::legacy::PX60))
+                                .max_w_full()
+                                .flex_1()
+                                .child(cell.clone())
+                        })),
+                );
+            }
+            panel
+        }
+        _ => {
+            for (n, row) in card.rows.iter().enumerate() {
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1U))
+                    .p(px(space::S2U))
+                    .rounded(px(radius::MD))
+                    .bg(rgb(p.s1))
+                    .text_size(px(type_scale::UI))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                        "{} / {} · {}",
+                        n + 1,
+                        card.rows.len(),
+                        row[0]
+                    )))
+                    .child(row[1].clone());
+                if let Some(caption) = row.get(2).filter(|s| !s.is_empty()) {
+                    entry = entry.child(
+                        div()
+                            .text_size(px(type_scale::UI))
+                            .text_color(rgb(p.fg2))
+                            .child(caption.clone()),
+                    );
+                }
+                panel = panel.child(entry);
+            }
+            panel
+        }
+    }
+}

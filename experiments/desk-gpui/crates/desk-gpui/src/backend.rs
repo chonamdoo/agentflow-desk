@@ -605,6 +605,11 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotPagesLoaded {
+        bot_id: String,
+        serial: u64,
+        result: desk_protocol::bot_pages::PageView,
+    },
     BotSkillsLoaded {
         bot_id: String,
         skills: Vec<BotSkillItem>,
@@ -935,6 +940,7 @@ impl BackendMsg {
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
+                | Self::BotPagesLoaded { .. }
                 | Self::BotSkillsLoaded { .. }
                 | Self::BotToneLoaded { .. }
                 | Self::BotBindingsLoaded { .. }
@@ -6124,6 +6130,23 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub(crate) fn load_bot_pages(&self, bot_id: String, page_id: Option<String>, serial: u64) {
+        let (client, tx) = self.scoped_client();
+        self.runtime.spawn(async move {
+            let result = match client {
+                Some(client) => client.read_bot_pages(&bot_id, page_id.as_deref()).await,
+                None => desk_protocol::bot_pages::PageView::Failed(None),
+            };
+            let _ = tx
+                .send(BackendMsg::BotPagesLoaded {
+                    bot_id,
+                    serial,
+                    result,
+                })
+                .await;
         });
     }
 
