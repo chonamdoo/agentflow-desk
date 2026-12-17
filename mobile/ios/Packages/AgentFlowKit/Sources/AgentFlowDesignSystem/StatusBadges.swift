@@ -1,5 +1,8 @@
 import AgentFlowDomain
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// card_state badge: glyph first, so the state reads without colour.
 public struct CardStateBadge: View {
@@ -367,7 +370,33 @@ public struct ResultButton: View {
     }
 }
 
+public struct AgentFlowTabLayout: Equatable, Sendable {
+    public static let phone = AgentFlowTabLayout(isTablet: false, width: .zero)
+    public let destinations: [AppTab]
+
+    public init(isTablet: Bool, width: CGFloat) {
+        let primary: [AppTab] = [.home, .confirmations, .projects]
+        destinations = isTablet && width >= AgentFlowLayout.tabletMinWidth ? primary + [.bots] : primary
+    }
+
+    @MainActor
+    public init(windowWidth: CGFloat) {
+        #if os(iOS)
+        self.init(isTablet: UIDevice.current.userInterfaceIdiom == .pad, width: windowWidth)
+        #else
+        self = .phone
+        #endif
+    }
+
+    public func selectedTab(for route: AppTab) -> AppTab {
+        destinations.contains(route) ? route : .home
+    }
+}
+
 public struct AgentFlowTabBar: View {
+    public static let items = AgentFlowTabLayout.phone.destinations
+
+    private let layout: AgentFlowTabLayout
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let selection: AppTab
@@ -376,10 +405,12 @@ public struct AgentFlowTabBar: View {
 
     public init(
         selection: AppTab,
+        layout: AgentFlowTabLayout = .phone,
         confirmationsBadgeCount: Int = 0,
         onSelect: @escaping (AppTab) -> Void
     ) {
-        self.selection = selection
+        self.layout = layout
+        self.selection = layout.selectedTab(for: selection)
         self.confirmationsBadgeCount = confirmationsBadgeCount
         self.onSelect = onSelect
     }
@@ -391,8 +422,9 @@ public struct AgentFlowTabBar: View {
         let shadowRadius = AgentFlowElevation.lift1.shadowRadius(isDark: isDark)
         let shadowY = AgentFlowElevation.lift1.shadowY()
 
-        HStack(spacing: 0) {
-            ForEach(AppTab.allCases, id: \.self) { tab in
+        HStack(spacing: AgentFlowLayout.tabBarItemGap) {
+            ForEach(layout.destinations, id: \.self) { tab in
+                let title = tab.navigationTitle
                 let selected = tab == selection
                 let badgeCount = tab == .confirmations ? confirmationsBadgeCount : 0
                 Button {
@@ -402,7 +434,7 @@ public struct AgentFlowTabBar: View {
                 } label: {
                     VStack(spacing: AgentFlowLegacySpace.v3) {
                         ZStack(alignment: .topTrailing) {
-                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.accentTintInk : palette.fg3)
+                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.tileFg : palette.fg3)
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
                                     .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
@@ -415,30 +447,36 @@ public struct AgentFlowTabBar: View {
                                     .offset(x: 11, y: -5)
                             }
                         }
-                        Text(tab.title)
+                        Text(title)
                             .font(.system(size: AgentFlowTypeSize.xxxs, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? palette.accentTintInk : palette.fg3)
+                            .foregroundStyle(selected ? palette.tileFg : palette.fg3)
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                             .fixedSize(horizontal: true, vertical: true)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.tabBarItemHeight)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(selected ? palette.accentTint : Color.clear)
+                            .fill(selected ? palette.tileBg : Color.clear)
                     )
-                    .contentShape(Capsule(style: .continuous))
+                    .overlay {
+                        if selected {
+                            Capsule(style: .continuous).strokeBorder(palette.ring, lineWidth: AgentFlowBorder.hairline)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePillButtonStyle())
                 .animation(reduceMotion ? nil : AgentFlowMotion.spring, value: selected)
-                .accessibilityLabel(badgeCount > 0 ? "\(tab.title), \(badgeCount)건" : tab.title)
+                .accessibilityIdentifier("main-tab-\(tab.rawValue)")
+                .accessibilityLabel(badgeCount > 0 ? "\(title), \(badgeCount)건" : title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(AgentFlowSpace.u1_5)
+        .padding(AgentFlowLayout.tabBarInset)
         .background(
             Capsule(style: .continuous)
-                .fill(palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
+                .fill(palette.s2.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
         )
         .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)

@@ -1342,12 +1342,14 @@ public struct BotLiveRunView: View {
                 UnifiedChatComposer(
                     text: $draft,
                     placeholder: "\(botName)에게 말하기",
+                    compactPlaceholder: "봇과 대화",
                     isSending: sending,
                     canSend: canSend,
                     isInputDisabled: !canCompose,
                     isRunning: state.isRunning,
                     onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
+                    directoryTarget: .bot(botId),
                     attachments: $attachments,
                     onAttachmentError: { attachmentError = $0 },
                     modelConfig: modelRepository.map { repo in
