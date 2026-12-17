@@ -351,7 +351,7 @@ export function ComposerBox({
               type="button"
               variant="ghost"
               size="icon"
-              ref={more ? observeToggle : undefined}
+              ref={expandedDraft !== null ? observeToggle : undefined}
               className="message-more"
               aria-label={t("thread.more")}
               aria-expanded={more}
