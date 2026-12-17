@@ -359,8 +359,12 @@ public struct RoomDetailReducer: MviReducer {
         case .completedUsageLoaded(let snapshot):
             guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
             if let current = next.room, current.turnSeq == snapshot.turnSeq, current.isCompleted,
-               snapshot.isCompleted, current.activeChainId == (snapshot.activeChainId ?? snapshot.replyProgress?.chainId) {
-                next.room?.replyProgress = snapshot.replyProgress
+               snapshot.isCompleted,
+               current.activeChainId == snapshot.activeChainId ||
+                (snapshot.activeChainId == nil && current.activeChainId == snapshot.replyProgress?.chainId) {
+                next.room?.replyProgress = snapshot.replyProgress.flatMap {
+                    $0.matches(current.activeChainId) ? $0 : nil
+                }
             }
             next.room?.refreshCompletedUsage(from: snapshot)
             return ReduceResult(state: next)

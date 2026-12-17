@@ -1379,6 +1379,18 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
     }
 
+    public func preservingCompletion(from newer: RoomSummary) -> RoomSummary {
+        guard id == newer.id, newer.isCompleted, turnSeq <= newer.turnSeq,
+              activeChainId == nil || activeChainId == newer.activeChainId else { return self }
+        var merged = applying(RoomSummaryPatch(
+            roomId: id, state: newer.state, turnSeq: newer.turnSeq,
+            hopCount: newer.hopCount, activeChainId: newer.activeChainId
+        ))
+        merged.replyProgress = newer.replyProgress
+        merged.refreshCompletedUsage(from: newer)
+        return merged
+    }
+
     mutating func refreshCompletedUsage(from snapshot: RoomSummary) {
         guard isCompleted, snapshot.isCompleted, id == snapshot.id,
               activeChainId == snapshot.activeChainId, turnSeq == snapshot.turnSeq,

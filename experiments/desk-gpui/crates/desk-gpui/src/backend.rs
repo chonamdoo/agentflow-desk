@@ -8578,7 +8578,13 @@ impl BackendController {
                     })
                     .await;
             }
-            let result = res.map_err(|e| e.to_string());
+            let result = res.map_err(|e| match e {
+                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+                    "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+                }
+                error => error.to_string(),
+            });
+            let can_read_page = result.is_ok();
             let message = match revision {
                 Some(revision) => BackendMsg::RoomRead {
                     room_id: room_id.clone(),
@@ -8588,7 +8594,7 @@ impl BackendController {
                 None => BackendMsg::RoomDetailLoaded(result.map(|(detail, _)| detail)),
             };
             let _ = tx.send(message).await;
-            if let Ok(page) = page_res {
+            if can_read_page && let Ok(page) = page_res {
                 let _ = tx
                     .send(BackendMsg::RoomMessagesPageLoaded {
                         room_id,

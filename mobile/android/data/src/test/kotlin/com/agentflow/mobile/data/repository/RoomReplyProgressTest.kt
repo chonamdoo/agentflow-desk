@@ -33,6 +33,14 @@ class RoomReplyProgressTest {
         assertNull(Json.parseToJsonElement("{}").jsonObject.progressFor("c"))
     }
 
+    @Test fun unknownEvidenceFieldsAreNotAccepted() {
+        val valid = payload(false, false).toString()
+        for (field in listOf("chainId", "originMessageId")) {
+            val extra = valid.replaceFirst("\"$field\":", "\"unexpected\":true,\"$field\":")
+            assertNull(Json.parseToJsonElement(extra).jsonObject.progressFor("c"))
+        }
+    }
+
     @Test fun legacyCompletionCannotReplaceAnotherChain() {
         val frame = """{"type":"room.chain_completed","payload":{"roomId":"r","chainId":"old","turnSeq":1}}"""
         val event = DeskRealtimeEventParser.parseFrame(frame).single()

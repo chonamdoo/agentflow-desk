@@ -268,11 +268,18 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         var room = SurfaceMapper.room(dto.room)
         if let detail = dto.room.replyProgress, detail.matches(room.activeChainId),
            let chain = try? encodedSegment(detail.chainId, field: "chainId") {
-            let pinned: RoomReplyEnvelope? = try? await apiClient.get(
-                baseURL: profile.baseURL,
-                path: "/api/bots/rooms/\(encodedRoom)/chains/\(chain)/reply-progress",
-                bearerToken: token
-            )
+            let pinned: RoomReplyEnvelope?
+            do {
+                pinned = try await apiClient.get(
+                    baseURL: profile.baseURL,
+                    path: "/api/bots/rooms/\(encodedRoom)/chains/\(chain)/reply-progress",
+                    bearerToken: token
+                )
+            } catch DomainError.unauthorized {
+                throw DomainError.unauthorized
+            } catch {
+                pinned = nil
+            }
             if pinned?.chainId == detail.chainId, let evidence = pinned?.replyProgress,
                evidence.matches(detail.chainId) {
                 room.replyProgress = evidence

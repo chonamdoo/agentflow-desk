@@ -974,6 +974,16 @@ impl RoomReplyProgress {
         Some(progress)
     }
 
+    fn optional_read(result: Result<Option<Self>, DeskError>) -> Result<Option<Self>, DeskError> {
+        match result {
+            Err(
+                error @ (DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked),
+            ) => Err(error),
+            Err(_) => Ok(None),
+            ok => ok,
+        }
+    }
+
     fn from_chain(result: &Value, expected: &str) -> Option<Self> {
         if result.get("chainId")?.as_str()? != expected {
             return None;
@@ -1654,11 +1664,8 @@ impl DeskClient {
             return Ok((detail, None));
         };
         let chain = &current.chain_id;
-        let progress = self
-            .read_room_reply_progress(room_id, chain)
-            .await
-            .ok()
-            .flatten();
+        let progress =
+            RoomReplyProgress::optional_read(self.read_room_reply_progress(room_id, chain).await)?;
         Ok((detail, progress))
     }
 
@@ -1989,6 +1996,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn room_reply_progress_propagates_session_loss_but_keeps_readable_detail_on_missing_evidence() {
+        let failure = |status| {
+            RoomReplyProgress::optional_read(Err(DeskError::HttpStatus {
+                status,
+                message: String::new(),
+            }))
+        };
+        assert!(matches!(
+            failure(401),
+            Err(DeskError::HttpStatus { status: 401, .. })
+        ));
+        assert!(matches!(
+            RoomReplyProgress::optional_read(Err(DeskError::SessionRevoked)),
+            Err(DeskError::SessionRevoked)
+        ));
+        assert!(failure(404).unwrap().is_none());
+    }
+
+    #[test]
     fn room_reply_progress_requires_unique_confirmed_pairs_and_matching_chain() {
         use serde_json::json;
         let pair = |question: &str, bot: &str, reply: Option<&str>| {
@@ -2012,6 +2038,8 @@ mod tests {
         for (path, value) in [
             ("/chainId", json!("two")),
             ("/replyProgress/chainId", json!("two")),
+            ("/replyProgress/unexpected", json!(true)),
+            ("/replyProgress/pairs/0/unexpected", json!(true)),
             ("/replyProgress/pairs/0/recipientId", json!(" B")),
             ("/replyProgress/pairs/0/originMessageId", json!("..")),
             ("/replyProgress/complete", json!(true)),
@@ -2020,7 +2048,8 @@ mod tests {
             ("/replyProgress/pairs/2/executed", json!(false)),
         ] {
             let mut invalid = response.clone();
-            *invalid.pointer_mut(path).unwrap() = value;
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            invalid.pointer_mut(parent).unwrap()[field] = value;
             assert!(parse(&invalid).is_none(), "{path}");
         }
         let mut missing = response.clone();

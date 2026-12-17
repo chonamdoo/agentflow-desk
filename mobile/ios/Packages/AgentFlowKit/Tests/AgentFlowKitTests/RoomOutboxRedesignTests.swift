@@ -380,6 +380,9 @@ final class RoomOutboxRedesignTests: XCTestCase {
             } else {
                 XCTAssertEqual(url.path, "/api/bots/rooms/\(room)/chains/c/reply-progress")
                 switch room {
+                case "expired":
+                    status = 401
+                    body = "{}"
                 case "denied":
                     status = 404
                     body = "{}"
@@ -394,6 +397,12 @@ final class RoomOutboxRedesignTests: XCTestCase {
             let room = try await repo.loadRoom(roomId: id).room
             XCTAssertEqual(room.name, "readable")
             XCTAssertEqual(room.replyProgress?.label, id == "ok" ? "답장 완료 1/1" : nil)
+        }
+        do {
+            _ = try await repo.loadRoom(roomId: "expired")
+            XCTFail("Session expiry must propagate")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .unauthorized)
         }
     }
 

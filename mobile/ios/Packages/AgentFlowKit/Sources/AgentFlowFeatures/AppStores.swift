@@ -43,6 +43,36 @@ private final class ConnectionEpoch {
 }
 
 @MainActor
+final class RoomReadOrder {
+    struct Ticket: Equatable {
+        var detail = 0
+        var usage = 0
+    }
+
+    weak var store: RoomDetailStore?
+    private var current = Ticket()
+
+    func start(_ effect: RoomDetailEffect) -> Ticket {
+        switch effect {
+        case .fetchRoom: current.detail += 1
+        case .fetchCompletedUsage: current.usage += 1
+        default: break
+        }
+        return current
+    }
+
+    func acceptsUsage(_ ticket: Ticket) -> Bool { current == ticket }
+
+    func acceptsDetail(_ ticket: Ticket) -> Bool { current.detail == ticket.detail }
+
+    func resolve(_ incoming: RoomSummary, for ticket: Ticket) -> RoomSummary? {
+        guard acceptsDetail(ticket) else { return nil }
+        guard current.usage != ticket.usage, let completed = store?.state.room else { return incoming }
+        return incoming.preservingCompletion(from: completed)
+    }
+}
+
+@MainActor
 private final class ApprovalAccess {
     private(set) var gate = ApprovalAccessGate()
     var onRevoke: (DomainError) -> Void = { _ in }
@@ -644,14 +674,10 @@ public final class AppStores {
         let botsStore = self.bots
         let roomRepo = container.liveRepository()
         var deliveryChanges: [String: Int] = [:]
-        let roomReads = ConnectionEpoch()
+        let roomReads = RoomReadOrder()
         self.roomDetail = RoomDetailStore(initialState: RoomDetailState(), reducer: RoomDetailReducer()) { effect, dispatch in
             let connection = selfRoomConnection.current
-            switch effect {
-            case .fetchRoom, .fetchCompletedUsage: roomReads.current += 1
-            default: break
-            }
-            let read = roomReads.current
+            let read = roomReads.start(effect)
             Task {
                 guard connection == selfRoomConnection.current else {
                     if case let .requestExecution(context, id, request, _) = effect {
@@ -701,14 +727,14 @@ public final class AppStores {
                     await Self.handleFetchCompletedUsageEffect(
                         roomId: roomId,
                         roomRepo: roomRepo,
-                        isCurrent: { connection == selfRoomConnection.current && read == roomReads.current },
+                        isCurrent: { connection == selfRoomConnection.current && roomReads.acceptsUsage(read) },
                         notifyIfUnauthorized: notifyIfUnauthorized,
                         dispatch: dispatch
                     )
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
-                        let (room, context) = try await roomRepo.loadRoom(roomId: roomId)
+                        let (incoming, context) = try await roomRepo.loadRoom(roomId: roomId)
                         let page = try? await botRepo.fetchRoomMessagesPage(
                             roomId: roomId,
                             beforeSeq: nil,
@@ -717,7 +743,7 @@ public final class AppStores {
                         var pending: PendingRoomDelivery?
                         if let context { pending = try await roomRepo.pendingRoomMessage(context) }
                         guard connection == selfRoomConnection.current else { return }
-                        guard read == roomReads.current else { return }
+                        guard let room = roomReads.resolve(incoming, for: read) else { return }
                         guard revision == deliveryChanges[roomId, default: 0] else {
                             dispatch(.refresh)
                             return
@@ -733,7 +759,7 @@ public final class AppStores {
                         dispatch(.deliveryLoaded(roomId: roomId, context: context, pending: pending))
                     } catch {
                         guard connection == selfRoomConnection.current else { return }
-                        guard read == roomReads.current else { return }
+                        guard roomReads.acceptsDetail(read) else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), roomId: roomId))
                     }
@@ -896,6 +922,8 @@ public final class AppStores {
                 }
             }
         }
+
+        roomReads.store = self.roomDetail
 
         @MainActor final class ProjectRequests {
             var directory: Task<Void, Never>?
