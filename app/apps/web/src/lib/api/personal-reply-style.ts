@@ -1,0 +1,173 @@
+import {
+  type NetworkStatus,
+  PersonalAssistContext,
+  PersonalReplyStyle,
+  PersonalStyleAccess,
+  PersonalStyleAdded,
+  PersonalStyleDeviceId,
+  PersonalStyleRemoved,
+  PersonalStyleRevoked,
+  PersonalStyleText,
+  type RemoteDevice,
+} from "@codeden/contracts";
+import { serverOrigin } from "@/lib/api";
+import { isClientDisconnected } from "@/lib/offline-guard";
+import { useConnectionStore } from "@/stores/connection";
+
+export type PersonalStyleChange =
+  | { kind: "add"; text: string }
+  | { kind: "remove"; exampleId: string }
+  | { kind: "revoke" };
+
+export class StyleChangeRejected extends Error {}
+
+async function openPersonalContext(signal: AbortSignal) {
+  const connection = useConnectionStore.getState();
+  function checkSession() {
+    const current = useConnectionStore.getState();
+    if (
+      signal.aborted ||
+      current.auth !== "ok" ||
+      current.checkingDrafts ||
+      current.accountScope !== connection.accountScope ||
+      current.draftScope !== connection.draftScope ||
+      current.hostInstanceId !== connection.hostInstanceId ||
+      isClientDisconnected()
+    ) {
+      throw new Error("Session ended");
+    }
+  }
+  async function request(path: string, method = "GET", body?: object) {
+    checkSession();
+    const res = await fetch(`${serverOrigin}/api/personal-assist/${path}`, {
+      signal,
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      method,
+      ...(body
+        ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+        : {}),
+    });
+    checkSession();
+    if (!res.ok) {
+      if (method === "POST" && (res.status === 400 || res.status === 422))
+        throw new StyleChangeRejected();
+      throw new Error("Style unavailable");
+    }
+    const data: unknown = await res.json();
+    checkSession();
+    return data;
+  }
+  const context = PersonalAssistContext.parse(await request("context"));
+  const { accountId } = context;
+  async function verify() {
+    const next = PersonalAssistContext.parse(await request("context"));
+    if (next.accountId !== accountId || next.deviceId !== context.deviceId)
+      throw new Error("Session changed");
+  }
+  return { context, request, verify };
+}
+
+export async function openPersonalStyle(signal: AbortSignal) {
+  const {
+    context: { accountId },
+    request,
+    verify,
+  } = await openPersonalContext(signal);
+  const query = new URLSearchParams({ accountId });
+  async function read() {
+    const style = PersonalReplyStyle.parse(await request(`style?${query}`));
+    if (style.accountId !== accountId) throw new Error("Account changed");
+    return style;
+  }
+  let style = await read();
+  await verify();
+  return {
+    get style() {
+      return style;
+    },
+    async change(change: PersonalStyleChange) {
+      await verify();
+      if (change.kind === "add") {
+        const input = { accountId, text: PersonalStyleText.parse(change.text) };
+        const { example } = PersonalStyleAdded.parse(
+          await request("style/examples", "POST", input),
+        );
+        if (example.accountId !== accountId) throw new Error("Account changed");
+      } else if (change.kind === "remove") {
+        const example = style.examples.find((item) => item.exampleId === change.exampleId);
+        if (!example) throw new Error("Unknown example");
+        PersonalStyleRemoved.parse(
+          await request(
+            `style/examples/${encodeURIComponent(example.exampleId)}?${query}`,
+            "DELETE",
+          ),
+        );
+      } else {
+        PersonalStyleRevoked.parse(await request("style/revoke", "POST", { accountId }));
+        style = { accountId, styleActive: false, examples: [] };
+        return style;
+      }
+      style = await read();
+      await verify();
+      return style;
+    },
+  };
+}
+
+export function personalStyleDevices(status: NetworkStatus): RemoteDevice[] {
+  if (status.remote !== false || status.devices.some((device) => device.current)) return [];
+  return status.devices.filter(
+    (device) =>
+      !!(device.label.trim() || device.platform?.trim()) &&
+      device.scope === "mobile:standard" &&
+      Date.parse(device.expiresAt) > Date.now() &&
+      PersonalStyleDeviceId.safeParse(device.id).success &&
+      status.devices.filter((other) => other.id === device.id).length === 1,
+  );
+}
+
+export async function openPersonalDevices(
+  status: NetworkStatus,
+  getStatus: () => Promise<NetworkStatus>,
+  signal: AbortSignal,
+) {
+  const devices = personalStyleDevices(status);
+  if (!devices.length) throw new Error("No linked devices");
+  const { context, request, verify } = await openPersonalContext(signal);
+  const path = (id: string) => `devices/${encodeURIComponent(id)}/access`;
+  const check = async (id: string) => PersonalStyleAccess.parse(await request(path(id))).allowed;
+  const access = await Promise.allSettled(
+    devices
+      .filter((d) => d.id !== context.deviceId)
+      .map(async (device) => ({ device, allowed: await check(device.id) })),
+  );
+  await verify();
+  const rows = access.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+  return {
+    rows,
+    async change(id: string, allowed: boolean) {
+      const previous = rows.find((item) => item.device.id === id);
+      if (!previous || previous.allowed === allowed) throw new Error("Invalid access request");
+      const active = personalStyleDevices(await getStatus()).find((device) => device.id === id);
+      if (
+        !active ||
+        active.createdAt !== previous.device.createdAt ||
+        active.label !== previous.device.label ||
+        active.platform !== previous.device.platform
+      )
+        throw new Error("Device unavailable");
+      if ((await check(id)) !== previous.allowed) throw new Error("Permission changed");
+      await verify();
+      if (Date.parse(active.expiresAt) <= Date.now()) throw new Error("Device expired");
+      const next = PersonalStyleAccess.parse(
+        await request(path(id), "PUT", { accountId: context.accountId, allowed }),
+      );
+      if (next.allowed !== allowed) throw new Error("Access change failed");
+      await verify();
+      previous.allowed = next.allowed;
+      return rows.map((row) => ({ ...row }));
+    },
+  };
+}

@@ -21,8 +21,10 @@ import com.agentflow.mobile.data.repository.SessionWorkItemsRepositoryImpl
 import com.agentflow.mobile.data.repository.UpdatesRepositoryImpl
 import com.agentflow.mobile.data.repository.SharedPrefsNotificationReadStore
 import com.agentflow.mobile.data.repository.UsageRepositoryImpl
+import com.agentflow.mobile.data.repository.ReplyStyleRepositoryImpl
 import com.agentflow.mobile.data.repository.ReviewConfigRepositoryImpl
 import com.agentflow.mobile.data.repository.WorkspaceRepository
+import com.agentflow.mobile.domain.repository.ReplyStyleRepository
 import com.agentflow.mobile.domain.repository.ReviewConfigRepository
 import com.agentflow.mobile.domain.repository.Workspace
 import com.agentflow.mobile.data.repository.BotStreamRepositoryImpl
@@ -125,6 +127,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindWorkspace(impl: WorkspaceRepository): Workspace
+
+    @Binds
+    @Singleton
+    abstract fun bindReplyStyleRepository(impl: ReplyStyleRepositoryImpl): ReplyStyleRepository
 
     @Binds
     @Singleton

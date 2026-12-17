@@ -50,6 +50,9 @@ use crate::ui_components::{
     device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
 };
 
+#[path = "settings_reply_style.rs"]
+mod settings_reply_style;
+
 actions!(desk_settings_pane, [SettingsPanePaste]);
 
 pub(crate) type SettingsLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
@@ -96,6 +99,7 @@ impl SettingsTab {
 /// Active text input fields inside `SettingsPane`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsTextField {
+    PersonalExample,
     ResponseStyleCustom,
     GlobalCompactionThreshold,
     CustomModelId,
@@ -903,6 +907,7 @@ pub struct SettingsPane {
     settings_sync: SettingsSyncState,
     pub account_failover: AccountFailoverToggleState,
     account_failover_sync: AccountFailoverUiSync,
+    personal: settings_reply_style::Editor,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
@@ -975,6 +980,7 @@ impl SettingsPane {
             settings_sync: SettingsSyncState::default(),
             account_failover: AccountFailoverToggleState::default(),
             account_failover_sync: AccountFailoverUiSync::default(),
+            personal: Default::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
@@ -1526,7 +1532,12 @@ impl SettingsPane {
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if self.capabilities != capabilities {
+            let had_personal = self.is_capability_available(CapabilityId::PersonalAssistReplyStyle);
             self.capabilities = capabilities;
+            if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
+            {
+                self.refresh_personal_style(cx);
+            }
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
             }
@@ -1578,6 +1589,8 @@ impl SettingsPane {
 
     /// Triggers initial data fetches relevant to the active tab.
     pub fn refresh_active_tab_data(&mut self, cx: &mut Context<Self>) {
+        self.personal.entered = self.active_tab == SettingsTab::General;
+        self.refresh_personal_style(cx);
         match self.active_tab {
             SettingsTab::General => {
                 (self.callbacks.on_refresh_af_state)();
@@ -1614,6 +1627,7 @@ impl SettingsPane {
 
     fn active_composer(&self) -> Option<&ComposerBuffer> {
         match self.active_field? {
+            SettingsTextField::PersonalExample => Some(&self.personal.input),
             SettingsTextField::ResponseStyleCustom => Some(&self.response_style_custom_input),
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&self.global_compaction_threshold_input)
@@ -1629,6 +1643,9 @@ impl SettingsPane {
 
     fn active_composer_mut(&mut self) -> Option<&mut ComposerBuffer> {
         match self.active_field? {
+            SettingsTextField::PersonalExample => {
+                self.personal.editable().then_some(&mut self.personal.input)
+            }
             SettingsTextField::ResponseStyleCustom => Some(&mut self.response_style_custom_input),
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&mut self.global_compaction_threshold_input)
@@ -1770,6 +1787,7 @@ impl SettingsPane {
             }
             "enter" => {
                 match field {
+                    SettingsTextField::PersonalExample => {}
                     SettingsTextField::ResponseStyleCustom => {
                         self.submit_response_style_custom(cx);
                     }
@@ -2532,6 +2550,7 @@ impl SettingsPane {
 
     fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
         match field {
+            SettingsTextField::PersonalExample => &self.personal.input,
             SettingsTextField::ResponseStyleCustom => &self.response_style_custom_input,
             SettingsTextField::GlobalCompactionThreshold => &self.global_compaction_threshold_input,
             SettingsTextField::CustomModelId => &self.custom_model_id,
@@ -3132,6 +3151,9 @@ impl SettingsPane {
             ));
         col = col.child(appearance);
         col = col.child(self.render_response_style_card(palette, is_focused, caret_visible, cx));
+        if let Some(personal) = self.render_personal_style(palette, is_focused, caret_visible, cx) {
+            col = col.child(personal);
+        }
         col = col.child(self.render_computer_control_card(palette, cx));
 
         let followups_enabled = self.settings.followups.enabled;

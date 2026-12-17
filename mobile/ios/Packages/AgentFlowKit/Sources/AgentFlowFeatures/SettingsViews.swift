@@ -315,6 +315,9 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 let page = controls?.page
                 if let controls { controls }
+                if page == .general, connection.state.canEditWorkspace, let client = connection.state.workspace {
+                    ReplyStyleSettingsView(client: client).id(DirectoryScope(connection.state))
+                }
                 if page == nil || page == .notifications {
                     SettingsThisDeviceContainer(connection: connection)
                 }
