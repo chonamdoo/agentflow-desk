@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-const TEST_TOKEN: &str = "c51-todo-subagent-test-token";
+const TEST_TOKEN: &str = "c51-todo-subagent-test-token-1746";
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -1485,4 +1485,160 @@ printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":12,\"ou
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Child, u16) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("AFDESK_TEST_PROVIDER_BIN", cli)
+        .env("HOME", root)
+        .env("AFDESK_HOME", root)
+        .env("AFDESK_TOKEN", TEST_TOKEN)
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .args(["--host", "127.0.0.1", "--port", "0", "--lock-home"])
+        .arg(root.join("lock"))
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .stdout(std::process::Stdio::piped());
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start server");
+    let mut stdout = BufReader::new(child.stdout.as_mut().expect("stdout"));
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(15), stdout.read_line(&mut line))
+        .await
+        .expect("startup timeout")
+        .expect("ready line");
+    let ready: Value = serde_json::from_str(&line).expect("ready json");
+    let port = u16::try_from(ready["port"].as_u64().expect("port")).expect("port range");
+    (child, port)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_snapshot_tracks_failure_interrupt_and_restart() {
+    for (action, expected) in [
+        ("restart", "cancelled"),
+        ("interrupt", "cancelled"),
+        ("fail", "failed"),
+        ("complete", "completed"),
+    ] {
+        let root = unique_temp_dir(action);
+        let cli = root.join("fake-claude");
+        write_executable(
+            &cli,
+            r#"#!/bin/sh
+for id in done a b; do
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"use-%s","name":"Agent","input":{"description":"Worker %s"}}]}}\n' "$id" "$id"
+    printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"use-%s","task_type":"local_agent"}\n' "$id" "$id"
+done
+finish() {
+    printf '{"type":"system","subtype":"task_notification","task_id":"task-%s","tool_use_id":"use-%s","status":"completed","summary":"Done"}\n' "$1" "$1"
+}
+finish done
+i=0
+while [ ! -f "$0.release" ] && [ "$i" -lt 300 ]; do sleep 0.05; i=$((i+1)); done
+[ "$(cat "$0.release")" = complete ] || exit 1
+finish a
+finish b
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Done"}'
+"#,
+        );
+        fs::create_dir_all(root.join("lock")).expect("lock dir");
+        fs::create_dir_all(root.join("data")).expect("data dir");
+        let (mut server, mut port) = spawn_subagent_server(&root, &cli).await;
+        let (status, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider":"claude","text":"Delegate work","cwd":root})),
+        )
+        .await
+        .expect("start turn");
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().expect("session id");
+        let children = |snap: &Value| {
+            snap["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|entry| &entry["item"])
+                .filter(|item| item["kind"] == "subagent")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut initial = loop {
+            let (_, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await
+            .expect("snapshot");
+            let items = children(&snap);
+            if items.len() == 3 && items[0]["status"] == "completed" {
+                break items;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{action}: {snap}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        for item in &mut initial[1..] {
+            assert_eq!(item["status"], "in_progress");
+            item["status"] = json!(expected);
+        }
+        if action == "interrupt" {
+            let (status, _) = http_req(
+                port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/interrupt"),
+                Some(json!({})),
+            )
+            .await
+            .expect("interrupt");
+            assert_eq!(status, StatusCode::OK);
+        } else if action == "restart" {
+            server.kill().await.expect("stop server");
+            (server, port) = spawn_subagent_server(&root, &cli).await;
+        }
+        fs::write(cli.with_extension("release"), action).expect("release");
+        let snap = wait_for_session_idle(port, sid).await;
+        let actual = children(&snap);
+        server.kill().await.expect("stop server");
+        let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+            .expect("reopen");
+        let events = db.list_events_after(0, 1000).expect("replay");
+        db.close().expect("close");
+        fs::remove_dir_all(root).expect("cleanup");
+        if action == "complete" {
+            for item in &mut initial[1..] {
+                item["summary"] = json!("Done");
+            }
+        }
+        assert_eq!(actual, initial, "{action}");
+        for item in actual {
+            let terminal: Vec<_> = events
+                .iter()
+                .filter(|e| {
+                    e.event_type == "agent.item.completed" && e.payload["item"]["id"] == item["id"]
+                })
+                .collect();
+            assert_eq!(terminal.len(), 1, "{action}: {item}");
+            assert_eq!(terminal[0].payload["item"], item);
+            assert_eq!(terminal[0].payload["sessionId"], sid);
+            let entry = snap["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["item"] == item)
+                .expect("snapshot item");
+            assert_eq!(terminal[0].payload["turnId"], entry["turnId"]);
+            assert_eq!(terminal[0].payload["threadId"], entry["threadId"]);
+        }
+    }
 }

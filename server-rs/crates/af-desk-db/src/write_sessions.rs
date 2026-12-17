@@ -1039,15 +1039,63 @@ pub fn repair_empty_waiting_sessions_on_conn(conn: &Connection) -> Result<usize,
     conn.execute(&sql, [])
 }
 
+pub(crate) fn finalize_aborted_subagents_on_conn(
+    conn: &Connection,
+    session_id: Option<&str>,
+    now: &str,
+) -> Result<(), DbError> {
+    let scope = if session_id.is_some() {
+        "AND items.session_id = ?2"
+    } else {
+        ""
+    };
+    let mut statement = conn.prepare(&format!(
+        "UPDATE items
+         SET status = parent.child_status, data = json_set(data, '$.status', parent.child_status), updated_at = ?1
+         FROM (
+             SELECT session_id AS sid, id AS tid,
+                    CASE status WHEN 'failed' THEN 'failed' ELSE 'cancelled' END AS child_status
+             FROM turns WHERE status IN ('failed', 'interrupted')
+         ) AS parent
+         WHERE items.session_id = parent.sid AND items.turn_id = parent.tid
+           AND items.kind = 'subagent' AND items.status = 'in_progress' AND json_valid(items.data)
+           {scope}
+         RETURNING session_id, thread_id, turn_id, data"
+    ))?;
+    let mut rows = statement.query(rusqlite::params_from_iter(
+        std::iter::once(now).chain(session_id),
+    ))?;
+    while let Some(row) = rows.next()? {
+        let sid: String = row.get(0)?;
+        let thread_id: String = row.get(1)?;
+        let turn_id: String = row.get(2)?;
+        let item: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        append_event_on_conn(
+            conn,
+            Some(&sid),
+            "agent.item.completed",
+            &json!({
+                "type": "item.completed",
+                "sessionId": sid,
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "item": item
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 /// Transitions orphaned `'running'`/`'starting'` turns to `'interrupted'` and active sessions to `'idle'` on startup.
-pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, rusqlite::Error> {
+pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize, DbError> {
+    let tx = conn.unchecked_transaction()?;
     let now = now_iso();
-    let turns_changed = conn.execute(
+    let turns_changed = tx.execute(
         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?1) \
          WHERE status IN ('running', 'starting')",
         [&now],
     )?;
-    let sessions_changed = conn.execute(
+    let sessions_changed = tx.execute(
         "UPDATE sessions SET \
          status = CASE \
              WHEN EXISTS ( \
@@ -1060,6 +1108,8 @@ pub fn repair_orphaned_running_turns_on_conn(conn: &Connection) -> Result<usize,
          WHERE archived_at IS NULL AND status IN ('running', 'starting')",
         [&now],
     )?;
+    finalize_aborted_subagents_on_conn(&tx, None, &now)?;
+    tx.commit()?;
     Ok(turns_changed + sessions_changed)
 }
 
@@ -2800,6 +2850,7 @@ impl DeskDb {
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
                         params![sid, now, interrupt_error_json],
                     )?;
+                    finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     let new_status = if act == "stop" { "stopped" } else { "idle" };
                     tx.execute(
                         "UPDATE sessions SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -2883,6 +2934,7 @@ impl DeskDb {
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')",
                         params![sid, now],
                     )?;
+                    finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                     tx.execute(
                         "UPDATE sessions SET status = 'idle', resume_token = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
@@ -3046,7 +3098,9 @@ impl DeskDb {
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
                          WHERE session_id = ?1 AND status IN ('running', 'starting')"
                     };
-                    tx.execute(interrupt_sql, params![sid, now])?;
+                    if tx.execute(interrupt_sql, params![sid, now])? > 0 {
+                        finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
+                    }
                 }
 
                 let turn_id = new_uuid();
@@ -3758,6 +3812,7 @@ impl DeskDb {
                      WHERE session_id = ?1 AND id = ?2",
                     params![sid, trid, now, error_json],
                 )?;
+                finalize_aborted_subagents_on_conn(tx, Some(&sid), &now)?;
                 let clear_resume = i64::from(is_resume_poisoning_failure_code(Some(code.as_str())));
                 tx.execute(
                     "UPDATE sessions SET \
