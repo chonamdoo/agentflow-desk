@@ -5,34 +5,48 @@ public struct AgentFlowCircleIconButton: View {
     private let systemName: String
     private let accessibilityLabelText: String
     private let accessibilityIdentifierText: String?
-    private let hitPadding: CGFloat
+    public enum Placement {
+        case standard
+        case toolbar
+    }
+
+    private let placement: Placement
     private let action: () -> Void
 
     public init(
         systemName: String,
         accessibilityLabel: String,
         accessibilityIdentifier: String? = nil,
-        hitPadding: CGFloat = 0,
+        placement: Placement = .standard,
         action: @escaping () -> Void
     ) {
         self.systemName = systemName
         self.accessibilityLabelText = accessibilityLabel
         self.accessibilityIdentifierText = accessibilityIdentifier
-        self.hitPadding = hitPadding
+        self.placement = placement
         self.action = action
     }
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let button = Button(action: action) {
-            Image(systemName: systemName)
+            let icon = Image(systemName: systemName)
                 .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .medium))
                 .foregroundStyle(palette.fg)
                 .frame(width: 44, height: 44)
                 .background(Circle().fill(palette.s1))
                 .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
-                .padding(hitPadding)
-                .contentShape(Circle())
+            switch placement {
+            case .standard:
+                icon.contentShape(Circle())
+            case .toolbar:
+                icon.frame(
+                    minWidth: AgentFlowComponentSize.controlMd,
+                    minHeight: AgentFlowComponentSize.controlMd,
+                    alignment: .trailing
+                )
+                .contentShape(Rectangle())
+            }
         }
         .buttonStyle(TactilePillButtonStyle())
         .accessibilityLabel(accessibilityLabelText)
