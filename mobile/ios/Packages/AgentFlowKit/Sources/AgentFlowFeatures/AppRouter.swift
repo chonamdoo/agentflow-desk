@@ -45,6 +45,27 @@ public final class AppRouter {
 
     public init() {}
 
+    private var selectedPath: ReferenceWritableKeyPath<AppRouter, [AppRoute]> {
+        switch selectedTab {
+        case .home: \.homePath
+        case .confirmations: \.confirmationsPath
+        case .projects: \.projectsPath
+        case .bots: \.botsPath
+        }
+    }
+
+    var isShowingSettings: Bool {
+        switch self[keyPath: selectedPath].last {
+        case .settings, .workflowSettings, .connectionSettings: true
+        default: false
+        }
+    }
+
+    func closeSettings() {
+        guard isShowingSettings else { return }
+        self[keyPath: selectedPath].removeLast()
+    }
+
     public func push(_ route: AppRoute) {
         switch selectedTab {
         case .home: homePath.append(route)

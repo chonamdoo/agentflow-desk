@@ -3,6 +3,27 @@ import XCTest
 
 extension XCUIApplication {
     @MainActor
+    var settingsBack: XCUIElement {
+        navigationBars.buttons.matching(NSPredicate(format: "identifier != 'settings-close'")).firstMatch
+    }
+
+    @MainActor
+    func verifySettingsChrome(detail: Bool) {
+        let controls = navigationBars.buttons
+        let close = controls["settings-close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while Date() < deadline, close.frame.width < 44 || close.frame.height < 44 {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+        XCTAssertTrue(close.isHittable)
+        XCTAssertGreaterThanOrEqual(close.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(close.frame.height, 44)
+        XCTAssertEqual(controls.count, detail ? 2 : 1)
+        XCTAssertFalse(buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'main-tab-'")).firstMatch.exists)
+    }
+
+    @MainActor
     func openBotsFromHomeDrawer() {
         let home = buttons["main-tab-home"]
         XCTAssertTrue(home.waitForExistence(timeout: 15))
@@ -146,10 +167,8 @@ final class WorkspaceRealServerUITests: XCTestCase {
         accounts.tap()
         XCTAssertTrue(app.staticTexts["역할별 기본 모델"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["설정 목록"].exists)
-        let back = app.navigationBars.buttons.firstMatch
-        XCTAssertTrue(back.isHittable)
-        XCTAssertEqual(app.navigationBars.buttons.count, 1)
-        back.tap()
+        app.verifySettingsChrome(detail: true)
+        app.settingsBack.tap()
         XCTAssertTrue(accounts.waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["설정 찾기"].exists)
         accounts.tap()
@@ -159,8 +178,10 @@ final class WorkspaceRealServerUITests: XCTestCase {
         start.press(forDuration: 0.1, thenDragTo: end)
         XCTAssertTrue(accounts.waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["설정 찾기"].exists)
-        app.navigationBars.buttons.firstMatch.tap()
+        app.verifySettingsChrome(detail: false)
+        app.buttons["settings-close"].tap()
         XCTAssertTrue(drawer.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["main-tab-home"].isHittable)
     }
 
     @MainActor
@@ -176,8 +197,33 @@ final class WorkspaceRealServerUITests: XCTestCase {
         if !shortcut.isHittable { app.swipeUp() }
         shortcut.tap()
         XCTAssertTrue(app.buttons["연결 탐색"].waitForExistence(timeout: 10))
-        app.navigationBars.buttons.firstMatch.tap()
+        app.verifySettingsChrome(detail: true)
+        app.settingsBack.tap()
         XCTAssertTrue(app.textFields["설정 찾기"].waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: false)
+    }
+
+    @MainActor
+    func testSettingsDetailClosesToConfirmations() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let tab = app.buttons["main-tab-confirmations"]
+        XCTAssertTrue(tab.waitForExistence(timeout: 15))
+        tab.tap()
+        let open = app.buttons["설정"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        let accounts = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '모델과 계정'")).firstMatch
+        XCTAssertTrue(accounts.waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: false)
+        accounts.tap()
+        XCTAssertTrue(app.staticTexts["역할별 기본 모델"].waitForExistence(timeout: 5))
+        app.verifySettingsChrome(detail: true)
+        app.buttons["settings-close"].tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertTrue(tab.isHittable)
+        XCTAssertFalse(app.textFields["설정 찾기"].exists)
     }
 
     @MainActor
@@ -237,7 +283,7 @@ final class WorkspaceRealServerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["이미지 엔진"].waitForExistence(timeout: 15))
         let utility = NSPredicate(format: "label CONTAINS '보조 모델'")
         XCTAssertFalse(app.descendants(matching: .any).matching(utility).firstMatch.exists)
-        app.navigationBars.buttons.firstMatch.tap()
+        app.settingsBack.tap()
         XCTAssertTrue(images.waitForExistence(timeout: 5))
         XCTAssertFalse(images.label.contains("보조 모델"))
         let search = app.textFields["설정 찾기"]

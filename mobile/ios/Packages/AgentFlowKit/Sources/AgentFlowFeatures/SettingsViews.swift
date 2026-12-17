@@ -388,7 +388,7 @@ public struct SettingsView: View {
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)
-            .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            .padding(.bottom, controls == nil ? AgentFlowLayout.scrollBottomClearance : AgentFlowSpace.u4)
         }
         .screenBackground(palette)
         .navigationTitle(controls?.title ?? "설정")

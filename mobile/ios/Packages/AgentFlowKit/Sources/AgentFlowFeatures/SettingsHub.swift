@@ -136,6 +136,30 @@ final class SettingsModelLoader {
     }
 }
 
+private struct SettingsCloseAction: ToolbarContent {
+    let close: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, macOS 26.0, *) {
+            closeItem.sharedBackgroundVisibility(.hidden)
+        } else {
+            closeItem
+        }
+    }
+
+    private var closeItem: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            AgentFlowCircleIconButton(
+                systemName: "xmark",
+                accessibilityLabel: "설정 닫기",
+                accessibilityIdentifier: "settings-close",
+                action: close
+            )
+            .keyboardShortcut("w", modifiers: .command)
+        }
+    }
+}
+
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
@@ -186,13 +210,17 @@ struct SettingsHub: View {
                         .agentFlowCard()
                     }
                 }
-            }.padding(AgentFlowSpace.u4).padding(.bottom, AgentFlowLayout.scrollBottomClearance)
+            }.padding(AgentFlowSpace.u4)
         }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("설정")
         .screenBackground(palette)
+        .navigationBarBackButtonHidden()
+        .toolbar { SettingsCloseAction(close: router.closeSettings) }
         .navigationDestination(item: $page) { detail in
             settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
+                .navigationBarBackButtonHidden(false)
+                .toolbar { SettingsCloseAction(close: router.closeSettings) }
                 .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
                 .onKeyPress(.escape) {
                     page = nil

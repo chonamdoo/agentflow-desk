@@ -10,6 +10,33 @@ final class WorkspaceNavigationTests: XCTestCase {
     }
 
     @MainActor
+    func testClosingSettingsRestoresOnlyItsPresentingTabAndPath() {
+        for tab in AppTab.allCases {
+            for route in [AppRoute.settings, .connectionSettings, .workflowSettings] {
+                let router = AppRouter()
+                router.selectedTab = tab
+                router.push(.notifications)
+                router.push(route)
+                XCTAssertTrue(router.isShowingSettings)
+                let other: AppTab = tab == .home ? .projects : .home
+                router.selectedTab = other
+                XCTAssertFalse(router.isShowingSettings)
+                router.closeSettings()
+                router.selectedTab = tab
+                XCTAssertTrue(router.isShowingSettings)
+                router.closeSettings()
+                XCTAssertEqual(router.selectedTab, tab)
+                XCTAssertFalse(router.isShowingSettings)
+                router.closeSettings()
+                XCTAssertEqual(router.homePath, tab == .home ? [.notifications] : [])
+                XCTAssertEqual(router.projectsPath, tab == .projects ? [.notifications] : [])
+                XCTAssertEqual(router.botsPath, tab == .bots ? [.notifications] : [])
+                XCTAssertEqual(router.confirmationsPath, tab == .confirmations ? [.notifications] : [])
+            }
+        }
+    }
+
+    @MainActor
     func testSettingsListAndDetailShareOneRequestAndRejectLateFailureAfterRetry() async throws {
         let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317"))
         let host = RemoteHostProfile(id: url.absoluteString, label: "Desk", baseURL: url)
