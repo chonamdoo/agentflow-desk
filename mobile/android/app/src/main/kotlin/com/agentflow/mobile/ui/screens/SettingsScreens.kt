@@ -82,6 +82,7 @@ import com.agentflow.mobile.prefs.DisplayMode
 import com.agentflow.mobile.ui.BiometricAuthGate
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.viewmodel.ConnectorsUiState
 import com.agentflow.mobile.viewmodel.UpdatesViewModel
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
@@ -118,7 +119,7 @@ fun SettingsScreen(
     onRegisterBiometric: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    connectorsState: ConnectorsUiState = ConnectorsUiState(),
+    bots: List<BotSummary> = emptyList(),
     accountFailoverState: () -> AccountFailoverUiState = { AccountFailoverUiState() },
     onLoadAccountFailover: () -> Unit = {},
     onToggleAccountFailover: (AccountFailoverProvider, Boolean) -> Unit = { _, _ -> },
@@ -181,6 +182,12 @@ fun SettingsScreen(
         return
     }
     BackHandler { page = null }
+    if (current == SettingsPage.CHANNELS && host != null) {
+        androidx.compose.runtime.key(host) {
+            ConnectionBrowser(host, workspace, projects, bots, onOpenPairing, { page = SettingsPage.DEVICES }, { page = null }, modifier)
+        }
+        return
+    }
     if (current == SettingsPage.REVIEW) {
         CodeReviewSettingsRoute(host, writable, onBack = { page = null }, onOpenPairing = onOpenPairing, modifier = modifier)
         return
@@ -352,38 +359,6 @@ fun SettingsScreen(
                     onAddBackup = onAddBackupAccount,
                     onRemoveBackup = onRemoveBackupAccount,
                 )
-            }
-        }
-        if (host != null && current == SettingsPage.CHANNELS) {
-            item { SectionLabel("연결 상태") }
-            item {
-                NoticeBox(
-                    title = "연결 추가·수정은 데스크톱에서만",
-                    body = "Slack · Telegram · Discord · Gmail · 소셜 계정 연결 및 토큰 입력은 데스크톱에서만 진행합니다.",
-                    icon = DsIcons.Lock,
-                    emphasized = false,
-                )
-            }
-            if (connectorsState.isLoading && connectorsState.connectors.isEmpty()) {
-                item {
-                    Text(
-                        "연결 상태를 불러오는 중입니다.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = tokens.fg3,
-                    )
-                }
-            } else if (connectorsState.connectors.isEmpty()) {
-                item {
-                    NoticeBox(
-                        title = "연결된 외부 채널이 없습니다",
-                        body = connectorsState.errorMessage ?: "데스크톱에서 메신저·이메일·소셜 계정을 연결하면 상태가 여기에 표시됩니다.",
-                        emphasized = false,
-                    )
-                }
-            } else {
-                items(connectorsState.connectors.size, key = { "conn-${connectorsState.connectors[it].id}" }) { idx ->
-                    ConnectorHealthCard(connector = connectorsState.connectors[idx])
-                }
             }
         }
         if (current == SettingsPage.FLOW) {
@@ -819,7 +794,7 @@ private fun IncidentCard(row: IncidentDraftRow) {
 }
 
 @Composable
-private fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
+internal fun ConnectorHealthCard(connector: ConnectorHealthSummary) {
     val tokens = AgentFlowTokens.colors
     DsCard {
         Row(

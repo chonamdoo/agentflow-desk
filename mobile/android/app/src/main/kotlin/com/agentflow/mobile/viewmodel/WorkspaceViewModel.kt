@@ -31,6 +31,14 @@ class WorkspaceViewModel @Inject constructor(
 
     suspend fun vision(host: HostProfile, project: String) = repository.vision(host, project)
 
+    suspend fun catalog(host: HostProfile) = repository.catalog(host)
+
+    suspend fun installs(host: HostProfile) = repository.installs(host)
+
+    suspend fun connectors(host: HostProfile) = repository.connectors(host)
+
+    suspend fun tickets(host: HostProfile) = repository.tickets(host)
+
     suspend fun imageEngines(host: HostProfile) = repository.imageEngines(host)
 
     suspend fun apply(host: HostProfile, change: WorkspaceEdit): Result<String> {

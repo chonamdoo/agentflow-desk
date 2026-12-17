@@ -92,7 +92,6 @@ import com.agentflow.mobile.viewmodel.BotCatalogViewModel
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.BriefingViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
-import com.agentflow.mobile.viewmodel.ConnectorsViewModel
 import com.agentflow.mobile.viewmodel.DevicesViewModel
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import com.agentflow.mobile.viewmodel.GlobalHaltViewModel
@@ -146,7 +145,6 @@ fun AgentFlowAppShell(
     val devicesViewModel: DevicesViewModel = hiltViewModel()
     val qaViewModel: QaAndHostViewModel = hiltViewModel()
     val botCatalogViewModel: BotCatalogViewModel = hiltViewModel()
-    val connectorsViewModel: ConnectorsViewModel = hiltViewModel()
     val sessionRecoveryViewModel: SessionRecoveryViewModel = hiltViewModel()
     val roomThreadViewModel: RoomThreadViewModel = hiltViewModel()
     val projectSessionViewModel: ProjectSessionViewModel = hiltViewModel()
@@ -175,7 +173,6 @@ fun AgentFlowAppShell(
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
     val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
-    val connectorsState by connectorsViewModel.state.collectAsStateWithLifecycle()
     val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
     val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
     val projectSessionState by projectSessionViewModel.state.collectAsStateWithLifecycle()
@@ -1151,7 +1148,6 @@ fun AgentFlowAppShell(
                     LaunchedEffect(activeHostUrl) {
                         if (activeHostUrl != null) {
                             connectionViewModel.probeActiveHost()
-                            connectorsViewModel.load()
                             settingsViewModel.loadAccountFailover()
                         }
                     }
@@ -1191,7 +1187,7 @@ fun AgentFlowAppShell(
                         onRevokeCurrentDevice = devicesViewModel::revokeCurrent,
                         onRegisterBiometric = devicesViewModel::registerBiometricKey,
                         onBack = ::pop,
-                        connectorsState = connectorsState,
+                        bots = snapshot?.bots.orEmpty(),
                         accountFailoverState = { accountFailoverState },
                         onLoadAccountFailover = settingsViewModel::loadAccountFailover,
                         onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
