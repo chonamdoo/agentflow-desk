@@ -288,3 +288,231 @@ fn obsolete_session_cleanup_does_not_cancel_new_grant() {
     db.purge_personal_draft_session("a", "web").unwrap();
     assert!(!db.personal_draft_pending(&job).unwrap());
 }
+
+fn original(db: &DeskDb, scope: &DraftScope, text: &str) -> DraftJob {
+    let job = begin(db, scope);
+    db.finish_personal_draft(&job, DraftCompletion::Success(text.into()), NOW, || true)
+        .unwrap();
+    job
+}
+
+fn reserve_style(db: &DeskDb, scope: &DraftScope, job: &DraftJob) -> Box<style::StyleJob> {
+    let style::StyleResult::Start(job) = db
+        .reserve_personal_style(scope, &job.request_id, NOW, None)
+        .unwrap()
+    else {
+        panic!("style not started")
+    };
+    job
+}
+
+#[test]
+fn style_revoke_rolls_back_on_cleanup_error_and_purges_in_the_same_transaction() {
+    use style::StyleResult;
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "목요일 오후 2시에 뵙겠습니다");
+    let example = db
+        .add_personal_style_example("a", "안녕하세요", NOW)
+        .unwrap();
+    let style = reserve_style(&db, &scope, &job);
+    assert!(matches!(
+        db.finish_personal_style(
+            &style.original,
+            &style.generation,
+            DraftCompletion::Success("좋아요, 목요일 오후 2시에 뵐게요!".into()),
+            NOW,
+            || true
+        )
+        .unwrap(),
+        StyleResult::Success { .. }
+    ));
+    let count = || {
+        db.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT count(styled) FROM personal_styled_drafts",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 1);
+    db.add_personal_style_example("b", "다른 계정", NOW)
+        .unwrap();
+    assert_eq!(count(), 1);
+    db.with_conn(|c|{c.execute_batch("CREATE TRIGGER fail_cleanup BEFORE UPDATE OF styled ON personal_styled_drafts BEGIN SELECT RAISE(ABORT,'cleanup'); END;")?;Ok(())}).unwrap();
+    assert!(db.revoke_personal_style("a", NOW).is_err());
+    assert!(
+        db.delete_personal_style_example("a", &example.example_id)
+            .is_err()
+    );
+    assert!(db.add_personal_style_example("a", "새 예문", NOW).is_err());
+    assert_eq!(db.list_personal_style_examples("a").unwrap().len(), 1);
+    assert_eq!(count(), 1);
+    db.with_conn(|c| {
+        c.execute_batch("DROP TRIGGER fail_cleanup")?;
+        Ok(())
+    })
+    .unwrap();
+    db.revoke_personal_style("a", NOW).unwrap();
+    assert_eq!(count(), 0);
+    db.add_personal_style_example("a", "안녕하세요", NOW)
+        .unwrap();
+    assert!(matches!(
+        db.reserve_personal_style(&scope, &job.request_id, NOW, None)
+            .unwrap(),
+        StyleResult::Changed
+    ));
+    assert_eq!(counts(&db), (1, 1, 1, 1));
+    db.delete_personal_draft_account("a").unwrap();
+    assert_eq!(
+        db.with_conn(|c| Ok(c.query_row(
+            "SELECT count(*) FROM personal_styled_drafts",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn style_failure_retains_only_terminal_state_and_expiry_and_restart_precede_style() {
+    use style::StyleResult;
+    for mode in [
+        "expiry",
+        "failure",
+        "restart",
+        "transition",
+        "deletion",
+        "save",
+    ] {
+        let (db, scope) = fixture();
+        let job = original(&db, &scope, "감사합니다");
+        let example = db.add_personal_style_example("a", "예시", NOW).unwrap();
+        let style = reserve_style(&db, &scope, &job);
+        match mode{
+            "expiry"=>db.expire_personal_drafts(NOW+DRAFT_LIFETIME_MS).unwrap(),
+            "restart"=>db.recover_personal_drafts().unwrap(),
+            "failure"=>db.with_conn(|c|{c.execute_batch("CREATE TRIGGER fail_commit BEFORE UPDATE OF status ON personal_styled_drafts WHEN NEW.status='succeeded' BEGIN SELECT RAISE(ABORT,'commit'); END;")?;Ok(())}).unwrap(),
+            "deletion"=>db.delete_personal_style_example("a",&example.example_id).unwrap(),
+            "save"=>{db.add_personal_style_example("a","예시",NOW).unwrap();},
+            _=>{}
+        }
+        let mut checks = 0;
+        let outcome = db.finish_personal_style(
+            &style.original,
+            &style.generation,
+            DraftCompletion::Success("고맙습니다".into()),
+            NOW,
+            || {
+                checks += 1;
+                mode != "transition" || checks == 1
+            },
+        );
+        let replay = db
+            .reserve_personal_style(&scope, &job.request_id, NOW, None)
+            .unwrap();
+        match mode {
+            "expiry" | "restart" => assert!(matches!(
+                replay,
+                StyleResult::Original(DraftResult::Expired)
+            )),
+            "deletion" | "save" => assert!(matches!(replay, StyleResult::Changed)),
+            _ => {
+                assert!(outcome.is_err());
+                assert!(matches!(
+                    replay,
+                    StyleResult::Original(DraftResult::StoreFailed)
+                ));
+            }
+        }
+        assert_eq!(db.with_conn(|c|Ok(c.query_row("SELECT count(*) FROM personal_styled_drafts WHERE styled IS NOT NULL OR generation IS NOT NULL",[],|r|r.get::<_,i64>(0))?)).unwrap(),0);
+    }
+}
+
+#[test]
+fn style_expiry_propagates_cleanup_failure_and_can_retry() {
+    use style::StyleResult;
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    db.add_personal_style_example("a", "예시", NOW).unwrap();
+    let style = reserve_style(&db, &scope, &job);
+    assert!(matches!(
+        db.finish_personal_style(
+            &style.original,
+            &style.generation,
+            DraftCompletion::Success("고맙습니다".into()),
+            NOW,
+            || true
+        )
+        .unwrap(),
+        StyleResult::Success { .. }
+    ));
+    db.with_conn(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER fail_expiry BEFORE UPDATE OF status ON personal_styled_drafts
+        WHEN NEW.status='expired' BEGIN SELECT RAISE(ABORT,'expiry'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let read = || db.read_personal_style(&scope, &job.request_id, NOW + DRAFT_LIFETIME_MS);
+    assert!(read().is_err());
+    db.with_conn(|c| {
+        c.execute_batch("DROP TRIGGER fail_expiry")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        read().unwrap(),
+        StyleResult::Original(DraftResult::Expired)
+    ));
+    assert_eq!(db.with_conn(|c| Ok(c.query_row(
+        "SELECT count(*) FROM personal_reply_drafts d JOIN personal_styled_drafts s USING(account_id,request_id)
+        WHERE d.status='expired' AND s.status='expired' AND d.draft IS NULL AND s.styled IS NULL",
+        [],|r|r.get::<_, i64>(0)
+    )?)).unwrap(),1);
+}
+
+#[test]
+fn style_pending_requires_the_reserved_generation() {
+    use style::StyleResult;
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    db.add_personal_style_example("a", "예시", NOW).unwrap();
+    let style = reserve_style(&db, &scope, &job);
+    let reserve = |active: &str| {
+        db.reserve_personal_style(&scope, &job.request_id, NOW, Some(active))
+            .unwrap()
+    };
+    assert!(matches!(reserve(&style.generation), StyleResult::Pending));
+    assert!(matches!(
+        reserve("other"),
+        StyleResult::Original(DraftResult::StoreFailed)
+    ));
+    assert!(matches!(
+        reserve(&style.generation),
+        StyleResult::Original(DraftResult::StoreFailed)
+    ));
+}
+
+#[test]
+fn style_expiry_without_style_row_still_purges_original() {
+    let (db, scope) = fixture();
+    let job = original(&db, &scope, "감사합니다");
+    assert!(matches!(
+        db.read_personal_style(&scope, &job.request_id, NOW + DRAFT_LIFETIME_MS)
+            .unwrap(),
+        style::StyleResult::Original(DraftResult::Expired)
+    ));
+    assert_eq!(
+        db.with_conn(|c| Ok(c.query_row(
+            "SELECT count(*) FROM personal_reply_drafts WHERE status='expired' AND draft IS NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
+        1
+    );
+}

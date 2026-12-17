@@ -473,8 +473,24 @@ async fn personal_assist_http(
                     grant,
                     capability: || State::Available,
                 };
-                crate::personal_drafts::submit(&req, access, |_, _, _, _| {
-                    af_desk_db::personal_drafts::DraftCompletion::Success("답장".into())
+                crate::personal_drafts::submit(&req, access, |_, _, input, _| {
+                    let output = if input == "약속 안내" {
+                        "목요일 오후 2시에 뵙겠습니다"
+                    } else {
+                        "답장"
+                    };
+                    af_desk_db::personal_drafts::DraftCompletion::Success(output.into())
+                })
+                .await
+            } else if let Some(id) = crate::personal_drafts::style::id(path) {
+                let access = DraftGrant {
+                    grant,
+                    capability: || State::Available,
+                };
+                crate::personal_drafts::style::submit(&req, access, id, |_, _, _, _| {
+                    af_desk_db::personal_drafts::DraftCompletion::Success(
+                        "좋아요, 목요일 오후 2시에 뵐게요!".into(),
+                    )
                 })
                 .await
             } else {
@@ -627,4 +643,84 @@ async fn personal_access_http_drafts_only_new_successes_advance_the_suggestion()
         })
         .unwrap();
     assert_eq!(counts, (3, 3, 1));
+}
+
+#[tokio::test]
+async fn personal_access_http_apply_style_requires_saved_examples_and_honors_revoke() {
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    async fn post(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        path: &str,
+        body: Value,
+        status: u16,
+    ) -> Value {
+        let req = hyper::Request::post(format!("/api/personal-assist/{path}"))
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = sender.send_request(req).await.unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        if path.contains("/apply-style") {
+            assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+        }
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    let (db, _b2, owner) = setup();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let account = owner.context.account_id.clone();
+    let service = tokio::spawn(personal_assist_http(
+        listener,
+        db.clone(),
+        owner,
+        State::Available,
+        LOCAL,
+    ));
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let connection = tokio::spawn(conn);
+    let request = json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"약속 안내"});
+    let draft = post(&mut sender, "drafts", request.clone(), 200).await;
+    let id = draft["requestId"].as_str().unwrap();
+    let path = format!("drafts/{id}/apply-style");
+    assert_eq!(
+        post(&mut sender, &path, json!({}), 409).await["error"]["code"],
+        "style_unavailable"
+    );
+    post(
+        &mut sender,
+        "style/examples",
+        json!({"accountId":account,"text":"알겠습니다"}),
+        201,
+    )
+    .await;
+    assert_eq!(
+        post(&mut sender, &path, json!({"accountId":account}), 400).await["error"]["code"],
+        "invalid_request"
+    );
+    let expected = json!({"requestId":id,"styledDraft":"좋아요, 목요일 오후 2시에 뵐게요!"});
+    for _ in 0..2 {
+        assert_eq!(post(&mut sender, &path, json!({}), 200).await, expected);
+    }
+    post(
+        &mut sender,
+        "style/revoke",
+        json!({"accountId":account}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        post(&mut sender, &path, json!({}), 409).await["error"]["code"],
+        "style_changed"
+    );
+    assert_eq!(post(&mut sender, "drafts", request, 200).await, draft);
+    drop(sender);
+    connection.await.unwrap().unwrap();
+    service.await.unwrap();
 }

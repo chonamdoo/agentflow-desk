@@ -57,8 +57,16 @@ pub async fn handle_batch3(
     } else {
         None
     };
-    let mut reply = match grant {
-        Some(Ok(grant))
+    let style_id = crate::personal_drafts::style::id(trimmed_path);
+    let mut reply = match (grant, style_id) {
+        (Some(Ok(grant)), Some(id))
+            if state == State::Available
+                && req.db.personal_assist_ready()
+                && *method == Method::POST =>
+        {
+            crate::personal_drafts::style::handle(&req, ctx, grant.for_draft(), id).await
+        }
+        (Some(Ok(grant)), _)
             if state == State::Available
                 && req.db.personal_assist_ready()
                 && *method == Method::POST
@@ -66,7 +74,7 @@ pub async fn handle_batch3(
         {
             crate::personal_drafts::handle(&req, ctx, grant.for_draft()).await
         }
-        grant => handle_with_state(method, trimmed_path, &req, state, grant).await?,
+        (grant, _) => handle_with_state(method, trimmed_path, &req, state, grant).await?,
     };
     reply.headers_mut().insert(
         http::header::CACHE_CONTROL,
@@ -276,7 +284,10 @@ async fn change_style<T: Send + 'static>(
 ) -> Result<T, DbError> {
     let writer = access.clone();
     guarded(db, access, Some(account), None, move |db, identity| {
-        let value = action(db, identity)?;
+        let value =
+            crate::personal_drafts::style::change_examples(db, &identity.account_id, || {
+                action(db, identity)
+            })?;
         writer.changed_locked();
         Ok(value)
     })
@@ -662,6 +673,12 @@ mod tests {
 
     fn every_route() -> Vec<(Method, &'static str, Option<&'static str>, Value)> {
         vec![
+            (
+                Method::POST,
+                "/personal-assist/drafts/9af75cb2-27d8-4ad0-aa22-cc3dbc418e72/apply-style",
+                None,
+                json!({}),
+            ),
             (
                 Method::POST,
                 "/personal-assist/drafts",

@@ -410,6 +410,17 @@ fn count_cap_exposures_on_conn(
     )?)
 }
 
+pub(crate) fn prompt_examples(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<Option<Vec<String>>, DbError> {
+    let mut statement=conn.prepare("SELECT text FROM personal_assist_style_examples WHERE account_id=?1 ORDER BY created_at_ms ASC,example_id ASC")?;
+    let texts = statement
+        .query_map([account_id], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok((!texts.is_empty()).then_some(texts))
+}
+
 fn style_example_count_on_conn(conn: &Connection, account_id: &str) -> Result<i64, DbError> {
     Ok(conn.query_row(
         "SELECT COUNT(*) FROM personal_assist_style_examples WHERE account_id = ?1",
@@ -809,6 +820,7 @@ impl DeskDb {
                 example.created_at_ms
             ],
         )?;
+        crate::personal_drafts::style::rotate(&tx, &example.account_id)?;
         invalidate_open_suggestions_on_conn(&tx, &example.account_id, now_ms)?;
         tx.commit()?;
         Ok(example)
@@ -846,20 +858,23 @@ impl DeskDb {
         self.require_personal_assist_ready()?;
         let account_id = validate_opaque_id(account_id, "invalid_account_id")?;
         let example_id = validate_opaque_id(example_id, "invalid_example_id")?;
-        self.with_conn(|conn| {
-            let removed = conn.execute(
-                "DELETE FROM personal_assist_style_examples \
+        let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
+            "DELETE FROM personal_assist_style_examples \
                  WHERE account_id = ?1 AND example_id = ?2",
-                params![account_id, example_id],
-            )?;
-            if removed == 0 {
-                return Err(DbError::NotFound {
-                    code: ERR_STYLE_EXAMPLE_NOT_FOUND,
-                    message: "Style example not found.".to_string(),
-                });
-            }
-            Ok(())
-        })
+            params![account_id, example_id],
+        )?;
+        if removed == 0 {
+            return Err(DbError::NotFound {
+                code: ERR_STYLE_EXAMPLE_NOT_FOUND,
+                message: "Style example not found.".to_string(),
+            });
+        }
+        crate::personal_drafts::style::rotate(&tx, &account_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn revoke_personal_style(&self, account_id: &str, now_ms: i64) -> Result<usize, DbError> {
@@ -873,6 +888,7 @@ impl DeskDb {
             params![account_id],
         )?;
         invalidate_open_suggestions_on_conn(&tx, &account_id, now_ms)?;
+        crate::personal_drafts::style::rotate(&tx, &account_id)?;
         tx.commit()?;
         Ok(removed)
     }
@@ -882,11 +898,8 @@ impl DeskDb {
         account_id: &str,
     ) -> Result<Option<Vec<String>>, DbError> {
         self.require_personal_assist_ready()?;
-        let examples = self.list_personal_style_examples(account_id)?;
-        if examples.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(examples.into_iter().map(|e| e.text).collect()))
+        let account = validate_opaque_id(account_id, "invalid_account_id")?;
+        self.with_conn(|conn| prompt_examples(conn, &account))
     }
 }
 
