@@ -11,6 +11,7 @@ function observe(run, version) {
   const receipts = Array.isArray(run.loadedReceipt) ? run.loadedReceipt.filter(r => r?.slug === "qa") : [];
   const [receipt] = receipts;
   const loaded = Boolean(digest && receipts.length === 1 && receipt.version === version &&
+    nonempty(receipt.source) && !/search_skills|^mcp_discovery:/i.test(receipt.source.trim()) &&
     receipt.sha256 === digest && receipt.pinnedRef === `qa@sha256:${digest}`);
   const check = run.execution;
   const executed = Boolean(check && check.runId === run.id && check.build === run.build &&

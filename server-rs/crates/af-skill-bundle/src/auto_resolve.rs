@@ -1796,13 +1796,14 @@ pub fn requests_behavior_qa(query: &str) -> bool {
         return true;
     }
     if [
-        "단위 테스트",
-        "코드 리뷰",
+        "단위 테스트로",
+        "단위 테스트만",
+        "코드 리뷰로",
+        "코드 리뷰만",
         "검증하지 마",
         "검증하지 말",
         "검증은 제외",
         "검증법이 뭐",
-        "설명해",
         "do not verify",
     ]
     .iter()

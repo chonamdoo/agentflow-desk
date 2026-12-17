@@ -7,7 +7,7 @@ const lock = JSON.parse(readFileSync(new URL("../../skills/skills.lock.json", im
 function run(id, version) {
   const sha256 = lock.skills.find(s => s.id === "qa").releases.find(r => r.version === version).tree.sha256;
   return { id, task: "approval", build: "b1", input: "seed7", tools: "fixture", model: "offline",
-    loadedReceipt: [{ slug: "qa", version, sha256, pinnedRef: `qa@sha256:${sha256}` }],
+    loadedReceipt: [{ slug: "qa", version, source: "host_pre_turn_injection", sha256, pinnedRef: `qa@sha256:${sha256}` }],
     execution: { runId: id, build: "b1", command: "replay", exit: 1, executed: 4, artifact: "events.json" },
     humanActions: [] };
 }
@@ -57,4 +57,12 @@ test("multiple QA versions cannot be attributed to one arm", () => {
   const p = pair();
   p.candidate.loadedReceipt.push(...p.baseline.loadedReceipt);
   assert.equal(compareQa([p]).compared, 0);
+});
+
+test("catalog discovery alone cannot establish a QA load", () => {
+  for (const source of ["", "search_skills", "MCP_DISCOVERY:qa"]) {
+    const p = pair();
+    p.candidate.loadedReceipt[0].source = source;
+    assert.equal(compareQa([p]).compared, 0);
+  }
 });

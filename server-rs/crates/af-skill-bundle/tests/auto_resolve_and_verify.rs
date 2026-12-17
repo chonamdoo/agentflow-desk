@@ -1588,6 +1588,11 @@ fn behavior_qa_routes_requests_without_capturing_validation_code() {
     );
     for (query, expected) in [
         ("검증", true),
+        ("단위 테스트는 통과했어. 실제 동작 검증해줘", true),
+        ("실제 동작을 검증해주고 결과를 설명해줘", true),
+        ("실제 동작 검증법을 설명해줘", false),
+        ("단위 테스트로 실제 동작을 검증해줘", false),
+        ("오스마니 검증은 제외해줘", false),
         ("애디 오스마니 검증법으로 검증해줘", true),
         (
             "실제 동작을 확인하고 실패 대조군과 재현 절차를 검증해",

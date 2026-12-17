@@ -4119,7 +4119,7 @@ pub fn infer_session_auto_skills_policy(
     let query_hint = {
         let p = session.purpose.trim();
         let purpose_part = (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p);
-        if has_db_intent {
+        let hint = if has_db_intent {
             let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
             match (purpose_part, prompt_part) {
                 (Some(a), Some(b)) => Some(format!("{a} {b}")),
@@ -4127,10 +4127,13 @@ pub fn infer_session_auto_skills_policy(
                 (None, Some(b)) => Some(b.to_string()),
                 (None, None) => None,
             }
-        } else if turn_prompt.is_some_and(requests_behavior_qa) {
-            Some(purpose_part.map_or_else(|| "qa".to_owned(), |purpose| format!("{purpose} qa")))
         } else {
             purpose_part.map(ToString::to_string)
+        };
+        if turn_prompt.is_some_and(requests_behavior_qa) {
+            Some(hint.map_or_else(|| "qa".to_owned(), |value| format!("{value} qa")))
+        } else {
+            hint
         }
     };
 

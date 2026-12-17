@@ -145,6 +145,21 @@
 
 ---
 
+### 5.1 웹 동작 검증에 사용하는 관찰 지점
+
+아래 항목은 시험 절차다. 실행 결과는 대상 빌드와 함께 별도로 기록한다.
+
+| 표면 | 조작 대상 | 사전 조건 | 확인할 결과 |
+|---|---|---|---|
+| 봇 첨부 | `testid:bot-attach-btn`, `testid:bot-attach-input` | 첨부 가능한 대화 | 시험 파일을 선택한 뒤 전송 전에 첨부 상태를 확인한다. |
+| 봇 전송 오류 | `testid:bots-dispatch-error-more`, `testid:bots-dispatch-error-text` | 긴 전송 오류 | 전체 보기를 열고 기존 오류와 본문을 대조한다. |
+| 연결 | `testid:connection-today` | 연결 메뉴 열림 | 오늘 사용량으로 이동하고 기존 메뉴가 닫히는지 확인한다. |
+| 화면 판단 | `testid:decision-mode`, `testid:decision-bot`, `testid:decision-model`, `testid:decision-effort`, `testid:decision-goal`, `testid:decision-run` | 격리된 시험 페이지와 가짜 제공자 | 모드별 선택 항목을 확인한다. 실행 뒤 목표와 실제 시험 페이지의 상태를 대조한다. |
+| 이전 지시 검색 | `testid:recall-owner-toggle` | 발화자가 다른 검색 결과 | 사용자만 보기 전후에 결과의 발화자를 대조한다. |
+| 룸 전달 | `testid:room-delivery-confirm` | 전달 보류 | 해당 룸의 전달 상태를 다시 확인한다. 다른 룸의 상태와 구분한다. |
+| 일괄 승인 | `testid:swarm-batch-refresh`, `testid:swarm-batch-retry-failed` | 성공과 실패가 섞인 시험 요청 | 새로고침 후 실패만 재시도한다. 성공 항목의 처리 횟수가 그대로인지 확인한다. |
+| 분기 세션 | `testid:thread-header-fork-chip` | 원본이 있는 분기 | 링크로 이동한 뒤 원본 세션 ID를 대조한다. |
+
 ## 6. 설정·Tailscale·모바일 기기 연결 (Settings / Pairing)
 
 데스크톱에서 Tailscale Serve를 점검하고 모바일 기기 연결 QR/일회용 코드를 발급·교환·해제하는 여정입니다. (`docs/adr/0018-live-mobile-qa-pairing.md` 규칙 준수: 시크릿·일회용 코드·토큰 평문 출력 금지, 공개 `/api/health` 200만으로 페어링 통과 판정 금지)

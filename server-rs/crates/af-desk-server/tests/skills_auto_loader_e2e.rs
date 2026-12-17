@@ -3277,11 +3277,16 @@ async fn behavior_qa_follows_the_current_turn_without_reusing_the_previous_reque
             let prepared =
                 prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, prompt)
                     .await;
-            assert_eq!(
-                prepared.loaded_receipt.iter().any(|r| r.slug == "qa"),
-                expected,
-                "{provider} {prompt}"
-            );
+            let qa = prepared.loaded_receipt.iter().find(|r| r.slug == "qa");
+            assert_eq!(qa.is_some(), expected, "{provider} {prompt}");
+            if let Some(entry) = qa {
+                let release = af_skill_bundle::registry::find_reviewed_release("qa", "1.1.0")
+                    .expect("registry")
+                    .expect("qa");
+                assert_eq!(entry.version, "1.1.0");
+                assert_eq!(entry.sha256, release.release.tree.sha256);
+                assert_eq!(entry.pinned_ref, format!("qa@sha256:{}", entry.sha256));
+            }
         }
     }
 }
