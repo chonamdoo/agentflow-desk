@@ -343,7 +343,7 @@ export function StartComposer({
     }
     if (!isSendKey(e)) return;
     e.preventDefault();
-    void submit();
+    if (!e.repeat) void submit();
   };
   return (
     <>

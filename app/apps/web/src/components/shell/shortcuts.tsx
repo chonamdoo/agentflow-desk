@@ -63,14 +63,15 @@ export function useGlobalShortcuts() {
       handlers[id as ShortcutId] = () => useLayoutStore.getState().openRightTab(tab);
     }
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       const typing = isTyping(e.target);
       for (const s of SHORTCUTS) {
         const handler = handlers[s.id];
         if (!handler || !matchesCombo(e, s.combo)) continue;
         const singleKey = !s.combo.includes("mod") && !s.combo.includes("alt");
-        if (singleKey && typing) continue;
+        if (typing && (singleKey || (e.altKey && e.key === "Dead"))) continue;
         e.preventDefault();
-        handler();
+        if (!e.repeat) handler();
         return;
       }
     };

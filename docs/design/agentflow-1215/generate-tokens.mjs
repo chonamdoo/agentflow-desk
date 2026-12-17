@@ -41,7 +41,7 @@ function themeTokens(platform, theme) {
   for (const color of colors.tokens) {
     const value = previewColor(color, theme, platform);
     if (!value) throw new Error(`Missing color ${platform}.${theme}.${color.id}`);
-    tokens[color.id] = cssColor(value).toLowerCase();
+    tokens[color.id] = cssColor(value);
   }
   for (const token of spacing.tokens) tokens[token.id] = measurements(token.px, "px");
   for (const token of primitives.component_sizes) tokens[token.id] = measurements(previewValues(token, platform), "px");
@@ -62,14 +62,27 @@ function themeTokens(platform, theme) {
   const selected = defaults.line_height === undefined ? message.values.web : defaults;
   tokens.line_message = measurements(selected.line_height / selected.size);
   for (const [id, from] of Object.entries(preview.aliases)) {
-    if (!tokens[from]) throw new Error("Missing theme token " + from);
-    tokens[id] = tokens[from].replace(/^(#[a-f0-9]{6})ff$/, "$1");
+    const source = colors.tokens.find(color => color.id === from)?.[theme]?.web;
+    if (!source) throw new Error("Missing theme color " + from);
+    tokens[id] = cssColor(source).replace(/^(#[a-f0-9]{6})ff$/i, "$1");
   }
+  for (const [id, value] of Object.entries(preview.galleryColors[platform]?.[theme] ?? {})) {
+    if (!colors.tokens.some(color => color.id === id)) throw new Error("Unknown gallery color " + id);
+    tokens[id] = cssColor(value);
+  }
+  if (!tokens.stroke) throw new Error("Missing gallery stroke");
+  tokens.line = tokens.stroke;
   for (const [id, value] of Object.entries(preview[theme])) {
     if (id in tokens) throw new Error("Duplicate theme token " + id);
     tokens[id] = value;
   }
-  return tokens;
+  const tail = new Set(preview.galleryTail);
+  if (tail.size !== preview.galleryTail.length) throw new Error("Duplicate gallery token");
+  const first = Object.keys(tokens).filter(id => !tail.has(id));
+  return Object.fromEntries([...first, ...tail].map(id => {
+    if (!Object.hasOwn(tokens, id)) throw new Error("Unknown gallery token " + id);
+    return [id, tokens[id]];
+  }));
 }
 
 const tokens = {};
@@ -83,13 +96,17 @@ const output = `window.afDesignTokens = ${JSON.stringify(tokens, null, 2)};`;
 const block = /^window\.afDesignTokens = \{[\s\S]*?^\};/gm;
 const matches = [...html.matchAll(block)];
 if (matches.length !== 1) throw new Error("Expected one shared theme block");
+const keySource = /^const keys=\(\)=>Object\.keys\(window\.afDesignTokens\[dev\.value\]\[theme\.value\]\)(?:\.filter\(id=>id!=='border_focus'\))?$/gm;
+const visibleKeys = "const keys=()=>Object.keys(window.afDesignTokens[dev.value][theme.value]).filter(id=>id!=='border_focus')";
+if ([...html.matchAll(keySource)].length !== 1) throw new Error("Expected one gallery key list");
+const generated = html.replace(block, () => output).replace(keySource, () => visibleKeys);
 const args = process.argv.slice(2);
 if (!args.length) {
-  writeFileSync(target, html.replace(block, () => output));
+  writeFileSync(target, generated);
 } else if (args.length === 1 && args[0] === "--check") {
   const entries = readdirSync(new URL("./", target), { recursive: true }).filter(n => n.endsWith(".html"));
   if (entries.length !== 1 || entries[0] !== "index.html") throw new Error("Expected a single design gallery");
-  if (matches[0][0] !== output) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
+  if (html !== generated) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
   for (const name of ["afVariables", "mountProjectRail", "mountAgentSidebar", "mountComposerCandidates", "mountFinalComposer", "reviewRender", "openScreen"]) {
     const definition = "function " + name + "(";
     const start = html.indexOf(definition);

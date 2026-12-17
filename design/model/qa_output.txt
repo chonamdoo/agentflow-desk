@@ -1,41 +1,43 @@
 == 모델 13: QA 임대와 결과(응답 유실, 노드 재시작, 취소, 재제출) ==
-설계(모든 장치 켬)                                  상태      464  전이      1341  반례 0
+설계(모든 장치 켬)                                  상태      480  전이      1401  반례 0
 -- 겹침 확인: 꺼도 반례가 없어야 한다
-시계가 뛰어 임대가 일찍 만료돼도                           상태      471  전이      1475  반례 0
-노드 저널의 배타 예약 끔(서버가 실행 중 만료를 되돌리지 않으므로)       상태      464  전이      1341  반례 0
+시계가 뛰어 임대가 일찍 만료돼도                           상태      487  전이      1551  반례 0
+노드 저널의 배타 예약 끔(서버가 실행 중 만료를 되돌리지 않으므로)       상태      480  전이      1401  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-qa_requeue_running 실행 중 만료를 대기로 되돌림          상태     1125  전이      3516  반례: Q3, 순환(C)
+qa_requeue_running 실행 중 만료를 대기로 되돌림          상태     1237  전이      3898  반례: Q3, 순환(C)
     기대 성질 Q3: 나옴
     나오면 안 되는 성질 Q1: 안 나옴
-qa_requeue_no_journal 되돌림 + 저널 예약 없음         상태      986  전이      3085  반례: Q1, Q3, Q4
+qa_requeue_no_journal 되돌림 + 저널 예약 없음         상태     1098  전이      3467  반례: Q1, Q3, Q4
     기대 성질 Q1: 나옴
-qa_rerun_on_restart 재시작 뒤 저널을 무시하고 재실행       상태      417  전이      1213  반례: Q1, Q4
+qa_rerun_on_restart 재시작 뒤 저널을 무시하고 재실행       상태      433  전이      1273  반례: Q1, Q4
     기대 성질 Q1: 나옴
 qa_no_start_ack ack 없이 기기 실행 시작              상태      815  전이      2682  반례: Q3, 순환(C)
     기대 성질 Q3: 나옴
-qa_overwrite 다른 내용의 재보고가 덮어씀                 상태      608  전이      1853  반례: Q2
+qa_overwrite 다른 내용의 재보고가 덮어씀                 상태      624  전이      1913  반례: Q2
     기대 성질 Q2: 나옴
-qa_cancel_optimistic 누르자마자 '취소 완료'           상태      270  전이       822  반례: Q3
+qa_cancel_optimistic 누르자마자 '취소 완료'           상태      278  전이       856  반례: Q3
     기대 성질 Q3: 나옴
-qa_no_reap 남은 자식을 확인하지 않고 보고                 상태      464  전이      1368  반례: Q3
+qa_no_reap 남은 자식을 확인하지 않고 보고                 상태      480  전이      1428  반례: Q3
     기대 성질 Q3: 나옴
-qa_accept_late_result 임대 만료 뒤의 결과를 기록함       상태      464  전이      1352  반례: Q6
+qa_accept_late_result 임대 만료 뒤의 결과를 기록함       상태      480  전이      1412  반례: Q6
     기대 성질 Q6: 나옴
-qa_reject_recovery 재시작 회복 BLOCKED(interrupted)도 거절함 상태      472  전이      1361  반례: Q4
+qa_reject_recovery 재시작 회복 BLOCKED(interrupted)도 거절함 상태      488  전이      1421  반례: Q4
     기대 성질 Q4: 나옴
-qa_recovery_ignores_cancel 취소 요청이 있어도 회복을 받음 상태      464  전이      1342  반례: Q6
+qa_recovery_ignores_cancel 취소 요청이 있어도 회복을 받음 상태      467  전이      1373  반례: Q6
     기대 성질 Q6: 나옴
-qa_no_lease_expiry 임대에 기한 없음                 상태      227  전이       627  반례: Q4, Q5
+qa_no_lease_expiry 임대에 기한 없음                 상태      243  전이       671  반례: Q4, Q5
     기대 성질 Q5: 나옴
-qa_cancel_ack_before_reap 자식을 끝내기 전에 cancel-ack 상태      464  전이      1359  반례: Q3
+qa_cancel_ack_before_reap 자식을 끝내기 전에 cancel-ack 상태      480  전이      1419  반례: Q3
     기대 성질 Q3: 나옴
-qa_cancel_ack_drop_unsettled 정착하지 않은 cancel-ack 의 저널을 닫음 상태      480  전이      1415  반례: Q4
+qa_cancel_ack_drop_unsettled 정착하지 않은 cancel-ack 의 저널을 닫음 상태      496  전이      1475  반례: Q4
     기대 성질 Q4: 나옴
-qa_stale_lease_closes_interrupted 커밋 시점 만료 409 에 BLOCKED(interrupted) 저널을 닫음(#1504 시점 코드) 상태      472  전이      1361  반례: Q4
+qa_expiry_boundary_rejects_recovery 커밋 시점 만료 running 의 회복 BLOCKED(interrupted) 를 409 stale_lease 로 거절(#1435 전 코드) 상태      488  전이      1421  반례: Q4
     기대 성질 Q4: 나옴
-qa_gate_loss_reports_interrupted 시작 직후 임대 상실에 BLOCKED(interrupted) 보고(#1504 시점 코드) 상태      495  전이      1422  반례: Q6
+qa_expiry_boundary_accepts_any 커밋 시점 만료 running 을 내리고 회복이 아닌 결과까지 기록 상태      480  전이      1412  반례: Q6
     기대 성질 Q6: 나옴
-qa_stale_report_drops_cancel 취소 요청된 attempt 의 결과 보고가 stale_lease 를 받으면 cancel-ack 없이 저널을 닫음(#1460 전 코드) 상태      410  전이      1209  반례: Q4
+qa_gate_loss_reports_interrupted 시작 직후 임대 상실에 BLOCKED(interrupted) 보고(#1504 시점 코드) 상태      511  전이      1483  반례: Q6
+    기대 성질 Q6: 나옴
+qa_stale_report_drops_cancel 취소 요청된 attempt 의 결과 보고가 stale_lease 를 받으면 cancel-ack 없이 저널을 닫음(#1460 전 코드) 상태      426  전이      1269  반례: Q4
     기대 성질 Q4: 나옴
-변이 검출: 16 / 16
+변이 검출: 17 / 17
 결과: 기대대로

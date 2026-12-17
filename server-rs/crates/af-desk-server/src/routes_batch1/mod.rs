@@ -153,6 +153,17 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             ctx.csp_host,
             ctx.skip_csp,
         ),
+        DbError::CapabilityUnavailable {
+            capability,
+            reason,
+            message,
+        } => crate::capability::unavailable_response_with_message(
+            capability,
+            reason,
+            &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
         other => json_error_opts(
             StatusCode::INTERNAL_SERVER_ERROR,
             "database_error",

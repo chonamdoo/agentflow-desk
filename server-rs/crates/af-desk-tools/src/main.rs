@@ -4,7 +4,7 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-const SUBCOMMANDS: &str = "Subcommands: completion-report, contract-parity-gate, gen-design-tokens, gen-spacing-tokens, gen-third-party-notices, gen-ts-contracts, journey, mobile-real-server-ui-e2e, release-audit-gate, run-outcomes, settings-effect-gate, size-speed-gate";
+const SUBCOMMANDS: &str = "Subcommands: completion-report, contract-parity-gate, gen-design-tokens, gen-spacing-tokens, gen-third-party-notices, gen-ts-contracts, journey, mobile-real-server-ui-e2e, release-audit-gate, run-outcomes, settings-effect-gate, size-speed-gate, verify-change";
 
 fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let Some((command, rest)) = args.split_first() else {
@@ -13,6 +13,7 @@ fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         return 2;
     };
     match command.as_str() {
+        "verify-change" => af_desk_tools::verify_change::run_cli(rest, stdout, stderr),
         "completion-report" => af_desk_tools::completion_report::run_cli(rest, stdout, stderr),
         "contract-parity-gate" => {
             af_desk_tools::contract_parity_gate::run_cli(rest, stdout, stderr)

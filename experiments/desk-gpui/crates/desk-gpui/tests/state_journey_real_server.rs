@@ -35,6 +35,9 @@ use crate::scenarios::state_journey_contract::{
 };
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
+#[path = "scenarios/live_approval.rs"]
+pub(crate) mod live_approval;
+
 const APPROVAL_BOT_ID: &str = "gpui-891-approval-bot";
 
 struct TempDirGuard(PathBuf);
@@ -2643,7 +2646,9 @@ async fn run_all_journeys(
         );
     }
 
+    let live = live_approval::run(cx, &harness).await;
     harness.primary_win.shutdown(cx);
+    live?;
     println!(
         "GPUI_891_REAL_SERVER_STATE_JOURNEY_PASS serverBinSha256={}",
         &server_bin_sha[..12]
