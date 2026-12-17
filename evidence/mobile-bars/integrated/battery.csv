@@ -1,0 +1,13 @@
+scene,batteryPixel,backdrop,batteryCount,backdropCount,lumaRatio
+gestural-dark-closed,#FFFFFF,#07090F,258,257,19.91
+gestural-dark-open,#FFFFFF,#020305,258,257,20.63
+gestural-dark-start,#FFFFFF,#07090F,258,257,19.91
+gestural-light-closed,#626364,#F6F7FA,258,257,5.62
+gestural-light-open,#202020,#4F4F50,258,257,1.99
+gestural-light-start,#626364,#F6F7FA,258,257,5.62
+threebutton-dark-closed,#FFFFFF,#07090F,258,257,19.91
+threebutton-dark-open,#FFFFFF,#020305,258,257,20.63
+threebutton-dark-start,#FFFFFF,#07090F,258,257,19.91
+threebutton-light-closed,#626364,#F6F7FA,258,257,5.62
+threebutton-light-open,#202020,#4F4F50,258,257,1.99
+threebutton-light-start,#626364,#F6F7FA,258,257,5.62
