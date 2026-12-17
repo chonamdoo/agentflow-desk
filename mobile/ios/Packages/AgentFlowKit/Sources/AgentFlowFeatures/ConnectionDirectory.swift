@@ -64,10 +64,12 @@ struct ConnectionDirectory: View {
     private enum ChannelAction { case pair, device }
 
     var body: some View {
-        SectionHeading(text: "설치한 도구, 채널과 연결 권한")
-        ForEach(ChannelDestination.allCases) { item in
-            DirectoryLink(title: item.rawValue, detail: item.detail, button: item.button) { page = item }
-            Divider()
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            SectionHeading(text: "설치한 도구, 채널과 연결 권한")
+            ForEach(ChannelDestination.allCases) { item in
+                DirectoryLink(title: item.rawValue, detail: item.detail, button: item.button) { page = item }
+                Divider()
+            }
         }
         .onChange(of: DirectoryScope(connection.state)) { _, _ in page = nil }
         .sheet(item: $page, onDismiss: {
@@ -147,6 +149,16 @@ struct ChannelIndex {
         case issue = "조치 필요"
         case inactive = "미연결"
         case unknown = "확인 필요"
+
+        var rank: Int {
+            switch self {
+            case .issue: 0
+            case .unknown: 1
+            case .active: 2
+            case .inactive: 3
+            case .all: 4
+            }
+        }
     }
 
     enum Source: String, CaseIterable {
@@ -248,7 +260,7 @@ struct ChannelIndex {
         switch order {
         case .original: return matches
         case .name: return matches.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .state: return matches.sorted { $0.status.rawValue < $1.status.rawValue }
+        case .state: return matches.sorted { $0.status.rank < $1.status.rank }
         }
     }
 }
@@ -260,6 +272,7 @@ private struct ChannelBrowser: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var filters = ChannelIndex()
+    @State private var seeded = false
     @State private var rows = [ChannelIndex.Entry]()
     @State private var errors = [String]()
     @State private var loading = true
@@ -267,6 +280,7 @@ private struct ChannelBrowser: View {
     @State private var tab = "탐색"
 
     var body: some View {
+        let palette = AgentFlowPalette.resolved(for: scheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -274,7 +288,7 @@ private struct ChannelBrowser: View {
                         ForEach(["탐색", "페어링", "승인 티켓", "외부 수신", "기기 상태"], id: \.self) { title in
                             Button(title) { tab = title }
                                 .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .foregroundStyle(tab == title ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(tab == title ? palette.accent : palette.fg2)
                                 .accessibilityAddTraits(tab == title ? .isSelected : [])
                         }
                     }
@@ -298,7 +312,9 @@ private struct ChannelBrowser: View {
             ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
         }
         .onAppear {
-            if revision == 0 { applyInitialFilter() }
+            guard !seeded else { return }
+            applyInitialFilter()
+            seeded = true
         }
         .task(id: revision) { await load() }
     }
@@ -487,7 +503,7 @@ private enum ChannelGuide {
             DisclosureGroup("발급 미리보기 안내") {
                 Text("데스크톱에서 발신자, 대상 채널과 허용할 작업을 확인한 뒤 발급하세요. 이 화면에서는 티켓을 발급하거나 폐기할 수 없습니다.")
             }
-        }.padding().agentFlowCard()
+        }.padding(AgentFlowSpace.u4).agentFlowCard()
     }
 
     static var inbound: some View {
@@ -497,6 +513,6 @@ private enum ChannelGuide {
             DisclosureGroup("웹훅과 수신 확인") {
                 Text("웹훅 주소와 서명은 모바일에 표시하지 않습니다. 데스크톱에서 발신자 ID, 채널 ID와 메시지 미리보기를 확인하고 테스트하세요.")
             }
-        }.padding().agentFlowCard()
+        }.padding(AgentFlowSpace.u4).agentFlowCard()
     }
 }
