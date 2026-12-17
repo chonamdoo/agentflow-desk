@@ -132,9 +132,9 @@ export function useSessionBrowser(sessionId: string, native = false): SessionBro
       } else if (msg.type === "frame") {
         lastFrame.current = msg;
         for (const l of frameListeners.current) l(msg);
-      } else if (msg.code === "browser_not_open") {
+      } else if (msg.type === "error" && msg.code === "browser_not_open") {
         setOpen(false);
-      } else {
+      } else if (msg.type === "error") {
         toast.error("Browser", { description: msg.message });
       }
     });

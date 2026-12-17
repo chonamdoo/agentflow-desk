@@ -147,8 +147,53 @@ export const BrowserViewportSize = z.object({
 });
 export type BrowserViewportSize = z.infer<typeof BrowserViewportSize>;
 
+export const BrowserDecisionCommand = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("decision.observe") }),
+  z.object({ type: z.literal("decision.apply"), observationId: z.uuid(), answer: z.string() }),
+]);
+export type BrowserDecisionCommand = z.infer<typeof BrowserDecisionCommand>;
+
+export const BrowserDecisionModels = z.object({
+  models: z.array(
+    z.object({
+      provider: z.string(),
+      accountId: z.string().min(1),
+      model: z.string().min(1),
+      label: z.string(),
+      efforts: z.array(z.string()).default([]),
+      defaultEffort: z.string().optional(),
+    }),
+  ),
+});
+export type BrowserDecisionModel = z.infer<typeof BrowserDecisionModels>["models"][number];
+
+export const BrowserDecisionBots = z.object({
+  bots: z.array(z.object({ botId: Id, displayName: z.string(), state: z.string() })),
+});
+
+export const BrowserDecisionReceipt = z.object({
+  assistantMessage: z.object({ messageId: Id, conversationId: Id, botId: Id }),
+  duplicate: z.boolean().optional(),
+});
+
+export const BrowserDecisionMessages = z.object({
+  items: z.array(
+    z.object({
+      botId: Id,
+      conversationId: Id,
+      messageId: Id,
+      role: z.string(),
+      isFinal: z.boolean(),
+      phase: z.string(),
+      content: z.string(),
+      reasonCode: z.string().nullish(),
+    }),
+  ),
+});
+
 /** Client -> server messages on `/ws/browser` (JSON text frames). */
 export const BrowserClientMessage = z.discriminatedUnion("type", [
+  ...BrowserDecisionCommand.options,
   /** Human input for the active tab (mouse coordinates in displayed-frame space). */
   z.object({ type: z.literal("input"), input: BrowserInput }),
   /** Start (or re-tune) the screencast for this viewer. */
@@ -180,6 +225,20 @@ export type BrowserClientMessage = z.infer<typeof BrowserClientMessage>;
 
 /** Server -> client messages on `/ws/browser` (JSON text frames). */
 export const BrowserServerMessage = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("decision.observed"),
+    observationId: z.uuid(),
+    tabId: BrowserTabId,
+    mediaType: z.literal("image/png"),
+    data: z.string().min(1),
+    validForMs: z.int().positive(),
+  }),
+  z.object({
+    type: z.literal("decision.applied"),
+    observationId: z.uuid(),
+    choice: z.enum(["left", "right", "wait", "stop"]),
+    sent: z.boolean(),
+  }),
   /** Sent once after connecting, and again when the browser opens or closes. */
   z.object({
     type: z.literal("state"),

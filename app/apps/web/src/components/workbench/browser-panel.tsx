@@ -13,6 +13,7 @@ import { NativeBrowserView } from "./browser/native-browser-view";
 import { PageDialogLayer } from "./browser/page-dialog";
 import { usePanelViewport, type ViewportMode } from "./browser/use-panel-viewport";
 import { type SessionBrowser, useSessionBrowser } from "./browser/use-session-browser";
+import { VisualDecisionPanel } from "./browser/visual-decision-panel";
 
 /**
  * The browser the agents drive (§12.2). In the desktop app it is a real browser view laid over
@@ -68,6 +69,16 @@ export function BrowserPanel({ sessionId }: { sessionId: string }) {
         onViewportMode={setMode}
       />
       <BrowserTabs sessionId={sessionId} browser={browser} />
+      {browser.engine === "runner" &&
+        activeId &&
+        browser.connection === "open" &&
+        !browser.dialogs.length && (
+          <VisualDecisionPanel
+            key={JSON.stringify([sessionId, activeId])}
+            sessionId={sessionId}
+            tabId={activeId}
+          />
+        )}
       <div
         ref={measure}
         data-testid="browser-viewport"
