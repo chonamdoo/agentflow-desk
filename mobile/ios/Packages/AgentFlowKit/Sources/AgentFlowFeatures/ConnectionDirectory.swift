@@ -401,8 +401,8 @@ private struct ChannelBrowser: View {
                 case "승인 티켓":
                     TicketPreview().id(scope)
                 case "외부 수신":
-                    InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) {
-                        filters = .management
+                    InboundPreview(scope: scope, channels: rows.filter { $0.category != .tools }) { channel in
+                        filters = ChannelIndex(group: channel?.category ?? .all, query: channel?.name ?? "")
                         tab = "탐색"
                     }.id(scope)
                 default: search

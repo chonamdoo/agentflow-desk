@@ -261,7 +261,7 @@ struct InboundPreview: View {
     @Environment(\.colorScheme) private var scheme
     let scope: DirectoryScope
     let channels: [ChannelIndex.Entry]
-    let find: () -> Void
+    let find: (ChannelIndex.Entry?) -> Void
     @State private var selected = ""
 
     var body: some View {
@@ -274,7 +274,7 @@ struct InboundPreview: View {
                     Text("주소와 서명은 데스크톱에서 확인하세요.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
                 }
                 Spacer()
-                Button("연결 찾기", action: find).buttonStyle(.bordered).controlSize(.large)
+                Button("연결 찾기") { find(current) }.buttonStyle(.bordered).controlSize(.large)
             }
             Divider()
             if let current {
