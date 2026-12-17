@@ -1459,7 +1459,7 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_across_all_three_providers()
  {
     for provider in ALL_PROVIDERS {
@@ -1525,7 +1525,7 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
         .await;
         assert_eq!(st, StatusCode::OK, "provider={provider}");
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let (st, snap) = http_req(
                 port,
@@ -1555,7 +1555,11 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
         );
 
         let hanging_cli = env.root.join(format!("hang-{provider}-bin"));
-        write_executable(&hanging_cli, "#!/bin/sh\nsleep 30\n");
+        let started = hanging_cli.with_extension("started");
+        write_executable(
+            &hanging_cli,
+            "#!/bin/sh\n: > \"$0.started\"\nexec sleep 30\n",
+        );
         srv.set_test_provider_bin(Some(hanging_cli));
 
         let (st, _) = http_req(
@@ -1567,7 +1571,14 @@ async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_acr
         .await;
         assert_eq!(st, StatusCode::OK, "provider={provider}");
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let started_deadline = Instant::now() + Duration::from_secs(15);
+        while !started.is_file() {
+            assert!(
+                Instant::now() < started_deadline,
+                "provider={provider} CLI did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let (st, _) = http_req(
             port,
             Method::POST,

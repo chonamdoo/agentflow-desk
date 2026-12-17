@@ -2621,7 +2621,7 @@ async fn room_delivery_action(
             } else {
                 None
             };
-            use af_desk_db::rooms::sender::HeldAction;
+            use af_desk_db::rooms::sender::{HeldAction, HeldActionRequest};
             let current =
                 || sender.owner && current_room_owner(&runtime.state, &room_id, &sender.principal);
             if !current() {
@@ -2639,10 +2639,12 @@ async fn room_delivery_action(
             .is_ok();
             let lookup = |proof: Option<&str>| {
                 db.held_action(
-                    &room_id,
-                    &sender.principal,
-                    &id,
-                    proof,
+                    HeldActionRequest {
+                        room_id: &room_id,
+                        principal: &sender.principal,
+                        client_id: &id,
+                        token: proof,
+                    },
                     |bytes| crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(&key, bytes),
                     |actor| permitted && current_room_owner(&runtime.state, &room_id, actor),
                     || has_active_room_run(&runtime.state, &room_id),

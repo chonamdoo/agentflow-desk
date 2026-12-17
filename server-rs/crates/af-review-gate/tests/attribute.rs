@@ -374,8 +374,10 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
             serde_json::json!({"name":"change_policy"}),
             serde_json::json!({"name":"review_candidates","arguments":null}),
             serde_json::json!({"name":"review_outcomes","arguments":{}}),
-            serde_json::json!({"name":"skills_get","arguments":{"id":"project-review","version":"1.0.0"}}),
+            serde_json::json!({"name":"skills_get","arguments":{"id":"project-review","version":"1.0.1"}}),
             serde_json::json!({"name":"skills_get","arguments":{"id":"qa-summary","version":"1.0.0"}}),
+            serde_json::json!({"name":"skills_get","arguments":{"id":"project-review","version":"1.0.0"}}),
+            serde_json::json!({"name":"skills_get","arguments":{"id":"project-review"}}),
         ]
         .into_iter()
         .enumerate()
@@ -400,7 +402,13 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
     let skill: serde_json::Value =
         serde_json::from_str(replies[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(skill["skill"]["id"], "project-review");
+    assert_eq!(skill["skill"]["version"], "1.0.1");
     assert!(replies[6]["error"].is_object());
+    assert!(replies[7]["error"].is_object());
+    assert_eq!(
+        replies[8]["result"]["content"],
+        replies[5]["result"]["content"]
+    );
     assert!(
         replies[0]["result"]["content"][0]["text"]
             .as_str()
