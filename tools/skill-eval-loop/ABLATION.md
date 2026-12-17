@@ -92,7 +92,7 @@ node tools/skill-eval-loop/cases/inspect.mjs release-decision answer.txt
 기준은 `qa@1.0.0`, 후보는 `qa@1.1.0`이다. 각 실행에는 다음 기록을 사용한다.
 
 - 고유한 실행 `id`와 비교 조건 `task`, `build`, `input`, `tools`, `model`을 문자열로 넣는다. 원문에 민감한 정보가 있으면 같은 방식으로 계산한 해시를 쓴다.
-- 호스트의 `loadedReceipt` 배열을 그대로 사용한다. QA가 여러 버전으로 섞이면 제외한다. 로드 기록만으로 실행을 판단하지 않는다.
+- 호스트의 `loadedReceipt` 배열을 그대로 사용한다. MCP는 `desk-skills verify --receipt-log` 결과의 `loadedReceipt`를 사용한다. 이 경로에서 버전이 빈 문자열이면 고정된 트리 해시로 버전을 구별한다. 같은 버전의 반복 조회는 허용한다. QA가 여러 버전으로 섞이면 제외한다. 로드 기록만으로 실행을 판단하지 않는다.
 - `execution`에 검사기 기록의 `runId`, `build`, `command`, `exit`, `executed`, `artifact`를 넣는다. 실행 건수는 생략한 시험을 제외한다. 검사에 실패한 실행도 비교에 남긴다.
 - `humanActions`에는 첫 요청 이후 사람이 개입한 순서대로 `redirect`, `approval`, `choice`, `recovery`를 기록한다. 재지시마다 `redirect`를 한 번씩 넣는다. 자동 재시도를 제외한다. 개입이 없음을 확인한 경우에만 빈 배열을 넣는다. 기록이 없으면 `null`로 둔다.
 

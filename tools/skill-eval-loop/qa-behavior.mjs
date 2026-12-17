@@ -6,13 +6,20 @@ const releases = lock.skills.find(skill => skill.id === "qa").releases;
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
 const actions = new Set(["redirect", "approval", "choice", "recovery"]);
 
+const mcpLoads = new Set([
+  "mcp_receipt:tools/call:skills_get", "mcp_receipt:skills/get", "mcp_receipt:resources/read"
+]);
+const hostLoads = new Set(["owner_pin", "host_pre_turn_injection"]);
+
 function observe(run, version) {
   const digest = releases.find(r => r.version === version && !r.revoked)?.tree.sha256;
   const receipts = Array.isArray(run.loadedReceipt) ? run.loadedReceipt.filter(r => r?.slug === "qa") : [];
-  const [receipt] = receipts;
-  const loaded = Boolean(digest && receipts.length === 1 && receipt.version === version &&
-    nonempty(receipt.source) && !/search_skills|^mcp_discovery:/i.test(receipt.source.trim()) &&
-    receipt.sha256 === digest && receipt.pinnedRef === `qa@sha256:${digest}`);
+  const loaded = Boolean(digest && receipts.length && receipts.every(receipt => {
+    const mcp = mcpLoads.has(receipt.source);
+    const matchesVersion = receipt.version === version || (mcp && receipt.version === "");
+    return (mcp || hostLoads.has(receipt.source)) && matchesVersion &&
+      receipt.sha256 === digest && receipt.pinnedRef === `qa@sha256:${digest}`;
+  }));
   const check = run.execution;
   const executed = Boolean(check && check.runId === run.id && check.build === run.build &&
     nonempty(check.command) && Number.isInteger(check.exit) && Number.isSafeInteger(check.executed) &&

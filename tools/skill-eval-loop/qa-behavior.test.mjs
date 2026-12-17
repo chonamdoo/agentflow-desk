@@ -60,9 +60,21 @@ test("multiple QA versions cannot be attributed to one arm", () => {
 });
 
 test("catalog discovery alone cannot establish a QA load", () => {
-  for (const source of ["", "search_skills", "MCP_DISCOVERY:qa"]) {
+  for (const source of ["", "search_skills", "MCP_DISCOVERY:qa", "mcp_discovery", "other"]) {
     const p = pair();
     p.candidate.loadedReceipt[0].source = source;
     assert.equal(compareQa([p]).compared, 0);
   }
+});
+
+test("verified MCP receipts can omit the version only with the exact tree pin", () => {
+  const p = pair();
+  const [entry] = p.candidate.loadedReceipt;
+  entry.version = "";
+  assert.equal(compareQa([p]).compared, 0);
+  entry.source = "mcp_receipt:tools/call:skills_get";
+  p.candidate.loadedReceipt.push({ ...entry, source: "mcp_receipt:resources/read" });
+  assert.equal(compareQa([p]).compared, 1);
+  entry.pinnedRef = p.baseline.loadedReceipt[0].pinnedRef;
+  assert.equal(compareQa([p]).compared, 0);
 });
