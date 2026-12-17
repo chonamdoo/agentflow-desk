@@ -290,6 +290,7 @@ public struct BriefingView: View {
                         set: { orchestrator.send(.updateComposer($0)) }
                     ),
                     placeholder: HomeComposerStateHelper.placeholder,
+                    compactPlaceholder: "메시지 입력",
                     isSending: state.isSending,
                     canSend: canSubmit && !pickedBotUnavailable && HomeComposerStateHelper.canSend(
                         text: state.composerText,

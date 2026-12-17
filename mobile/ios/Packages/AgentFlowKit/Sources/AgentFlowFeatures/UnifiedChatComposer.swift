@@ -126,6 +126,14 @@ private struct ComposerTypography: ViewModifier {
 struct ComposerFallbackTypography: ViewModifier {
     var metrics = ComposerTextMetrics()
 
+    #if os(macOS)
+    private static let standardHeight = measureHeight(size: ComposerLayoutMetrics.inputFontSize)
+
+    private static func measureHeight(size: CGFloat) -> CGFloat {
+        NSHostingView(rootView: Text("Ag").font(.system(size: size, weight: .regular)).fixedSize()).fittingSize.height
+    }
+    #endif
+
     private static func centeredVerticalInset(for leading: CGFloat) -> CGFloat {
         leading / 2
     }
@@ -134,7 +142,7 @@ struct ComposerFallbackTypography: ViewModifier {
         #if os(iOS)
         let natural = UIFont.systemFont(ofSize: metrics.size).lineHeight
         #else
-        let natural = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: metrics.size))
+        let natural = metrics.size == ComposerLayoutMetrics.inputFontSize ? Self.standardHeight : Self.measureHeight(size: metrics.size)
         #endif
         let leading = max(0, metrics.lineHeight - natural)
         content.lineSpacing(leading).padding(.vertical, Self.centeredVerticalInset(for: leading))
@@ -224,8 +232,8 @@ struct UnifiedChatComposer: View {
     #endif
     @Binding var text: String
     let placeholder: String
-    let compactPlaceholder: String
-    private var prompt: String { dynamicTypeSize.isAccessibilitySize ? compactPlaceholder : placeholder }
+    let compactPlaceholder: String?
+    private var prompt: String { dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder }
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
@@ -255,7 +263,7 @@ struct UnifiedChatComposer: View {
     init(
         text: Binding<String>,
         placeholder: String,
-        compactPlaceholder: String = "메시지 입력",
+        compactPlaceholder: String? = nil,
         isSending: Bool,
         canSend: Bool,
         isInputDisabled: Bool = false,

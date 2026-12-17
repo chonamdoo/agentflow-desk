@@ -883,14 +883,24 @@ final class AppUpdateAndComposerTests: XCTestCase {
     @MainActor
     func testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes() {
         let maximumSide = AgentFlowComponentSize.composerButton - AgentFlowSpace.u2_5 * 2
-        for name in ["laptopcomputer", "stop.circle", "exclamationmark.circle", "line.3.horizontal", "plus", "arrow.up"] {
-            for size in [DynamicTypeSize.large, .accessibility5] {
-                let icon = ShellActionSymbol(name, size: AgentFlowComponentSize.composerButton)
-                    .environment(\.dynamicTypeSize, size)
-                let frame = NSHostingView(rootView: icon).fittingSize
-                XCTAssertEqual(frame.width, maximumSide, accuracy: 0.5, name)
-                XCTAssertEqual(frame.height, maximumSide, accuracy: 0.5, name)
-            }
+        let symbols = [
+            ("laptopcomputer", AgentFlowComponentSize.iconLg),
+            ("stop.circle", AgentFlowComponentSize.iconLg),
+            ("exclamationmark.circle", AgentFlowComponentSize.iconLg),
+            ("line.3.horizontal", AgentFlowComponentSize.iconMd),
+            ("plus", AgentFlowComponentSize.iconLg),
+            ("arrow.up", AgentFlowComponentSize.iconLg),
+            ("stop.fill", AgentFlowTypeSize.xxxs)
+        ]
+        for (name, baseSize) in symbols {
+            let symbol = ShellActionSymbol(name, size: baseSize)
+            let normal = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .large)).fittingSize
+            let enlarged = NSHostingView(rootView: symbol.environment(\.dynamicTypeSize, .accessibility5)).fittingSize
+            XCTAssertEqual(normal.width, baseSize, accuracy: 0.5, name)
+            XCTAssertEqual(normal.width, normal.height, accuracy: 0.5, name)
+            XCTAssertGreaterThanOrEqual(enlarged.width, normal.width, name)
+            XCTAssertLessThanOrEqual(enlarged.width, maximumSide, name)
+            XCTAssertEqual(enlarged.width, enlarged.height, accuracy: 0.5, name)
         }
     }
 
@@ -907,7 +917,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let standard = ComposerTextMetrics()
         XCTAssertEqual(standard.lineCount, ComposerLayoutMetrics.visibleLines)
         XCTAssertEqual(standard.lineHeight, ComposerLayoutMetrics.inputMinHeight)
-        for size in [AgentFlowTypeSize.title, AgentFlowTypeSize.display, AgentFlowComponentSize.controlLg] {
+        for size in [AgentFlowTypeSize.h2, AgentFlowTypeSize.display, AgentFlowComponentSize.controlLg] {
             let enlarged = ComposerTextMetrics(size: size)
             XCTAssertGreaterThan(enlarged.lineHeight, standard.lineHeight)
             XCTAssertGreaterThanOrEqual(enlarged.lineCount, 1)
