@@ -78,7 +78,11 @@ internal fun ShellScreen(
             },
             containerColor = contentColors.bg,
             contentColor = contentColors.fg,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) } },
+            snackbarHost = {
+                CompositionLocalProvider(LocalAgentFlowColors provides contentColors) {
+                    SnackbarHost(hostState = snackbarHostState) { AgentFlowSnackbar(it) }
+                }
+            },
             bottomBar = {
                 if (!rail) {
                     CompositionLocalProvider(LocalAgentFlowColors provides shellColors) {

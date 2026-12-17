@@ -153,7 +153,7 @@ object AgentFlowDrawerMetrics {
     )
 
     fun widthFor(viewport: Dp): Dp =
-        minOf(BuildConfig.DRAWER_MAX_WIDTH.dp, viewport * BuildConfig.DRAWER_VIEWPORT_SHARE)
+        (viewport - BuildConfig.DRAWER_BACKDROP_WIDTH.dp).coerceIn(0.dp, BuildConfig.DRAWER_MAX_WIDTH.dp)
 
     val contentInset = AgentFlowSpacing.s2_5u
     val headerInset = AgentFlowSpacing.s5u

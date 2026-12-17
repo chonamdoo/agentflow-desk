@@ -117,6 +117,7 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
+import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
@@ -647,7 +648,7 @@ private fun HomeTopChrome(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val minHeight = com.agentflow.mobile.ui.components.tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
+    val minHeight = tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()

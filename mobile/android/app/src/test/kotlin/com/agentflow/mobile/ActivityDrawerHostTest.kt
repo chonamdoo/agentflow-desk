@@ -152,7 +152,7 @@ class ActivityDrawerHostTest {
         val close = compose.onNodeWithContentDescription("메뉴 닫기")
         val bounds = close.getUnclippedBoundsInRoot()
         assertEquals(48f, (bounds.top + bounds.bottom).value / 2, 0.5f)
-        assertEquals(255f, (bounds.left + bounds.right).value / 2, 0.5f)
+        assertEquals(275f, (bounds.left + bounds.right).value / 2, 0.5f)
         assertEquals(10f, compose.onNodeWithText("목록").getUnclippedBoundsInRoot().left.value, 0.5f)
         val footer = compose.onNodeWithText("설정")
         val baseline = footer.getUnclippedBoundsInRoot().bottom.value
