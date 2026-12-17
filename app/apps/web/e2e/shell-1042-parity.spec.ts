@@ -105,10 +105,7 @@ fi
     await expect(popover).toBeVisible();
     await expect(popover.locator('a[href="/settings/network"]')).toBeVisible();
     await expect(popover.locator('a[href="/channels"]')).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(popover).toBeHidden();
-
-    const todayLink = page.getByTestId("statusbar-today");
+    const todayLink = popover.getByTestId("connection-today");
     await expect(todayLink).toBeVisible();
     await expect(todayLink).toHaveAttribute("href", "/reports");
     await expect(todayLink).toHaveAttribute("data-state", "ready", { timeout: 15_000 });
@@ -116,6 +113,9 @@ fi
     await expect(todayLink).toContainText("오늘 0 · —");
     await expect(todayLink).not.toContainText("$0.00");
 
+    await page.keyboard.press("Escape");
+    await expect(popover).toBeHidden();
+    await expect(page.getByTestId("statusbar-connection")).toHaveCount(0);
     const expectedTzOffset = await page.evaluate(() => String(-new Date().getTimezoneOffset()));
     expect(
       usageReportRequests.some(
@@ -163,8 +163,10 @@ fi
     });
     expect(createdSession.status).toBeLessThan(300);
     await usageRefetchPromise;
+    await page.getByTestId("ambient-connection-menu").click();
     await expect(todayLink).toHaveAttribute("data-state", "ready");
     await expect(todayLink).toContainText("오늘 1 ·");
+    await page.keyboard.press("Escape");
   } finally {
     await ctx.close();
     await server.stop();

@@ -6,7 +6,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
 
   let server: E2eServer;
 
-  test.beforeAll(async () => {
+  test.beforeAll(async ({ request }) => {
     server = await startE2eServer({ builtin: true });
     const headers = {
       authorization: `Bearer ${server.token}`,
@@ -18,13 +18,26 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       body: "{}",
     });
     expect(res.ok, await res.text()).toBe(true);
+    const account = await request.post(`${server.url}/api/provider-accounts`, {
+      headers: { authorization: `Bearer ${server.token}` },
+      data: {
+        id: "desk-priority",
+        label: "검증 계정",
+        providerKind: "codex",
+        authMode: "subscription_cli",
+        profileIsolation: "isolated_dir",
+        profileDir: "profiles/desk-priority",
+        enabled: true,
+      },
+    });
+    expect(account.ok()).toBeTruthy();
   });
 
   test.afterAll(async () => {
     await server?.stop();
   });
 
-  test("renders single 270px rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
+  test("renders shared workspace rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -70,10 +83,10 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     });
 
     expect(layout.visibleAsideCount).toBe(1);
-    expect(layout.railWidth).toBe(270);
+    expect(layout.railWidth).toBe(243);
     expect(layout.railHeight).toBe(800);
     expect(layout.headHeight).toBe(56);
-    expect(layout.h1X).toBe(385);
+    expect(layout.h1X).toBe(372);
     expect(layout.h1Width).toBe(780);
     expect(layout.h1FontSize).toBe("27px");
     expect(layout.overflowX).toBe(0);
@@ -97,8 +110,174 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await page.getByTestId("settings-exit-btn").click();
     await page.waitForURL((u) => u.pathname === "/");
     await expect(page.getByTestId("ambient-bar")).toBeVisible();
-    await expect(page.getByTestId("ambient-footer")).toBeVisible();
+    await expect(page.getByTestId("ambient-footer")).toHaveCount(1);
+    await expect(page.getByTestId("statusbar-connection")).toHaveCount(0);
     expect(pageErrors).toEqual([]);
+  });
+
+  test("keeps voice deep links and search in the shared notification section", async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/voice`);
+    const rail = page.getByTestId("settings-rail");
+    const entry = rail.locator('[data-section="notifications"]');
+    await expect(entry).toHaveAttribute("aria-current", "page");
+    await expect(rail.locator('[data-section="voice"]')).toHaveCount(0);
+    const headings = page.locator(".set-detail h2");
+    await expect(headings.first()).toHaveText("음성 입력");
+    await rail.getByTestId("settings-search-input").fill("마이크");
+    await expect(entry).toBeVisible();
+    await entry.click();
+    await expect(headings.first()).toHaveText("알림");
+    await expect(headings.filter({ hasText: "음성 입력" })).toHaveCount(1);
+  });
+
+  test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const rail = page.getByTestId("settings-rail");
+    const links = rail.getByRole("navigation");
+    const defaults = page.getByTestId("settings-default-roles");
+    const picker = 'button[data-composer-picker="model"]';
+    await expect(defaults.locator(picker)).toHaveCount(2);
+    await expect(defaults.locator(".set-label").first()).toHaveCSS("font-size", "15px");
+    await expect(defaults.locator(".set-help").first()).toHaveCSS("font-size", "13px");
+    await expect(defaults.locator(".set-help").first()).toHaveCSS("font-weight", "400");
+    await expect(page.getByTestId("settings-section-heading")).toHaveCSS("line-height", "37.8px");
+    await expect(page.getByTestId("settings-agent-default").locator(picker)).toHaveCount(1);
+    await expect(defaults.locator(".card")).toHaveCount(0);
+    await expect(defaults.locator(picker).first()).toHaveCSS("height", "40px");
+    await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
+    const section = page.getByTestId("provider-accounts-section");
+    await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
+    const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+    const summary = rail.getByRole("button", { name: /검증 계정/ });
+    await expect(summary).toBeInViewport();
+    await expect(links.getByRole("link")).toHaveCount(6);
+    await expect(rail.getByTestId("sidebar-search-btn")).toHaveCSS("height", "36px");
+    const top = await links.boundingBox();
+    await rail.locator('[data-section="about"]').scrollIntoViewIfNeeded();
+    expect(await links.boundingBox()).toEqual(top);
+    await expect(summary).toBeInViewport();
+    for (const opener of [summary, bundle]) {
+      await opener.click();
+      await expect(page.getByRole("dialog").last()).toContainText("검증 계정");
+      await page.keyboard.press("Escape");
+      await expect(opener).toBeFocused();
+    }
+    await expect(rail.locator(".set-footer [aria-current=location]")).toHaveText("설정");
+    await rail.getByRole("searchbox", { name: "작업 공간 링크 필터" }).fill("일정");
+    await expect(links.getByRole("link")).toHaveCount(1);
+    await expect(links.getByRole("link")).toHaveAttribute("href", "/schedules");
+    await page.setViewportSize({ width: 820, height: 600 });
+    await expect(rail.getByRole("searchbox", { name: "작업 공간 링크 필터" })).toBeInViewport();
+    await page.reload();
+    await expect(summary).toBeInViewport();
+    const selected = rail.locator('[data-section="providers"]');
+    await expect(selected).toBeInViewport({ ratio: 1 });
+    const filter = rail.getByRole("searchbox", { name: "작업 공간 링크 필터" });
+    await rail.locator(".set-rail-content").evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect(selected).not.toBeInViewport();
+    await page.setViewportSize({ width: 820, height: 550 });
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        ),
+    );
+    await expect(filter).toBeInViewport({ ratio: 1 });
+    await filter.fill("일정");
+    await expect(links.getByRole("link")).toHaveCount(1);
+    await expect(filter).toBeFocused();
+    await expect(filter).toBeInViewport({ ratio: 1 });
+    await rail.locator('[data-section="about"]').click();
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
+    await rail.getByTestId("settings-exit-btn").click();
+    await page.waitForURL((u) => u.pathname === "/");
+  });
+
+  test("preserves navigation, subscription detail and return across both compact boundaries", async ({
+    page,
+  }) => {
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const back = page.getByTestId("settings-mobile-back-btn");
+    const picker = page.getByTestId("settings-section-picker");
+    const rail = page.getByTestId("settings-rail");
+    const section = page.getByTestId("provider-accounts-section");
+    for (const [width, height, compact] of [
+      [721, 541, false],
+      [720, 541, true],
+      [721, 540, true],
+      [820, 541, false],
+      [820, 460, true],
+      [820, 420, true],
+    ] as const) {
+      await page.setViewportSize({ width, height });
+      await expect(rail).toBeVisible({ visible: !compact });
+      await expect(back).toBeVisible({ visible: compact });
+      if (!compact) {
+        await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
+        await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
+        continue;
+      }
+      await expect(back).toHaveText("설정");
+      await expect(back).toHaveCSS("height", "44px");
+      const roles = page.getByTestId("settings-default-roles");
+      const firstRow = roles.locator(".set-option").first();
+      expect((await firstRow.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await expect(roles.locator('button[data-composer-picker="model"]').first()).toHaveCSS(
+        "height",
+        "44px",
+      );
+      await back.click();
+      await expect(picker).toBeVisible();
+      await expect(picker.locator('[data-section="providers"]')).toBeFocused();
+      await picker.locator('[data-section="general"]').press("Enter");
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("일반");
+      await expect(back).toBeFocused();
+      await back.press("Enter");
+      await picker.locator('[data-section="providers"]').click();
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+      const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
+      await bundle.click();
+      await expect(page.getByRole("dialog").last()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(bundle).toBeFocused();
+      await expect(back).toBeInViewport({ ratio: 1 });
+      await page.getByTestId("settings-close-btn").click();
+      await expect(page.getByTestId("settings-section-heading")).toHaveCount(0);
+      await page.goto(`${server.url}/settings/providers`);
+      await expect(section).toBeVisible();
+    }
+  });
+
+  test("reveals the current item from a hidden rail and keeps it visible through repeated resizes", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/providers`);
+    const rail = page.getByTestId("settings-rail");
+    const selected = rail.locator('[data-section="providers"]');
+    await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+    await expect(rail).toBeHidden();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(selected).toBeInViewport({ ratio: 1 });
+    for (const height of [600, 595, 590, 580, 570, 560, 800, 680, 715, 541]) {
+      await page.setViewportSize({ width: 820, height });
+      await expect(selected).toBeInViewport({ ratio: 1 });
+      await expect(page.getByTestId("settings-section-heading")).toBeInViewport({ ratio: 1 });
+    }
+    await rail.locator('[data-section="about"]').click();
+    await expect(rail.locator('[data-section="about"]')).toHaveAttribute("aria-current", "page");
+    await rail.locator(".set-footer [aria-current=location]").click();
+    await expect(rail.locator('[data-section="general"]')).toBeInViewport({ ratio: 1 });
   });
 
   test("keeps >=44px coarse touch targets and single-tap exit at 360x740", async ({ browser }) => {
@@ -121,8 +300,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
         const backRect = document
           .querySelector('[data-testid="settings-mobile-back-btn"]')
           ?.getBoundingClientRect();
-        const pickerRect = document
-          .querySelector('[data-testid="settings-section-picker"]')
+        const closeRect = document
+          .querySelector('[data-testid="settings-close-btn"]')
           ?.getBoundingClientRect();
         const visibleAsides = Array.from(document.querySelectorAll("aside")).filter((el) => {
           const r = el.getBoundingClientRect();
@@ -133,7 +312,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
           visibleAsides,
           backW: backRect?.width ?? 0,
           backH: backRect?.height ?? 0,
-          pickerH: pickerRect?.height ?? 0,
+          closeH: closeRect?.height ?? 0,
+          closeW: closeRect?.width ?? 0,
         };
       });
 
@@ -141,15 +321,33 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       expect(mobileLayout.visibleAsides).toBe(0);
       expect(mobileLayout.backW).toBeGreaterThanOrEqual(43.5);
       expect(mobileLayout.backH).toBeGreaterThanOrEqual(43.5);
-      expect(mobileLayout.pickerH).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.closeH).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.closeW).toBeGreaterThanOrEqual(43.5);
 
       const picker = page.getByTestId("settings-section-picker");
-      await picker.selectOption("providers");
-      await expect(page.getByTestId("settings-section-heading")).toHaveText("프로바이더");
-      await picker.selectOption("about");
+      const back = page.getByTestId("settings-mobile-back-btn");
+      await back.tap();
+      const providers = picker.locator('[data-section="providers"]');
+      await expect(providers).toBeVisible();
+      expect((await providers.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await providers.tap();
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
+      const shortcut = page
+        .getByTestId("provider-accounts-section")
+        .getByText("모델 설정", { exact: true });
+      await expect(shortcut).toBeVisible();
+      expect((await shortcut.boundingBox())?.height).toBeGreaterThanOrEqual(43.5);
+      await shortcut.tap();
+      if (await picker.locator('[data-section="utility"]').count()) {
+        await page.getByRole("menuitem", { name: "이미지 생성" }).tap();
+      }
+      await expect(page.getByTestId("settings-section-heading")).toHaveText("이미지 생성");
+      await back.tap();
+      await page.getByTestId("settings-search-input").fill("업데이트");
+      await picker.locator('[data-section="about"]').tap();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
 
-      await page.getByTestId("settings-mobile-back-btn").tap();
+      await page.getByTestId("settings-close-btn").tap();
       await page.waitForURL((u) => u.pathname === "/");
       expect(pageErrors).toEqual([]);
     } finally {
