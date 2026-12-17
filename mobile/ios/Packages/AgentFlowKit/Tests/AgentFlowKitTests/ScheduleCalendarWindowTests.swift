@@ -1,0 +1,102 @@
+import AgentFlowDomain
+import Foundation
+import XCTest
+
+final class ScheduleCalendarWindowTests: XCTestCase {
+    private var seoul: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        return calendar
+    }
+
+    private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
+        seoul.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    func testWeekWindowStartsMondayAndSpansSevenDays() {
+        let window = ScheduleCalendarWindow(range: .week, containing: date(2026, 12, 12, 15, 30), calendar: seoul)
+        XCTAssertEqual(window.start, date(2026, 12, 7))
+        XCTAssertEqual(window.end, date(2026, 12, 14))
+        XCTAssertEqual(window.selectedDay, date(2026, 12, 12))
+        XCTAssertEqual(window.days(calendar: seoul).count, 7)
+        XCTAssertEqual(window.title(calendar: seoul), "2026년 12월 7일 – 12월 13일")
+        XCTAssertEqual(window.endMs - window.startMs, 7 * 86_400_000)
+    }
+
+    func testSundayBelongsToPrecedingMondayWeek() {
+        let window = ScheduleCalendarWindow(range: .week, containing: date(2026, 12, 13, 23, 59), calendar: seoul)
+        XCTAssertEqual(window.start, date(2026, 12, 7))
+    }
+
+    func testWeekAcrossYearShowsBothYears() {
+        let window = ScheduleCalendarWindow(range: .week, containing: date(2027, 1, 1), calendar: seoul)
+        XCTAssertEqual(window.start, date(2026, 12, 28))
+        XCTAssertEqual(window.title(calendar: seoul), "2026년 12월 28일 – 2027년 1월 3일")
+    }
+
+    func testDayAndMonthWindows() {
+        let day = ScheduleCalendarWindow(range: .day, containing: date(2026, 12, 12, 9), calendar: seoul)
+        XCTAssertEqual(day.start, date(2026, 12, 12))
+        XCTAssertEqual(day.end, date(2026, 12, 13))
+        XCTAssertEqual(day.title(calendar: seoul), "2026년 12월 12일 (토)")
+
+        let month = ScheduleCalendarWindow(range: .month, containing: date(2026, 12, 12), calendar: seoul)
+        XCTAssertEqual(month.start, date(2026, 12, 1))
+        XCTAssertEqual(month.end, date(2027, 1, 1))
+        XCTAssertEqual(month.title(calendar: seoul), "2026년 12월")
+        XCTAssertLessThanOrEqual(month.endMs - month.startMs, 62 * 86_400_000)
+    }
+
+    func testMonthGridPadsToMondayFirstWeeks() {
+        let month = ScheduleCalendarWindow(range: .month, containing: date(2026, 12, 12), calendar: seoul)
+        let grid = month.monthGrid(calendar: seoul)
+        XCTAssertEqual(grid.count % 7, 0)
+        XCTAssertEqual(grid.prefix(1).compactMap { $0 }.count, 0)
+        XCTAssertEqual(grid[1], date(2026, 12, 1))
+        XCTAssertEqual(grid.compactMap { $0 }.count, 31)
+    }
+
+    func testShiftKeepsRangeAndSelectingKeepsWeek() {
+        let week = ScheduleCalendarWindow(range: .week, containing: date(2026, 12, 12), calendar: seoul)
+        XCTAssertEqual(week.shifted(by: 1, calendar: seoul).start, date(2026, 12, 14))
+        XCTAssertEqual(week.shifted(by: -1, calendar: seoul).start, date(2026, 11, 30))
+        let picked = week.selecting(date(2026, 12, 9), calendar: seoul)
+        XCTAssertEqual(picked.loadKey, week.loadKey)
+        XCTAssertEqual(picked.selectedDay, date(2026, 12, 9))
+
+        let month = week.switching(to: .month, calendar: seoul)
+        XCTAssertEqual(month.selectedDay, date(2026, 12, 12))
+        XCTAssertEqual(month.shifted(by: 1, calendar: seoul).start, date(2027, 1, 1))
+        XCTAssertNotEqual(month.loadKey, week.loadKey)
+    }
+
+    func testOccurrenceFilteringByWindowAndDay() {
+        func occ(_ id: String, _ at: Date, _ status: String = "upcoming") -> ScheduleCalendarOccurrence {
+            ScheduleCalendarOccurrence(
+                id: id, routineId: id, botId: "bot", botName: "봇", title: id,
+                scheduledAtMs: Int64(at.timeIntervalSince1970 * 1000), status: status
+            )
+        }
+        let items = [
+            occ("late", date(2026, 12, 12, 16, 30)),
+            occ("early", date(2026, 12, 12, 9)),
+            occ("next-week", date(2026, 12, 14, 9)),
+            occ("paused", date(2026, 12, 10, 9), "paused"),
+        ]
+        let week = ScheduleCalendarWindow(range: .week, containing: date(2026, 12, 12), calendar: seoul)
+        XCTAssertEqual(week.occurrencesInWindow(items).map(\.id), ["paused", "early", "late"])
+        XCTAssertEqual(week.occurrences(items, on: date(2026, 12, 12), calendar: seoul).map(\.id), ["early", "late"])
+        XCTAssertEqual(items[3].statusTone, .needs)
+        XCTAssertEqual(items[0].statusLabel, "예정")
+    }
+
+    func testEmptyTitlesDifferByRange() {
+        XCTAssertEqual(Set(ScheduleCalendarRange.allCases.map(\.emptyTitle)).count, 3)
+        XCTAssertEqual(ScheduleCalendarRange.allCases.map(\.label), ["일간", "주간", "월간"])
+    }
+
+    func testPauseThisBotNoticeNamesOnlyTargetBot() {
+        XCTAssertEqual(UserFacingCopy.pauseThisBotScopeNotice(botName: "딥 드릴"), "딥 드릴에만 적용합니다. 다른 봇은 그대로 작동합니다.")
+        XCTAssertEqual(UserFacingCopy.pauseThisBotScopeNotice(botName: "  "), "이 봇에만 적용합니다. 다른 봇은 그대로 작동합니다.")
+    }
+}

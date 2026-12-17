@@ -756,14 +756,23 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func fetchScheduleCalendar(tzOffsetMinutes: Int) async throws -> ScheduleCalendarSnapshot {
+        try await fetchScheduleCalendar(tzOffsetMinutes: tzOffsetMinutes, startMs: nil, endMs: nil)
+    }
+
+    public func fetchScheduleCalendar(tzOffsetMinutes: Int, startMs: Int64?, endMs: Int64?) async throws -> ScheduleCalendarSnapshot {
         let (profile, token) = try await activeContext()
+        var queryItems = [
+            URLQueryItem(name: "tzOffsetMinutes", value: String(tzOffsetMinutes)),
+            URLQueryItem(name: "upcomingLimit", value: "25"),
+        ]
+        if let startMs, let endMs, endMs > startMs {
+            queryItems.append(URLQueryItem(name: "startMs", value: String(startMs)))
+            queryItems.append(URLQueryItem(name: "endMs", value: String(endMs)))
+        }
         let response: ScheduleCalendarResponseDTO = try await apiClient.get(
             baseURL: profile.baseURL,
             path: "/api/schedules/calendar",
-            queryItems: [
-                URLQueryItem(name: "tzOffsetMinutes", value: String(tzOffsetMinutes)),
-                URLQueryItem(name: "upcomingLimit", value: "25"),
-            ],
+            queryItems: queryItems,
             bearerToken: token
         )
         return DtoMapper.mapScheduleCalendar(response)

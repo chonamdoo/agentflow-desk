@@ -1027,15 +1027,18 @@ public struct ScheduleCalendarSnapshot: Codable, Sendable, Equatable {
     public let timezone: String
     public let routines: [BotRoutineSummary]
     public let upcoming: [ScheduleUpcomingItem]
+    public let occurrences: [ScheduleCalendarOccurrence]
 
     public init(
         timezone: String = "Asia/Seoul",
         routines: [BotRoutineSummary] = [],
-        upcoming: [ScheduleUpcomingItem] = []
+        upcoming: [ScheduleUpcomingItem] = [],
+        occurrences: [ScheduleCalendarOccurrence] = []
     ) {
         self.timezone = timezone
         self.routines = routines
         self.upcoming = upcoming
+        self.occurrences = occurrences
     }
 }
 
