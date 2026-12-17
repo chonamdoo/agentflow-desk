@@ -149,7 +149,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(mobileComposerStyle.dockPaddingLeft).toBe("14px");
   expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
   expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
-  expect(mobileComposerStyle.boxRowGap).toBe("6px");
+  expect(mobileComposerStyle.boxRowGap).toBe("8px");
   expect(mobileComposerStyle.boxBorderRadius).toBe("16px");
   expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
   expect(mobileComposerStyle.bodyPaddingTop).toBe("0px");

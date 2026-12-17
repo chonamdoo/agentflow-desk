@@ -1752,6 +1752,7 @@
     background: var(--bg);
   }
   .set-rail {
+    display: flex;
     width: var(--set-rail-width);
     background: var(--shell-sidebar-light);
     box-shadow: inset calc(-1 * var(--border-hairline)) 0 0 var(--line);
@@ -1821,8 +1822,14 @@
     padding: var(--s1_5u) var(--s3u) var(--s8u);
     scroll-padding-bottom: var(--s8u);
   }
-  .set-index-title {
+  .set-index-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     margin: 0 var(--s2_5u) var(--s5u);
+  }
+  .set-index-title {
+    margin: 0;
     font-size: var(--t-h2);
     line-height: var(--lh-h2);
     font-weight: 700;
@@ -1953,6 +1960,41 @@
       display: flex;
       flex-direction: column;
     }
+    .set .set-rail {
+      width: 100%;
+      flex: 1;
+      background: var(--bg);
+      box-shadow: none;
+    }
+    .set:not([data-index-open]) .set-rail,
+    .set[data-index-open] .set-workspace,
+    .set-footer {
+      display: none;
+    }
+    .set-index-head {
+      position: relative;
+      margin-bottom: var(--s4u);
+    }
+    .set-index-head button {
+      position: absolute;
+      inset-inline-end: 0;
+    }
+    .set-rail-content .set-index {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: var(--s3_5u) var(--s3_5u) var(--s8u);
+    }
+    .set-index .set-row {
+      min-height: calc(var(--sz-control-lg) + var(--s4u));
+      padding-inline: var(--s4u);
+      gap: var(--s5u);
+      margin-block: var(--s0_5u);
+    }
+    .set-exit {
+      min-height: calc(var(--sz-control-lg) + var(--s3u));
+      padding-inline: var(--s3u);
+    }
     .set-head {
       padding: 0 var(--s2u);
     }
@@ -1965,7 +2007,7 @@
     }
     .set-subtitle {
       margin-top: var(--s1_5u);
-      line-height: var(--set-compact-title);
+      line-height: var(--set-compact-subtitle-line);
     }
   }
 
@@ -3387,7 +3429,9 @@
   --shell-inset: calc(var(--s1u) - var(--shell-stroke));
   --shell-filter-control: calc(var(--sz-control-md) + var(--s0_5u));
   --set-section-gap: calc(var(--s6u) + var(--s1u));
+  --set-navigation-icon: calc((var(--sz-icon-md) + var(--sz-icon-lg)) / 2);
   --set-compact-title: calc((var(--t-display) + var(--t-h2)) / 2);
+  --set-compact-subtitle-line: calc(var(--lh-body) + var(--shell-stroke));
   --set-compact-line: calc(var(--lh-display) - var(--s0_5u));
   --set-compact-row-inset: calc(var(--s3u) + var(--shell-stroke));
   --shell-nav-height: calc(var(--sz-control-md) + var(--s1u));
@@ -3595,7 +3639,6 @@
       --box-inset: var(--s2_5u);
       --box-inset-y: var(--s2u);
       --composer-control: var(--sz-composer-compact-button);
-      gap: var(--s1_5u);
     }
 
     .message-body {

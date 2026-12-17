@@ -185,6 +185,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
   }) => {
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/providers`);
+    const back = page.getByTestId("settings-mobile-back-btn");
     const picker = page.getByTestId("settings-section-picker");
     const rail = page.getByTestId("settings-rail");
     const section = page.getByTestId("provider-accounts-section");
@@ -198,31 +199,37 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     ] as const) {
       await page.setViewportSize({ width, height });
       await expect(rail).toBeVisible({ visible: !compact });
-      await expect(picker).toBeVisible({ visible: compact });
+      await expect(back).toBeVisible({ visible: compact });
       if (!compact) {
         await expect(page.getByTestId("mobile-bottom-nav")).toBeHidden();
         await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
         continue;
       }
-      await expect(picker).toHaveValue("providers");
-      await expect(picker).toHaveCSS("height", "44px");
+      await expect(back).toHaveText("설정");
+      await expect(back).toHaveCSS("height", "44px");
       const roles = page.getByTestId("settings-default-roles");
-      await expect(roles.locator(".set-option").first()).toHaveCSS("height", "71px");
+      const firstRow = roles.locator(".set-option").first();
+      expect((await firstRow.boundingBox())?.height).toBeGreaterThanOrEqual(44);
       await expect(roles.locator('button[data-composer-picker="model"]').first()).toHaveCSS(
         "height",
         "44px",
       );
-      await picker.selectOption("general");
+      await back.click();
+      await expect(picker).toBeVisible();
+      await expect(picker.locator('[data-section="providers"]')).toBeFocused();
+      await picker.locator('[data-section="general"]').press("Enter");
       await expect(page.getByTestId("settings-section-heading")).toHaveText("일반");
-      await picker.selectOption("providers");
+      await expect(back).toBeFocused();
+      await back.press("Enter");
+      await picker.locator('[data-section="providers"]').click();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
       const bundle = section.getByRole("button", { name: /구독 서비스별 남은 한도/ });
       await bundle.click();
       await expect(page.getByRole("dialog").last()).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(bundle).toBeFocused();
-      await expect(picker).toBeInViewport({ ratio: 1 });
-      await page.getByTestId("settings-mobile-back-btn").click();
+      await expect(back).toBeInViewport({ ratio: 1 });
+      await page.getByTestId("settings-close-btn").click();
       await expect(page.getByTestId("settings-section-heading")).toHaveCount(0);
       await page.goto(`${server.url}/settings/providers`);
       await expect(section).toBeVisible();
@@ -272,8 +279,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
         const backRect = document
           .querySelector('[data-testid="settings-mobile-back-btn"]')
           ?.getBoundingClientRect();
-        const pickerRect = document
-          .querySelector('[data-testid="settings-section-picker"]')
+        const closeRect = document
+          .querySelector('[data-testid="settings-close-btn"]')
           ?.getBoundingClientRect();
         const visibleAsides = Array.from(document.querySelectorAll("aside")).filter((el) => {
           const r = el.getBoundingClientRect();
@@ -284,7 +291,8 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
           visibleAsides,
           backW: backRect?.width ?? 0,
           backH: backRect?.height ?? 0,
-          pickerH: pickerRect?.height ?? 0,
+          closeH: closeRect?.height ?? 0,
+          closeW: closeRect?.width ?? 0,
         };
       });
 
@@ -292,10 +300,16 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       expect(mobileLayout.visibleAsides).toBe(0);
       expect(mobileLayout.backW).toBeGreaterThanOrEqual(43.5);
       expect(mobileLayout.backH).toBeGreaterThanOrEqual(43.5);
-      expect(mobileLayout.pickerH).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.closeH).toBeGreaterThanOrEqual(43.5);
+      expect(mobileLayout.closeW).toBeGreaterThanOrEqual(43.5);
 
       const picker = page.getByTestId("settings-section-picker");
-      await picker.selectOption("providers");
+      const back = page.getByTestId("settings-mobile-back-btn");
+      await back.tap();
+      const providers = picker.locator('[data-section="providers"]');
+      await expect(providers).toBeVisible();
+      expect((await providers.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await providers.tap();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("모델 · 계정");
       const shortcut = page
         .getByTestId("provider-accounts-section")
@@ -303,14 +317,16 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
       await expect(shortcut).toBeVisible();
       expect((await shortcut.boundingBox())?.height).toBeGreaterThanOrEqual(43.5);
       await shortcut.tap();
-      if (await picker.locator('option[value="utility"]').count()) {
+      if (await picker.locator('[data-section="utility"]').count()) {
         await page.getByRole("menuitem", { name: "이미지 생성" }).tap();
       }
       await expect(page.getByTestId("settings-section-heading")).toHaveText("이미지 생성");
-      await picker.selectOption("about");
+      await back.tap();
+      await page.getByTestId("settings-search-input").fill("업데이트");
+      await picker.locator('[data-section="about"]').tap();
       await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
 
-      await page.getByTestId("settings-mobile-back-btn").tap();
+      await page.getByTestId("settings-close-btn").tap();
       await page.waitForURL((u) => u.pathname === "/");
       expect(pageErrors).toEqual([]);
     } finally {

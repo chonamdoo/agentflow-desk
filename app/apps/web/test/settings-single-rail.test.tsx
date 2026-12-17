@@ -141,25 +141,29 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.getByTestId("ambient-footer")).toBeTruthy();
   });
 
-  it("exits /settings/* directly after multiple mobile section-picker switches", async () => {
+  it("exits /settings/* directly after multiple mobile section switches", async () => {
     mockDesktopViewport(360);
     await renderSettingsInShell(["/inbox", "/settings/general"]);
 
-    const picker = (await screen.findByTestId("settings-section-picker")) as HTMLSelectElement;
-    expect(picker.value).toBe("general");
+    const picker = await screen.findByTestId("settings-section-picker");
+    expect(picker.querySelector('[aria-current="page"]')?.getAttribute("data-section")).toBe(
+      "general",
+    );
     expect(screen.getByTestId("settings-mobile-back-btn")).toBeTruthy();
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반");
 
-    fireEvent.change(picker, { target: { value: "providers" } });
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(within(picker).getByRole("link", { name: /모델 · 계정/ }));
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("모델 · 계정"),
     );
-    fireEvent.change(picker, { target: { value: "about" } });
+    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(within(picker).getByRole("link", { name: /기기 · 업데이트/ }));
     await waitFor(() =>
       expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트"),
     );
 
-    fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
+    fireEvent.click(screen.getByTestId("settings-close-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
   });
 

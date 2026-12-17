@@ -7,6 +7,7 @@ import {
   BookmarkCheck,
   Bot,
   ChartColumnBig,
+  ChevronRight,
   Cpu,
   Ellipsis,
   GitBranch,
@@ -29,7 +30,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useState } from "react";
+import { type CSSProperties, type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -504,6 +505,21 @@ export function SettingsPage({ section }: { section: string }) {
   const router = useRouter({ warn: false });
   const { t } = useI18n();
   const { viewportRef, innerRef, selectedRef } = useVisibleSelection<HTMLAnchorElement>();
+  const [indexFor, setIndexFor] = useState<string | null>(null);
+  const indexOpen = indexFor === section;
+  const backRef = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (indexOpen) {
+      const index = innerRef.current;
+      const target =
+        index?.querySelector<HTMLElement>('[aria-current="page"]') ?? index?.querySelector("input");
+      target?.focus();
+    } else if (returnFocus.current) {
+      backRef.current?.focus({ preventScroll: true });
+      returnFocus.current = false;
+    }
+  }, [indexOpen, innerRef]);
   const width = resolveSidebarWidth(null, useWindowWidth());
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
@@ -530,15 +546,21 @@ export function SettingsPage({ section }: { section: string }) {
   })).filter((g) => g.sections.length > 0 || g.links.length > 0);
 
   return (
-    <div className="set min-h-0 flex-1" data-testid="settings-shell">
+    <div
+      className="set min-h-0 flex-1"
+      data-testid="settings-shell"
+      data-index-open={indexOpen || undefined}
+    >
       <aside
         aria-label={t("settings.sectionNav")}
         style={{ ...sidebarPalette, "--set-rail-width": `${width}px` } as CSSProperties}
-        className="set-rail flex compact-navigation:hidden"
+        className="set-rail"
         data-testid="settings-rail"
       >
         <div ref={viewportRef} className="set-rail-content scroll-thin">
-          <SettingsWorkspaceNav />
+          <div className="contents compact-navigation:hidden">
+            <SettingsWorkspaceNav />
+          </div>
           <Button
             type="button"
             variant="unstyled"
@@ -548,11 +570,19 @@ export function SettingsPage({ section }: { section: string }) {
             data-testid="settings-exit-btn"
             className="set-exit ds-press"
           >
-            <Home className="size-[var(--sz-icon-md)] shrink-0" />
+            <Home className="size-[var(--sz-icon-md)] shrink-0 compact-navigation:hidden" />
+            <ArrowLeft className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
             <span>{t("settings.exitToWork")}</span>
           </Button>
-          <div ref={innerRef} className="set-index scroll-thin">
-            <h2 className="set-index-title">{t("settings.title")}</h2>
+          <div
+            ref={innerRef}
+            className="set-index scroll-thin"
+            data-testid="settings-section-picker"
+          >
+            <div className="set-index-head">
+              <h2 className="set-index-title">{t("settings.title")}</h2>
+              <MobileNavButton className="hidden compact-navigation:inline-flex" />
+            </div>
             <label className="set-search">
               <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
               <input
@@ -585,6 +615,19 @@ export function SettingsPage({ section }: { section: string }) {
                         params={{ section: s.id }}
                         replace
                         aria-current={current ? "page" : undefined}
+                        onClick={(event) => {
+                          if (
+                            !indexOpen ||
+                            event.button !== 0 ||
+                            event.ctrlKey ||
+                            event.altKey ||
+                            event.shiftKey ||
+                            event.metaKey
+                          )
+                            return;
+                          returnFocus.current = true;
+                          setIndexFor(null);
+                        }}
                         data-section={s.id}
                         className={cn(
                           "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
@@ -598,7 +641,13 @@ export function SettingsPage({ section }: { section: string }) {
                             current ? "text-[var(--ember)]" : "text-[var(--fg3)]",
                           )}
                         />
-                        <span>{t(s.labelKey)}</span>
+                        <span className="min-w-0 flex-1">
+                          {t(s.labelKey)}
+                          <small className="hidden text-[length:var(--t-ui)] font-normal text-[var(--fg3)] compact-navigation:block">
+                            {t(s.descKey)}
+                          </small>
+                        </span>
+                        <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
                       </Link>
                     );
                   })}
@@ -622,39 +671,18 @@ export function SettingsPage({ section }: { section: string }) {
 
       <div className="set-workspace">
         <header className="set-head" data-testid="settings-head">
-          <div className="hidden min-w-0 flex-1 items-center gap-[var(--s2u)] compact-navigation:flex">
-            <MobileNavButton />
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="ghost"
-              aria-label={t("settings.exitToWork")}
-              onClick={handleBack}
-              data-testid="settings-mobile-back-btn"
-              className="pointer-coarse:size-[var(--sz-control-lg)]"
-            >
-              <ArrowLeft className="size-[var(--sz-icon-md)]" />
-            </Button>
-            <select
-              aria-label={t("settings.sectionPicker")}
-              className="in min-h-[var(--sz-control-lg)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)]"
-              value={active?.id}
-              onChange={(e) =>
-                void navigate({
-                  to: "/settings/$section",
-                  params: { section: e.target.value },
-                  replace: true,
-                })
-              }
-              data-testid="settings-section-picker"
-            >
-              {visibleSections.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {t(s.labelKey)}
-                </option>
-              ))}
-            </select>
-          </div>
+          <Button
+            ref={backRef}
+            type="button"
+            size="default"
+            variant="ghost"
+            onClick={() => setIndexFor(section)}
+            data-testid="settings-mobile-back-btn"
+            className="hidden min-h-[var(--sz-control-lg)] gap-[var(--s1_5u)] px-[var(--s3u)] compact-navigation:inline-flex"
+          >
+            <ArrowLeft className="size-[var(--set-navigation-icon)]" />
+            {t("settings.title")}
+          </Button>
           <span className="compact-navigation:hidden" data-testid="settings-breadcrumb">
             {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
           </span>
@@ -666,7 +694,7 @@ export function SettingsPage({ section }: { section: string }) {
             title={t("settings.close")}
             onClick={handleBack}
             data-testid="settings-close-btn"
-            className="shrink-0 pointer-coarse:size-[var(--sz-control-lg)]"
+            className="shrink-0 compact-navigation:size-[var(--sz-control-lg)] pointer-coarse:size-[var(--sz-control-lg)]"
           >
             <X className="size-[var(--sz-icon-md)]" />
           </Button>

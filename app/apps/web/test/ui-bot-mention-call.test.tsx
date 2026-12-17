@@ -120,8 +120,6 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
     resize.dispatchEvent(new Event("resize"));
     expect(list.scrollTop).toBe(220);
     contentHeight = 352;
-    resize.dispatchEvent(new Event("resize"));
-    expect(list.scrollTop).toBe(264);
     list.scrollTop = 30;
     fireEvent.scroll(list);
     height = 132;

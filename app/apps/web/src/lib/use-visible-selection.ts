@@ -22,6 +22,13 @@ export function useVisibleSelection<T extends HTMLElement>() {
       observer?.disconnect();
     }
 
+    function remember(container: HTMLElement) {
+      current = container;
+      position = container.scrollTop;
+      height = container.clientHeight;
+      contentHeight = container.scrollHeight;
+    }
+
     function reveal() {
       if (controller.signal.aborted || !viewport?.clientHeight || !selected) return;
       const container = inner && getComputedStyle(inner).overflowY === "auto" ? inner : viewport;
@@ -43,10 +50,7 @@ export function useVisibleSelection<T extends HTMLElement>() {
       } else if (row.bottom > bottom) {
         container.scrollTop += Math.ceil(row.bottom - bottom);
       }
-      current = container;
-      position = current.scrollTop;
-      height = current.clientHeight;
-      contentHeight = current.scrollHeight;
+      remember(container);
     }
 
     const options = { signal: controller.signal, passive: true, capture: true };
@@ -56,14 +60,13 @@ export function useVisibleSelection<T extends HTMLElement>() {
     viewport.addEventListener(
       "scroll",
       (event) => {
-        if (
-          current &&
-          event.target === current &&
-          current.clientHeight === height &&
-          current.scrollHeight === contentHeight &&
-          current.scrollTop !== position
-        )
-          stop();
+        if (!current || event.target !== current) return;
+        const resized = current.clientHeight !== height || current.scrollHeight !== contentHeight;
+        const maxScroll = Math.max(0, current.scrollHeight - current.clientHeight);
+        const clamped =
+          resized && position > maxScroll && Math.abs(current.scrollTop - maxScroll) <= 1;
+        if (current.scrollTop !== position && !clamped) stop();
+        else if (resized) remember(current);
       },
       options,
     );

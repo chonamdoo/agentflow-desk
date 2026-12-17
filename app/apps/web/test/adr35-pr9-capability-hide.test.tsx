@@ -887,8 +887,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     const rail = await screen.findByTestId("settings-rail");
     expect(rail.textContent).not.toContain("유틸리티 모델");
     expect(rail.textContent).not.toContain("Utility");
-    const picker = screen.getByTestId<HTMLSelectElement>("settings-section-picker");
-    expect(Array.from(picker.options).map((o) => o.value)).not.toContain("utility");
+    const picker = screen.getByTestId("settings-section-picker");
+    expect(picker.querySelector('[data-section="utility"]')).toBeNull();
     disabledPage.unmount();
 
     useUiStore.getState().setPaletteOpen(true);
@@ -914,8 +914,8 @@ describe("ADR-0035 PR9 capability-gated web surface hiding", () => {
     expect(await screen.findByTestId("settings-utility-model-section")).toBeTruthy();
     const enabledRail = await screen.findByTestId("settings-rail");
     expect(enabledRail.textContent).toContain("유틸리티 모델");
-    const enabledPicker = screen.getByTestId<HTMLSelectElement>("settings-section-picker");
-    expect(Array.from(enabledPicker.options).map((o) => o.value)).toContain("utility");
+    const enabledPicker = screen.getByTestId("settings-section-picker");
+    expect(enabledPicker.querySelector('[data-section="utility"]')).toBeTruthy();
     enabledPage.unmount();
 
     useUiStore.getState().setPaletteOpen(true);

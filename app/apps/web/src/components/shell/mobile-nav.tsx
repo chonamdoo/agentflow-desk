@@ -9,7 +9,7 @@ import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { useUiStore } from "@/stores/ui";
-import { type MobileTabId, useShellRoute } from "./shell-routes";
+import type { MobileTabId } from "./shell-routes";
 import { Sidebar } from "./sidebar/sidebar";
 
 /** Opens the sidebar drawer; shown in page headers on phones and portrait tablets only. */
@@ -69,24 +69,28 @@ export function MobileNavDrawer() {
   );
 }
 
-export function MobileBottomNav({ activeTab }: { activeTab?: MobileTabId | null }) {
+export function MobileBottomNav({
+  activeTab,
+  showBots,
+}: {
+  activeTab: MobileTabId | null;
+  showBots: boolean;
+}) {
   const { data: snapshot } = useSnapshot();
   const params = useParams({ strict: false }) as { projectId?: string };
-  const route = useShellRoute();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const { t } = useI18n();
 
-  const resolvedTab = activeTab === undefined ? route.mobileTab : activeTab;
   const projects = snapshot?.projects ?? [];
   const activeProject =
     (params.projectId
       ? projects.find((project) => project.id === params.projectId && !project.archivedAt)
       : undefined) ?? projects.find((project) => !project.archivedAt);
 
-  const isHome = resolvedTab === "home";
-  const isInbox = resolvedTab === "inbox";
-  const isProjects = resolvedTab === "projects";
-  const isBots = resolvedTab === "bots";
+  const isHome = activeTab === "home";
+  const isInbox = activeTab === "inbox";
+  const isProjects = activeTab === "projects";
+  const isBots = activeTab === "bots";
 
   const tabClass =
     "outline-none transition-colors focus-visible:outline-2 focus-visible:outline-[var(--ring)] focus-visible:outline-offset-[-2px]";
@@ -95,7 +99,7 @@ export function MobileBottomNav({ activeTab }: { activeTab?: MobileTabId | null 
     <nav
       aria-label={t("nav.navigation")}
       data-testid="mobile-bottom-nav"
-      className="mobile-bottom-nav shrink-0 md:hidden"
+      className="mobile-bottom-nav shrink-0"
     >
       <div data-testid="mobile-bottom-nav-pill">
         <Link
@@ -143,16 +147,18 @@ export function MobileBottomNav({ activeTab }: { activeTab?: MobileTabId | null 
             <span>{t("nav.projects")}</span>
           </button>
         )}
-        <Link
-          to="/bots"
-          data-testid="mobile-tab-bots"
-          data-active={isBots ? "true" : "false"}
-          aria-current={isBots ? "page" : undefined}
-          className={tabClass}
-        >
-          <MessagesSquare className="size-5 shrink-0" />
-          <span>{t("nav.bots")}</span>
-        </Link>
+        {showBots && (
+          <Link
+            to="/bots"
+            data-testid="mobile-tab-bots"
+            data-active={isBots ? "true" : "false"}
+            aria-current={isBots ? "page" : undefined}
+            className={tabClass}
+          >
+            <MessagesSquare className="size-5 shrink-0" />
+            <span>{t("nav.bots")}</span>
+          </Link>
+        )}
       </div>
     </nav>
   );
