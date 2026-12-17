@@ -257,6 +257,9 @@ impl LspChildProcess {
         let mut cmd = Command::new(binary);
         cmd.args(args).current_dir(worktree_root.path());
         apply_safe_tokio_child_env(&mut cmd);
+        if language_tag == super::install::LspLanguage::Rust.as_str() {
+            cmd.env("CARGO_TARGET_DIR", cache_dir.join("target"));
+        }
         cmd.env("XDG_CACHE_HOME", &cache_dir)
             .env("TMPDIR", &tmp_dir);
 

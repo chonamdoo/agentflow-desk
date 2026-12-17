@@ -1234,6 +1234,7 @@ impl LspManager {
 
         let connection = match LspConnection::handshake(
             root.clone(),
+            key.language,
             stdin,
             stdout,
             self.config.init_timeout,

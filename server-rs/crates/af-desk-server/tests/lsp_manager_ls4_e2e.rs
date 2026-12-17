@@ -54,6 +54,11 @@ function loc(uri, line, start, end) {
 function handle(msg) {
   const { id, method, params } = msg;
   if (method === "initialize") {
+    require("node:fs").writeFileSync(require("node:path").join(__dirname, "init.json"), JSON.stringify({
+      options: params.initializationOptions,
+      cache: process.env.XDG_CACHE_HOME,
+      target: process.env.CARGO_TARGET_DIR
+    }));
     send({
       jsonrpc: "2.0",
       id,
@@ -701,6 +706,19 @@ async fn ls4_bridge_type_definition_and_complete_pre_edit_impact_with_bounded_ha
         ]
     );
 
+    let init: Value =
+        serde_json::from_slice(&fs::read(fx.root.join("init.json")).unwrap()).unwrap();
+    let options = &init["options"];
+    assert_eq!(options["cargo"]["extraArgs"], json!(["--frozen"]));
+    assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
+    assert_eq!(options["procMacro"]["enable"], false);
+    assert_eq!(options["checkOnSave"], false);
+    let cache = Path::new(init["cache"].as_str().unwrap());
+    assert!(cache.starts_with(fx.data.join("lsp-cache")));
+    assert_eq!(
+        Path::new(init["target"].as_str().unwrap()),
+        cache.join("target")
+    );
     assert_worktree_untouched(&fx.worktree);
     assert_eq!(managed_install_count(&fx.data), 0);
     fx.shutdown().await;
