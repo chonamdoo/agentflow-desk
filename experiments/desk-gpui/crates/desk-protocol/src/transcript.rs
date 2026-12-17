@@ -222,10 +222,10 @@ pub struct SubagentItemFields {
     pub summary: Option<String>,
     #[serde(default)]
     pub stats: Option<SubagentStats>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub controllable: Option<bool>,
-    #[serde(default)]
-    pub control_session_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub control_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +249,27 @@ pub enum Item {
     Plan(TextItemFields),
     Error(ErrorItemFields),
     Notice(NoticeItemFields),
-    Other(Value),
+    Other(#[serde(serialize_with = "serialize_other_item")] Value),
+}
+
+fn serialize_other_item<S: serde::Serializer>(
+    value: &Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if let Some(record) = value.as_object()
+        && record
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("subagent"))
+    {
+        let mut filtered = record.clone();
+        for name in ["controlId", "controllable", "controlSessionId"] {
+            filtered.remove(name);
+        }
+        filtered.serialize(serializer)
+    } else {
+        value.serialize(serializer)
+    }
 }
 
 impl Item {
