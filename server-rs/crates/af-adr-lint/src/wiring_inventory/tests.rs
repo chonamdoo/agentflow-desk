@@ -2029,6 +2029,9 @@ export function Page() {
     }
     for extra in [
         "const send = api.notes.add; send();",
+        r#"const group = client["notes"]; const send = group["add"]; send();"#,
+        "let group = client.notes; const other = group; group = other; other.add();",
+        "const first = client.notes, second: typeof first = first; second.add();",
         "const send = getClient().notes.add; send();",
         "const notes = getClient().notes; const send = notes.add; send();",
         "let notes; notes = client.notes; const send = notes.add; send();",
@@ -2040,6 +2043,18 @@ export function Page() {
         "const notes = client.notes; function sibling() { const send = notes.add; send(); }",
     ] {
         check(hook, &format!("{ui} {extra}"), true, false);
+    }
+    for extra in [
+        "const group = client.notes; group[key]();",
+        "const group = client.notes; sendElsewhere(group);",
+        "const group = client.notes; const { add } = group; add();",
+        "export const outside = client.notes;",
+        "const { notes: group } = client; group.add();",
+        "const g = client.notes; receive(g);",
+        "const g = client.notes; const value = g;",
+        "client[name][key]();",
+    ] {
+        check(hook, &format!("{ui} {extra}"), false, false);
     }
     for (before, after) in [
         ("return gate;", "return { ok: true };"),
@@ -2107,4 +2122,61 @@ export function Page() {
         false,
     );
     check("", "", false, false);
+}
+
+fn assert_web_alias_rejected_beside_guarded_call(sibling: &str) {
+    let api = r#"export function createHttpClient() {
+        return {
+            notes: { add: () => fetch("/api/notes", { method: "POST" }) },
+            users: { add: () => fetch("/api/users", { method: "POST" }) },
+        };
+    }"#;
+    let ui = r#"import { createHttpClient } from "./lib/api/http-client";
+        const client = createHttpClient();
+        export function Page() {
+            const on = isCapabilityAvailable(caps, "notes.write");
+            return <div><button disabled={!on} onClick={() => client.notes.add()} /></div>;
+        }"#;
+    for (extra, expected) in [("", true), (sibling, false)] {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/Page.tsx".into(), format!("{ui}\n{extra}")),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        let guarded = inv.endpoint_is_guarded("web", "POST", "/api/notes", "notes.write");
+        let audit = inv.audit_endpoint("web", "POST", "/api/notes", "notes.write");
+        assert_eq!(
+            (guarded, audit.is_guarded()),
+            (expected, expected),
+            "{extra}: {audit:?}"
+        );
+    }
+}
+
+#[test]
+fn web_client_rejects_detached_method_after_group_reassignment() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "let g; g = client.notes; const send = g.add; g = client.users; send();",
+    );
+}
+
+#[test]
+fn web_client_rejects_typed_alias_in_multi_declarator() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "const first = client.notes, second: typeof first = first; const send = second.add; send();",
+    );
+}
+
+#[test]
+fn web_client_rejects_call_before_group_overwrite() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "let notes = client.notes; notes.add(); notes = client.users;",
+    );
+}
+
+#[test]
+fn web_client_rejects_outer_alias_after_callback_shadowing() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "const notes = client.notes; const labels = items.map((item) => { const notes = item.title; return notes; }); export function Other() { notes.add(); }",
+    );
 }
