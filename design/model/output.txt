@@ -134,4 +134,16 @@ run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1) 상태    11
     기대 성질 I14: 나옴
 모델 15 변이 검출: 10 / 10
 
+개별 자식 멈춤 #1747  경로 1152  반례 0
+  StreamOnly -> unauthorized
+  ParentBlind -> unauthorized
+  StaleIdentity -> unauthorized
+  StaleAccess -> unauthorized
+  Duplicate -> duplicate
+  StopParent -> isolation
+  StopSibling -> isolation
+  OptimisticStop -> evidence
+  DropRequest -> missed
+개별 자식 멈춤 변이 검출: 9 / 9
+
 결과: 기대대로

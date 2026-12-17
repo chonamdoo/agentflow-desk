@@ -1,7 +1,7 @@
 # 중단 프로토콜 모델 (7판)
 
 - `src/bin/abort_model.rs`: 외부 의존성 없는 Rust 전수 탐색기다(`src/lib.rs`의 `explore`/`found`/`report`). 네트워크와 모델 호출이 없다.
-- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15)의 출력이다.
+- `output.txt`: `abort_model`(모델 1–4 + #135 모델 12 + 병렬 리뷰 모델 15 + #1747 개별 자식 멈춤)의 출력이다.
 - `src/bin/qa_lease_model.rs`: 모바일 QA 임대·결과·취소 모델(모델 13, #135)이다.
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
@@ -76,6 +76,8 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 - 재시도(F3 취소 다시 내기, F4 워커 다시 붙이기)는 다른 `prog` 전이가 없을 때만 켠다.
 
 ## 결과
+
+- `src/bin/abort_model/subagent.rs`는 #1747 개별 자식 멈춤 계약을 검사한다. 어댑터 네 종류, 독립 제어·부모 일치·쓰기 권한의 여덟 조합, 접수 뒤 상태 아홉 종류, 제공자 결과 네 종류를 조합한다. 각 경로에서 같은 멈춤을 두 번 요청한다. 부모·형제 격리, 중복 호출 방지, 거부 시 부작용 0건, 유효한 실행 한 건, 종료 증거 보존을 확인한다. 실제 제공자 지원 여부는 별도 실서버 검증이 필요하다.
 
 - 설계(모든 장치 켬): 여섯 모델(1–4, 12, 15) 모두 반례 0, 순환 0.
 - 겹침 확인(꺼도 반례가 없어야 하는 보조 장치): 모델 1 다섯(감시자, PDEATHSIG, 감독자의 표지 감시, 잎에 넣을 때의 게이트 재검사, 잎 안의 af가 감시자를 뗌), 모델 12 셋(SIGHUP 무시, F3 없음, 상시 타이머 끔 + 서버 불사 + 전원 장애 없음), 모델 15 셋(job 주인이 띄우기 전에 표지를 보지 않음, 슬롯 실행기의 `PDEATHSIG` 끔, 게이트 4단계의 같은 프로바이더 리뷰 잎 검사 끔). 모두 반례 0.
