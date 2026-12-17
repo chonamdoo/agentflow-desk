@@ -26,7 +26,13 @@ for (index, title) in ["새로고침","중복","중복","비활성","유지"].en
 window.orderBack(nil)
 let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
 var previousPosition = NSEvent.mouseLocation
+let stop = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("stop-fixture")
+let deadline = ProcessInfo.processInfo.systemUptime + 60
 let clock = Timer.scheduledTimer(withTimeInterval: 0.02, repeats: true) { _ in
+    if FileManager.default.fileExists(atPath: stop.path) || ProcessInfo.processInfo.systemUptime >= deadline {
+        app.terminate(nil)
+        return
+    }
     if NSWorkspace.shared.frontmostApplication?.processIdentifier != foreground { print("foregroundChanged") }
     let position = NSEvent.mouseLocation
     if previousPosition != position { print("pointerChanged") }

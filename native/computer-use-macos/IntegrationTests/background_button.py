@@ -29,6 +29,18 @@ def running(args, home, output, env=None):
                 process.wait(timeout=10)
 
 
+@contextmanager
+def background_fixture(bundle, output):
+    output.touch()
+    launch = subprocess.Popen(["/usr/bin/open", "-g", "-n", "-W", "--stdout", output, bundle])
+    try:
+        yield
+    finally:
+        (bundle.parent / "stop-fixture").touch()
+        if launch.wait(timeout=10) != 0:
+            raise RuntimeError("Could not launch the background test window")
+
+
 def build_fixture(home):
     contents = home / "Probe.app/Contents"
     program = contents / "MacOS/Probe"
@@ -38,7 +50,7 @@ def build_fixture(home):
         "CFBundlePackageType": "APPL", "LSUIElement": True,
     }))
     subprocess.run(["swiftc", HERE / "ButtonFixture.swift", "-o", program], check=True)
-    return program
+    return contents.parent
 
 
 def journey(home, fixture, port):
@@ -95,7 +107,7 @@ def journey(home, fixture, port):
             bad = api(url, {"method": "click", "params": {"bundleId": BUNDLE, **invalid}}, 400)
             assert bad["error"]["code"] == "invalid_computer_params"
         log = home / "fixture.log"
-        with running([fixture], home, log):
+        with background_fixture(fixture, log):
             for _ in range(100):
                 line = next((s for s in log.read_text().splitlines() if s.startswith("window ")), None)
                 if line:
