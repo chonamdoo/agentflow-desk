@@ -162,7 +162,7 @@ fn scope_matches(
         .is_none_or(|scope| scope == QueueAuthorityScope::from_bot(bot)))
 }
 
-fn load_queue_launch_record(
+pub(crate) fn load_queue_launch_record(
     conn: &rusqlite::Connection,
     room_id: &str,
     queue_id: &str,
@@ -187,6 +187,18 @@ fn save_queue_launch_record_tx(
     room_id: &str,
     record: &QueueLaunchRecord,
 ) -> Result<(), DbError> {
+    if record.message_id.is_none() {
+        tx.execute(
+            "INSERT OR IGNORE INTO p4_room_reply_requests(room_id,chain_id,request_id)
+            SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM p4_room_reply_chains WHERE room_id=?1 AND chain_id=?2)",
+            rusqlite::params![room_id, record.chain_id, record.request_id],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM p4_room_reply_requests WHERE room_id=?1 AND chain_id=?2 AND request_id=?3",
+            rusqlite::params![room_id, record.chain_id, record.request_id],
+        )?;
+    }
     let serialized = serde_json::to_string(record)?;
     set_room_meta_tx(tx, room_id, &non_execution_key(&record.queue_id), None)?;
     set_room_meta_tx(

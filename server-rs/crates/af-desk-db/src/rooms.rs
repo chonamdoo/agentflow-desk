@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "room_reply.rs"]
+pub mod reply;
 #[path = "room_sender.rs"]
 pub mod sender;
 
@@ -1401,6 +1403,18 @@ pub(crate) fn insert_room_message_tx(
             seq_order,
         ],
     )?;
+    if let Some(chain) = chain_id
+        && origin_class == "owner"
+        && !effective_meta.in_room_handoff
+    {
+        reply::register(
+            tx,
+            room_id,
+            chain,
+            &msg_id,
+            effective_meta.reply_target.as_ref(),
+        )?;
+    }
     Ok(serialize_room_message(&MessageWireInput {
         msg_id: &msg_id,
         room_id,
@@ -2085,7 +2099,13 @@ impl DeskDb {
 
     /// Reads full room state including ordered members, messages, handoffs, and linked QA requests.
     pub fn get_p4_room(&self, room_id: &str) -> Result<Value, DbError> {
-        self.with_conn(|conn| {
+        self.room_detail(room_id, false)
+    }
+
+    pub fn room_detail(&self, room_id: &str, include_progress: bool) -> Result<Value, DbError> {
+        self.with_conn(|connection| {
+            let read = connection.unchecked_transaction()?;
+            let conn = &read;
             let purging: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
                 [room_id],
@@ -2099,9 +2119,13 @@ impl DeskDb {
             }
             let row = load_room_row(conn, room_id)?;
             let mut room = serialize_room_summary(conn, &row, true)?;
+            if include_progress {
+                reply::attach(conn, room_id, row.active_chain_id.as_deref(), &mut room)?;
+            }
             if let Some(data_dir) = self.data_dir() {
                 attach_room_workspace_fields(&mut room, data_dir);
             }
+            read.commit()?;
             Ok(room)
         })
     }
@@ -2812,6 +2836,14 @@ impl DeskDb {
         &self,
         input: &RoomBotTurnCommit,
     ) -> Result<RoomBotTurnOutcome, DbError> {
+        self.commit_p4_room_bot_reply(input, None)
+    }
+
+    pub fn commit_p4_room_bot_reply(
+        &self,
+        input: &RoomBotTurnCommit,
+        reply: Option<(&reply::ReplyAttempt, bool)>,
+    ) -> Result<RoomBotTurnOutcome, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -3292,6 +3324,9 @@ impl DeskDb {
                     }
                 }
                 })()?;
+                if let Some((attempt,has_answer))=reply{
+                    attempt.finish(tx,&chain_id,input,&msg,has_answer)?;
+                }
                 let row = load_room_row(tx, &input.room_id)?;
                 let room_summary = serialize_room_summary(tx, &row, true)?;
                 Ok(RoomBotTurnOutcome {

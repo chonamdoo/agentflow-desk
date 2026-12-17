@@ -151,6 +151,7 @@
 
 | 표면 | 조작 대상 | 사전 조건 | 확인할 결과 |
 |---|---|---|---|
+| 봇별 중지 | `testid:bot-pause-confirm` | 격리된 시험 봇 두 개 | 창에서 대상 이름을 확인한다. 취소 후 두 봇이 유지되고 다시 열어 확인하면 선택한 봇만 중지되는지 관찰한다. |
 | 봇 첨부 | `testid:bot-attach-btn`, `testid:bot-attach-input` | 첨부 가능한 대화 | 시험 파일을 선택한 뒤 전송 전에 첨부 상태를 확인한다. |
 | 봇 전송 오류 | `testid:bots-dispatch-error-more`, `testid:bots-dispatch-error-text` | 긴 전송 오류 | 전체 보기를 열고 기존 오류와 본문을 대조한다. |
 | 연결 | `testid:connection-today` | 연결 메뉴 열림 | 오늘 사용량으로 이동하고 기존 메뉴가 닫히는지 확인한다. |

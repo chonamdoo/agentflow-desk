@@ -5,6 +5,7 @@ import {
   isBotEnvelope,
   type MaterialRef,
   type PatchBotResultChecklistItemRequest,
+  type RoomReplyProgress,
   type StopReason,
   type VerifiedScopeReceipt,
   type WorkBoardSnapshot,
@@ -149,6 +150,7 @@ import {
   toneSurfaceStyle,
 } from "./bot-design-tokens";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
+import { useBotPauseConfirmation } from "./bot-pause-dialog";
 import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
 import { BotRoutingPanel } from "./bot-routing-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
@@ -188,6 +190,7 @@ import { ReviewAlphaCard } from "./review-alpha-card";
 import { RoomExecutionHoldNotice } from "./room-execution-hold";
 import { roomRequestId } from "./room-outbox";
 import type { PendingRoomRetry, RoomDeliveryLookupOutcome } from "./room-outbox-coordinator";
+import { RoomReplyEvidence, RoomReplySummary } from "./room-reply-progress";
 import { RoutineEditor } from "./routine-editor";
 import { StopReasonBanner } from "./stop-reason-banner";
 import { useRoomOutbox } from "./use-room-outbox";
@@ -356,6 +359,7 @@ export interface BotRoomSummary {
   ownerCards?: readonly RoomOwnerCard[];
   ownerCardsParseError?: string | null;
   messages?: readonly BotRoomMessageRow[];
+  replyProgress?: RoomReplyProgress;
   workspacePath?: string | null;
   workspaceLabel?: string | null;
 }
@@ -1402,6 +1406,16 @@ export function BotWorkspace({
   });
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
+  const { requestPause, pauseDialog } = useBotPauseConfirmation(
+    (id) =>
+      selectedView === "bot" &&
+      onToggleBotState &&
+      activeBot?.botId === id &&
+      activeBot.status !== "paused"
+        ? activeBot.name
+        : undefined,
+    (id) => onToggleBotState?.(id, "paused"),
+  );
   useLayoutEffect(() => {
     void activeBotId;
     void selectedView;
@@ -3291,6 +3305,7 @@ export function BotWorkspace({
       data-testid="bot-workspace"
       className="grid shrink-0 grid-cols-1 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
     >
+      {pauseDialog}
       <div
         className={`flex min-w-0 flex-col gap-3.5 p-4 ${inspectorOpen && activeBot ? "lg:col-span-8" : "lg:col-span-12"}`}
       >
@@ -3519,10 +3534,9 @@ export function BotWorkspace({
                       type="button"
                       data-testid="bot-guidance-toggle-state-btn"
                       onClick={() =>
-                        onToggleBotState(
-                          activeBot.botId,
-                          activeBot.status === "paused" ? "active" : "paused",
-                        )
+                        activeBot.status === "paused"
+                          ? onToggleBotState(activeBot.botId, "active")
+                          : requestPause(activeBot.botId)
                       }
                       className={AF_BTN_SECONDARY}
                     >
@@ -4757,7 +4771,11 @@ export function BotWorkspace({
 
         {selectedView === "room" && activeRoom
           ? (() => {
-              const activeRoomMeta = resolveRoomChainMeta(activeRoom);
+              const chainMeta = resolveRoomChainMeta(activeRoom);
+              const activeRoomMeta =
+                chainMeta === ROOM_CHAIN_META.completed && !activeRoom.replyProgress?.complete
+                  ? { ...ROOM_CHAIN_META.idle, label: t("bots.chainEnded") }
+                  : chainMeta;
               const activeRoomHalted = isHaltedRoom(activeRoom);
               const composerMode = roomComposerMode(activeRoom);
               const activeRoomBudgetHalted = isBudgetHaltedRoom(activeRoom);
@@ -4885,6 +4903,9 @@ export function BotWorkspace({
                       <p className="mt-0.5 text-[11.5px] text-muted-foreground">
                         참여 봇 {activeRoom.memberCount}명 · {activeRoomMeta.label}
                       </p>
+                      {activeRoom.replyProgress && (
+                        <RoomReplySummary progress={activeRoom.replyProgress} />
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <ToneBadge tone={activeRoomMeta.tone} glyph={activeRoomMeta.glyph}>
@@ -5234,6 +5255,13 @@ export function BotWorkspace({
                             <div className="text-foreground/95">
                               <Markdown>{msg.content}</Markdown>
                             </div>
+                            {activeRoom.replyProgress && msg.roomId === activeRoom.roomId && (
+                              <RoomReplyEvidence
+                                progress={activeRoom.replyProgress}
+                                origin={msg.messageId}
+                                recipientName={(id) => botsById.get(id)?.name ?? id}
+                              />
+                            )}
                             {msg.executionHold &&
                               msg.roomId === activeRoom.roomId &&
                               scope &&
@@ -6246,10 +6274,9 @@ export function BotWorkspace({
                         type="button"
                         data-testid="inspector-toggle-bot-state"
                         onClick={() =>
-                          onToggleBotState(
-                            activeBot.botId,
-                            activeBot.status === "paused" ? "active" : "paused",
-                          )
+                          activeBot.status === "paused"
+                            ? onToggleBotState(activeBot.botId, "active")
+                            : requestPause(activeBot.botId)
                         }
                         className={AF_BTN_SECONDARY}
                       >

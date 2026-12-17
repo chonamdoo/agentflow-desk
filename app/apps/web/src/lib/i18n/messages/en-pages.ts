@@ -1,4 +1,8 @@
 export const enPages = {
+  "bots.pauseTitle": "Pause this bot",
+  "bots.pauseScope":
+    "Only {name} will pause. Other bots and schedule settings will stay unchanged.",
+  "bots.pauseAction": "Pause",
   "home.readonlyBadge": "Read-only home",
   "home.heading": "How can I help?",
   "home.subtitle": "A place to work with your AI teammates.",
@@ -293,6 +297,14 @@ export const enPages = {
   "project.modeCancel": "Cancel",
   "project.modeDescription":
     "How much {project} runs on its own. Protected areas always come back to you.",
+  "bots.chainEnded": "Chain ended",
+  "bots.repliesComplete": "Replies complete {count}/{total}",
+  "bots.repliesCount": "Replies {count}/{total}",
+  "bots.recipientEvidence": "Replies by recipient",
+  "bots.recipientExecuted": "Execution confirmed",
+  "bots.recipientHandedOff": "Handoff confirmed",
+  "bots.recipientReplied": "Reply received",
+  "bots.recipientUnconfirmed": "Reply unconfirmed",
   "bots.roomTargetUnavailable": "Choose a new reply target before sending.",
   "project.autonomyMode": "Autonomy mode: {mode}",
   "project.mode.manual": "Manual",

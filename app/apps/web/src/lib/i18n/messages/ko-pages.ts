@@ -1,6 +1,9 @@
 import type { enPages } from "./en-pages";
 
 export const koPages: Record<keyof typeof enPages, string> = {
+  "bots.pauseTitle": "이 봇 멈추기",
+  "bots.pauseScope": "{name}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+  "bots.pauseAction": "멈추기",
   "home.readonlyBadge": "읽기 전용 홈",
   "home.heading": "무엇을 도와드릴까요?",
   "home.subtitle": "AI 동료들과 함께 일하는 공간",
@@ -291,6 +294,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "project.modeCancel": "취소",
   "project.modeDescription":
     "{project}에서 자동으로 진행할 작업 범위를 선택하세요. 보호된 영역은 항상 승인이 필요합니다.",
+  "bots.chainEnded": "대화 종료",
+  "bots.repliesComplete": "답장 완료 {count}/{total}",
+  "bots.repliesCount": "답장 {count}/{total}",
+  "bots.recipientEvidence": "수신자별 답장 상태",
+  "bots.recipientExecuted": "실행 확인",
+  "bots.recipientHandedOff": "인계 확인",
+  "bots.recipientReplied": "답장 확인",
+  "bots.recipientUnconfirmed": "답장 미확인",
   "bots.roomTargetUnavailable": "보내기 전에 답장할 봇을 다시 선택하세요.",
   "project.autonomyMode": "자율 실행 모드: {mode}",
   "project.mode.manual": "수동",

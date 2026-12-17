@@ -9,6 +9,8 @@ import {
   RoomDeliveryResult,
   RoomDeliveryResume,
   RoomExecutionHold,
+  RoomReplyProgress,
+  RoomReplyProgressResult,
   type StopReason,
   type VerifiedScopeReceipt,
 } from "@codeden/contracts";
@@ -705,11 +707,16 @@ export async function readApiErrorMessage(res: Response, fallback: string): Prom
   return `${fallback} (${res.status})`;
 }
 
-async function fetchJsonOptional<T>(path: string, signal?: AbortSignal): Promise<T | null> {
+async function fetchJsonOptional<T>(
+  path: string,
+  signal?: AbortSignal,
+  cache?: RequestCache,
+): Promise<T | null> {
   try {
     const res = await fetch(`${serverOrigin}${path}`, {
       credentials: "include",
       signal,
+      ...(cache ? { cache } : {}),
     });
     if (!res.ok) return null;
     return (await res.json()) as T;
@@ -1896,10 +1903,20 @@ export async function fetchBotRoomDetail(
   const payload = await fetchJsonOptional<Record<string, unknown>>(
     `/api/bots/rooms/${encodeURIComponent(roomId)}`,
     signal,
+    "no-store",
   );
   if (!payload) return null;
   const inner = readRecord(payload.room) ?? payload;
   const base = normalizeRoomSummary(inner);
+  if (base.roomId && base.roomId !== roomId) return null;
+  const progress = RoomReplyProgress.safeParse(payload.replyProgress);
+  const chainId = inner.activeChainId;
+  const replyProgress =
+    progress.success &&
+    base.roomId === roomId &&
+    (chainId == null || chainId === progress.data.chainId)
+      ? progress.data
+      : undefined;
   const messages =
     base.messages ??
     (Array.isArray(payload.messages)
@@ -1914,10 +1931,27 @@ export async function fetchBotRoomDetail(
   return {
     ...base,
     roomId: base.roomId || roomId,
+    ...(replyProgress ? { replyProgress } : {}),
     ...(messages !== undefined ? { messages } : {}),
     ...(ownerCards !== undefined ? { ownerCards } : {}),
     ...(ownerCardsParseError ? { ownerCardsParseError } : {}),
   };
+}
+
+export async function fetchRoomReplyProgress(roomId: string, chainId: string, signal: AbortSignal) {
+  const data = await fetchJsonOptional<unknown>(
+    `/api/bots/rooms/${encodeURIComponent(roomId)}/chains/${encodeURIComponent(chainId)}/reply-progress`,
+    signal,
+    "no-store",
+  );
+  const result = RoomReplyProgressResult.safeParse(data);
+  if (
+    !result.success ||
+    result.data.chainId !== chainId ||
+    result.data.replyProgress?.chainId !== chainId
+  )
+    return undefined;
+  return result.data.replyProgress;
 }
 
 const ROOM_DELIVERY_TIMEOUT_MS = 15_000;
