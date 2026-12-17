@@ -196,7 +196,7 @@ pub mod palette {
         brand_amber: 0x1f4ab4,
         running: 0x1f4ab4,
         needs: 0x95500b,
-        done: 0x08725e,
+        done: 0x086d5a,
         failed: 0xad3048,
         idle: 0x5d6573,
         refusal: 0xad3048,
