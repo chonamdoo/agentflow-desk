@@ -1136,6 +1136,11 @@ impl OutOfProcessSandbox {
         origin_id: &str,
         expected: &[String],
     ) -> Result<(), CheckError> {
+        if !valid_recipients(expected) {
+            return Err(CheckError::Assertion(
+                "roomReplies requires unique nonempty expectedRecipients".into(),
+            ));
+        }
         let path = format!("/api/bots/rooms/{room_id}/chains/{chain_id}/reply-progress");
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -1699,27 +1704,36 @@ pub fn resolve_default_paths(
     })
 }
 
+fn valid_recipients(expected: &[String]) -> bool {
+    let mut unique = std::collections::HashSet::new();
+    !expected.is_empty()
+        && expected
+            .iter()
+            .all(|id| !id.is_empty() && id.trim() == id && unique.insert(id))
+}
+
 fn all_replies_match(payload: &Value, chain: &str, origin: &str, expected: &[String]) -> bool {
     let progress = &payload["replyProgress"];
     let mut pending: std::collections::HashSet<_> = expected.iter().map(|s| s.as_str()).collect();
-    !pending.is_empty()
-        && pending.len() == expected.len()
-        && !pending.contains("")
+    valid_recipients(expected)
         && payload["chainId"] == chain
         && progress["chainId"] == chain
         && progress["complete"] == true
         && progress["pairs"].as_array().is_some_and(|pairs| {
             let mut ids = std::collections::HashSet::new();
-            pairs.iter().all(|pair| {
-                pair["originMessageId"] == origin
-                    && pair["executed"] == true
-                    && pair["recipientId"]
-                        .as_str()
-                        .is_some_and(|id| pending.remove(id))
-                    && pair["replyMessageId"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty() && ids.insert(id))
-            }) && pending.is_empty()
+            pairs
+                .iter()
+                .filter(|pair| pair["originMessageId"] == origin)
+                .all(|pair| {
+                    pair["executed"] == true
+                        && pair["recipientId"]
+                            .as_str()
+                            .is_some_and(|id| pending.remove(id))
+                        && pair["replyMessageId"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && ids.insert(id))
+                })
+                && pending.is_empty()
         })
 }
 
@@ -1732,6 +1746,12 @@ mod tests {
             {"originMessageId":"q2","recipientId":"bot2","executed":true,"replyMessageId":"b"}
         ]}});
         let expected = ["bot1".to_string(), "bot2".to_string()];
+        assert!(!super::valid_recipients(&[]));
+        assert!(!super::valid_recipients(&[" ".into()]));
+        assert!(!super::valid_recipients(&["bot1".into(), "bot1".into()]));
+        let mut prior = value.clone();
+        prior["replyProgress"]["pairs"].as_array_mut().unwrap().push(serde_json::json!({"originMessageId":"q1","recipientId":"bot1","executed":true,"replyMessageId":"earlier"}));
+        assert!(super::all_replies_match(&prior, "c", "q2", &expected));
         assert!(super::all_replies_match(&value, "c", "q2", &expected));
         let mut missing = value.clone();
         missing["replyProgress"]["pairs"]

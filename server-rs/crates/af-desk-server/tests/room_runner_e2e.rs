@@ -6605,20 +6605,19 @@ async fn room_reply_progress_distinguishes_reverse_duplicate_and_stale_answers()
     })).await;
         assert_eq!(status, StatusCode::OK);
         let token = session["sessionToken"].as_str().unwrap();
-        assert_eq!(
-            fixture
-                .response(token, Method::GET, &url, Value::Null)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        let (_, detail) = fixture
+        let (detail_status, detail) = fixture
             .request_as(token, Method::GET, &path, Value::Null)
             .await;
-        let (_, progress) = fixture
+        let (progress_status, progress) = fixture
             .request_as(token, Method::GET, &url, Value::Null)
             .await;
-        assert_eq!(detail.get("replyProgress"), progress.get("replyProgress"));
+        assert_eq!(detail_status, StatusCode::OK);
+        assert_eq!(progress_status, StatusCode::OK);
+        assert_eq!(
+            progress["replyProgress"]["pairs"].as_array().unwrap().len(),
+            4
+        );
+        assert_eq!(detail["replyProgress"], progress["replyProgress"]);
         let id = session["sessionId"].as_str().unwrap();
         assert_eq!(
             fixture
