@@ -1869,8 +1869,47 @@ pub(crate) fn render_settings_section(title: &'static str, palette: &ThemePalett
         .child(title)
 }
 
+pub(crate) fn render_toolbar_icon_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    palette: &'static ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_index(0)
+        .size(px(component_size::CONTROL_MD))
+        .rounded(px(radius::MD))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(palette.sidebar_hover_bg()))
+        .focus(|s| {
+            s.bg(rgb(palette.surface_card))
+                .shadow(palette.settings_outline(rgb(palette.ring).into()))
+        })
+        .tooltip(crate::ui_components::build_room_hint_tooltip(
+            label, palette,
+        ))
+        .child(icon_svg(
+            icon,
+            component_size::ICON_MD,
+            Hsla::from(rgb(palette.text_secondary)),
+        ))
+}
+
 pub(crate) fn render_settings_detail_row(
     title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Div {
+    render_settings_detail_with_title(div().truncate().child(title.into()), hint, palette)
+}
+
+pub(crate) fn render_settings_detail_with_title(
+    title: impl IntoElement,
     hint: impl Into<SharedString>,
     palette: &ThemePalette,
 ) -> Div {
@@ -1891,8 +1930,7 @@ pub(crate) fn render_settings_detail_row(
                         .line_height(px(metrics.label_height()))
                         .font_weight(FontWeight(metrics.label_weight))
                         .text_color(rgb(palette.text_primary))
-                        .truncate()
-                        .child(title.into()),
+                        .child(title),
                 )
                 .child(
                     div()

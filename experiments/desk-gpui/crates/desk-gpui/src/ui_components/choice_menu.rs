@@ -75,7 +75,10 @@ impl RenderOnce for ChoiceMenu {
         let trigger = trigger
             .track_focus(&state.focus)
             .tab_index(0)
-            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+            .focus(|s| {
+                s.bg(rgb(palette.surface_card))
+                    .shadow(palette.settings_outline(rgb(palette.ring).into()))
+            })
             .on_key_down(move |event, w, c| {
                 let key = event.keystroke.key.as_str();
                 if !matches!(key, "up" | "down" | "escape")

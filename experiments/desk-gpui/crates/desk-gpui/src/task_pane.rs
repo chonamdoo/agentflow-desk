@@ -1608,7 +1608,7 @@ impl TaskListPane {
         };
         let utilities = crate::ui_components::choice_menu::ChoiceMenu {
             id: "sidebar-utilities",
-            trigger: render_sidebar_footer_icon_btn(
+            trigger: crate::ui_components::render_toolbar_icon_button(
                 "sidebar-footer-more",
                 IconName::Dots,
                 "추가 작업",
@@ -1652,7 +1652,7 @@ impl TaskListPane {
             )
             .when_some(self.on_open_search.clone(), |d, handler| {
                 d.child(
-                    render_sidebar_footer_icon_btn(
+                    crate::ui_components::render_toolbar_icon_button(
                         "sidebar-footer-history",
                         IconName::History,
                         "대화 기록 검색",
@@ -2622,34 +2622,6 @@ fn render_primary_sidebar_row(
     }
 
     row
-}
-
-fn render_sidebar_footer_icon_btn(
-    id: &'static str,
-    icon: IconName,
-    label: &'static str,
-    palette: &'static ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .tab_index(0)
-        .size(px(component_size::CONTROL_MD))
-        .rounded(px(radius::MD))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(|s| s.bg(palette.sidebar_hover_bg()))
-        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
-        .tooltip(crate::ui_components::build_room_hint_tooltip(
-            label, palette,
-        ))
-        .child(icon_svg(
-            icon,
-            component_size::ICON_MD,
-            Hsla::from(rgb(palette.text_secondary)),
-        ))
 }
 
 fn probe_single_child(

@@ -1,5 +1,8 @@
 use super::*;
-use crate::ui_components::render_secondary_button;
+use crate::ui_components::{
+    choice_menu::{ChoiceMenu, Entry},
+    render_secondary_button, render_toolbar_icon_button,
+};
 use desk_protocol::bot_pages::{PageCard, PageView};
 
 pub(super) fn page_button(
@@ -50,6 +53,31 @@ impl SlideSelection {
         let count = card.rows.len();
         let offset = if forward { 1 } else { count - 1 };
         self.0.insert(index, (active + offset) % count);
+    }
+
+    fn actions(&self, cards: &[PageCard]) -> Vec<(usize, bool, String)> {
+        let mut actions = Vec::new();
+        let multiple = cards
+            .iter()
+            .filter(|c| c.kind == "SlideDeck" && c.rows.len() > 1)
+            .nth(1)
+            .is_some();
+        for (index, card) in cards.iter().enumerate() {
+            if card.rows.len() < 2 {
+                continue;
+            }
+            if let Some(position) = self.position_label(index, card) {
+                let target = if multiple {
+                    format!("{}번째 블록 · {position} · {}", index + 1, card.title)
+                } else {
+                    position
+                };
+                for (forward, direction) in [(false, "이전"), (true, "다음")] {
+                    actions.push((index, forward, format!("{direction} 슬라이드 · {target}")));
+                }
+            }
+        }
+        actions
     }
 
     fn visible<'a>(&self, index: usize, card: &'a PageCard) -> &'a [Vec<String>] {
@@ -165,43 +193,67 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn slide_navigation(
-        view: &Viewer,
-        index: usize,
-        card: &PageCard,
-        p: &ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
+    fn slide_navigation(view: &Viewer, index: usize, card: &PageCard) -> Option<gpui::Div> {
         let label = view.slides.position_label(index, card)?;
-        let serial = view.serial;
-        let button = |id: &'static str, label: &'static str, forward, cx: &mut Context<Self>| {
-            page_button((id, index), label, p).on_click(
-                cx.listener(move |this, _, _, cx| this.step_slide(serial, index, forward, cx)),
-            )
-        };
         let title = view.slides.visible(index, card).first()?.first()?;
         Some(
-            render_wrap_row_between()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{label} · {title}")),
-                )
-                .when(card.rows.len() > 1, |row| {
-                    row.child(
-                        render_wrap_row_tight()
-                            .w_auto()
-                            .child(button("slide-prev", "이전", false, cx))
-                            .child(button("slide-next", "다음", true, cx)),
-                    )
-                }),
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{label} · {title}")),
         )
+    }
+
+    fn page_actions(
+        view: &Viewer,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> ChoiceMenu {
+        let serial = view.serial;
+        let pane = cx.weak_entity();
+        let mut items = vec![Entry {
+            label: "자료 목록".into(),
+            action: std::rc::Rc::new(move |window, cx| {
+                let _ = pane.update(cx, |this, cx| {
+                    if this
+                        .page_viewer
+                        .as_ref()
+                        .is_some_and(|v| v.serial == serial)
+                    {
+                        this.open_pages(None, window, cx);
+                    }
+                });
+            }),
+        }];
+        if let Some(PageView::Preview(preview)) = &view.result {
+            for (index, forward, label) in view.slides.actions(&preview.cards) {
+                let pane = cx.weak_entity();
+                items.push(Entry {
+                    label,
+                    action: std::rc::Rc::new(move |_, cx| {
+                        let _ =
+                            pane.update(cx, |this, cx| this.step_slide(serial, index, forward, cx));
+                    }),
+                });
+            }
+        }
+        ChoiceMenu {
+            id: "pages-more-menu",
+            trigger: render_toolbar_icon_button(
+                "pages-more",
+                crate::icons::IconName::Dots,
+                "자료 더보기",
+                palette,
+            ),
+            items,
+            current: None,
+            palette,
+        }
     }
 
     pub(super) fn render_pages(
         &self,
         view: &Viewer,
-        p: &ThemePalette,
+        p: &'static ThemePalette,
         wide: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -227,10 +279,7 @@ impl BotsPane {
         ));
         let mut actions = render_wrap_row().w_auto().max_w_full();
         if view.page_id.is_some() {
-            actions = actions
-                .child(page_button("pages-back", "자료 목록", p).on_click(
-                    cx.listener(|this, _, window, cx| this.open_pages(None, window, cx)),
-                ));
+            actions = actions.child(Self::page_actions(view, p, cx));
         }
         if matches!(&view.result, Some(PageView::Preview(_))) && view.remaining().is_some() {
             actions = actions.child(page_badge("로컬 만료 감시".to_owned(), p.done, p));
@@ -358,7 +407,7 @@ impl BotsPane {
                                 .children(group.iter().map(|card| {
                                     let card_index = index;
                                     index += 1;
-                                    let nav = Self::slide_navigation(view, card_index, card, p, cx);
+                                    let nav = Self::slide_navigation(view, card_index, card);
                                     render_card(card, view.slides.visible(card_index, card), nav, p)
                                 })),
                         );
@@ -678,6 +727,36 @@ mod tests {
             slides.position_label(0, &cards[0]).as_deref(),
             Some("1 / 1")
         );
+    }
+
+    #[test]
+    fn slide_selection_menu_separates_equal_titles_and_ignores_static_cards() {
+        let mut deck = PageCard {
+            kind: "SlideDeck".into(),
+            title: "공유".into(),
+            rows: vec![vec!["첫 장".into()], vec!["둘째 장".into()]],
+        };
+        let mut cards = vec![
+            deck.clone(),
+            PageCard {
+                kind: "DataTable".into(),
+                ..deck.clone()
+            },
+            deck.clone(),
+        ];
+        deck.rows.truncate(1);
+        cards.push(deck.clone());
+        deck.rows.clear();
+        cards.push(deck);
+        let mut slides = SlideSelection::default();
+        let entries = slides.actions(&cards);
+        assert_eq!(entries.len(), 4);
+        assert_ne!(entries[0].2, entries[2].2);
+        let (index, forward, _) = entries[3];
+        slides.step(index, &cards, forward);
+        assert_eq!(slides.active(0, &cards[0]), Some(0));
+        assert_eq!(slides.active(2, &cards[2]), Some(1));
+        assert!(slides.actions(&cards)[3].2.contains("2 / 2"));
     }
 
     #[test]

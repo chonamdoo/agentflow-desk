@@ -333,6 +333,45 @@ impl DeskApp {
         let state = &self.provider_accounts_state;
         let tx = self.backend.ui_tx.clone();
         let details = state.show_accounts();
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .child("계정 관리");
+        let title = if state.account_feedback_visible() {
+            title.into_any_element()
+        } else {
+            let (icon, hint) = if details {
+                (crate::icons::IconName::ChevronDown, "계정 목록 접기")
+            } else {
+                (crate::icons::IconName::ChevronRight, "계정 목록 펼치기")
+            };
+            title
+                .id("account-list-toggle")
+                .focusable()
+                .tab_index(0)
+                .cursor_pointer()
+                .rounded(px(radius::SM))
+                .hover(|s| s.bg(palette.sidebar_hover_bg()))
+                .focus(|s| {
+                    s.bg(rgb(palette.surface_card))
+                        .shadow(palette.settings_outline(rgb(palette.ring).into()))
+                })
+                .tooltip(build_room_hint_tooltip(hint, palette))
+                .child(crate::icons::icon_svg(
+                    icon,
+                    component_size::ICON_SM,
+                    rgb(palette.text_secondary).into(),
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.provider_accounts_state.account_feedback_visible() {
+                        this.provider_accounts_state.accounts_collapsed =
+                            !this.provider_accounts_state.accounts_collapsed;
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -352,32 +391,14 @@ impl DeskApp {
                 ),
             )
             .child(
-                row(
-                    "계정 관리",
+                crate::ui_components::render_settings_detail_with_title(
+                    title,
                     format!("계정 {}개 · 사용량, 별칭과 자동 전환", state.accounts.len()),
+                    palette,
                 )
                 .child(
                     render_wrap_row_between_fit()
                         .justify_end()
-                        .when(!state.account_feedback_visible(), |d| {
-                            d.child(
-                                button(
-                                    "account-list-toggle",
-                                    if details {
-                                        "목록 접기"
-                                    } else {
-                                        "계정 목록"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.provider_accounts_state.accounts_collapsed =
-                                            !this.provider_accounts_state.accounts_collapsed;
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                        })
                         .child(button("account-usage", "내 사용량").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.switch_session_submode(CenterMode::Reports, window, cx);
