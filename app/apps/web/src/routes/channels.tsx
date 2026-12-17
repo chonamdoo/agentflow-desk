@@ -78,6 +78,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const reloadAll = useCallback(async (signal?: AbortSignal) => {
+    setLoading(true);
     setLoadError(null);
     try {
       const [connectorData, pairingData, ticketData, unifiedData] = await Promise.all([
@@ -102,6 +103,12 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
             : [],
         );
         setGateState(unifiedData.gate ?? null);
+      } else {
+        setUnifiedConnectors([]);
+        setMcpConnectors([]);
+        setGateState(null);
+        setOauthConfiguredProviders([]);
+        setLoadError(translateGlobal("channels.loadError"));
       }
       setPairings(Array.isArray(pairingData.pairings) ? pairingData.pairings : []);
       setPending(Array.isArray(pairingData.pending) ? pairingData.pending : []);
@@ -122,6 +129,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
     return () => controller.abort();
   }, [reloadAll]);
 
+  const disconnectLocked = loading || loadError !== null || gateState?.blocked !== false;
   const configuredCount = connectors.filter((item) => item.configured).length;
   const activePairingCount = pairings.filter((item) => item.revokedAt === null).length;
   const pendingTicketCount = tickets.filter((item) => item.consumedAt === null).length;
@@ -219,14 +227,16 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
         {activeTab === "connectors" ? (
           <div className="flex flex-col gap-6">
             <ConnectorCards
+              disconnectLocked={disconnectLocked}
               connectors={connectors}
               onConfigure={async (provider, config, connectorId) => {
                 await configureChannelConnector(provider, config, connectorId);
                 await reloadAll();
               }}
               onDisconnect={async (provider, connectorId) => {
-                await removeChannelConnector(provider, connectorId);
+                const result = await removeChannelConnector(provider, connectorId);
                 await reloadAll();
+                if (!result.ok) throw new Error(t("channels.disconnect.changed"));
               }}
               onTestDelivery={async (provider, input) => {
                 const res = await testChannelConnector(provider, input);
@@ -235,6 +245,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
               }}
             />
             <EmailSocialCards
+              disconnectLocked={disconnectLocked}
               connectors={unifiedConnectors}
               mcpConnectors={mcpConnectors}
               gate={gateState}

@@ -195,6 +195,13 @@ export const enPages = {
   "channels.tab.pairings": "Pairings",
   "channels.tab.tickets": "ActionTickets",
   "channels.tab.inbound": "Incoming",
+  "channels.disconnect.label": "Disconnect {name}",
+  "channels.disconnect.title": "Disconnect this connection?",
+  "channels.disconnect.scope":
+    "Bots using this connection will lose access to its tools. Other connections will stay active.",
+  "channels.disconnect.manage": "Back to management",
+  "channels.disconnect.action": "Disconnect",
+  "channels.disconnect.changed": "This connection has already changed. Refresh the list.",
   "channels.inbound.title": "Webhooks & Test",
   "channels.inbound.endpoints": "Webhook URLs and signatures",
   "channels.inbound.none": "No registered webhooks.",

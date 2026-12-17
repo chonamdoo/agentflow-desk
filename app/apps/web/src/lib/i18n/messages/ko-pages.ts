@@ -194,6 +194,13 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "channels.tab.pairings": "페어링",
   "channels.tab.tickets": "승인 티켓",
   "channels.tab.inbound": "외부 수신",
+  "channels.disconnect.label": "{name} 연결 해제",
+  "channels.disconnect.title": "연결을 해제할까요?",
+  "channels.disconnect.scope":
+    "이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 다른 연결은 유지됩니다.",
+  "channels.disconnect.manage": "관리로 돌아가기",
+  "channels.disconnect.action": "연결 해제",
+  "channels.disconnect.changed": "이 연결은 이미 변경되었습니다. 목록을 새로고침해 주세요.",
   "channels.inbound.title": "웹훅 및 테스트",
   "channels.inbound.endpoints": "웹훅 주소와 서명",
   "channels.inbound.none": "등록된 웹훅이 없습니다.",

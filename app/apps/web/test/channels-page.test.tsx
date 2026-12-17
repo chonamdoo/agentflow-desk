@@ -546,6 +546,13 @@ describe("ChannelsPage Web UI", () => {
     expect(putCalls[0]?.body.botToken).toBe("xoxb-scoped-reconf");
 
     fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+    expect(screen.getByTestId("connector-disconnect-target").textContent).toContain(
+      "slack-team-ops",
+    );
+    fireEvent.click(screen.getByTestId("connector-disconnect-cancel"));
+    expect(deleteUrls).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+    fireEvent.click(await screen.findByTestId("connector-disconnect-confirm"));
 
     await waitFor(() => {
       expect(deleteUrls).toHaveLength(1);
@@ -557,6 +564,7 @@ describe("ChannelsPage Web UI", () => {
       expect(screen.getByTestId("connector-card-slack").textContent).toContain("fp:slack-sibling");
     });
     fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+    fireEvent.click(await screen.findByTestId("connector-disconnect-confirm"));
 
     await waitFor(() => {
       expect(deleteUrls).toHaveLength(2);

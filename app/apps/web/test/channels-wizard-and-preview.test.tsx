@@ -1,5 +1,5 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalSendPreviewCard } from "@/components/bots/approval-send-preview-card";
 import { BotConnectorBindings } from "@/components/channels/bot-connector-bindings";
@@ -108,6 +108,44 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
     });
     expect(document.body.textContent).not.toContain("xoxb-super-secret-value-999");
     expect(document.body.textContent).not.toContain("xapp-super-secret-app-888");
+  });
+
+  it("drops a pending disconnect on account replacement or loss of access", () => {
+    const open = vi.fn();
+    const requests = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("unexpected request"));
+    const card = (connector: ExternalConnectorStatus, blocked = false) => (
+      <EmailSocialCards
+        connectors={[connector]}
+        mcpConnectors={[]}
+        gate={{
+          blocked,
+          code: blocked ? "estop_active" : null,
+          estop: blocked,
+          hostMode: "normal",
+        }}
+        onOpenWizard={open}
+        onReload={vi.fn(async () => {})}
+      />
+    );
+    const first = makeConnector({ id: "mail-first", kind: "gmail" });
+    const second = makeConnector({ id: "mail-second", kind: "gmail" });
+    const { rerender } = render(card(first));
+    const request = () => fireEvent.click(screen.getByTestId("unified-disconnect-btn-gmail"));
+    request();
+    expect(screen.getByTestId("connector-disconnect-target").textContent).toContain(first.id);
+    rerender(card(second));
+    expect(screen.queryByTestId("connector-disconnect-confirm")).toBeNull();
+    request();
+    expect(screen.getByTestId("connector-disconnect-target").textContent).toContain(second.id);
+    rerender(card(second, true));
+    rerender(card(second));
+    expect(screen.queryByTestId("connector-disconnect-confirm")).toBeNull();
+    request();
+    fireEvent.click(screen.getByTestId("connector-disconnect-manage"));
+    expect(open).toHaveBeenCalledWith("gmail");
+    expect(requests).not.toHaveBeenCalled();
   });
 
   it("disables EmailSocialCards write actions when boot-hold or estop gate is active", () => {
