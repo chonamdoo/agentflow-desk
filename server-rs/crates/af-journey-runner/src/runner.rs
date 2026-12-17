@@ -1451,6 +1451,25 @@ pub async fn run_journey_t0_classified(
                         )
                         .map_err(&step_assert)?;
                     }
+                    Some("roomReplies") => {
+                        let rid = resp["roomId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| step_precondition("missing roomId".into()))?;
+                        let chain = resp["message"]["chainId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && resp["activeChainId"] == *s)
+                            .ok_or_else(|| {
+                                step_precondition("missing or mismatched sent chain".into())
+                            })?;
+                        let origin = resp["message"]["messageId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| step_precondition("missing messageId".into()))?;
+                        sb.wait_for_room_replies(rid, chain, origin)
+                            .await
+                            .map_err(|e| map_check(&step.id, is_last_step, e))?;
+                    }
                     Some("room") => {
                         let rid = resp["roomId"]
                             .as_str()

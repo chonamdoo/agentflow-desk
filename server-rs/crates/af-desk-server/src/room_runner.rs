@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::history_paging::{CHAIN_SUMMARY_MAX_BYTES, ChainPassReserveOutcome};
+use af_desk_db::rooms::reply::ReplyAttempt;
 use af_desk_db::rooms::{
     MAX_VISITS_PER_BOT, PIPELINE_MAX_HOPS, RoomActionProposalInsert, RoomBotTurnCommit,
     RoomExecutionSnapshot, RoomTurnNext,
@@ -1487,6 +1488,7 @@ fn usage_total_tokens(snapshot: &CliUsageSnapshot) -> i64 {
 }
 
 struct BotTurnOutput {
+    has_answer: bool,
     raw_text: String,
     provider: String,
     model: Option<String>,
@@ -1553,6 +1555,7 @@ enum TurnExecutionResult {
 }
 
 struct RoomCliRunParams<'a> {
+    reply_attempt: Option<&'a ReplyAttempt>,
     runtime: &'a RoomRunnerRuntime,
     snapshot: &'a RoomExecutionSnapshot,
     run_id: &'a str,
@@ -2655,6 +2658,12 @@ async fn run_room_cli_pass(
                     .await;
                     sync_db_events_and_notify(&params.runtime.db, &params.runtime.realtime).await;
                 }
+                if let Some(attempt) = params.reply_attempt.cloned()
+                    && let Err(error) =
+                        run_db(&params.runtime.db, move |db| attempt.started(db)).await
+                {
+                    eprintln!("room reply execution evidence unavailable: {error}");
+                }
                 Ok(child)
             })
         };
@@ -2822,6 +2831,7 @@ async fn run_room_cli_pass(
                         &skill_context.events,
                     );
                     TurnExecutionResult::Succeeded(BotTurnOutput {
+                        has_answer: !empty_reply,
                         raw_text: out.parsed.text,
                         provider: provider_id.to_string(),
                         model: effective_model_used.clone(),
@@ -2857,6 +2867,7 @@ async fn run_room_cli_pass(
 }
 
 struct RoomBotExecParams<'a> {
+    reply_attempt: Option<&'a ReplyAttempt>,
     runtime: &'a RoomRunnerRuntime,
     snapshot: &'a RoomExecutionSnapshot,
     run_id: &'a str,
@@ -2882,6 +2893,7 @@ async fn execute_single_room_bot_cli(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
     let RoomBotExecParams {
+        reply_attempt,
         runtime,
         snapshot,
         run_id,
@@ -3130,6 +3142,7 @@ async fn execute_single_room_bot_cli(
             let label = format!("{display_name} 응답 생성 중…");
             return run_room_cli_pass(
                 &RoomCliRunParams {
+                    reply_attempt,
                     runtime,
                     snapshot,
                     run_id,
@@ -3191,6 +3204,7 @@ async fn execute_single_room_bot_cli(
         };
         let pass1_output = match run_room_cli_pass(
             &RoomCliRunParams {
+                reply_attempt,
                 runtime,
                 snapshot,
                 run_id,
@@ -3283,6 +3297,7 @@ async fn execute_single_room_bot_cli(
         let pass2_label = bot_progress_label(&display_name, "pass2");
         match run_room_cli_pass(
             &RoomCliRunParams {
+                reply_attempt,
                 runtime,
                 snapshot,
                 run_id,
@@ -3820,6 +3835,7 @@ async fn run_room_deep_drill_entry_pass1(
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     match run_room_cli_pass(
         &RoomCliRunParams {
+            reply_attempt: None,
             runtime,
             snapshot,
             run_id,
@@ -4235,7 +4251,7 @@ async fn execute_room_chain(
                     action_proposal: None,
                     next: RoomTurnNext::Failed,
                 };
-                if commit_room_bot_turn_with_recovery(runtime, &commit)
+                if commit_room_bot_turn_with_recovery(runtime, &commit, None)
                     .await
                     .is_some()
                 {
@@ -4507,9 +4523,32 @@ async fn execute_room_chain(
             chain_deep_drill_used = true;
         }
 
+        let attempt = expected_chain_id
+            .as_deref()
+            .zip(trigger_message_id.as_deref())
+            .map(|(chain, origin)| {
+                let recipients = sequential_targets.as_deref().unwrap_or_else(|| {
+                    if !targeted_single
+                        && snapshot.mode == "standup"
+                        && req.explicit_target_bot_id.is_none()
+                    {
+                        &active_members
+                    } else {
+                        std::slice::from_ref(&current_bot_id)
+                    }
+                });
+                ReplyAttempt::new(&req.room_id, chain, origin, &current_bot_id, recipients)
+            });
+        if let Some(binding) = attempt.clone()
+            && let Err(error) = run_db(&runtime.db, move |db| binding.prepare(db)).await
+        {
+            eprintln!("room reply target confirmation failed: {error}");
+            return;
+        }
         let turn_started = std::time::Instant::now();
         match execute_single_room_bot_cli(
             &RoomBotExecParams {
+                reply_attempt: attempt.as_ref(),
                 runtime,
                 snapshot: &snapshot,
                 run_id,
@@ -4666,7 +4705,7 @@ async fn execute_room_chain(
                     )
                     .await;
                 }
-                if commit_room_bot_turn_with_recovery(runtime, &commit)
+                if commit_room_bot_turn_with_recovery(runtime, &commit, None)
                     .await
                     .is_some()
                 {
@@ -4675,6 +4714,7 @@ async fn execute_room_chain(
                 return;
             }
             TurnExecutionResult::Succeeded(BotTurnOutput {
+                has_answer,
                 raw_text,
                 provider,
                 model,
@@ -4737,7 +4777,12 @@ async fn execute_room_chain(
                     action_proposal,
                     next,
                 };
-                let Some(outcome) = commit_room_bot_turn_with_recovery(runtime, &commit).await
+                let Some(outcome) = commit_room_bot_turn_with_recovery(
+                    runtime,
+                    &commit,
+                    attempt.map(|binding| (binding, has_answer && !raw_text.trim().is_empty())),
+                )
+                .await
                 else {
                     return;
                 };
@@ -5151,11 +5196,20 @@ async fn execute_room_chain(
 async fn commit_room_bot_turn_with_recovery(
     runtime: &RoomRunnerRuntime,
     commit: &RoomBotTurnCommit,
+    reply: Option<(ReplyAttempt, bool)>,
 ) -> Option<af_desk_db::rooms::RoomBotTurnOutcome> {
     let retry_delays_ms = [50u64, 150u64];
     for attempt in 0..=retry_delays_ms.len() {
         let cloned = commit.clone();
-        match run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&cloned)).await {
+        let binding = reply.clone();
+        match run_db(&runtime.db, move |db| {
+            db.commit_p4_room_bot_reply(
+                &cloned,
+                binding.as_ref().map(|(attempt, answer)| (attempt, *answer)),
+            )
+        })
+        .await
+        {
             Ok(outcome) => return Some(outcome),
             Err(DbError::Conflict {
                 code: "room_chain_superseded" | "room_not_active" | "turn_seq_conflict",
@@ -5789,6 +5843,7 @@ mod tests {
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
         let account_env = AccountRuntimeEnv::default();
         let params = RoomCliRunParams {
+            reply_attempt: None,
             runtime: &runtime,
             snapshot: &snapshot,
             run_id: "run-p1",
@@ -5906,6 +5961,7 @@ mod tests {
             crate::workspace_isolation::BotCwdKind::Unverified,
         ] {
             let params = RoomCliRunParams {
+                reply_attempt: None,
                 runtime: &runtime,
                 snapshot: &snapshot,
                 run_id: "run-repo",
@@ -6102,6 +6158,7 @@ mod tests {
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
         let account_env = AccountRuntimeEnv::default();
         let params = RoomCliRunParams {
+            reply_attempt: None,
             runtime: &runtime,
             snapshot: &snapshot,
             run_id: "run-effort",
@@ -7933,6 +7990,7 @@ mod tests {
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
         let outcome_unallowlisted = execute_single_room_bot_cli(
             &RoomBotExecParams {
+                reply_attempt: None,
                 runtime: &runtime,
                 snapshot: &snapshot,
                 run_id: "run-n02-1",
@@ -7985,6 +8043,7 @@ mod tests {
         let (_cancel_tx2, mut cancel_rx2) = oneshot::channel();
         let outcome_allowlisted = execute_single_room_bot_cli(
             &RoomBotExecParams {
+                reply_attempt: None,
                 runtime: &runtime,
                 snapshot: &snapshot,
                 run_id: "run-n02-2",
@@ -8038,6 +8097,7 @@ mod tests {
         let (_cancel_tx3, mut cancel_rx3) = oneshot::channel();
         let outcome_disabled = execute_single_room_bot_cli(
             &RoomBotExecParams {
+                reply_attempt: None,
                 runtime: &runtime,
                 snapshot: &snapshot,
                 run_id: "run-n02-3",

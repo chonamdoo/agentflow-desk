@@ -1129,6 +1129,28 @@ impl OutOfProcessSandbox {
         }
     }
 
+    pub async fn wait_for_room_replies(
+        &self,
+        room_id: &str,
+        chain_id: &str,
+        origin_id: &str,
+    ) -> Result<(), CheckError> {
+        let path = format!("/api/bots/rooms/{room_id}/chains/{chain_id}/reply-progress");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let payload = self.poll_get_ok(&path, "room replies").await?;
+            if all_replies_match(&payload, chain_id, origin_id) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(CheckError::Assertion(format!(
+                    "missing room replies for {room_id} chain {chain_id}"
+                )));
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub async fn wait_for_room_terminal(&self, room_id: &str) -> Result<Value, String> {
         self.wait_for_room_terminal_classified(room_id)
             .await
@@ -1676,8 +1698,54 @@ pub fn resolve_default_paths(
     })
 }
 
+fn all_replies_match(payload: &Value, chain: &str, origin: &str) -> bool {
+    let progress = &payload["replyProgress"];
+    payload["chainId"] == chain
+        && progress["chainId"] == chain
+        && progress["complete"] == true
+        && progress["pairs"].as_array().is_some_and(|pairs| {
+            let mut ids = std::collections::HashSet::new();
+            pairs.iter().any(|pair| pair["originMessageId"] == origin)
+                && pairs.iter().all(|pair| {
+                    pair["executed"] == true
+                        && pair["replyMessageId"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && ids.insert(id))
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn room_replies_require_the_sent_chain_and_each_unique_answer() {
+        let mut value = serde_json::json!({"chainId":"c","replyProgress":{"chainId":"c","complete":true,"pairs":[
+            {"originMessageId":"q1","executed":true,"replyMessageId":"a"},
+            {"originMessageId":"q2","executed":true,"replyMessageId":"b"}
+        ]}});
+        assert!(super::all_replies_match(&value, "c", "q2"));
+        assert!(!super::all_replies_match(&value, "other", "q2"));
+        assert!(!super::all_replies_match(&value, "c", "other"));
+        for (target, mutation) in [
+            ("/replyProgress/complete", serde_json::json!(false)),
+            ("/replyProgress/chainId", serde_json::json!("other")),
+            (
+                "/replyProgress/pairs/0/replyMessageId",
+                serde_json::json!(null),
+            ),
+            (
+                "/replyProgress/pairs/1/replyMessageId",
+                serde_json::json!("a"),
+            ),
+            ("/replyProgress", serde_json::json!(null)),
+        ] {
+            let field = value.pointer_mut(target).unwrap();
+            let previous = std::mem::replace(field, mutation);
+            assert!(!super::all_replies_match(&value, "c", "q2"));
+            *value.pointer_mut(target).unwrap() = previous;
+        }
+    }
+
     use std::net::Ipv6Addr;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

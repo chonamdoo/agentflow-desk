@@ -1476,6 +1476,11 @@ async fn room_queue_duplicate_request_id_post_fails_closed_while_reserved_or_unk
         )
         .unwrap();
     assert_eq!(settled.state, QueueLaunchState::Accepted);
+    assert!(settled.message_id.is_none());
+    assert_eq!(
+        db.room_reply_progress("dup-state", &cid).unwrap(),
+        Some(json!({"chainId":cid}))
+    );
     let (st, replay) = fixture.request(Method::POST, url, queued_body).await;
     assert_eq!(st, StatusCode::OK, "{replay}");
     assert_eq!(replay["duplicate"], true);
@@ -6111,8 +6116,10 @@ async fn corrected_sender_preserves_unbound_and_expired_queue_without_blocking_l
     fixture
         .wait_for_room_state("held-mobile", "COMPLETED")
         .await;
+    wait_for_room_runner_exit(&fixture, "held-mobile").await;
     assert_eq!(fixture.call_count(), 2);
-    let (_, ready) = fixture.request(Method::POST, &status, query).await;
+    let (code, ready) = fixture.request(Method::POST, &status, query).await;
+    assert_eq!(code, StatusCode::OK);
     assert_eq!(ready["status"], "resumable", "{ready}");
     drop(db);
     fixture.finish().await;
@@ -6266,5 +6273,579 @@ async fn corrected_sender_bounds_queue_after_repeated_disconnects_preserving_ori
     assert_eq!(db.list_p4_room_queue("held-mobile").unwrap().len(), 50);
     assert_eq!(fixture.call_count(), 1);
     drop(db);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_reply_progress_preserves_each_question_and_recipient_before_answers() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let path = "/api/bots/rooms/pair-start";
+    let (created, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({"roomId":"pair-start", "mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+        )
+        .await;
+    assert_eq!(created, StatusCode::CREATED);
+    let (status, first) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"QUEUE_FILES_GATE Q1","replyTarget":{"mode":"all"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("first recipient running");
+    let (steer_status, second) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"Q2","sendMode":"steer","replyTarget":{"mode":"all"}}),
+        )
+        .await;
+    let (read_status, room) = fixture.request(Method::GET, path, Value::Null).await;
+    fs::write(fixture.root.join("queue.release"), b"ready").unwrap();
+    fixture.wait_for_room_state("pair-start", "COMPLETED").await;
+    fixture.finish().await;
+
+    assert_eq!(steer_status, StatusCode::OK, "{second}");
+    assert_eq!(read_status, StatusCode::OK);
+    assert_eq!(second["steered"], true);
+    assert_eq!(second["activeChainId"], first["activeChainId"]);
+    let progress = &room["replyProgress"];
+    assert_eq!(progress["chainId"], first["activeChainId"]);
+    assert_eq!(progress["complete"], false);
+    let pairs = progress["pairs"]
+        .as_array()
+        .expect("two origins and two recipients");
+    assert_eq!(pairs.len(), 4);
+    assert_ne!(
+        first["message"]["messageId"],
+        second["message"]["messageId"]
+    );
+    for origin in [&first, &second] {
+        let id = origin["message"]["messageId"].as_str().unwrap();
+        for bot in ["bot-a", "bot-b"] {
+            let entry = pairs
+                .iter()
+                .find(|p| p["originMessageId"] == id && p["recipientId"] == bot)
+                .expect("missing pair");
+            assert_eq!(entry.get("replyMessageId"), Some(&Value::Null));
+        }
+    }
+}
+
+#[tokio::test]
+async fn room_reply_progress_reads_completed_chain_after_new_question() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let path = "/api/bots/rooms/pair-complete";
+    let (created, _) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({"roomId":"pair-complete", "mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+        )
+        .await;
+    assert_eq!(created, StatusCode::CREATED);
+    let (sent, first) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"Q1","replyTarget":{"mode":"all"}}),
+        )
+        .await;
+    assert_eq!(sent, StatusCode::OK);
+    let chain = first["activeChainId"].as_str().unwrap();
+    let done = fixture
+        .wait_for_room_state("pair-complete", "COMPLETED")
+        .await;
+    let (status, second) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"Q2","replyTarget":{"mode":"bot","botId":"bot-a"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(second["activeChainId"], chain);
+    fixture
+        .wait_for_room_state("pair-complete", "COMPLETED")
+        .await;
+    let before = fixture.call_count();
+    let response = fixture
+        .response(
+            TOKEN,
+            Method::GET,
+            &format!("{path}/chains/{chain}/reply-progress"),
+            Value::Null,
+        )
+        .await;
+    let after = fixture.call_count();
+    fixture.finish().await;
+    assert_eq!(before, after);
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let progress = &body["replyProgress"];
+    assert_eq!(body["chainId"], chain);
+    assert_eq!(progress["chainId"], chain);
+    assert_eq!(progress["complete"], true);
+    assert_eq!(done["replyProgress"], *progress);
+    let pairs = progress["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2);
+    for bot in ["bot-a", "bot-b"] {
+        let entry = pairs.iter().find(|p| p["recipientId"] == bot).unwrap();
+        let reply = done["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["senderBotId"] == bot)
+            .unwrap();
+        assert_eq!(entry["originMessageId"], first["message"]["messageId"]);
+        assert_eq!(entry["executed"], true);
+        assert_eq!(
+            entry["replyMessageId"].as_str().unwrap(),
+            reply["messageId"]
+        );
+    }
+}
+
+async fn check_restored_reply_progress(db: &af_desk_db::DeskDb, url: &str, expected: &Value) {
+    let root = std::env::temp_dir().join(format!("room-restore-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let snapshot = data.join("agentflow.db");
+    db.with_conn(|conn| {
+        conn.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])?;
+        Ok(())
+    })
+    .unwrap();
+    let restored = Fixture::start_at(root).await;
+    let (status, progress) = restored.request(Method::GET, url, Value::Null).await;
+    let calls = restored.call_count();
+    restored.finish().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(progress, *expected);
+    assert_eq!(calls, 0);
+}
+
+fn reply_origin(db: &af_desk_db::DeskDb, room: &str, body: &str) -> (String, String) {
+    let sent = db
+        .send_p4_room_message(
+            room,
+            &json!({"content":body,"sendMode":"steer","replyTarget":{"mode":"all"}}),
+        )
+        .unwrap();
+    (
+        sent["activeChainId"].as_str().unwrap().to_owned(),
+        sent["message"]["messageId"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn reply_turn(
+    db: &af_desk_db::DeskDb,
+    room: &str,
+    chain: &str,
+    bot: &str,
+    attempt: &af_desk_db::rooms::reply::ReplyAttempt,
+    last: bool,
+) -> String {
+    use af_desk_db::rooms::{RoomBotTurnCommit, RoomTurnNext};
+    let turn = RoomBotTurnCommit {
+        room_id: room.to_owned(),
+        expected_chain_id: Some(chain.to_owned()),
+        expected_turn_seq: None,
+        expected_turn_progress: None,
+        bot_id: bot.to_owned(),
+        content: "Identical answer".to_owned(),
+        provider: None,
+        model: None,
+        handoff_summary: None,
+        status: "done".to_owned(),
+        tool_events: Vec::new(),
+        tokens_used: 0,
+        duration_ms: None,
+        action_proposal: None,
+        next: if last {
+            RoomTurnNext::Completed
+        } else {
+            RoomTurnNext::NextBot {
+                bot_id: bot.to_owned(),
+                brief: String::new(),
+                record_handoff: false,
+            }
+        },
+    };
+    let result = db
+        .commit_p4_room_bot_reply(&turn, Some((attempt, true)))
+        .unwrap();
+    result.message["messageId"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn room_reply_progress_distinguishes_reverse_duplicate_and_stale_answers() {
+    use af_desk_db::rooms::reply::ReplyAttempt;
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let room = "reverse-pairs";
+    let path = format!("/api/bots/rooms/{room}");
+    let db = fixture.open_db();
+    db.create_or_upsert_p4_room(
+        &json!({"roomId":room,"mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+    )
+    .unwrap();
+    let (chain, q1) = reply_origin(&db, room, "Q1");
+    let (same, q2) = reply_origin(&db, room, "Q2");
+    assert_eq!(chain, same);
+    let url = format!("{path}/chains/{chain}/reply-progress");
+    let start = |origin: &str, bot: &str| {
+        let run = ReplyAttempt::new(room, &chain, origin, bot, &[bot.to_owned()]);
+        run.prepare(&db).unwrap();
+        run.started(&db).unwrap();
+        run
+    };
+    let old = start(&q1, "bot-a");
+    let a1 = start(&q1, "bot-a");
+    let a2 = start(&q2, "bot-a");
+    let id2 = reply_turn(&db, room, &chain, "bot-a", &a2, false);
+    let duplicate = reply_turn(&db, room, &chain, "bot-a", &a2, false);
+    old.started(&db).unwrap();
+    let stale = reply_turn(&db, room, &chain, "bot-a", &old, false);
+    assert_ne!(id2, duplicate);
+    let id1 = reply_turn(&db, room, &chain, "bot-a", &a1, false);
+    assert_ne!(id1, stale);
+    let (status, value) = fixture.request(Method::GET, &url, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let report = &value["replyProgress"];
+    assert_eq!(report["complete"], false);
+    let pairs = report["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 4);
+    for (origin, answer) in [(&q1, &id1), (&q2, &id2)] {
+        for bot in ["bot-a", "bot-b"] {
+            let pair = pairs
+                .iter()
+                .find(|pair| {
+                    pair["recipientId"] == bot
+                        && pair["originMessageId"].as_str() == Some(origin.as_str())
+                })
+                .unwrap();
+            assert_eq!(pair["executed"], bot == "bot-a");
+            assert_eq!(
+                pair["replyMessageId"].as_str(),
+                (bot == "bot-a").then_some(answer.as_str())
+            );
+        }
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            fixture.request(Method::GET, &path, Value::Null).await.1["replyProgress"],
+            *report
+        );
+    }
+    check_restored_reply_progress(&db, &url, &value).await;
+    drop(db);
+    let reopened = fixture.open_db();
+    assert_eq!(
+        reopened.room_reply_progress(room, &chain).unwrap().unwrap(),
+        value
+    );
+    for (last, origin) in [(false, &q1), (true, &q2)] {
+        let run = ReplyAttempt::new(room, &chain, origin, "bot-b", &[]);
+        run.prepare(&reopened).unwrap();
+        run.started(&reopened).unwrap();
+        reply_turn(&reopened, room, &chain, "bot-b", &run, last);
+        let (_, status) = fixture.request(Method::GET, &url, Value::Null).await;
+        assert_eq!(status["replyProgress"]["complete"], last, "{status}");
+    }
+    let (status, wrong) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/rooms/wrong/chains/{chain}/reply-progress"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!wrong.to_string().contains(&chain));
+    let (status, absent) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}/chains/unknown/reply-progress"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(absent["error"]["code"], "room_chain_not_found");
+    assert_eq!(wrong, absent);
+    assert_eq!(
+        fixture
+            .response("invalid", Method::GET, &url, Value::Null)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, issued) = fixture
+        .request(
+            Method::POST,
+            "/api/network/mobile-pair",
+            json!({"allowLoopback":true,"scope":"mobile:standard"}),
+        )
+        .await;
+    let (status,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+        "code":issued["code"],"env":issued["environmentId"],"deviceId":"reply-progress","deviceName":"reply-progress","platform":"ios"
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = session["sessionToken"].as_str().unwrap();
+    assert_eq!(
+        fixture
+            .response(token, Method::GET, &url, Value::Null)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let id = session["sessionId"].as_str().unwrap();
+    assert_eq!(
+        fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/mobile/devices/{id}"),
+                Value::Null
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .response(token, Method::GET, &url, Value::Null)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(fixture.call_count(), 0);
+    drop(reopened);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_reply_progress_does_not_rebuild_deleted_or_incomplete_evidence() {
+    use af_desk_db::rooms::reply::ReplyAttempt;
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let db = fixture.open_db();
+    for room in ["origin-deleted", "answer-deleted", "restored-incomplete"] {
+        db.create_or_upsert_p4_room(
+            &json!({"roomId":room,"mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+        )
+        .unwrap();
+        let (chain, origin) = reply_origin(&db, room, "Q1");
+        let run = ReplyAttempt::new(room, &chain, &origin, "bot-a", &[]);
+        run.prepare(&db).unwrap();
+        run.started(&db).unwrap();
+        let answer = reply_turn(&db, room, &chain, "bot-a", &run, false);
+        let path = format!("/api/bots/rooms/{room}");
+        let url = format!("{path}/chains/{chain}/reply-progress");
+        let (_, before) = fixture.request(Method::GET, &url, Value::Null).await;
+        assert_eq!(
+            before["replyProgress"]["pairs"].as_array().unwrap().len(),
+            2
+        );
+        db.with_write_tx(|tx| {
+            if room == "restored-incomplete" {
+                tx.execute(
+                    "DELETE FROM p4_room_reply_pairs WHERE room_id=?1 AND recipient_id='bot-b'",
+                    [room],
+                )?;
+            } else {
+                let deleted = if room == "origin-deleted" {
+                    &origin
+                } else {
+                    &answer
+                };
+                tx.execute("DELETE FROM p4_room_messages WHERE msg_id=?1", [deleted])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for ended in [false, true] {
+            if ended {
+                reply_turn(&db, room, &chain, "bot-a", &run, true);
+            }
+            let (_, detail) = fixture.request(Method::GET, &path, Value::Null).await;
+            assert!(detail.get("replyProgress").is_none(), "{detail}");
+            assert!(!detail["messages"].as_array().unwrap().is_empty());
+            let (status, body) = fixture.request(Method::GET, &url, Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, json!({"chainId":chain}));
+            assert_eq!(
+                fixture
+                    .open_db()
+                    .room_reply_progress(room, &chain)
+                    .unwrap()
+                    .unwrap(),
+                body
+            );
+        }
+        check_restored_reply_progress(&db, &url, &json!({"chainId":chain})).await;
+        let (deleted, _) = fixture.request(Method::DELETE, &path, Value::Null).await;
+        assert_eq!(deleted, StatusCode::OK);
+        assert_eq!(
+            fixture.request(Method::GET, &url, Value::Null).await.0,
+            StatusCode::NOT_FOUND
+        );
+        db.with_conn(|tx| {
+            for table in [
+                "p4_room_reply_chains",
+                "p4_room_reply_origins",
+                "p4_room_reply_requests",
+                "p4_room_reply_pairs",
+            ] {
+                let remaining: i64 = tx.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE room_id=?1"),
+                    [room],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(remaining, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(db);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn room_reply_progress_omits_pending_routing_and_freezes_the_first_resolution() {
+    use af_desk_db::rooms::reply::ReplyAttempt;
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let db = fixture.open_db();
+    let room = "pending-route";
+    db.create_or_upsert_p4_room(
+        &json!({"roomId":room,"mode":"standup","memberBotIds":["bot-a","bot-b"]}),
+    )
+    .unwrap();
+    let (chain, _) = reply_origin(&db, room, "Q1");
+    let sent = db
+        .send_p4_room_message(room, &json!({"content":"Q2","sendMode":"steer"}))
+        .unwrap();
+    let q2 = sent["message"]["messageId"].as_str().unwrap();
+    let path = format!("/api/bots/rooms/{room}");
+    let url = format!("{path}/chains/{chain}/reply-progress");
+    let (status, hidden) = fixture.request(Method::GET, &url, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hidden, json!({"chainId":chain}));
+    assert!(
+        fixture
+            .request(Method::GET, &path, Value::Null)
+            .await
+            .1
+            .get("replyProgress")
+            .is_none()
+    );
+    for bot in ["bot-b", "bot-a"] {
+        ReplyAttempt::new(room, &chain, q2, bot, &[bot.to_owned()])
+            .prepare(&db)
+            .unwrap();
+    }
+    let (_, body) = fixture.request(Method::GET, &url, Value::Null).await;
+    let pairs = body["replyProgress"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 3);
+    let resolved = pairs.iter().find(|p| p["originMessageId"] == q2).unwrap();
+    assert_eq!(resolved["recipientId"], "bot-b");
+    assert_eq!(resolved["executed"], false);
+    assert_eq!(resolved["replyMessageId"], Value::Null);
+    drop(db);
+    fixture.finish().await;
+}
+
+async fn wait_for_room_runner_exit(fixture: &Fixture, room: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        while fixture
+            .server
+            .batch3_state()
+            .active_room_runs
+            .lock()
+            .unwrap()
+            .contains_key(room)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("room runner teardown");
+}
+
+#[tokio::test]
+async fn disabled_room_message_cannot_be_started_by_an_empty_advance() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let room = "disabled-advance";
+    let path = format!("/api/bots/rooms/{room}");
+    let (status, created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({"roomId":room,"mode":"standup","members":["bot-a","bot-b"],"autoRun":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (status, posted) = fixture
+        .request(
+            Method::POST,
+            &format!("{path}/messages"),
+            json!({"content":"Do not start","autoRun":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["state"], "IDLE");
+    assert_eq!(posted["turnSeq"], created["turnSeq"]);
+    assert!(posted["message"]["turnSeq"].is_null());
+    assert!(posted["message"].get("executionHold").is_none());
+    assert_eq!(fixture.call_count(), 0);
+    for scope in ["owner", "mobile:standard", "mobile:readonly"] {
+        let token = if scope == "owner" {
+            TOKEN.to_string()
+        } else {
+            let (_, issued) = fixture
+                .request(
+                    Method::POST,
+                    "/api/network/mobile-pair",
+                    json!({"allowLoopback":true,"scope":scope}),
+                )
+                .await;
+            let (code,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+                "code":issued["code"],"env":issued["environmentId"],"scope":scope,"deviceId":scope,"deviceName":"advance","platform":"ios"
+            })).await;
+            assert_eq!(code, StatusCode::OK);
+            session["sessionToken"].as_str().unwrap().to_string()
+        };
+        let (status, advanced) = fixture
+            .request_as(&token, Method::POST, &format!("{path}/advance"), json!({}))
+            .await;
+        if scope == "mobile:readonly" {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(advanced["state"], "IDLE");
+        }
+        wait_for_room_runner_exit(&fixture, room).await;
+        let (status, after) = fixture.request(Method::GET, &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(after["state"], "IDLE");
+        assert_eq!(after["turnSeq"], posted["turnSeq"]);
+        assert_eq!(after["messages"], posted["messages"]);
+        assert!(after.get("replyProgress").is_none());
+        assert_eq!(fixture.call_count(), 0);
+    }
     fixture.finish().await;
 }
