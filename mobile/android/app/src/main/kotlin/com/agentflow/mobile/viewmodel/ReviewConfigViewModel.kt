@@ -89,6 +89,10 @@ class ReviewConfigViewModel @Inject constructor(
         if (host != null) loadOverview(host, refresh = false)
     }
 
+    fun leave(entry: String) {
+        if (entry == this.entry) this.entry = null
+    }
+
     private fun loadOverview(host: HostProfile, refresh: Boolean) {
         _state.update { it.copy(loading = true, loadError = null) }
         job = viewModelScope.launch {
@@ -204,10 +208,11 @@ class ReviewConfigViewModel @Inject constructor(
         job?.cancel()
         _state.update { it.copy(saving = true, saveError = null, savedRevision = null) }
         job = viewModelScope.launch {
+            val self = coroutineContext[Job]
             try {
                 persist(host, projectId, draft)
             } finally {
-                _state.update { if (it.saving) it.copy(saving = false) else it }
+                if (job === self) _state.update { if (it.saving) it.copy(saving = false) else it }
             }
         }
     }

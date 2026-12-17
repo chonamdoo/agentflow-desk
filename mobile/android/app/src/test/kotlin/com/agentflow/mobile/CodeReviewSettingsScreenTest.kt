@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostProfile
@@ -43,9 +45,11 @@ import com.agentflow.mobile.viewmodel.ReviewConfigViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -128,6 +132,7 @@ class CodeReviewSettingsScreenTest {
         var overviews = 0
         var loadGate: CompletableDeferred<Unit>? = null
         var saveGate: CompletableDeferred<Unit>? = null
+        var saveIgnoresCancel = false
         override suspend fun overview(host: HostProfile): Result<ReviewConfigOverview> {
             overviews += 1
             val available = capability ?: return Result.failure(IllegalStateException("snapshot 확인 실패"))
@@ -143,7 +148,8 @@ class CodeReviewSettingsScreenTest {
         }
         override suspend fun save(host: HostProfile, projectId: String, draft: ReviewPolicyDraft): Result<ReviewSaveOutcome> {
             saves += draft
-            saveGate?.await()
+            val gate = saveGate
+            if (saveIgnoresCancel) withContext(NonCancellable) { gate?.await() } else gate?.await()
             return Result.success(outcomes.removeFirst())
         }
     }
@@ -434,14 +440,31 @@ class CodeReviewSettingsScreenTest {
         assertFalse(vm.state.value.draft!!.parallel)
     }
 
-    private fun renderRoute(repo: FakeRepo): Pair<ReviewConfigViewModel, androidx.compose.runtime.MutableState<Boolean>> {
+    private fun renderRoute(
+        repo: FakeRepo,
+        changingConfigurations: Boolean = false,
+        stacked: Boolean = false,
+    ): Pair<ReviewConfigViewModel, androidx.compose.runtime.MutableState<Boolean>> {
         val vm = ReviewConfigViewModel(repo)
         val shown = mutableStateOf(true)
         val restoration = StateRestorationTester(composeRule)
         restorationTester = restoration
         restoration.setContent {
             AgentFlowTheme {
-                if (shown.value) CodeReviewSettingsRoute(host, writable = true, onBack = {}, onOpenPairing = {}, viewModel = vm)
+                val stack = rememberSaveableStateHolder()
+                val route: @Composable () -> Unit = {
+                    CodeReviewSettingsRoute(
+                        host,
+                        writable = true,
+                        onBack = {},
+                        onOpenPairing = {},
+                        viewModel = vm,
+                        changingConfigurations = { changingConfigurations },
+                    )
+                }
+                if (shown.value) {
+                    if (stacked) stack.SaveableStateProvider("settings", route) else route()
+                }
             }
         }
         composeRule.waitForIdle()
@@ -460,7 +483,7 @@ class CodeReviewSettingsScreenTest {
     @Test
     fun configurationChangeKeepsUnsavedDraftWithoutReloading() {
         val repo = FakeRepo(statuses = ArrayDeque(listOf(status(), status(revision = "rev-remote"))))
-        val (vm, _) = renderRoute(repo)
+        val (vm, _) = renderRoute(repo, changingConfigurations = true)
         vm.setParallel(true)
         requireNotNull(restorationTester).emulateSavedInstanceStateRestore()
         composeRule.waitForIdle()
@@ -498,6 +521,64 @@ class CodeReviewSettingsScreenTest {
         assertEquals("rev-remote", vm.state.value.context?.status?.revision)
         assertFalse(vm.state.value.serverMayHaveChanged)
         assertFalse(vm.state.value.draft!!.parallel)
+    }
+
+    @Test
+    fun returningFromStackedDestinationRestoresEntryButStillRefreshes() {
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status(), status(revision = "rev-remote"))))
+        val (vm, shown) = renderRoute(repo, stacked = true)
+        leaveAndReturn(shown)
+        assertEquals(listOf("p1" to false, "p1" to true), repo.loads)
+        assertEquals("rev-remote", vm.state.value.context?.status?.revision)
+        assertFalse(vm.state.value.serverMayHaveChanged)
+    }
+
+    @Test
+    fun conflictAfterReturningShowsOneReloadAction() {
+        val repo = FakeRepo(
+            statuses = ArrayDeque(listOf(status())),
+            outcomes = ArrayDeque(listOf(ReviewSaveOutcome.Rejected(ReviewPolicyDrafts.describeError("review_revision_conflict", "rev-1 != rev-9")))),
+        )
+        val (vm, shown) = renderRoute(repo)
+        vm.setParallel(true)
+        leaveAndReturn(shown)
+        composeRule.onNodeWithTag("code-review-reload-after-return").assertIsDisplayed()
+        vm.save()
+        composeRule.waitForIdle()
+        assertTrue(vm.state.value.serverMayHaveChanged)
+        assertTrue(vm.state.value.requiresReload)
+        composeRule.onNodeWithTag("code-review-server-may-have-changed").assertIsDisplayed()
+        composeRule.onNodeWithTag("code-review-reload-after-return").assertDoesNotExist()
+        scrollTo("code-review-reload-latest")
+        composeRule.onNodeWithTag("code-review-reload-latest").assertIsDisplayed()
+    }
+
+    @Test
+    fun staleSaveFinishingLateNeverReleasesTheNewerSave() {
+        val newer = ReviewSaveOutcome.Saved(status(revision = "rev-2", policy = seeded.copy(parallel = true, revision = "rev-2")))
+        val repo = FakeRepo(statuses = ArrayDeque(listOf(status())), outcomes = ArrayDeque(listOf(newer, newer)))
+        repo.saveIgnoresCancel = true
+        val vm = render(repo)
+        val stale = CompletableDeferred<Unit>()
+        repo.saveGate = stale
+        vm.setParallel(true)
+        vm.save()
+        vm.bind(host.copy(id = "h2"), writable = true)
+        composeRule.waitForIdle()
+        val fresh = CompletableDeferred<Unit>()
+        repo.saveGate = fresh
+        vm.setParallel(true)
+        vm.save()
+        assertTrue(vm.state.value.saving)
+        stale.complete(Unit)
+        composeRule.waitForIdle()
+        assertTrue(vm.state.value.saving)
+        assertFalse(vm.state.value.editable)
+        fresh.complete(Unit)
+        composeRule.waitForIdle()
+        assertFalse(vm.state.value.saving)
+        assertEquals("rev-2", vm.state.value.savedRevision)
+        assertEquals(2, repo.saves.size)
     }
 
     @Test
