@@ -225,7 +225,7 @@ fun BriefingScreen(
         approvalsAuthoritative = approvalsAuthoritative,
     )
 
-    var showQuickMenu by rememberSaveable { mutableStateOf(false) }
+    var showQuickMenu by remember(home.activeHost, home.authExpired) { mutableStateOf(false) }
     var showFiles by rememberSaveable { mutableStateOf(false) }
     var showStarterProjectPicker by rememberSaveable { mutableStateOf(false) }
     var starterPickerOpener by remember { mutableStateOf<FocusRequester?>(null) }

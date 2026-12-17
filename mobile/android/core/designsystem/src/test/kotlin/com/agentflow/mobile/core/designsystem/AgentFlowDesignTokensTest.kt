@@ -5,7 +5,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.backHeaderMinHeight
 import com.agentflow.mobile.core.designsystem.components.bottomSheetDragHandleColor
-import com.agentflow.mobile.core.designsystem.components.dockBottomPadding
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.components.inferSnackbarTone
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContainerColor
 import com.agentflow.mobile.core.designsystem.components.primaryDisabledContentColor
@@ -217,9 +217,7 @@ class AgentFlowDesignTokensTest {
         assertEquals(62.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 740))
         assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 390, screenHeightDp = 844))
         assertEquals(74.dp, backHeaderMinHeight(screenWidthDp = 800, screenHeightDp = 740))
-        assertEquals(14.dp, dockBottomPadding(0.dp))
-        assertEquals(14.dp, dockBottomPadding(10.dp))
-        assertEquals(24.dp, dockBottomPadding(24.dp))
+        assertEquals(12.dp, AgentFlowDockMetrics.bottomGap)
     }
 
     @Test

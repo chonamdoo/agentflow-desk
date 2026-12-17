@@ -138,7 +138,7 @@ object AgentFlowComponentSize {
 
 object AgentFlowDockMetrics {
     val horizontalInset = 14.dp
-    val bottomInsetMin = 14.dp
+    val bottomGap = AgentFlowSpacing.s3u
     val capsulePadding = 6.dp
     val tabMinHeight = 54.dp
 }
@@ -219,6 +219,9 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    val menuScrim: Color
+        get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.MUTED)
+
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2
         !isDark && tone in setOf(
