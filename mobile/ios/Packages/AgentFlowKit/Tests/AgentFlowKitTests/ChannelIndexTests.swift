@@ -5,6 +5,19 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class ChannelIndexTests: XCTestCase {
+    func testCountsDistinguishAllMatchedAndEmptyResultsFromPartialLoads() {
+        let rows = [ChannelIndex.Entry.service("Gmail")]
+        func title(_ filters: ChannelIndex, complete: Bool = true) -> String? {
+            filters.resultTitle(count: filters.filter(rows).count, isComplete: complete)
+        }
+        XCTAssertEqual(title(ChannelIndex(order: .name, query: "  ")), "전체 연결 · 1")
+        XCTAssertEqual(title(ChannelIndex(query: "Gmail")), "검색 결과 · 1")
+        XCTAssertEqual(title(ChannelIndex(group: .mail)), "검색 결과 · 1")
+        XCTAssertEqual(title(ChannelDestination.installed.initialFilter), "검색 결과 · 0")
+        XCTAssertEqual(title(ChannelIndex(), complete: false), "확인된 연결 · 1")
+        XCTAssertNil(title(.management, complete: false))
+    }
+
     func testDisconnectedAccountAndSearchGuideNeverAppearAsConnected() {
         let gmail = ConnectorHealthSummary(id: "a", kind: "gmail", label: "Inbox", transportMode: "oauth_polling", state: "disconnected")
         let entries: [ChannelIndex.Entry] = [.service("Slack"), .channel(gmail)]

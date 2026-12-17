@@ -279,6 +279,13 @@ struct ChannelIndex {
     var order = Order.original
     var query = ""
 
+    func resultTitle(count: Int, isComplete: Bool) -> String? {
+        guard isComplete || count > 0 else { return nil }
+        let filtered = group != .all || status != .all || source != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let title = !isComplete ? "확인된 연결" : (filtered ? "검색 결과" : "전체 연결")
+        return "\(title) · \(count)"
+    }
+
     func filter(_ entries: [Entry]) -> [Entry] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = entries.filter { item in
@@ -443,12 +450,13 @@ private struct ChannelBrowser: View {
         ForEach(errors, id: \.self) { message in
             RefusalNoticeBanner(title: message, detail: "연결과 권한을 확인한 뒤 새로 고침을 누르세요.")
         }
-        if !loading && errors.isEmpty && entries.isEmpty {
-            EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
-        }
-        if !loading && !entries.isEmpty {
-            let label = errors.isEmpty && entries.count == rows.count ? "전체 연결" : "검색 결과"
-            SectionHeading(text: "\(label) · \(entries.count)")
+        if !loading, let title = filters.resultTitle(count: entries.count, isComplete: errors.isEmpty) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            if entries.isEmpty {
+                EmptyStateCard(title: "검색 결과가 없습니다", detail: "검색어나 필터를 변경하세요.", actionTitle: "전체 보기") { filters = ChannelIndex() }
+            }
         }
         ForEach(entries) { item in
             NavigationLink {
