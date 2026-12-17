@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +40,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.SettingsActionRow
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.model.BotSummary
@@ -121,6 +123,7 @@ internal data class DirectoryFilter(
                     "설치됨" -> entry.install != null
                     else -> true
                 } && when (source) {
+                    "등록됨" -> entry.install != null || entry.account != null
                     "직접 추가" -> entry.install != null && entry.install.catalogId.isBlank()
                     "카탈로그" -> entry.tool != null
                     else -> true
@@ -230,16 +233,19 @@ internal fun ConnectionBrowser(
             tab = "탐색"
         }
         SettingsLayerList(onCloseSettings, modifier, close) {
-            item { ScreenTitle("MCP · 소셜 연결", subtitle = "설치한 도구, 채널과 연결 권한") }
             item {
-                DsCard {
-                    SettingsRow("연결 탐색", subtitle = "전체 목록과 승인 티켓, 외부 수신", onClick = { explore(DirectoryFilter()) })
-                    SettingsRow("사용 중인 연결", subtitle = "설치한 MCP 도구와 연결한 계정", onClick = { explore(DirectoryFilter(state = "사용 중")) })
-                    SettingsRow("MCP 도구", subtitle = "서버 설치와 봇별 권한", onClick = { explore(DirectoryFilter(group = ServiceGroup.MCP)) })
-                    SettingsRow("메일 · 메신저", subtitle = "수신과 답장 승인", onClick = { explore(DirectoryFilter(group = ServiceGroup.MAIL)) })
-                    SettingsRow("소셜", subtitle = "게시할 계정과 승인 범위", onClick = { explore(DirectoryFilter(group = ServiceGroup.SOCIAL)) })
-                    SettingsRow("직접 추가", subtitle = "주소로 MCP 서버 등록", onClick = { manual = true })
-                    SettingsRow("조치 필요", subtitle = "연결 오류와 만료된 계정", onClick = { explore(DirectoryFilter(state = "조치 필요")) })
+                Column(Modifier.padding(horizontal = AgentFlowSpacing.s1u)) {
+                    ScreenTitle(
+                        "MCP · 소셜 연결",
+                        modifier = Modifier.padding(top = AgentFlowSpacing.s2_5u),
+                        subtitle = "설치한 도구, 채널과 연결 권한",
+                    )
+                    SettingsActionRow("사용 중인 연결", "설치한 MCP 도구와 연결한 계정", "관리", { explore(DirectoryFilter(state = "사용 중")) })
+                    SettingsActionRow("MCP 도구", "서버 설치와 봇별 권한", "도구 찾기", { explore(DirectoryFilter(group = ServiceGroup.MCP)) })
+                    SettingsActionRow("메일 · 메신저", "수신과 답장 승인", "채널 찾기", { explore(DirectoryFilter(group = ServiceGroup.MAIL)) })
+                    SettingsActionRow("소셜", "게시할 계정과 승인 범위", "계정 찾기", { explore(DirectoryFilter(group = ServiceGroup.SOCIAL)) })
+                    SettingsActionRow("직접 추가", "주소로 MCP 서버 등록", "MCP 추가", { manual = true }, icon = DsIcons.Plus)
+                    SettingsActionRow("조치 필요", "연결 오류와 만료된 계정", "다시 연결", { explore(DirectoryFilter(state = "조치 필요")) })
                 }
             }
         }
@@ -302,7 +308,7 @@ internal fun ConnectionBrowser(
                 item { ScreenTitle("연결 탐색") }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                        SecondaryActionButton("연결 관리", { filter = DirectoryFilter(state = "사용 중") }, Modifier.weight(1f))
+                        SecondaryActionButton("연결 관리", { filter = DirectoryFilter(source = "등록됨") }, Modifier.weight(1f))
                         SecondaryActionButton("＋ MCP 추가", { manual = true }, Modifier.weight(1f))
                     }
                 }
@@ -312,7 +318,7 @@ internal fun ConnectionBrowser(
                     FlowRow {
                         ChoiceMenu(listOf("추천순", "이름순", "상태순"), filter.order, { it }, "정렬") { filter = filter.copy(order = it) }
                         ChoiceMenu(listOf("모든 상태", "사용 중", "설치됨", "조치 필요", "미연결"), filter.state, { it }, "상태") { filter = filter.copy(state = it) }
-                        ChoiceMenu(listOf("모든 출처", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
+                        ChoiceMenu(listOf("모든 출처", "등록됨", "카탈로그", "직접 추가"), filter.source, { it }, "출처") { filter = filter.copy(source = it) }
                     }
                 }
                 sources.forEach { (name, result) ->
