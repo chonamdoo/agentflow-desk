@@ -24,7 +24,10 @@ BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
-CACHE_SCHEMA_SALT="tree-v3"
+CACHE_SCHEMA_SALT="tree-v4"
+DESIGN_INPUTS="design/tokens design/ui/agentflow/assets/brands design/ui/agentflow/icons/web"
+SOURCE_INPUTS="experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy $DESIGN_INPUTS"
+TRACKED_INPUTS="$SOURCE_INPUTS tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh"
 CACHE_TMP=""
 
 usage() {
@@ -95,15 +98,7 @@ if [ -z "$BASE_GPUI_TREE_HASH" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA has no experiments/desk-gpui tree" >&2
   exit 1
 fi
-BASE_PROTOCOL_TREE_HASH="none"
-BASE_POLICY_TREE_HASH=none
-if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:server-rs/crates/af-protocol" 2>/dev/null || true)" = "tree" ]; then
-  BASE_PROTOCOL_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:server-rs/crates/af-protocol")
-fi
-if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:server-rs/crates/af-policy" 2>/dev/null || true)" = "tree" ]; then
-  BASE_POLICY_TREE_HASH=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:server-rs/crates/af-policy")
-fi
-BASE_TREE_HASH="${BASE_GPUI_TREE_HASH}-${BASE_PROTOCOL_TREE_HASH}-${BASE_POLICY_TREE_HASH}"
+BASE_TREE_HASH=$(git -C "$ROOT" ls-tree "$BASE_SHA" -- $SOURCE_INPUTS) || exit 1
 BASE_PATCH_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/gpui-observe.patch" 2>/dev/null || true)
 if [ -z "$BASE_PATCH_BLOB" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/gpui-observe.patch" >&2
@@ -116,12 +111,12 @@ if [ -z "$BASE_APPLY_BLOB" ]; then
 fi
 
 HEAD_DIRTY=0
-if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain -- $TRACKED_INPUTS 2>/dev/null)" ]; then
   HEAD_DIRTY=1
 fi
 BASE_EQUALS_WORKTREE=0
-if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
-  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
+if git -C "$ROOT" diff --quiet "$BASE_SHA" -- $TRACKED_INPUTS 2>/dev/null \
+  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- $TRACKED_INPUTS 2>/dev/null)" ]; then
   BASE_EQUALS_WORKTREE=1
 fi
 
@@ -208,6 +203,12 @@ sync_structured_copy() {
   _src_policy="$_src_root/server-rs/crates/af-policy"
   _dst_policy="$_dst_root/server-rs/crates/af-policy"
   clean_structured_copy_root "$_dst_root"
+  for _dir in $DESIGN_INPUTS; do
+    if [ -d "$_src_root/$_dir" ]; then
+      mkdir -p "$_dst_root/$_dir" || return 1
+      rsync -rlpc --delete "$_src_root/$_dir/" "$_dst_root/$_dir/" >> "$_log_file" 2>&1 || return 1
+    fi
+  done
   mkdir -p "$_dst_gpui"
   rsync -rlpc --delete --exclude 'target/' "$_src_root/experiments/desk-gpui/" "$_dst_gpui/" >> "$_log_file" 2>&1 || return 1
   if [ -d "$_src_protocol" ]; then
@@ -225,13 +226,13 @@ sync_structured_copy() {
 }
 
 extract_baseline_copy() {
-  if [ "$BASE_PROTOCOL_TREE_HASH" != "none" ] && [ "$BASE_POLICY_TREE_HASH" != "none" ]; then
-    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui server-rs/crates/af-protocol server-rs/crates/af-policy > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
-  elif [ "$BASE_PROTOCOL_TREE_HASH" != "none" ]; then
-    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui server-rs/crates/af-protocol > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
-  else
-    git -C "$ROOT" archive --format=tar "$BASE_SHA" experiments/desk-gpui > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
-  fi
+  set --
+  for _dir in $SOURCE_INPUTS; do
+    if [ "$(git -C "$ROOT" cat-file -t "${BASE_SHA}:$_dir" 2>/dev/null)" = tree ]; then
+      set -- "$@" "$_dir"
+    fi
+  done
+  git -C "$ROOT" archive --format=tar "$BASE_SHA" "$@" > "$OUT/base.tar" 2>> "$OUT/base-archive.log" || return 1
   tar -xmf "$OUT/base.tar" -C "$BASE_STAGE" 2>> "$OUT/base-archive.log" || return 1
   sync_structured_copy "$BASE_STAGE" "$BASE_COPY_ROOT" "$OUT/base-archive.log" || return 1
 }
