@@ -1853,12 +1853,9 @@ pub(super) fn direct_chat_error(
 }
 
 fn is_owner_room_message(body: &Value) -> bool {
-    let has_bot_sender = body
-        .get("senderBotId")
-        .or_else(|| body.get("botId"))
-        .or_else(|| body.get("authorBotId"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
+    let has_bot_sender = ["senderBotId", "botId", "authorBotId"]
+        .iter()
+        .any(|k| body[*k].as_str().is_some_and(|v| !v.trim().is_empty()));
     let origin_is_owner = match body.get("originClass") {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => {
@@ -2317,12 +2314,14 @@ async fn handle_room_delegate_af(
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-struct RoomSender {
+#[derive(Clone)]
+pub(super) struct RoomSender {
+    owner: bool,
     principal: String,
     scope: String,
 }
 
-fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
+pub(super) fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
     let session = if crate::routes_batch2::is_valid_mobile_scope(ctx.actor)
         || ctx.actor == "desktop:attach"
     {
@@ -2331,17 +2330,179 @@ fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
             return None;
         }
         Some(verified.session_id)
-    } else {
+    } else if ctx.actor == "desktop_owner:local-human"
+        || ctx
+            .actor
+            .strip_prefix("ssh_attach:")
+            .is_some_and(|id| !id.is_empty())
+    {
         None
+    } else {
+        return None;
     };
     let binding = serde_json::to_vec(&("room-send-v1", ctx.actor, session, room)).ok()?;
+    let principal = af_desk_db::write::sha256_lower_hex(&binding);
+    let owner = crate::triangulation::is_triangulation_owner_actor(ctx.actor);
+    if owner && !current_room_owner(ctx.state, room, &principal) {
+        return None;
+    }
     Some(RoomSender {
-        principal: af_desk_db::write::sha256_lower_hex(&binding),
+        owner,
+        principal,
         scope: crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(
             ctx.install_token.as_bytes(),
             &binding,
         ),
     })
+}
+
+pub(crate) fn current_room_owner(
+    state: &crate::routes_batch3::Batch3State,
+    room: &str,
+    principal: &str,
+) -> bool {
+    let matches = |actor: &str, session: Option<&str>| {
+        serde_json::to_vec(&("room-send-v1", actor, session, room))
+            .is_ok_and(|b| af_desk_db::write::sha256_lower_hex(&b) == principal)
+    };
+    matches("desktop_owner:local-human", None)
+        || state
+            .room_devices
+            .upgrade()
+            .is_some_and(|b2| b2.has_mobile_sender(|id| matches("mobile:standard", Some(id))))
+        || state
+            .room_attach
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|manager| {
+                manager.list_active_device_records(None).iter().any(|d| {
+                    d["id"]
+                        .as_str()
+                        .is_some_and(|id| matches(&format!("ssh_attach:{id}"), None))
+                })
+            })
+}
+
+impl RoomSender {
+    fn normalize(
+        &self,
+        body: &mut Value,
+    ) -> Result<af_desk_db::rooms::sender::VerifiedPost, af_desk_db::DbError> {
+        let invalid = |code| af_desk_db::DbError::InvalidInput {
+            code,
+            message: "Invalid room sender".into(),
+        };
+        if !body.is_object() {
+            return Err(invalid("invalid_request"));
+        }
+        let mut claimed = None;
+        for field in ["senderBotId", "botId", "authorBotId"] {
+            if body[field].is_null() {
+                continue;
+            }
+            let id = body[field]
+                .as_str()
+                .ok_or_else(|| invalid("invalid_sender_bot_id"))?
+                .trim();
+            if !id.is_empty() && claimed.replace(id).is_some_and(|prior| prior != id) {
+                return Err(invalid("invalid_sender_bot_id"));
+            }
+        }
+        let origin = match &body["originClass"] {
+            Value::Null => String::new(),
+            Value::String(s) => s.trim().to_ascii_lowercase(),
+            _ => return Err(invalid("invalid_origin_class")),
+        };
+        if !matches!(
+            origin.as_str(),
+            "" | "owner" | "guest" | "bot" | "external" | "system"
+        ) {
+            return Err(invalid("invalid_origin_class"));
+        }
+        for field in ["autoRun", "handoff"] {
+            if !body[field].is_null() && !body[field].is_boolean() {
+                return Err(invalid("invalid_request"));
+            }
+        }
+        let role = if self.owner { "owner" } else { "guest" };
+        let author = if self.owner { "owner" } else { &self.principal };
+        let claimed_author = match &body["authorRef"] {
+            Value::Null => "",
+            Value::String(s) => s.trim(),
+            _ => return Err(invalid("invalid_author_ref")),
+        };
+        let corrected = claimed.is_some()
+            || !origin.is_empty() && origin != role
+            || !claimed_author.is_empty() && claimed_author != author;
+        let verified = af_desk_db::rooms::sender::VerifiedPost {
+            principal: self.principal.clone(),
+            owner: self.owner,
+            corrected,
+            queue_only: false,
+            resumed: false,
+            auto_run: body["autoRun"].as_bool().unwrap_or(true),
+            handoff: body["handoff"] == true
+                || body["handoffToBotId"]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty()),
+        };
+        let object = body
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid_request"))?;
+        for field in ["senderBotId", "authorBotId", "botId", "executionHold"] {
+            object.remove(field);
+        }
+        body["originClass"] = json!(role);
+        body["authorRef"] = json!(author);
+        Ok(verified)
+    }
+
+    pub(super) fn enqueue(
+        self,
+        db: &af_desk_db::DeskDb,
+        state: &crate::routes_batch3::Batch3State,
+        room: &str,
+        mut body: Value,
+        flags: &af_desk_db::room_summary::RoomGrantFlags,
+    ) -> Result<Value, af_desk_db::DbError> {
+        if let Some(scope) = body.get("roomSendScope")
+            && scope.as_str() != Some(&self.scope)
+        {
+            return Err(af_desk_db::DbError::Conflict {
+                code: "room_sender_changed",
+                message: "Room sender changed".into(),
+            });
+        }
+        let key = af_desk_db::rooms::RoomSendKey::from_request(&self.principal, &mut body)?;
+        let mut source = self.normalize(&mut body)?;
+        source.queue_only = true;
+        body["sendMode"] = json!("queue");
+        let sent = db.send_verified_room_request(
+            room,
+            &body,
+            flags,
+            key.as_ref(),
+            None,
+            (&source, &|actor| current_room_owner(state, room, actor)),
+        )?;
+        let sent = self.expose(db, room, sent)?;
+        Ok(json!({
+            "ok":true, "queueItem":sent["queueItem"], "queue":db.list_p4_room_queue(room)?,
+            "room":sent, "message":sent["message"], "duplicate":sent["duplicate"]
+        }))
+    }
+
+    fn expose(
+        &self,
+        db: &af_desk_db::DeskDb,
+        room: &str,
+        mut value: Value,
+    ) -> Result<Value, af_desk_db::DbError> {
+        if self.owner {
+            db.attach_room_holds(room, &self.principal, &mut value)?;
+        }
+        Ok(value)
+    }
 }
 
 fn room_send_error_response(
@@ -2460,7 +2621,86 @@ async fn room_delivery_action(
             } else {
                 None
             };
-            let state = db.room_delivery(&room_id, &sender.principal, &id)?;
+            use af_desk_db::rooms::sender::HeldAction;
+            let current =
+                || sender.owner && current_room_owner(&runtime.state, &room_id, &sender.principal);
+            if !current() {
+                if resume {
+                    return Err(delivery_changed());
+                }
+                return Ok(json!({"status":"unknown"}));
+            }
+            let permitted = crate::policy_shadow::enforce_stop_policy(
+                db,
+                runtime.state.current_host_mode(),
+                false,
+                false,
+            )
+            .is_ok();
+            let lookup = |proof: Option<&str>| {
+                db.held_action(
+                    &room_id,
+                    &sender.principal,
+                    &id,
+                    proof,
+                    |bytes| crate::routes_batch3::channels_ops::hmac_sha256_lower_hex(&key, bytes),
+                    |actor| permitted && current_room_owner(&runtime.state, &room_id, actor),
+                    || has_active_room_run(&runtime.state, &room_id),
+                )
+            };
+            let mut held = lookup(None)?;
+            if let HeldAction::Ready(signature, run) = &held {
+                let reply = crate::room_runner::parse_persisted_reply_target(Some(&run.reply));
+                ensure_room_provider_support(
+                    db,
+                    &db.get_p4_room(&room_id)?,
+                    Some(&room_id),
+                    crate::room_runner::RoomOpening {
+                        reply: &reply,
+                        explicit: Some(&run.target),
+                        content: &run.content,
+                        deep_drill: run.deep_drill,
+                        grant,
+                    },
+                )?;
+                if let Some(proof) = token.as_deref() {
+                    if proof != signature {
+                        return Err(delivery_changed());
+                    }
+                    held = lookup(Some(proof))?;
+                }
+            }
+            match held {
+                HeldAction::Missing => {}
+                HeldAction::Start(run) => {
+                    spawn_room_run(
+                        runtime,
+                        RoomRunRequest {
+                            room_id,
+                            chain_id: Some(run.chain_id),
+                            trigger_message_id: Some(run.message_id),
+                            trigger_content: run.content,
+                            explicit_target_bot_id: Some(run.target),
+                            reply_target: crate::room_runner::parse_persisted_reply_target(Some(
+                                &run.reply,
+                            )),
+                            deep_drill: run.deep_drill,
+                            owner_initiated,
+                            elevation_grant: grant,
+                            initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
+                        },
+                    );
+                    return Ok(json!({"status":"accepted"}));
+                }
+                _ if resume => return Err(delivery_changed()),
+                HeldAction::Ready(signature, _) => {
+                    return Ok(json!({"status":"resumable","resumeToken":signature}));
+                }
+                HeldAction::Reserved => return Ok(json!({"status":"reserved"})),
+                HeldAction::Blocked => return Ok(json!({"status":"unknown"})),
+            }
+            let authorized = |actor: &str| current_room_owner(&runtime.state, &room_id, actor);
+            let state = db.room_delivery(&room_id, &sender.principal, &id, authorized)?;
             let candidate = match state {
                 RoomDelivery::Candidate(c) => c,
                 _ if resume => return Err(delivery_changed()),
@@ -2551,7 +2791,8 @@ async fn room_delivery_action(
                     grant,
                 },
             )?;
-            let claim = db.resume_delivery(&room_id, &sender.principal, &id, &candidate)?;
+            let claim =
+                db.resume_delivery(&room_id, &sender.principal, &id, &candidate, authorized)?;
             crate::room_runner::spawn_room_run_with_queue(
                 runtime,
                 RoomRunRequest {
@@ -2717,11 +2958,17 @@ async fn handle_rooms_route(
         return match *method {
             Method::GET => {
                 let data_dir = ctx.data_dir.to_path_buf();
+                let reader = room_sender(ctx, &rid);
                 let res = run_db(ctx.db, move |db| {
                     let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
                         db, &data_dir, &rid,
                     );
-                    Ok((db.get_p4_room(&rid)?, reconciled))
+                    let room = db.get_p4_room(&rid)?;
+                    let room = match reader {
+                        Some(s) => s.expose(db, &rid, room)?,
+                        None => room,
+                    };
+                    Ok((room, reconciled))
                 })
                 .await;
                 Some(match res {
@@ -2804,8 +3051,13 @@ async fn handle_rooms_route(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let rid_page = rid.to_string();
+        let reader = room_sender(ctx, &rid_page);
         let res = run_db(ctx.db, move |db| {
-            db.list_p4_room_messages_page(&rid_page, before_seq, limit)
+            let page = db.list_p4_room_messages_page(&rid_page, before_seq, limit)?;
+            match reader {
+                Some(s) => s.expose(db, &rid_page, page),
+                None => Ok(page),
+            }
         })
         .await;
         return Some(match res {
@@ -2916,10 +3168,22 @@ async fn handle_rooms_route(
                     Ok(key) => key,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
+            let should_spawn = sender.owner && is_owner_room_message(&body);
+            let source = match sender.normalize(&mut body) {
+                Ok(source) => source,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let should_spawn = should_spawn && source.may_start();
             let key = if let Some(key) = key {
+                let reader = sender.clone();
                 let rid = room_id.clone();
                 match run_db(ctx.db, move |db| {
-                    Ok((db.replay_room_send(&rid, &key)?, key))
+                    Ok((
+                        db.replay_room_send(&rid, &key)?
+                            .map(|sent| reader.expose(db, &rid, sent))
+                            .transpose()?,
+                        key,
+                    ))
                 })
                 .await
                 {
@@ -3004,7 +3268,7 @@ async fn handle_rooms_route(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
-            let should_spawn = is_owner_room_message(&body);
+
             let is_stop_and_send = body.get("sendMode").and_then(Value::as_str).map(str::trim)
                 == Some("stop_and_send");
             let explicit_target = body
@@ -3029,7 +3293,7 @@ async fn handle_rooms_route(
                 if let Some(key) = &key
                     && let Some(sent) = db.replay_room_send(&rid_for_db, key)?
                 {
-                    return Ok(sent);
+                    return sender.expose(db, &rid_for_db, sent);
                 }
                 if should_spawn {
                     let room = db.get_p4_room(&rid_for_db)?;
@@ -3054,17 +3318,27 @@ async fn handle_rooms_route(
                 }
                 let flags =
                     crate::policy_shadow::room_turn_grant_flags(&rid_for_db, room_msg_grant);
+                let current = |actor: &str| current_room_owner(&runtime.state, &rid_for_db, actor);
                 let v = if pending.has_uploads() {
-                    db.send_p4_room_request(
+                    db.send_verified_room_request(
                         &rid_for_db,
                         &body,
                         &flags,
                         key.as_ref(),
                         Some(&mut |tx| pending.publish_room(tx, &rid_for_db)),
+                        (&source, &current),
                     )?
                 } else {
-                    db.send_p4_room_request(&rid_for_db, &body, &flags, key.as_ref(), None)?
+                    db.send_verified_room_request(
+                        &rid_for_db,
+                        &body,
+                        &flags,
+                        key.as_ref(),
+                        None,
+                        (&source, &current),
+                    )?
                 };
+                let v = sender.expose(db, &rid_for_db, v)?;
                 if v["duplicate"] == true {
                     return Ok(v);
                 }
@@ -3177,11 +3451,10 @@ async fn handle_rooms_route(
                 });
                 if has_registered_bot {
                     let room_val = db.get_p4_room(&rid_check)?;
-                    let last_user = snap
-                        .messages
-                        .iter()
-                        .rev()
-                        .find(|m| m["senderRole"].as_str() == Some("user"));
+                    let last_user = snap.messages.iter().rev().find(|m| {
+                        m["senderRole"].as_str() == Some("user")
+                            && !m.get("turnSeq").is_some_and(Value::is_null)
+                    });
                     let content = last_user
                         .and_then(|m| m["content"].as_str())
                         .unwrap_or("Continue the group room discussion.")
