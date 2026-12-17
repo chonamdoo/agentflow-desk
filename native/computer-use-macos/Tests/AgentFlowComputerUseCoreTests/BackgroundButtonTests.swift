@@ -31,6 +31,14 @@ final class BackgroundButtonTests: XCTestCase {
         })
     }
 
+    func testRequiresKnownForegroundAndInactiveTarget() throws {
+        for pid: pid_t? in [nil, 0, 12] {
+            XCTAssertThrowsError(try BackgroundButton.requireBackground(target: 12, active: false, foreground: pid))
+        }
+        XCTAssertThrowsError(try BackgroundButton.requireBackground(target: 12, active: true, foreground: 34))
+        XCTAssertEqual(try BackgroundButton.requireBackground(target: 12, active: false, foreground: 34), 34)
+    }
+
     func testInvalidWindowAndTitleAreRejected() {
         for value in [JSONValue.null, .int(0), .double(2.5), .double(1e30), .string("84")] {
             var input = fields

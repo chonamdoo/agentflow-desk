@@ -21,6 +21,13 @@ struct BackgroundButton {
         self.windowId = id
     }
 
+    static func requireBackground(target: pid_t, active: Bool, foreground: pid_t?) throws -> pid_t {
+        guard let foreground, foreground > 0, foreground != target, !active else {
+            throw HelperError(code: .outOfScope, message: "Target must be in the background")
+        }
+        return foreground
+    }
+
     func uniqueMatch<Node>(
         in root: Node,
         limit: Int,

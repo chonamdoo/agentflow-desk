@@ -1265,7 +1265,9 @@ extension AccessibilityDriver {
             throw HelperError(code: .outOfScope, message: "Button changed or is not enabled")
         }
         try ensureSessionUnlocked()
-        let foreground = currentFrontmostPid()
+        let foreground = try BackgroundButton.requireBackground(
+            target: pid, active: app.isActive, foreground: currentFrontmostPid()
+        )
         let located = ProcessInfo.processInfo.systemUptime
         let performed = pressElement(button)
         let pressed = ProcessInfo.processInfo.systemUptime
@@ -1274,7 +1276,7 @@ extension AccessibilityDriver {
             guard let label = try? self.backgroundButtonTitle(button), !label.isEmpty else { return baseline }
             return VerificationSnapshot(targetValue: label)
         }
-        let verified = changed && foreground != nil && foreground == currentFrontmostPid()
+        let verified = changed && !app.isActive && foreground == currentFrontmostPid()
         return BackgroundClickResult(
             performed: performed,
             verified: verified,
