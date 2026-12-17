@@ -107,22 +107,23 @@ pub(super) fn record_hold(
                 live.push(item);
             } else {
                 let suffix = room_send_suffix(actor, &item.client_id)?;
-                set_room_meta_tx(
-                    tx,
-                    &room.room_id,
-                    &format!("inactive-hold:{suffix}"),
-                    Some(&serde_json::to_string(&item)?),
-                )?;
+                if let Some(raw) = load_room_meta(tx, &room.room_id, &suffix)? {
+                    let mut receipt: RoomSendReceipt<'_> = serde_json::from_str(&raw)?;
+                    if receipt.message == Some(item.message_id.as_str()) {
+                        receipt.inactive_hold = true;
+                        set_room_meta_tx(
+                            tx,
+                            &room.room_id,
+                            &suffix,
+                            Some(&serde_json::to_string(&receipt)?),
+                        )?;
+                    }
+                }
             }
         }
         items = live;
     }
-    if items
-        .iter()
-        .filter(|item| item.sender.principal == sender.principal)
-        .count()
-        >= crate::room_summary::MAX_ROOM_QUEUE_LEN
-    {
+    if items.len() >= crate::room_summary::MAX_ROOM_QUEUE_LEN {
         return Err(DbError::Conflict {
             code: "room_queue_full",
             message: "Room queue is full".into(),
@@ -169,7 +170,9 @@ impl Hold {
             return Ok(false);
         };
         let receipt: RoomSendReceipt<'_> = serde_json::from_str(&raw)?;
-        Ok(receipt.message == Some(&self.message_id) && receipt.queue.is_none())
+        Ok(!receipt.inactive_hold
+            && receipt.message == Some(&self.message_id)
+            && receipt.queue.is_none())
     }
 }
 
@@ -242,15 +245,11 @@ impl DeskDb {
                 let Some(index) = items.iter().position(|item| {
                     item.sender.principal == principal && item.client_id == id
                 }) else {
-                    let suffix = room_send_suffix(principal, id)?;
-                    if load_room_meta(tx,room_id,&format!("inactive-hold:{suffix}"))?.is_some() {
-                        return Ok(HeldAction::Blocked);
-                    }
                     return Ok(HeldAction::Missing);
                 };
                 let item = &items[index];
                 let mut room = load_room_row(tx, room_id)?;
-                if !authorized(principal) || !item.current(tx, &room, principal)? {
+                if principal.is_empty() || !authorized(principal) || !item.current(tx, &room, principal)? {
                     return Ok(HeldAction::Blocked);
                 }
                 for prior in &items[..index] {
@@ -259,7 +258,7 @@ impl DeskDb {
                         return Ok(HeldAction::Reserved);
                     }
                 }
-                if running() || crate::room_summary::eligible_head(tx, room_id, &load_room_queue_on_conn(tx, room_id)?, &authorized)?.is_some()
+                if running() || crate::room_summary::eligible_head(tx, room_id, &load_room_queue_on_conn(tx, room_id)?, &|actor| !actor.is_empty() && authorized(actor))?.is_some()
                     || !matches!(room.state.as_str(), "IDLE" | "COMPLETED")
                     || load_room_meta(tx, room_id, "active_queue_launch")?.is_some()
                 {

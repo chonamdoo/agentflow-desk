@@ -370,6 +370,8 @@ struct RoomSendReceipt<'a> {
     message: Option<&'a str>,
     queue: Option<&'a str>,
     steered: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inactive_hold: bool,
 }
 
 pub(crate) fn room_send_suffix(actor: &str, id: &str) -> Result<String, DbError> {
@@ -387,7 +389,7 @@ pub(crate) fn room_send_queue(
         return Ok(None);
     };
     let receipt: RoomSendReceipt<'_> = serde_json::from_str(&raw)?;
-    Ok(Some(receipt.queue.map(str::to_owned)))
+    Ok((!receipt.inactive_hold).then(|| receipt.queue.map(str::to_owned)))
 }
 
 impl RoomSendKey {
@@ -3843,6 +3845,7 @@ impl DeskDb {
                         message: msg["messageId"].as_str(),
                         queue: queued_item_opt.as_ref().and_then(|q| q["queueId"].as_str()),
                         steered,
+                        inactive_hold:false,
                     };
                     set_room_meta_tx(tx, room_id, &key.suffix, Some(&serde_json::to_string(&receipt)?))?;
                 }

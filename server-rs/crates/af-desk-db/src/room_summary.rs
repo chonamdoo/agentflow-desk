@@ -368,6 +368,36 @@ pub(crate) fn eligible_head(
     Ok(None)
 }
 
+fn active_queue_tx(
+    tx: &rusqlite::Connection,
+    room_id: &str,
+    current: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Value>, DbError> {
+    let items = load_room_queue_on_conn(tx, room_id)?;
+    let active = load_active_queue_launch(tx, room_id)?;
+    let mut kept = Vec::with_capacity(items.len().min(MAX_ROOM_QUEUE_LEN));
+    let total = items.len();
+    for item in items {
+        let id = item["queueId"].as_str().ok_or_else(stale_delivery)?;
+        if active.as_ref().is_some_and(|launch| launch.queue_id == id)
+            || eligible_sender(tx, room_id, &item, current)?
+        {
+            kept.push(item);
+        } else {
+            set_room_meta_tx(
+                tx,
+                room_id,
+                &format!("inactive-queue:{id}"),
+                Some(&serde_json::to_string(&item)?),
+            )?;
+        }
+    }
+    if kept.len() != total {
+        save_room_queue_tx(tx, room_id, &kept)?;
+    }
+    Ok(kept)
+}
+
 pub(crate) fn push_room_queue_tx(
     tx: &rusqlite::Connection,
     room_id: &str,
@@ -378,16 +408,8 @@ pub(crate) fn push_room_queue_tx(
     current: &dyn Fn(&str) -> bool,
 ) -> Result<(Value, Vec<Value>), DbError> {
     let now_ms = now_millis();
-    let mut items = load_room_queue_on_conn(tx, room_id)?;
-    let mut live = 0;
+    let mut items = active_queue_tx(tx, room_id, current)?;
     if items.len() >= MAX_ROOM_QUEUE_LEN {
-        for item in &items {
-            if eligible_sender(tx, room_id, item, current)? {
-                live += 1;
-            }
-        }
-    }
-    if live >= MAX_ROOM_QUEUE_LEN {
         return Err(DbError::Conflict {
             code: "room_queue_full",
             message: format!("Room queue is full (max {MAX_ROOM_QUEUE_LEN} messages)"),
@@ -854,10 +876,23 @@ impl DeskDb {
         bot_id: &str,
         permits: impl FnOnce(&Value) -> bool,
     ) -> Result<RoomBotLaunchAdmission, DbError> {
-        self.begin_verified_room_bot_launch(room_id, chain_id, bot_id, permits, |_| true)
+        self.begin_room_bot_launch_inner(room_id, chain_id, bot_id, permits, |_| true)
     }
 
     pub fn begin_verified_room_bot_launch(
+        &self,
+        room_id: &str,
+        chain_id: Option<&str>,
+        bot_id: &str,
+        permits: impl FnOnce(&Value) -> bool,
+        current: impl Fn(&str) -> bool,
+    ) -> Result<RoomBotLaunchAdmission, DbError> {
+        self.begin_room_bot_launch_inner(room_id, chain_id, bot_id, permits, |sender| {
+            !sender.is_empty() && current(sender)
+        })
+    }
+
+    fn begin_room_bot_launch_inner(
         &self,
         room_id: &str,
         chain_id: Option<&str>,
@@ -1269,7 +1304,11 @@ impl DeskDb {
         id: &str,
         current: impl Fn(&str) -> bool,
     ) -> Result<RoomDelivery, DbError> {
-        self.with_conn(|conn| delivery_on_conn(conn, room_id, actor, id, &current))
+        self.with_conn(|conn| {
+            delivery_on_conn(conn, room_id, actor, id, &|sender| {
+                !sender.is_empty() && current(sender)
+            })
+        })
     }
 
     pub fn resume_delivery(
@@ -1283,7 +1322,7 @@ impl DeskDb {
         self.claim_queue_turn(
             room_id,
             Some((actor, id, expected)),
-            current,
+            |sender| !sender.is_empty() && current(sender),
             |_, _, record| Ok(record),
         )?
         .ok_or_else(stale_delivery)
@@ -1314,7 +1353,7 @@ impl DeskDb {
                 if !matches!(room.state.as_str(), "IDLE" | "COMPLETED") {
                     return Ok(None);
                 }
-                let mut items = load_room_queue_on_conn(tx, room_id)?;
+                let mut items = active_queue_tx(tx, room_id,&current)?;
                 let Some(index) = eligible_head(tx,room_id,&items,&current)? else {
                     if expected.is_some() { return Err(stale_delivery()); }
                     return Ok(None);

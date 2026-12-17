@@ -6097,9 +6097,12 @@ async fn corrected_sender_preserves_unbound_and_expired_queue_without_blocking_l
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let rows = db.list_p4_room_queue("held-mobile").unwrap();
-        if rows.len() == 2 {
-            assert_eq!(rows[0]["content"], "legacy");
-            assert_eq!(rows[1]["content"], "expired");
+        if rows.is_empty() {
+            let archived=db.with_conn(|conn|{
+                let mut query=conn.prepare("SELECT json_extract(value,'$.content') FROM p4_room_meta WHERE key GLOB 'room:held-mobile:inactive-queue:*' ORDER BY 1")?;
+                Ok(query.query_map([],|r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?)
+            }).unwrap();
+            assert_eq!(archived, ["expired", "legacy"]);
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{rows:?}");
@@ -6144,5 +6147,124 @@ async fn corrected_sender_pipeline_handoff_cannot_open_a_turn() {
     assert_eq!(after["turnSeq"], before["turnSeq"]);
     assert!(posted["message"].get("executionHold").is_none());
     assert_eq!(fixture.call_count(), 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn corrected_sender_bounds_queue_after_repeated_disconnects_preserving_original_files() {
+    let fixture = Fixture::start().await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+               "roomId":"held-mobile","memberBotIds":["bot-a","bot-b"],
+               "mode":"coordinator","coordinatorBotId":"bot-a"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let path = "/api/rooms/held-mobile";
+
+    let db = fixture.open_db();
+    let messages = format!("{path}/messages");
+    let (st, sent) = fixture
+        .request(
+            Method::POST,
+            &messages,
+            json!({
+                "content":"QUEUE_FILES_GATE first","replyTarget":{"mode":"bot","botId":"bot-a"}
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+    tokio::time::timeout(TIMEOUT, async {
+        while !fixture.root.join("queue.ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut retained = Vec::new();
+    for round in 0..3 {
+        let (_, issued) = fixture
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                json!({"allowLoopback":true,"scope":"mobile:standard"}),
+            )
+            .await;
+        let (st,session)=fixture.request(Method::POST,"/api/auth/pair/exchange",json!({
+        "code":issued["code"],"env":issued["environmentId"],"deviceId":"test-phone","deviceName":"test-phone","platform":"ios"
+    })).await;
+        assert_eq!(st, StatusCode::OK);
+        let token = session["sessionToken"].as_str().unwrap();
+
+        let (st,sent)=fixture.request_as(token,Method::POST,&messages,json!({
+            "content":format!("stale-{round}"),"sendMode":"queue",
+            "replyTarget":{"mode":"bot","botId":"bot-b"},
+            "attachments":[{"name":"keep.txt","mimeType":"text/plain","dataBase64":"a2VlcA=="}]
+        })).await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        let key = sent["queueItem"]["queueId"].as_str().unwrap().to_owned();
+        let ids = db.room_message_attachment_ids("held-mobile", &key).unwrap();
+        assert_eq!(ids.len(), 1);
+        let mut rows = db.list_p4_room_queue("held-mobile").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["queueId"], key);
+        retained.push((key, ids, rows.remove(0)));
+        let id = session["sessionId"].as_str().unwrap();
+        let (st, removed) = fixture
+            .request(
+                Method::DELETE,
+                &format!("/api/mobile/devices/{id}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{removed}");
+    }
+    fs::write(fixture.root.join("queue.release"), "").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while !db.list_p4_room_queue("held-mobile").unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for (key, ids, original) in &retained {
+        assert_eq!(
+            &db.room_message_attachment_ids("held-mobile", key).unwrap(),
+            ids
+        );
+        let archived = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM p4_room_meta WHERE key=?1",
+                    [format!("room:held-mobile:inactive-queue:{key}")],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(&serde_json::from_str::<Value>(&archived).unwrap(), original);
+    }
+    for n in 0..=50 {
+        let (st, reply) = fixture
+            .request(
+                Method::POST,
+                &format!("{path}/queue"),
+                json!({"content":format!("current-{n}")}),
+            )
+            .await;
+        if n < 50 {
+            assert_eq!(st, StatusCode::OK, "{reply}");
+        } else {
+            assert_eq!(st, StatusCode::CONFLICT, "{reply}");
+            assert_eq!(reply["error"]["code"], "room_queue_full");
+        }
+    }
+    assert_eq!(db.list_p4_room_queue("held-mobile").unwrap().len(), 50);
+    assert_eq!(fixture.call_count(), 1);
+    drop(db);
     fixture.finish().await;
 }
