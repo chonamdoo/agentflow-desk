@@ -38,6 +38,8 @@ enum Fault {
     InferByOrder,
     RecipientOnly,
     CountDuplicates,
+    ReuseAcrossPairs,
+    RequireKnownReceipt,
     LegacyCompletes,
     IgnoreTerminal,
     DropOnRestart,
@@ -62,7 +64,7 @@ struct Reply {
 
 fn record(state: &mut State, case: Case, reply: Reply, fault: Fault) {
     if (reply.key < 2
-        && (case.receipt != Receipt::Accepted
+        && ((case.receipt == Receipt::Unknown && fault == Fault::RequireKnownReceipt)
             || (!case.executed && fault != Fault::MissingExecution)
             || (!case.origin_present && fault != Fault::RecreateOrigin)))
         || (!reply.confirmed_sender && fault != Fault::TrustSender)
@@ -76,6 +78,15 @@ fn record(state: &mut State, case: Case, reply: Reply, fault: Fault) {
         Fault::RecipientOnly => reply.key % 2,
         _ => reply.key,
     };
+    if fault != Fault::ReuseAcrossPairs
+        && state
+            .replies
+            .iter()
+            .enumerate()
+            .any(|(k, id)| k != key && *id == Some(reply.id))
+    {
+        return;
+    }
     if state.replies[key].is_none() || fault == Fault::CountDuplicates {
         state.replies[key] = Some(reply.id);
         state.received += 1;
@@ -120,6 +131,17 @@ fn observe(case: Case, fault: Fault) -> State {
             ..authentic
         };
         record(&mut state, case, reply, fault);
+        if state.replies[key] == Some(reply.id) {
+            record(
+                &mut state,
+                case,
+                Reply {
+                    key: key ^ 1,
+                    ..reply
+                },
+                fault,
+            );
+        }
         if i == 0 && fault == Fault::DropOnRestart {
             state.replies.fill(None);
             state.received = 0;
@@ -141,9 +163,7 @@ fn violation(case: Case, state: &State) -> Option<&'static str> {
         return Some("unknown");
     }
     let expected: [Option<usize>; 4] = std::array::from_fn(|key| {
-        if key / 2 == 0
-            && (case.receipt != Receipt::Accepted || !case.executed || !case.origin_present)
-        {
+        if key / 2 == 0 && (!case.executed || !case.origin_present) {
             return None;
         }
         case.order[..case.length]
@@ -226,6 +246,8 @@ fn main() {
         (Fault::InferByOrder, "pair"),
         (Fault::RecipientOnly, "pair"),
         (Fault::CountDuplicates, "pair"),
+        (Fault::ReuseAcrossPairs, "pair"),
+        (Fault::RequireKnownReceipt, "pair"),
         (Fault::LegacyCompletes, "completion"),
         (Fault::IgnoreTerminal, "completion"),
         (Fault::DropOnRestart, "pair"),

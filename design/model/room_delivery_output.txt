@@ -11,7 +11,9 @@ Q2-A → Q1-A  답장 2/4  완료 false
   InferByOrder -> pair
   RecipientOnly -> pair
   CountDuplicates -> pair
+  ReuseAcrossPairs -> pair
+  RequireKnownReceipt -> pair
   LegacyCompletes -> completion
   IgnoreTerminal -> completion
   DropOnRestart -> pair
-변이 검출: 14 / 14
+변이 검출: 16 / 16
