@@ -1,4 +1,7 @@
 RejectMismatch: cases=16000 rejected=13696 owner_branches=24 writer_restarts=32 counterexamples=0
+  AcceptInvalidOrigin -> invalid_origin
+  AcceptConflictingIds -> conflicting_ids
+  ReverseMismatchPolicy -> policy_admission
   BodyOnly -> non_owner
   OverwriteWriter -> author_identity
   DefaultOwner -> unbound_record
@@ -14,7 +17,10 @@ RejectMismatch: cases=16000 rejected=13696 owner_branches=24 writer_restarts=32 
   SuppressOwner -> normal_owner
   TrustClaim -> author_identity
   TrustBotId -> author_identity
-Normalize: cases=16000 rejected=3400 owner_branches=24 writer_restarts=280 counterexamples=0
+Normalize: cases=16000 rejected=5920 owner_branches=24 writer_restarts=224 counterexamples=0
+  AcceptInvalidOrigin -> invalid_origin
+  AcceptConflictingIds -> conflicting_ids
+  ReverseMismatchPolicy -> policy_admission
   BodyOnly -> non_owner
   OverwriteWriter -> author_identity
   DefaultOwner -> unbound_record

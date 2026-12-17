@@ -92,6 +92,9 @@ enum Fault {
     IgnoreHandoff,
     IgnoreOptOut,
     SuppressOwner,
+    AcceptInvalidOrigin,
+    AcceptConflictingIds,
+    ReverseMismatchPolicy,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,10 +111,16 @@ fn decide(r: Request, policy: Policy, fault: Fault) -> Option<Decision> {
         (Fault::TrustBotId, _) if r.alias != Alias::None => author = BOT,
         _ => {}
     }
+    if (r.origin == Origin::Invalid && fault != Fault::AcceptInvalidOrigin)
+        || (r.alias == Alias::ConflictingBotIds && fault != Fault::AcceptConflictingIds)
+    {
+        return None;
+    }
     let mismatch = matches!(r.origin, Origin::Claim(role) if role != author.role)
-        || r.alias == Alias::ConflictingBotIds
         || (r.alias != Alias::None && author != BOT);
-    if r.origin == Origin::Invalid || (policy == Policy::RejectMismatch && mismatch) {
+    let reject_mismatch =
+        (policy == Policy::RejectMismatch) != (fault == Fault::ReverseMismatchPolicy);
+    if mismatch && reject_mismatch {
         return None;
     }
     if fault == Fault::OverwriteWriter && r.path == Path::Restart {
@@ -150,7 +159,30 @@ fn decide(r: Request, policy: Policy, fault: Fault) -> Option<Decision> {
     })
 }
 
-fn violation(r: Request, result: Option<Decision>) -> Option<&'static str> {
+fn violation(r: Request, policy: Policy, result: Option<Decision>) -> Option<&'static str> {
+    let role_agrees = match r.origin {
+        Origin::Invalid => return result.map(|_| "invalid_origin"),
+        Origin::Claim(role) => role == r.sender.role,
+        Origin::Empty | Origin::Null | Origin::Omitted => true,
+    };
+    let id_agrees = match r.alias {
+        Alias::ConflictingBotIds => return result.map(|_| "conflicting_ids"),
+        Alias::None => true,
+        Alias::BotId | Alias::SenderBotId | Alias::AuthorBotId => r.sender == BOT,
+    };
+    if r.path == Path::LostBinding {
+        return result.map(|_| "unbound_record");
+    }
+    if result.is_some_and(|d| d.author != r.sender) {
+        return Some("author_identity");
+    }
+    let expected = match policy {
+        Policy::Normalize => true,
+        Policy::RejectMismatch => role_agrees && id_agrees,
+    };
+    if result.is_some() != expected {
+        return Some("policy_admission");
+    }
     let ordinary_owner = r.sender == OWNER
         && matches!(
             r.origin,
@@ -164,12 +196,6 @@ fn violation(r: Request, result: Option<Decision>) -> Option<&'static str> {
         return Some("normal_owner");
     }
     let decision = result?;
-    if r.path == Path::LostBinding {
-        return Some("unbound_record");
-    }
-    if decision.author != r.sender {
-        return Some("author_identity");
-    }
     if decision.approval_grant != r.approval_grant {
         return Some("approval_separation");
     }
@@ -254,16 +280,7 @@ fn check(policy: Policy, trace: bool) {
     let mut writers = 0;
     requests(|r| {
         let result = decide(r, policy, Fault::None);
-        assert_eq!(violation(r, result), None, "{r:?} -> {result:?}");
-        if r.path == Path::Direct && r.alias == Alias::None && r.sender == WRITER {
-            match r.origin {
-                Origin::Claim(Role::Owner) => {
-                    assert_eq!(result.is_some(), policy == Policy::Normalize)
-                }
-                Origin::Omitted | Origin::Empty | Origin::Null => assert!(result.is_some()),
-                _ => {}
-            }
-        }
+        assert_eq!(violation(r, policy, result), None, "{r:?} -> {result:?}");
         examined += 1;
         match result {
             Some(d) if d.owner_branch => owner_branches += 1,
@@ -277,6 +294,9 @@ fn check(policy: Policy, trace: bool) {
         "{policy:?}: cases={examined} rejected={rejected} owner_branches={owner_branches} writer_restarts={writers} counterexamples=0"
     );
     let faults = [
+        (Fault::AcceptInvalidOrigin, "invalid_origin"),
+        (Fault::AcceptConflictingIds, "conflicting_ids"),
+        (Fault::ReverseMismatchPolicy, "policy_admission"),
         (Fault::BodyOnly, "non_owner"),
         (Fault::OverwriteWriter, "author_identity"),
         (Fault::DefaultOwner, "unbound_record"),
@@ -297,7 +317,7 @@ fn check(policy: Policy, trace: bool) {
         let mut witness = None;
         requests(|r| {
             let result = decide(r, policy, fault);
-            if violation(r, result) == Some(property) && witness.is_none() {
+            if violation(r, policy, result) == Some(property) && witness.is_none() {
                 witness = Some((r, result));
             }
         });
