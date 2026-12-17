@@ -219,7 +219,11 @@ fun ThreadsScreen(
                 title = "대화",
                 subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.",
                 leading = onBack?.let { back ->
-                    { IconButton(onClick = back) { Icon(DsIcons.Back, contentDescription = "뒤로") } }
+                    {
+                        IconButton(onClick = back) {
+                            Icon(DsIcons.Back, contentDescription = "뒤로", tint = tokens.fg2)
+                        }
+                    }
                 },
             )
         }

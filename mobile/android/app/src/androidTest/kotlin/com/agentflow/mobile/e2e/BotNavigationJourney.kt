@@ -1,14 +1,17 @@
 package com.agentflow.mobile.e2e
 
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.ComposeTestRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 
@@ -19,7 +22,8 @@ internal fun ComposeTestRule.openBotsFromDrawer() {
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
     onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithText("빠른 이동").fetchSemanticsNodes().isNotEmpty() }
-    onNodeWithText("내 봇과 그룹").performScrollTo().assertIsDisplayed().performClick()
+    val drawer = hasScrollAction() and hasAnyDescendant(hasText("전체 대화 검색"))
+    onNode(hasText("내 봇과 그룹") and hasAnyAncestor(drawer)).performScrollTo().assertIsDisplayed().performClick()
     waitForBotList()
 }
 
@@ -29,7 +33,10 @@ internal fun ComposeTestRule.openBotsFromHeader() {
 }
 
 private fun ComposeTestRule.waitForBotList() {
-    waitUntil(timeoutMillis = 10_000L) { onAllNodesWithText("대화").fetchSemanticsNodes().isNotEmpty() }
+    waitUntil(timeoutMillis = 10_000L) {
+        onAllNodesWithText("대화").fetchSemanticsNodes().isNotEmpty() &&
+            onAllNodesWithContentDescription("뒤로").fetchSemanticsNodes().size == 1
+    }
     onNodeWithContentDescription("뒤로").assertIsDisplayed()
 }
 

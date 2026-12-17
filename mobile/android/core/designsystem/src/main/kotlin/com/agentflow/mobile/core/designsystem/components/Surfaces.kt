@@ -37,6 +37,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -752,11 +753,12 @@ private fun FloatingDockTabItem(
 fun AgentFlowTabIcon(
     tab: TabSpec,
     modifier: Modifier = Modifier,
-    contentColor: Color = androidx.compose.material3.LocalContentColor.current,
+    contentColor: Color = LocalContentColor.current,
 ) {
     val tokens = AgentFlowTokens.colors
     if (tab.badgeCount > 0) {
         BadgedBox(
+            modifier = modifier,
             badge = {
                 Badge(
                     containerColor = tokens.needs,
@@ -771,10 +773,10 @@ fun AgentFlowTabIcon(
                 }
             },
         ) {
-            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(20.dp))
+            Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(AgentFlowComponentSize.iconLg))
         }
     } else {
-        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(20.dp))
+        Icon(tab.icon, contentDescription = null, tint = contentColor, modifier = modifier.size(AgentFlowComponentSize.iconLg))
     }
 }
 

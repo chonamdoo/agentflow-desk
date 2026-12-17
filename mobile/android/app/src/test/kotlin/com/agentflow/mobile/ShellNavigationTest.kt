@@ -1,18 +1,30 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
@@ -74,11 +86,48 @@ class ShellNavigationTest {
     }
 
     @Test
+    fun shellHandlesCtrlAndMetaButLeavesAltGrAndShiftAlone() {
+        val actions = mutableListOf<ShellAction>()
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                val field = remember { FocusRequester() }
+                ShellScreen(
+                    state = shellUiState(AppDestination.Home, 0),
+                    onAction = { actions.add(it) },
+                    snackbarHostState = remember { SnackbarHostState() },
+                ) {
+                    Box(Modifier.fillMaxSize().testTag("input").focusRequester(field).focusable())
+                    LaunchedEffect(field) { field.requestFocus() }
+                }
+            }
+        }
+        compose.onNodeWithTag("input").performKeyInput {
+            keyDown(Key.CtrlLeft)
+            keyDown(Key.AltRight)
+            pressKey(Key.Six)
+            keyUp(Key.AltRight)
+            keyDown(Key.ShiftLeft)
+            pressKey(Key.Six)
+            keyUp(Key.ShiftLeft)
+            pressKey(Key.Six)
+            keyUp(Key.CtrlLeft)
+            keyDown(Key.MetaLeft)
+            pressKey(Key.Two)
+            keyUp(Key.MetaLeft)
+        }
+        assertEquals(listOf(ShellAction.Open(AppDestination.Bots), ShellAction.SelectTab(TopLevelTab.PROJECTS)), actions)
+    }
+
+    @Test
     fun dockKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
 
     @Test
     @Config(qualifiers = "w760dp-h740dp-xhdpi")
-    fun railKeepsTheSelectedTabAfterRecreation() = navigationRoundTrip()
+    fun railKeepsTheSelectedTabAfterRecreation() {
+        navigationRoundTrip()
+        compose.onNode(hasStateDescription("대기 중 2건") and hasText("확인")).assertIsDisplayed()
+        compose.onAllNodesWithText("2").assertCountEquals(0)
+    }
 
     private fun navigationRoundTrip() {
         val restore = StateRestorationTester(compose)

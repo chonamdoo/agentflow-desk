@@ -18,8 +18,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -63,7 +65,8 @@ internal fun ShellScreen(
         val rail = maxWidth >= 600.dp
         Scaffold(
             modifier = Modifier.fillMaxSize().background(tokens.bg).onPreviewKeyEvent { event ->
-                if ((!event.isCtrlPressed && !event.isMetaPressed) || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isShiftPressed) return@onPreviewKeyEvent false
+                if (!event.isCtrlPressed && !event.isMetaPressed) return@onPreviewKeyEvent false
                 val action = shellShortcut(event.key) ?: return@onPreviewKeyEvent false
                 onAction(action)
                 true
