@@ -48,13 +48,28 @@ pub const ENTRIES: &[GalleryEntry] = &[
     },
     GalleryEntry {
         screen: ScreenId::BotsChat,
+        state: "pages-enabled",
+        class: StateClass::Typical,
+        build: |fx| chat_with_pages(fx, Vec::new(), true),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: &["bots_pane.rs", "bot_pages_view.rs"],
+        expect: Some(|| super::sv(&["id:bot-pages", "자료"])),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
         state: "empty",
         class: StateClass::Empty,
         build: empty,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: Some(expected_composer_actions),
+        expect: Some(|| {
+            let mut expected = expected_composer_actions();
+            expected.push("!id:bot-pages".into());
+            expected
+        }),
         min_nodes: None,
     },
     GalleryEntry {
@@ -272,9 +287,20 @@ fn permissions_tab_with(
 }
 
 fn chat(fx: &mut FixtureCx, messages: Vec<BotChatMessageView>) -> GalleryView {
+    chat_with_pages(fx, messages, false)
+}
+
+fn chat_with_pages(
+    fx: &mut FixtureCx,
+    messages: Vec<BotChatMessageView>,
+    pages_enabled: bool,
+) -> GalleryView {
     let theme = fx.theme;
     let pane = fx.app.new(|cx| {
         let mut pane = BotsPane::new(cx, noop_callbacks());
+        if pages_enabled {
+            pane.on_pages = Some(Arc::new(|_, _, _| {}));
+        }
         pane.set_theme(theme, cx);
         pane.set_bots(vec![demo_bot()], Some(BOT_ID.to_string()), cx);
         pane.select_bot_external(BOT_ID.to_string(), cx);
