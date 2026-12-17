@@ -328,6 +328,9 @@ fn db_error_reason_code(err: &DbError) -> String {
         | DbError::InvalidInput { code, .. }
         | DbError::Gone { code, .. }
         | DbError::InsufficientStorage { code, .. } => (*code).to_string(),
+        DbError::CapabilityUnavailable { .. } => {
+            af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE.to_string()
+        }
         _ => "database_error".to_string(),
     }
 }

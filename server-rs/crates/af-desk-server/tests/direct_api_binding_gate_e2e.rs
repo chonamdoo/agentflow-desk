@@ -346,3 +346,249 @@ async fn put_binding_without_account_key_keeps_the_linked_account() {
     assert_eq!(row["accountId"], "acc-keep");
     srv.shutdown();
 }
+
+fn selection_db(label: &str, settings: Option<Value>) -> (PathBuf, af_desk_db::DeskDb) {
+    let dir = temp_dir(label);
+    let db = seed_selection(&dir, settings);
+    (dir, db)
+}
+
+fn seed_selection(dir: &Path, settings: Option<Value>) -> af_desk_db::DeskDb {
+    if let Some(settings) = settings {
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec(&settings).expect("encode settings"),
+        )
+        .expect("write settings");
+    }
+    let db = af_desk_db::DeskDb::open(
+        &dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db");
+    db.create_provider_account(&json!({
+        "id": "acc-direct",
+        "providerKind": "openai-responses",
+        "label": "Direct",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.acc-direct.apiKey"
+    }))
+    .expect("direct account");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO provider_bindings \
+             (binding_id, harness, model, auth_mode, vault_ref, account_id) \
+             VALUES ('bind-direct', 'openai-responses', 'm1', 'vault_ref', \
+             'vault:provider.acc-direct.apiKey', 'acc-direct')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("direct binding row");
+    db.upsert_provider_binding(
+        "bind-codex",
+        &json!({"harness": "codex", "model": "gpt-5", "authMode": "host_cli_login"}),
+    )
+    .expect("installed binding");
+    for (bot_id, extra) in [
+        ("b-empty-direct", json!({"bindingId": "bind-direct"})),
+        (
+            "b-installed-pref",
+            json!({"bindingId": "bind-direct", "agentHarness": "codex"}),
+        ),
+        (
+            "b-direct-pref",
+            json!({
+                "bindingId": "bind-direct",
+                "agentHarness": "openai-responses",
+                "accountId": "acc-direct",
+                "model": "m2"
+            }),
+        ),
+        (
+            "b-installed",
+            json!({"bindingId": "bind-codex", "agentHarness": "codex"}),
+        ),
+    ] {
+        let mut body = json!({"botId": bot_id, "slug": bot_id, "displayName": bot_id});
+        for (k, v) in extra.as_object().expect("object") {
+            body[k] = v.clone();
+        }
+        db.create_bot(&body).expect("create bot");
+    }
+    db
+}
+
+fn db_code(err: &af_desk_db::DbError) -> &'static str {
+    match err {
+        af_desk_db::DbError::CapabilityUnavailable {
+            capability, reason, ..
+        } => {
+            assert_eq!(capability.id(), "providers.openai_responses");
+            assert_eq!(reason.as_str(), "disabled");
+            "capability_unavailable"
+        }
+        af_desk_db::DbError::Conflict { code, .. }
+        | af_desk_db::DbError::Forbidden { code, .. }
+        | af_desk_db::DbError::InvalidInput { code, .. }
+        | af_desk_db::DbError::NotFound { code, .. } => code,
+        other => panic!("unexpected db error: {other:?}"),
+    }
+}
+
+#[test]
+fn p18_direct_binding_with_empty_preference_never_falls_back_to_the_default_cli() {
+    let (dir, db) = selection_db("p18-exec", None);
+    for resolved in [
+        af_desk_server::bot_chat_runner::resolve_bot_provider(&db, "b-empty-direct"),
+        af_desk_server::bot_chat_runner::resolve_bot_provider_target(&db, "b-empty-direct"),
+    ] {
+        let err = resolved.expect_err("a direct API binding must not run an installed CLI");
+        assert_eq!(db_code(&err), "capability_unavailable");
+    }
+    let rejection = af_desk_server::bot_chat_runner::bot_turn_provider_rejection(
+        &db,
+        "b-empty-direct",
+        None,
+        af_desk_server::providers::BotTurnContext::Direct,
+        None,
+    )
+    .expect("precheck");
+    match rejection {
+        Some(af_desk_server::providers::ProviderError::CapabilityUnavailable {
+            capability,
+            reason,
+            ..
+        }) => {
+            assert_eq!(capability.id(), "providers.openai_responses");
+            assert_eq!(reason.as_str(), "disabled");
+        }
+        other => panic!("expected a 503 capability rejection, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p15_conflicting_preference_and_binding_reject_before_any_provider_starts() {
+    let (dir, db) = selection_db("p15-exec", None);
+    for resolved in [
+        af_desk_server::bot_chat_runner::resolve_bot_provider(&db, "b-installed-pref"),
+        af_desk_server::bot_chat_runner::resolve_bot_provider_target(&db, "b-installed-pref"),
+    ] {
+        let err = resolved.expect_err("installed preference with a direct binding must not start");
+        assert_eq!(db_code(&err), "binding_selection_conflict");
+    }
+    let err = af_desk_server::bot_chat_runner::resolve_bot_provider(&db, "b-direct-pref")
+        .expect_err("direct preference must not start while the runtime flag is disabled");
+    assert_eq!(db_code(&err), "capability_unavailable");
+    let (provider, _, _) =
+        af_desk_server::bot_chat_runner::resolve_bot_provider(&db, "b-installed")
+            .expect("installed selections keep their behavior");
+    assert_eq!(provider, "codex");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_selection_keeps_policy_order_stop_then_provider_off_then_flag() {
+    let (dir, db) = selection_db(
+        "order-exec",
+        Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+    );
+    let err = af_desk_server::bot_chat_runner::resolve_bot_provider(&db, "b-empty-direct")
+        .expect_err("disabled direct runtime");
+    assert_eq!(db_code(&err), "provider_disabled");
+    let err = af_desk_server::bot_chat_runner::resolve_bot_provider_target(&db, "b-empty-direct")
+        .expect_err("target resolution reports provider-off before the flag");
+    assert_eq!(db_code(&err), "provider_disabled");
+    let err = af_desk_server::bot_chat_runner::resolve_bot_provider_target(&db, "b-direct-pref")
+        .expect_err("direct preference reports provider-off before the flag");
+    assert_eq!(db_code(&err), "provider_disabled");
+    db.set_estop(true).expect("estop on");
+    for bot in ["b-empty-direct", "b-installed-pref"] {
+        let err = af_desk_server::bot_chat_runner::resolve_bot_provider(&db, bot)
+            .expect_err("estop stops direct selections first");
+        assert_eq!(db_code(&err), "estop_active", "{bot}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_capability_unavailable(status: StatusCode, resp: &Value, what: &str) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {resp}");
+    assert_eq!(
+        resp["error"]["code"], "capability_unavailable",
+        "{what}: {resp}"
+    );
+    assert_eq!(
+        resp["error"]["capability"], "providers.openai_responses",
+        "{what}: {resp}"
+    );
+    assert_eq!(resp["error"]["reason"], "disabled", "{what}: {resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| !msg.trim().is_empty()),
+        "{what}: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn direct_api_bound_bot_routes_answer_503_capability_unavailable() {
+    let srv = TestServer::start("http-503", |data_dir| {
+        seed_selection(data_dir, None)
+            .close()
+            .expect("close seed db");
+    })
+    .await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/bots/b-empty-direct/workflows/wf-missing/run",
+            Some(&json!({})),
+        )
+        .await;
+    assert_capability_unavailable(status, &resp, "workflow run");
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/bots/b-empty-direct/routines",
+            Some(&json!({"name": "daily", "cron": "0 9 * * *", "prompt": "hi"})),
+        )
+        .await;
+    assert_capability_unavailable(status, &resp, "routine create");
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/bots/b-installed/workflows/wf-missing/run",
+            Some(&json!({})),
+        )
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "installed bot: {resp}"
+    );
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_bound_bot_routes_report_provider_disabled_before_the_flag() {
+    let srv = TestServer::start("http-order", |data_dir| {
+        seed_selection(
+            data_dir,
+            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+        )
+        .close()
+        .expect("close seed db");
+    })
+    .await;
+    let (status, resp) = srv
+        .send(
+            "POST",
+            "/api/bots/b-empty-direct/workflows/wf-missing/run",
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "provider_disabled", "{resp}");
+    srv.shutdown();
+}

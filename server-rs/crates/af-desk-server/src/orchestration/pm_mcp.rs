@@ -183,6 +183,10 @@ fn db_failure(err: DbError) -> PmToolError {
         | DbError::InsufficientStorage { code, message } => {
             PmToolError::new(*code, message.clone())
         }
+        DbError::CapabilityUnavailable { message, .. } => PmToolError::new(
+            af_protocol::capabilities::CAPABILITY_UNAVAILABLE_CODE,
+            message.clone(),
+        ),
         _ => PmToolError::new("db_error", err.to_string()),
     }
 }

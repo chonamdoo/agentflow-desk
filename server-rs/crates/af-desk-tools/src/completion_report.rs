@@ -413,6 +413,14 @@ pub fn generate_report(
     options: &ReportOptions,
     runner: &mut dyn CommandRunner,
 ) -> Result<CompletionReport, String> {
+    generate_scoped_report(options, runner, None)
+}
+
+pub(crate) fn generate_scoped_report(
+    options: &ReportOptions,
+    runner: &mut dyn CommandRunner,
+    regressions: Option<Vec<String>>,
+) -> Result<CompletionReport, String> {
     let repo_root = resolve_repo_root(options.repo_root.as_deref())?;
     ensure_clean_working_tree(&repo_root)?;
 
@@ -422,8 +430,13 @@ pub fn generate_report(
     let rustc_version = collect_rustc_version(&repo_root)?;
     let ci_unrun_tests_pending_lines = count_file_lines(&repo_root.join(UNRUN_TESTS_PENDING_REL))?;
 
-    let journey_files = collect_journey_rel_paths(&repo_root, JOURNEYS_DIR_REL)?;
-    let redlist_files = collect_journey_rel_paths(&repo_root, REDLIST_DIR_REL)?;
+    let (journey_files, redlist_files) = match regressions {
+        Some(paths) => (paths, Vec::new()),
+        None => (
+            collect_journey_rel_paths(&repo_root, JOURNEYS_DIR_REL)?,
+            collect_journey_rel_paths(&repo_root, REDLIST_DIR_REL)?,
+        ),
+    };
 
     let runner_bin_override = options
         .runner_bin
@@ -1179,7 +1192,7 @@ fn resolve_repo_root(override_root: Option<&Path>) -> Result<PathBuf, String> {
         .map_err(|err| format!("failed to resolve repo root {}: {err}", raw.display()))
 }
 
-fn ensure_clean_working_tree(repo_root: &Path) -> Result<(), String> {
+pub(crate) fn ensure_clean_working_tree(repo_root: &Path) -> Result<(), String> {
     let status = run_git_raw(
         repo_root,
         &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -1193,7 +1206,7 @@ fn ensure_clean_working_tree(repo_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_git_trimmed(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git_trimmed(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let out = run_git_raw(repo_root, args)?;
     let trimmed = out.trim();
     if trimmed.is_empty() {
@@ -1202,7 +1215,7 @@ fn run_git_trimmed(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn run_git_raw(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git_raw(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)

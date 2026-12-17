@@ -826,6 +826,7 @@ exit 2\n",
     );
 
     fs::write(&mode_file, "p2_not_authenticated").expect("mode");
+    cache.invalidate_provider("agy");
     let status_unauth = cache.get_status(&root, false, true).await;
     assert!(!status_unauth.ready);
     let agy_unauth = status_unauth
@@ -838,6 +839,7 @@ exit 2\n",
     assert!(!agy_unauth.login_deferred_to_session);
 
     fs::write(&mode_file, "logged_out_json").expect("mode");
+    cache.invalidate_provider("agy");
     let status_json = cache.get_status(&root, false, true).await;
     let agy_json = status_json
         .checks
@@ -849,6 +851,7 @@ exit 2\n",
 
     for transient_mode in ["tls_auth_err", "forbidden_org", "transient_crash"] {
         fs::write(&mode_file, transient_mode).expect("mode");
+        cache.invalidate_provider("agy");
         let status_err = cache.get_status(&root, false, true).await;
         let agy_err = status_err
             .checks
@@ -1268,7 +1271,17 @@ exit 1\n",
         Some(AGY_USAGE_PROBE_CACHE_TTL),
     );
 
-    let s1 = setup_cache.get_status(&data_dir, false, false).await;
+    let cold = setup_cache.get_status(&data_dir, false, false).await;
+    assert_eq!(
+        cold.checks
+            .iter()
+            .find(|c| c.id == "agy")
+            .unwrap()
+            .logged_in,
+        None
+    );
+    assert!(!setup_hits.exists());
+    let s1 = setup_cache.get_status(&data_dir, false, true).await;
     let s2 = setup_cache.get_status(&data_dir, false, false).await;
     let s3 = setup_cache.get_status(&data_dir, false, false).await;
     for s in [&s1, &s2, &s3] {
@@ -1289,7 +1302,7 @@ exit 1\n",
             .expect("setup hits")
             .lines()
             .count(),
-        2
+        1
     );
 
     let _ = fs::remove_file(&acct_log);

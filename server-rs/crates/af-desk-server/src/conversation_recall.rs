@@ -405,6 +405,7 @@ pub fn map_db_error_to_recall_code(err: &DbError) -> &'static str {
         | DbError::InvalidInput { code, .. }
         | DbError::Gone { code, .. }
         | DbError::InsufficientStorage { code, .. } => code,
+        DbError::CapabilityUnavailable { .. } => CAPABILITY_UNAVAILABLE_CODE,
         _ => "database_error",
     }
 }

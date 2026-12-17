@@ -105,31 +105,42 @@ export function formatCombo(combo: string, options?: ComboFormatOptions): string
   return parts.join(mac ? "" : "+");
 }
 
-/** Does a keyboard event match a combo like `mod+shift+l`? */
-export function matchesCombo(
-  e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "code">,
-  combo: string,
-  options?: ComboFormatOptions,
-): boolean {
+type KeyEvent = Pick<
+  KeyboardEvent,
+  "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"
+> &
+  Partial<Pick<KeyboardEvent, "keyCode" | "isComposing" | "getModifierState">>;
+
+export function shortcutKey(e: Pick<KeyboardEvent, "key" | "code">) {
+  if (e.key === " ") return "space";
+  if (/^Key[A-Z]$/.test(e.code) && !/^[a-z]$/i.test(e.key)) return e.code.slice(3).toLowerCase();
+  if (/^Digit[0-9]$/.test(e.code) && !/^[0-9]$/.test(e.key)) return e.code.slice(5);
+  return e.key.toLowerCase();
+}
+
+export function matchesCombo(e: KeyEvent, combo: string, options?: ComboFormatOptions): boolean {
+  if (e.isComposing || e.keyCode === 229 || e.key === "Process" || e.getModifierState?.("AltGraph"))
+    return false;
   const mac = options?.mac ?? isMacPlatform();
   const parts = combo.toLowerCase().split("+");
-  const key = parts.at(-1) ?? "";
-  const modifiers = parts.slice(0, -1);
-  const wantMod = modifiers.includes("mod");
-  const wantCtrl = modifiers.includes("ctrl");
-  const wantShift = modifiers.includes("shift");
-  const wantAlt = modifiers.includes("alt");
-  const modPressed = mac ? e.metaKey : e.ctrlKey;
-  if (wantMod !== modPressed) return false;
-  if (wantCtrl && !e.ctrlKey) return false;
-  if (!wantMod && !wantCtrl && (e.ctrlKey || e.metaKey)) return false;
-  if (wantAlt !== e.altKey) return false;
-  if (key.length === 1 && !/[a-z0-9]/.test(key)) {
-    return e.key === key || (key === "\\" && e.code === "Backslash");
+  let key = parts.pop();
+  if (!key && combo.endsWith("+") && parts.pop() === "") key = "+";
+  if (!key) return false;
+  const mod = parts.includes("mod");
+  if (e.metaKey !== (mac && mod) || e.ctrlKey !== (parts.includes("ctrl") || (!mac && mod)))
+    return false;
+  if (e.altKey !== parts.includes("alt")) return false;
+  const shiftedSymbol =
+    e.shiftKey && !parts.includes("shift") && key === e.key && /^[^a-z0-9.,]$/.test(key);
+  if (e.shiftKey !== parts.includes("shift") && !shiftedSymbol) return false;
+  if (e.key.toLowerCase() === key) return true;
+  if (e.key === "Dead" && !e.altKey) return false;
+  if (!/^[!-~]$/.test(e.key)) {
+    if (key === "\\") return e.code === "Backslash";
+    if (key === "." && mod) return e.code === "Period";
+    if (key === "," && mod) return e.code === "Comma";
   }
-  if (wantShift !== e.shiftKey) return false;
-  if (/^[0-9]$/.test(key)) return e.code === `Digit${key}` || e.key === key;
-  return (e.key === " " ? "space" : e.key.toLowerCase()) === key;
+  return shortcutKey(e) === key;
 }
 
 export function shortcut(id: ShortcutId): Shortcut {
@@ -145,7 +156,7 @@ export function shortcut(id: ShortcutId): Shortcut {
  */
 export function leavesTypingAlone(combo: string): boolean {
   const parts = combo.toLowerCase().split("+");
-  if (parts.includes("mod") || parts.includes("alt")) return true;
+  if (parts.includes("mod") || parts.includes("ctrl") || parts.includes("alt")) return true;
   return /^f([1-9]|1[0-9]|2[0-4])$/.test(parts.at(-1) ?? "");
 }
 
