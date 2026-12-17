@@ -22,9 +22,11 @@ export function ComposerForm({ children, className, ...props }: ComponentProps<"
 }
 
 export function ComposerAttachButton({
+  text,
   "aria-label": label,
   ...props
 }: Pick<ComponentProps<"button">, "aria-label" | "disabled" | "onClick"> & {
+  text?: string;
   "data-testid"?: string;
 }) {
   const { t } = useI18n();
@@ -52,6 +54,7 @@ export function ComposerAttachButton({
             {...props}
           >
             <Plus aria-hidden="true" className="size-[var(--sz-icon-lg)]" />
+            {text && <span>{text}</span>}
           </Button>
         </TooltipTrigger>
         <TooltipContent side="top" align="start" sideOffset={offset}>

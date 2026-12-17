@@ -145,6 +145,8 @@ export interface StarterCopy {
   readonly actionKindReadOnly: string;
   readonly previousFailureBadge: string;
   readonly previousFailureAction: string;
+  readonly dismissFailure: string;
+  readonly loginFailure: string;
 }
 
 const KO_COPY: StarterCopy = {
@@ -267,7 +269,9 @@ const KO_COPY: StarterCopy = {
   actionKindGuide: "도움말",
   actionKindReadOnly: "읽기 전용",
   previousFailureBadge: "이전 작업 실패",
-  previousFailureAction: "대화 열기",
+  previousFailureAction: "이전 대화 열기",
+  dismissFailure: "이 추천 숨기기",
+  loginFailure: "로그인이 만료돼 작업이 멈췄어요",
 };
 
 const EN_COPY: StarterCopy = {
@@ -395,7 +399,9 @@ const EN_COPY: StarterCopy = {
   actionKindGuide: "Guide",
   actionKindReadOnly: "Read-only",
   previousFailureBadge: "Previous task failed",
-  previousFailureAction: "Open conversation",
+  previousFailureAction: "Open previous conversation",
+  dismissFailure: "Hide this suggestion",
+  loginFailure: "Work paused because your sign-in expired.",
 };
 
 export interface ProjectFailedSessionGuard {
@@ -464,12 +470,15 @@ export function isSessionDirectlyFailed(
   );
 }
 
-export function hasLatestTurnFailed(turns: readonly Turn[], rootThreadId?: string | null): boolean {
+export function latestFailedStarterTurn(
+  turns: readonly Turn[],
+  rootThreadId?: string | null,
+): Turn | undefined {
   const scoped =
     rootThreadId && rootThreadId.length > 0
       ? turns.filter((turn) => turn.threadId === rootThreadId)
       : turns;
-  if (scoped.length === 0) return false;
+  if (scoped.length === 0) return undefined;
   let latest = scoped[0];
   for (let i = 1; i < scoped.length; i += 1) {
     const candidate = scoped[i];
@@ -486,7 +495,7 @@ export function hasLatestTurnFailed(turns: readonly Turn[], rootThreadId?: strin
       latest = candidate;
     }
   }
-  return latest?.status === "failed";
+  return latest?.status === "failed" ? latest : undefined;
 }
 
 export function selectProjectFailedSession(

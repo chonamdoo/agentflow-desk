@@ -424,6 +424,41 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     );
   });
 
+  it("starts a focused PM conversation with the real project and only fills the draft", async () => {
+    const base = createMockClient();
+    const snap = await base.getSnapshot();
+    const project = snap.projects[0];
+    if (!project) throw new Error("expected mock project");
+    const send = vi.fn(base.orchestration.send);
+    const client = {
+      ...base,
+      orchestration: { ...base.orchestration, send },
+      getSnapshot: async () => ({
+        ...snap,
+        sessions: [],
+        roleSessions: { orchestrator: null, pms: {} },
+      }),
+    };
+    renderWithClient(<PmPage projectId={project.id} embedded focused />, client, {
+      withRouter: true,
+    });
+    expect((await screen.findByTestId("pm-project-context-pill")).textContent).toContain(
+      project.name,
+    );
+    const box = screen.getByRole("textbox", {
+      name: MESSAGES.ko["composer.messageAria"],
+    }) as HTMLTextAreaElement;
+    expect(box.placeholder).toBe(MESSAGES.ko["pm.start.placeholder"]);
+    const permission = screen.getByRole("button", { name: MESSAGES.ko["role.readonly"] });
+    fireEvent.click(permission);
+    expect(await screen.findByText(MESSAGES.ko["role.readonlyTip"])).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByText(MESSAGES.ko["role.readonlyTip"])).toBeNull());
+    fireEvent.click(screen.getByTestId("pm-starter-structure"));
+    expect(box.value).toBe(MESSAGES.ko["pm.start.structureDraft"]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("loads GitHub starter-issues, opens read-only detail, and blocks PM send when forSend=true revalidation fails while preserving draft", async () => {
     const base = createMockClient();
     const send = vi.fn(base.orchestration.send);

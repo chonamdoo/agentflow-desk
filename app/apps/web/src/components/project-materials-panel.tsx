@@ -82,6 +82,7 @@ export function ProjectMaterialsPanel({
   selectedMaterial,
   onSelectMaterial,
   testIdPrefix = "project-materials",
+  hideWhenEmpty = false,
 }: {
   readonly project: Project;
   readonly draftKey: string;
@@ -91,6 +92,7 @@ export function ProjectMaterialsPanel({
   readonly selectedMaterial: MaterialDraftRef | null;
   readonly onSelectMaterial: (material: MaterialDraftRef | null) => void;
   readonly testIdPrefix?: string;
+  readonly hideWhenEmpty?: boolean;
 }) {
   const client = useClient();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
@@ -308,6 +310,19 @@ export function ProjectMaterialsPanel({
     }
   };
 
+  if (
+    hideWhenEmpty &&
+    !queryText &&
+    shouldQuery &&
+    materialsQuery.isSuccess &&
+    !items.length &&
+    !canUndo &&
+    !selectedMaterial &&
+    !activePreview &&
+    !visiblePendingChoice &&
+    !activePreviewError
+  )
+    return null;
   const queryErrorReason = materialsQuery.isError
     ? classifyMaterialApiError(materialsQuery.error)
     : null;

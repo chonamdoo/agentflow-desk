@@ -23,13 +23,14 @@ import { createMockClient } from "@/lib/api/mock";
 import {
   canApplyUndoDraft,
   getStarterCopy,
-  hasLatestTurnFailed,
   isStarterIssuesAllowedForMaterial,
+  latestFailedStarterTurn,
   resolveStarterBlockKind,
   resolveStarterIssueNoticeKind,
   selectProjectFailedSession,
 } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
+import { PmPage } from "@/routes/pm";
 import {
   getDraft,
   newSessionDraftKey,
@@ -1035,7 +1036,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     await waitFor(() => expect(screen.queryByTestId("starter-last-failure-link")).toBeNull());
   });
 
-  it("detects failed latest turn on an idle real-server session via read-only snapshot probe and hides once a newer turn completes", async () => {
+  async function clientWithFailedTurn() {
     const { client, startSession } = createSpiedClient();
     const baseSnap = await client.getSnapshot();
     const templateSession = baseSnap.sessions[0];
@@ -1057,7 +1058,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       const snap = await baseGetSnapshot();
       return {
         ...snap,
-        sessions: [...snap.sessions, idleAfterFailedTurn],
+        sessions: [
+          ...snap.sessions.filter((item) => item.role !== "pm" || item.projectId !== LOCAL_PROJECT),
+          idleAfterFailedTurn,
+        ],
       };
     });
 
@@ -1096,7 +1100,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
                 status: "failed",
                 startedAt: "2026-12-14T15:59:00.000Z",
                 completedAt: "2026-12-14T16:00:00.000Z",
-                error: { code: "provider_error", message: "simulated fail" },
+                error: { code: "provider_error", message: "simulated fail\nextra diagnostic" },
                 rowId: 1,
               },
               {
@@ -1118,8 +1122,49 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
         return baseGetSessionSnapshot(sessionId, query);
       });
 
+    return { client, startSession, snapshotSpy };
+  }
+
+  it("keeps the failure when the snapshot has no thread metadata and restores focus with disabled suggestions", async () => {
+    const { client, snapshotSpy } = await clientWithFailedTurn();
+    const snapshot = await client.getSessionSnapshot("sess-local-idle-failed-turn");
+    snapshotSpy.mockResolvedValue({
+      ...snapshot,
+      session: { ...snapshot.session, rootThreadId: null },
+      threads: [],
+      turns: snapshot.turns.slice(0, 1),
+    });
+    renderWithClient(<PmPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    const guide = await screen.findByTestId("pm-d-guide");
+    const dismiss = await within(guide).findByRole("button", { name: "이 추천 숨기기" });
+    for (const button of within(guide).getByTestId("starter-grid").querySelectorAll("button")) {
+      button.disabled = true;
+    }
+    dismiss.focus();
+    fireEvent.click(dismiss);
+    expect(document.activeElement).toBe(guide);
+  });
+
+  it("shows the same failed root turn on the PM starter and dismisses it without sending", async () => {
+    const { client, startSession } = await clientWithFailedTurn();
+    renderWithClient(<PmPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    const guide = await screen.findByTestId("pm-d-guide");
+    const link = await within(guide).findByRole("link", { name: /이전 대화 열기/ });
+    expect(link.getAttribute("href")).toBe("/sessions/sess-local-idle-failed-turn");
+    expect(link.textContent).toContain("실서버 턴 실패 세션");
+    expect(link.textContent).toContain("simulated fail");
+    expect(link.textContent).not.toContain("extra diagnostic");
+    fireEvent.click(within(guide).getByRole("button", { name: "이 추천 숨기기" }));
+    expect(within(guide).queryByTestId("starter-last-failure-link")).toBeNull();
+    expect(document.activeElement).toBe(within(guide).getByTestId("pm-starter-writing"));
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("detects failed latest turn on an idle real-server session via read-only snapshot probe and hides once a newer turn completes", async () => {
+    const { client, startSession, snapshotSpy } = await clientWithFailedTurn();
+
     expect(
-      hasLatestTurnFailed([
+      latestFailedStarterTurn([
         {
           id: "t1",
           threadId: "th1",
@@ -1141,10 +1186,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
           rowId: 2,
         },
       ]),
-    ).toBe(false);
+    ).toBeUndefined();
 
     expect(
-      hasLatestTurnFailed(
+      latestFailedStarterTurn(
         [
           {
             id: "root-fail",
@@ -1169,10 +1214,10 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
         ],
         "th-root",
       ),
-    ).toBe(true);
+    ).toMatchObject({ status: "failed", threadId: "th-root" });
 
     expect(
-      hasLatestTurnFailed(
+      latestFailedStarterTurn(
         [
           {
             id: "root-ok",
@@ -1197,7 +1242,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
         ],
         "th-root",
       ),
-    ).toBe(false);
+    ).toBeUndefined();
 
     renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
     const link = await screen.findByTestId("starter-last-failure-link");

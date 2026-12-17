@@ -16,6 +16,7 @@ import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { useSession } from "@/lib/queries";
+import { ProjectPage } from "@/routes/project";
 import { SIDEBAR, useLayoutStore } from "@/stores/layout";
 
 const ACTIVE_SESSION = makeSession({
@@ -118,6 +119,75 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+describe("PM start shell", () => {
+  it.each([375, 1440])(
+    "switches between a new and active PM conversation at %ipx",
+    async (width) => {
+      setViewportWidth(width);
+      const base = createMockClient();
+      const snap = await base.getSnapshot();
+      const [empty, existing] = snap.projects.filter((p) => !p.archivedAt && !p.killSwitch);
+      if (!empty || !existing) throw new Error("expected two available projects");
+      const pm = { ...ACTIVE_SESSION, role: "pm" as const, projectId: existing.id };
+      const client = {
+        ...base,
+        getSnapshot: async () => ({
+          ...snap,
+          sessions: [pm],
+          roleSessions: { orchestrator: null, pms: { [existing.id]: pm.id } },
+        }),
+      };
+      const root = createRootRoute({ component: AppShell });
+      const route = createRoute({
+        getParentRoute: () => root,
+        path: "/projects/$projectId/pm",
+        component: function Pm() {
+          const { projectId } = route.useParams();
+          return <ProjectPage key={projectId} projectId={projectId} tab="chat" focusPm />;
+        },
+      });
+      const router = createRouter({
+        routeTree: root.addChildren([route]),
+        history: createMemoryHistory({ initialEntries: [`/projects/${empty.id}/pm`] }),
+        trailingSlash: "preserve",
+      });
+      render(
+        <ClientProvider client={client}>
+          <QueryClientProvider
+            client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+          >
+            <TooltipProvider>
+              <RouterProvider router={router} />
+            </TooltipProvider>
+          </QueryClientProvider>
+        </ClientProvider>,
+      );
+      expect(await screen.findByTestId("pm-starter-structure")).toBeTruthy();
+      const field = screen.getByRole("textbox", { name: "Message" });
+      expect(document.activeElement === field).toBe(width >= 768);
+      expect(screen.getByRole("link", { name: "Work panel" }).getAttribute("href")).toContain(
+        empty.id,
+      );
+      expect(Boolean(screen.queryByTestId("ambient-bar"))).toBe(width >= 768);
+      expect(screen.queryByTestId("ambient-footer")).toBeNull();
+      await act(async () => {
+        router.history.push(`/projects/${existing.id}/pm`);
+      });
+      await waitFor(() => expect(screen.queryByTestId("pm-starter-structure")).toBeNull());
+      expect(screen.queryByRole("link", { name: "Work panel" })).toBeNull();
+      expect(Boolean(screen.queryByTestId("ambient-footer"))).toBe(width >= 768);
+      await act(async () => {
+        router.history.push(`/projects/${empty.id}/pm/`);
+      });
+      expect(await screen.findByTestId("pm-starter-structure")).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Work panel" }).getAttribute("href")).toContain(
+        empty.id,
+      );
+      expect(screen.queryByTestId("ambient-footer")).toBeNull();
+    },
+  );
 });
 
 describe("AppShell right panel width clamping", () => {
