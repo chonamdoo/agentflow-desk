@@ -423,7 +423,7 @@ pub mod channels_ops {
 }
 
 pub mod workspace_content {
-    use super::{dim, space, thread_layout};
+    use super::{dim, settings_layout, space, thread_layout};
 
     pub const WIDE_HEADER_MIN: f32 = dim::legacy::D600;
     pub const REPORT_MAX: f32 = 1060.0;
@@ -435,11 +435,26 @@ pub mod workspace_content {
         pub inset: f32,
     }
 
-    pub const SETTINGS: Frame = Frame {
-        width: thread_layout::READING_MAX_WIDTH_PX,
-        top: space::legacy::PX34,
-        inset: space::S6U,
-    };
+    pub const RAIL: f32 = 272.0;
+    pub const SECTION_SPACE: f32 = space::S6U + space::S0_5U;
+    pub const SECTION_TOP: f32 = space::S5U + space::S0_5U;
+    pub const REPORT_HEADER_GAP: f32 = space::S4U + space::S0_5U;
+
+    pub fn settings(shared_header: bool) -> Frame {
+        if shared_header {
+            Frame {
+                width: thread_layout::READING_MAX_WIDTH_PX,
+                top: space::S7U + space::S0_5U,
+                inset: space::S6U,
+            }
+        } else {
+            Frame {
+                width: settings_layout::CARD_MAX_WIDTH_PX,
+                top: space::S6U,
+                inset: space::S6U,
+            }
+        }
+    }
 
     pub const REPORT: Frame = Frame {
         width: REPORT_MAX,
@@ -449,11 +464,11 @@ pub mod workspace_content {
 }
 
 pub mod settings_layout {
-    pub const NAVIGATION_WIDTH_PX: f32 = 272.0;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
 pub mod stored_page_layout {
+    pub const CALLOUT_INSET: f32 = super::space::S2_5U - super::border::HAIRLINE / 2.0;
     pub const GRID_MIN: f32 = 760.0;
     pub const TITLE_MIN_WIDTH: f32 = 200.0;
     pub const CHART_MAX_HEIGHT: f32 = 64.0;

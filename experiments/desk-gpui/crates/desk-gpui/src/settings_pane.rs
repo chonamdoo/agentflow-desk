@@ -3540,6 +3540,7 @@ impl SettingsPane {
     pub(crate) fn render_primary_roles(
         &self,
         palette: &'static ThemePalette,
+        spacious: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let roles = [
@@ -3554,7 +3555,7 @@ impl SettingsPane {
                 "프로젝트별 계획과 작업을 잇습니다.",
             ),
         ];
-        self.render_role_rows(palette, "역할별 기본 모델", roles, cx)
+        self.render_role_rows(palette, "역할별 기본 모델", roles, spacious, cx)
     }
 
     fn render_role_rows(
@@ -3562,15 +3563,18 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         title: &'static str,
         roles: impl IntoIterator<Item = (&'static str, &'static str, &'static str)>,
+        spacious: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut roles_card = div().flex().flex_col().w_full().gap(px(space::S3U)).child(
-            div()
-                .text_size(px(type_scale::BODY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(palette.selected_ink())
-                .child(title),
-        );
+        let mut roles_card = crate::ui_components::render_section_stack()
+            .when(spacious, |stack| stack.gap(px(space::S4U)))
+            .child(
+                div()
+                    .text_size(px(type_scale::BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.selected_ink())
+                    .child(title),
+            );
         for (role, label, help) in roles {
             let def = self.settings.providers.role_defaults(role);
             let prov_label = if def.provider == "auto" {
@@ -3618,7 +3622,11 @@ impl SettingsPane {
                 )
                 .border_b_1()
                 .border_color(rgba(palette.line))
-                .pb(px(space::S3U)),
+                .pb(px(if spacious {
+                    crate::theme::workspace_content::SECTION_SPACE
+                } else {
+                    space::S3U
+                })),
             );
         }
         roles_card
@@ -3637,6 +3645,7 @@ impl SettingsPane {
             palette,
             "코딩 세션과 자동 전환",
             [("agent", "코딩 에이전트", "새 코딩 세션의 기본값")],
+            false,
             cx,
         );
         let mut failover_toggles = div()

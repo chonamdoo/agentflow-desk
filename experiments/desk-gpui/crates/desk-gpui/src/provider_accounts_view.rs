@@ -2326,7 +2326,7 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = render_raised_settings_card(palette)
+    let mut providers_card = crate::ui_components::render_section_stack().flex_shrink_0().pt(px(crate::theme::workspace_content::SECTION_TOP))
         .child(
             div()
                 .flex()

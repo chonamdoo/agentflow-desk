@@ -314,6 +314,7 @@ impl BotsPane {
                     render_wrap_row_between()
                         .child(
                             render_fill_column_sm()
+                                .gap(px(space::S0_5U))
                                 .min_w(px(stored_page_layout::TITLE_MIN_WIDTH))
                                 .max_w_full()
                                 .child(
@@ -380,7 +381,7 @@ impl BotsPane {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(space::legacy::PX19))
+                        .gap(px(crate::theme::workspace_content::REPORT_HEADER_GAP))
                         .child(title)
                         .child(body),
                 )),
@@ -484,8 +485,9 @@ fn render_card(
                         .flex_col()
                         .flex_1()
                         .min_w(px(stored_page_layout::COLUMN_MIN_WIDTH))
-                        .gap(px(space::S1U))
-                        .p(px(space::S3U))
+                        .gap(px(space::S0_5U))
+                        .px(px(space::S3U))
+                        .py(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(rgb(p.s1))
                         .border_1()
@@ -511,7 +513,11 @@ fn render_card(
             div()
                 .rounded(px(radius::LG))
                 .bg(p.tint_bg(p.running))
-                .p(px(space::S3U))
+                .border(px(crate::theme::border::HAIRLINE))
+                .border_color(p.tint_border(p.running))
+                .px(px(space::S3U))
+                .py(px(stored_page_layout::CALLOUT_INSET))
+                .line_height(px(type_scale::LH_BODY))
                 .child(card.rows[0][0].clone()),
         ),
         "DataTable" => {
@@ -546,7 +552,7 @@ fn render_card(
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
-                    .p(px(space::S3U))
+                    .p(px(space::S4U))
                     .rounded(px(radius::MD))
                     .bg(rgb(p.s1))
                     .text_size(px(type_scale::UI))

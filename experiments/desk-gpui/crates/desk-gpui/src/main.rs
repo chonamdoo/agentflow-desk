@@ -15002,10 +15002,15 @@ impl DeskApp {
             if !visible {
                 0.
             } else if self.center_mode == CenterMode::Settings {
-                theme::settings_layout::NAVIGATION_WIDTH_PX
+                theme::workspace_content::RAIL
             } else {
                 rail_width(viewport)
             }
+        } else if self.show_sidebar
+            && self.center_mode == CenterMode::Bots
+            && viewport >= DESKTOP_RAIL_MIN
+        {
+            theme::workspace_content::RAIL
         } else if self.show_sidebar {
             SIDEBAR_WIDTH_PX
         } else {
@@ -18548,21 +18553,19 @@ impl DeskApp {
                             .text_size(px(type_scale::BODY))
                             .text_color(rgb(palette.fg2))
                             .pb(px(if shared_header {
-                                space::S7U
+                                theme::workspace_content::SECTION_SPACE
                             } else {
                                 space::S4U
                             }))
                             .child("기본 모델, 프로바이더와 계정 전환"),
                     )
-                    .child(
-                        self.settings_pane
-                            .update(cx, |pane, cx| pane.render_primary_roles(palette, cx))
-                            .when(shared_header, |roles| roles.gap(px(space::legacy::PX22))),
-                    )
+                    .child(self.settings_pane.update(cx, |pane, cx| {
+                        pane.render_primary_roles(palette, shared_header, cx)
+                    }))
                     .child(
                         div()
                             .pt(px(if shared_header {
-                                space::S7U
+                                theme::workspace_content::SECTION_TOP
                             } else {
                                 space::S3U
                             }))
@@ -19057,9 +19060,6 @@ impl DeskApp {
         });
 
         let mut settings_column = div()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
             .flex()
             .flex_col()
             .gap(px(space::S3_5U))
@@ -19292,20 +19292,10 @@ impl DeskApp {
             );
         }
 
-        let body_col = if shared_header {
-            ui_components::render_workspace_content(
-                theme::workspace_content::SETTINGS,
-                settings_column,
-            )
-        } else {
-            div()
-                .w_full()
-                .px(px(space::S6U))
-                .py(px(space::S6U))
-                .flex()
-                .justify_center()
-                .child(settings_column)
-        };
+        let body_col = ui_components::render_workspace_content(
+            theme::workspace_content::settings(shared_header),
+            settings_column,
+        );
 
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
@@ -25448,13 +25438,38 @@ mod tests {
     #[test]
     fn workspace_content_models_keep_navigation_when_the_toolbar_cannot_show_it() {
         let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
-        let rail = theme::settings_layout::NAVIGATION_WIDTH_PX;
+        let rail = theme::workspace_content::RAIL;
         let split = theme::workspace_content::WIDE_HEADER_MIN + rail;
         assert!(models.shares_workspace_header(split, rail));
         assert!(!models.shares_workspace_header(split - space::S1U, rail));
         assert!(!models.shares_workspace_header(split, 0.));
         assert!(!SettingsLink::current(SettingsPage::Usage).shares_workspace_header(split, rail));
         assert!(models.heading().contains(models.group));
+    }
+
+    #[test]
+    fn workspace_content_caps_settings_without_a_visible_navigation_rail() {
+        let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
+        let width = theme::workspace_content::WIDE_HEADER_MIN + theme::workspace_content::RAIL;
+        let frame = |page: &SettingsLink, rail| {
+            theme::workspace_content::settings(page.shares_workspace_header(width, rail))
+        };
+        assert_eq!(
+            frame(models, 0.).width,
+            theme::settings_layout::CARD_MAX_WIDTH_PX
+        );
+        assert_eq!(
+            frame(models, theme::workspace_content::RAIL).width,
+            theme::thread_layout::READING_MAX_WIDTH_PX
+        );
+        assert_eq!(
+            frame(
+                SettingsLink::current(SettingsPage::Usage),
+                theme::workspace_content::RAIL
+            )
+            .width,
+            theme::settings_layout::CARD_MAX_WIDTH_PX
+        );
     }
 
     #[test]

@@ -400,6 +400,7 @@ async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
     ));
     let columns = serde_json::json!([{"key":"state","label":"상태","dataType":"string"}]);
     let mut dashboard = body;
+    dashboard["title"] = serde_json::json!("배포 대시보드");
     dashboard["blocks"]
         .as_array_mut()
         .unwrap()
@@ -420,6 +421,8 @@ async fn stored_slides_round_trip_in_order_only_for_the_selected_bot() {
         panic!("missing updated dashboard")
     };
     assert!(updated.version > preview.version);
+    assert_eq!(updated.title, "배포 대시보드");
+    assert_eq!(updated.cards[1].title, "변경 결과");
     assert_eq!(updated.cards.len(), 2);
     assert_eq!(updated.cards[0].rows, preview.cards[0].rows);
     assert_eq!(updated.cards[1].kind, "DataTable");
