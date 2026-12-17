@@ -129,22 +129,17 @@ public struct EvidenceListView: View {
         } ?? allRuns
         let issues = projects?.state.issues.filter { $0.projectId == activeSelection } ?? []
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredProjects = trimmedQuery.isEmpty
-            ? projectItems
-            : projectItems.filter { project in
-                project.name.localizedCaseInsensitiveContains(trimmedQuery)
-                    || project.sessions.contains { $0.title.localizedCaseInsensitiveContains(trimmedQuery) }
-            }
+        let matches = WorkspaceMatches(projectItems, query: activeSelection == nil ? trimmedQuery : "")
         let totalSessionCount = projectItems.reduce(0) { $0 + $1.sessions.count }
 
         return VStack(spacing: 0) {
             if projectListWidth == nil || activeSelection == nil {
                 AgentFlowMobileHeader(
-                    title: selectedProject?.name ?? "프로젝트 목록",
+                    title: activeSelection == nil ? "프로젝트 목록" : "프로젝트",
                     leading: {
                         if activeSelection != nil || work {
                             AgentFlowCircleIconButton(
-                                systemName: "arrow.left",
+                                systemName: "chevron.left",
                                 accessibilityLabel: work ? "뒤로" : "전체 목록",
                                 accessibilityIdentifier: "project-detail-back"
                             ) {
@@ -162,8 +157,12 @@ public struct EvidenceListView: View {
                         }
                     },
                     trailing: {
-                        if onOpenSession != nil, projects != nil {
-                            AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "전체 검색") {
+                        if activeSelection != nil, projects != nil {
+                            AgentFlowCircleIconButton(systemName: "chevron.down", accessibilityLabel: "프로젝트 전환") {
+                                choosing = true
+                            }
+                        } else if onOpenSession != nil, projects != nil {
+                            AgentFlowCircleIconButton(systemName: "clock", accessibilityLabel: "대화 찾기") {
                                 searching = true
                             }
                             .keyboardShortcut("k")
@@ -194,6 +193,9 @@ public struct EvidenceListView: View {
                                     .foregroundStyle(palette.fg3)
                                 TextField("프로젝트 또는 대화 제목", text: $searchQuery)
                                     .font(AgentFlowFont.body)
+                                    .textFieldStyle(.plain)
+                                    .autocorrectionDisabled()
+                                    .accessibilityIdentifier("workspace-search")
                                     .foregroundStyle(palette.fg)
                                     .focused($searchFocused)
                                     .frame(minHeight: 44)
@@ -221,39 +223,21 @@ public struct EvidenceListView: View {
                             .onTapGesture { searchFocused = true }
                         }
 
-                        if projects != nil, activeSelection == nil || projectListWidth == nil {
-                            HStack(spacing: AgentFlowSpace.u3) {
-                                if activeSelection != nil {
-                                    Button { choosing = true } label: {
-                                        Text("프로젝트 전환")
-                                            .font(AgentFlowFont.ui.weight(.medium))
-                                            .foregroundStyle(palette.accent)
-                                            .frame(minHeight: 44)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                                } else if onOpenSession != nil {
-                                    Button { searching = true } label: {
-                                        HStack(spacing: AgentFlowSpace.u1) {
-                                            Text(totalSessionCount > 0 ? "대화 \(totalSessionCount)개에서 찾기" : "전체 검색")
-                                            Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                        }
-                                        .font(AgentFlowFont.ui.weight(.medium))
-                                        .foregroundStyle(palette.accent)
-                                        .frame(minHeight: 44)
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                        if projects != nil, onOpenSession != nil, activeSelection == nil {
+                            Button { searchFocused = false; searching = true } label: {
+                                HStack(spacing: AgentFlowSpace.u1) {
+                                    Text("대화 \(totalSessionCount)개에서 찾기")
+                                    Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                 }
-                                Spacer(minLength: 0)
+                                .font(AgentFlowFont.ui.weight(.medium))
+                                .foregroundStyle(palette.accent)
+                                .frame(minHeight: AgentFlowComponentSize.composerButton)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
                         }
 
-                        if (activeSelection == nil ? projectItems.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
+                        if (activeSelection == nil ? projectItems.isEmpty && trimmedQuery.isEmpty : selectedProject == nil) && visibleRuns.isEmpty {
                             EmptyStateCard(
                                 title: "등록된 프로젝트나 진행 중인 작업이 없습니다",
                                 detail: "프로젝트 선택에서 추가를 누르면 연결된 Desk의 저장소를 등록할 수 있습니다."
@@ -262,31 +246,41 @@ public struct EvidenceListView: View {
 
                         if activeSelection == nil, projects != nil {
                             if !trimmedQuery.isEmpty {
-                                if filteredProjects.isEmpty {
+                                if matches.projects.isEmpty && (onOpenSession == nil || matches.conversations.isEmpty) {
                                     EmptyStateCard(
-                                        title: "일치하는 프로젝트가 없습니다",
-                                        detail: "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요."
+                                        title: "검색 결과가 없습니다",
+                                        detail: "다른 프로젝트 이름이나 대화 제목으로 검색해 보세요.",
+                                        actionTitle: "검색어 지우기",
+                                        action: { searchQuery = ""; searchFocused = true }
                                     )
                                 } else {
-                                    projectRows("프로젝트 \(filteredProjects.count)개", filteredProjects, palette: palette)
+                                    projectRows("프로젝트 \(matches.projects.count)개", matches.projects, palette: palette)
+                                    if let onOpenSession, !matches.conversations.isEmpty {
+                                        WorkspaceConversationResults(matches: matches.conversations) { match in
+                                            searchFocused = false
+                                            onOpenSession(match.session, match.project)
+                                        }
+                                        .id(trimmedQuery)
+                                    }
                                 }
                             } else {
                                 let directory = ProjectDirectory(projectItems)
                                 projectRows("고정", directory.pinned, palette: palette)
-                                projectRows("프로젝트 \(directory.recent.count + directory.other.count)개", directory.recent + directory.other, palette: palette)
+                                projectRows("최근", directory.recent, palette: palette)
+                                projectRows("프로젝트 \(directory.other.count)개", directory.other, palette: palette)
                             }
                         }
                         if let project = selectedProject {
                             let projectRuns = page == .tasks ? visibleRuns.filter { $0.projectId == project.id } : []
                             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                                SectionHeading(text: project.name)
-                                if !project.path.isEmpty {
-                                    Text(project.path)
-                                        .font(AgentFlowFont.monoXxs)
-                                        .foregroundStyle(palette.fg4)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
+                                Label(project.githubRepository?.split(separator: "/").first.map(String.init) ?? "미확인", systemImage: "book.closed")
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg3)
+                                Text(project.name)
+                                    .font(AgentFlowFont.h2)
+                                    .foregroundStyle(palette.fg)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityAddTraits(.isHeader)
                                 if let projects {
                                     ProjectWorkspace(
                                         project: project,
@@ -298,6 +292,13 @@ public struct EvidenceListView: View {
                                         page: $page
                                     )
                                     .id(project.id)
+                                }
+                                if page == .overview, onOpenSession != nil, projectListWidth == nil {
+                                    Button("대화 찾기") { searching = true }
+                                        .font(AgentFlowFont.ui.weight(.medium))
+                                        .foregroundStyle(palette.accent)
+                                        .keyboardShortcut("k")
+                                        .frame(minHeight: AgentFlowComponentSize.composerButton)
                                 }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
@@ -398,6 +399,7 @@ public struct EvidenceListView: View {
                 .padding(.top, AgentFlowSpace.u1)
                 .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
             }
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 board.send(.load)
                 projects?.send(.load)
@@ -439,7 +441,8 @@ public struct EvidenceListView: View {
                                 Text(project.name)
                                     .font(AgentFlowFont.ui.weight(.semibold))
                                     .foregroundStyle(palette.fg)
-                                    .lineLimit(1)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Text(
                                     project.needsYouCount > 0
                                         ? "대화 \(project.sessions.count)개 · 확인 필요 \(project.needsYouCount)개"
@@ -450,9 +453,16 @@ public struct EvidenceListView: View {
                                 .lineLimit(1)
                             }
                             Spacer(minLength: 0)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                                .foregroundStyle(palette.fg4)
+                            if selected {
+                                Text("선택됨").font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.tileFg)
+                                    .padding(AgentFlowSpace.u2)
+                                    .background(palette.tileBg, in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                            } else {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
+                                    .foregroundStyle(palette.fg4)
+                            }
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
                         .padding(.vertical, AgentFlowSpace.u3)
@@ -460,7 +470,6 @@ public struct EvidenceListView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(TactileCardButtonStyle())
-                    .background(selected ? palette.tileBg : Color.clear)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("workspace-project-\(project.id)")
                 }
@@ -495,6 +504,31 @@ public struct EvidenceListView: View {
             .agentFlowCard()
         }
         .buttonStyle(TactileCardButtonStyle())
+    }
+}
+
+private struct WorkspaceConversationResults: View {
+    let matches: [WorkspaceMatches.Conversation]
+    let open: (WorkspaceMatches.Conversation) -> Void
+    private static let batchSize = 40
+    @State private var limit = batchSize
+
+    var body: some View {
+        SectionHeading(text: "대화 \(matches.count)개")
+        AgentFlowGroupedBox {
+            ForEach(matches.prefix(limit)) { match in
+                if match.id != matches.first?.id { AgentFlowGroupedRowDivider() }
+                Button { open(match) } label: {
+                    NavRowLabel(title: match.session.title, subtitle: match.project.name)
+                        .multilineTextAlignment(.leading)
+                }
+                .buttonStyle(TactileCardButtonStyle())
+            }
+        }
+        if matches.count > limit {
+            Button("\(min(Self.batchSize, matches.count - limit))개 더 보기") { limit += Self.batchSize }
+                .frame(minHeight: AgentFlowComponentSize.composerButton)
+        }
     }
 }
 

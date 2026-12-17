@@ -148,6 +148,42 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertEqual(ProjectDirectory.matches(projects, query: "").last?.id, "p100")
     }
 
+    func testProjectSearchMatchesTermsInProjectAndConversationWithoutCrossingOwners() {
+        let first = ProjectSummary(
+            id: "a", name: "결제 API", path: "/a", activeSessions: 0, needsYouCount: 0, cardState: .idle,
+            sessions: [
+                ProjectSessionSummary(id: "same", projectId: "a", title: "정산 점검", status: "done"),
+                ProjectSessionSummary(id: "old", projectId: "a", title: "정산", status: "archived"),
+                ProjectSessionSummary(id: "stale", projectId: "b", title: "정산", status: "done")
+            ]
+        )
+        let second = ProjectSummary(
+            id: "b", name: "배포", path: "/b", activeSessions: 0, needsYouCount: 0, cardState: .idle,
+            sessions: [ProjectSessionSummary(id: "same", projectId: "b", title: "정산", status: "done")]
+        )
+        let directory = [first, second]
+        let combined = WorkspaceMatches(directory, query: "  정산  api ")
+        XCTAssertTrue(combined.projects.isEmpty)
+        XCTAssertEqual(combined.conversations.map(\.project.id), ["a"])
+        let exact = WorkspaceMatches(directory, query: "정산")
+        XCTAssertEqual(exact.conversations.map(\.project.id), ["b"])
+        XCTAssertEqual(Set(WorkspaceMatches(directory, query: "정").conversations.map(\.id)).count, 2)
+        XCTAssertEqual(WorkspaceMatches(directory, query: "api 결제").projects.map(\.id), ["a"])
+        XCTAssertTrue(WorkspaceMatches(directory, query: "   ").conversations.isEmpty)
+    }
+
+    func testAssignedBotRequiresActivePmOnThisProjectAndKeepsAllManagementRoutes() {
+        let target = project(1)
+        let pm = ProjectSessionSummary(id: "manager", projectId: target.id, title: "담당", status: "done", role: "pm")
+        XCTAssertEqual(target.visibleManager(fallback: pm), pm)
+        XCTAssertNil(project(2).visibleManager(fallback: pm))
+        XCTAssertNil(target.visibleManager(fallback: ProjectSessionSummary(id: "a", projectId: target.id, title: "PM", status: "done")))
+        XCTAssertNil(target.visibleManager(fallback: ProjectSessionSummary(id: "b", projectId: target.id, title: "보관", status: "archived", role: "pm")))
+        XCTAssertEqual(ProjectPage.tabs, [.overview, .tasks, .pm])
+        XCTAssertEqual(Set(ProjectPage.tabs + ProjectPage.tools), Set(ProjectPage.allCases))
+        XCTAssertTrue(ProjectPage.tools.allSatisfy { $0.tab == .overview })
+    }
+
     func testPinnedRecentAndArchivedFromServerDoNotOverlap() throws {
         let data = Data(#"""
         {"projects":[{"id":"x","name":"보관","path":"/x","archivedAt":"2026-12-12"},{"id":"a","name":"고정","path":"/a","pinned":true},{"id":"b","name":"일반","path":"/b"},{"id":"c","name":"최근","path":"/c"}],"sessions":[{"id":"s0","projectId":"b","title":"삭제됨","archivedAt":"2026-12-12"},{"id":"s1","projectId":"c","title":"결제","updatedAt":"2026-12-12T00:00:00Z"}]}
