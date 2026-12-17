@@ -653,6 +653,22 @@ async fn manual_agy_setup_reuses_host_windows_without_another_cli_call() {
         );
         let (st, limits) = http_req(port, Method::GET, usage, None).await;
         assert_eq!(st, StatusCode::OK);
+        let entries = limits["summary"]["entries"].as_array().expect("entries");
+        let host = entries
+            .iter()
+            .find(|e| e["accountId"] == "default:agy")
+            .expect("host");
+        assert_eq!(host["source"], "host");
+        assert_eq!(host["remainingPercent"], 0);
+        for id in ["isolated-a", "isolated-b"] {
+            let row = entries
+                .iter()
+                .find(|e| e["accountId"] == id)
+                .expect("account");
+            assert_eq!(row["source"], "account");
+            assert_eq!(row["state"], "unknown");
+            assert!(row["remainingPercent"].is_null());
+        }
         let rows = limits["windows"].as_array().expect("windows");
         assert_eq!(rows.len(), 2, "{limits}");
         assert!(
