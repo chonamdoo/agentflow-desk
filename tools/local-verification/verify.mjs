@@ -317,7 +317,7 @@ async function main(args) {
   const cfg = read(join(binDir,'config.json'))
   check(realpathSync(git('rev-parse','--git-common-dir'))===cfg.common,'different_checkout')
   assertOrigin(cfg.repo)
-  if (args[0]==='metrics') return (await import('./metrics.mjs')).metrics(binDir,read(join(evidence(cfg.project),'policy.json')).key,args.slice(1))
+  if (args[0]==='metrics') return (await import('./metrics.mjs')).metrics(binDir,read(join(evidence(cfg.project),'policy.json')).key,args.slice(1),{authentic,save,seal})
   const checkOnly = args[0]==='check'
   if (checkOnly) args.shift()
   const number = Number(args[0])

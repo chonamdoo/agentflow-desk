@@ -1,4 +1,9 @@
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { observation, summarize } from './metrics.mjs'
 
@@ -46,4 +51,21 @@ test('only identical confirmed issue and regression pairs across distinct PRs qu
   assert.deepEqual(stats.candidates,[{pair:'123/r10',distinctPRs:2},{pair:'123/r11',distinctPRs:2}])
   assert.deepEqual(stats.recurrence,{count:1,denominator:3,rate:1/3})
   assert.deepEqual(stats.inRecurringGroup,{count:2,denominator:3,rate:2/3})
+})
+
+test('installed command loads metrics with an empty history',t=>{
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'af-metrics-')))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const options={cwd:home,encoding:'utf8',env:{HOME:home,PATH:process.env.PATH},timeout:10000}
+  execFileSync('git',['init','-q'],options)
+  execFileSync('git',['remote','add','origin','https://github.com/example/project.git'],options)
+  for (const file of ['verify.mjs','metrics.mjs'])
+    copyFileSync(new URL(file,import.meta.url),join(home,file))
+  const project='fixture'
+  const dir=join(home,'.agentflow-desk','verified-projects',createHash('sha256').update(project).digest('hex'))
+  mkdirSync(dir,{recursive:true})
+  writeFileSync(join(dir,'policy.json'),JSON.stringify({key:'unused'}))
+  writeFileSync(join(home,'config.json'),JSON.stringify({project,common:join(home,'.git'),repo:'example/project'}))
+  const raw=execFileSync(process.execPath,['verify.mjs','metrics'],options)
+  assert.deepEqual(JSON.parse(raw),summarize([]))
 })

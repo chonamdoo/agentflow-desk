@@ -1,6 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { authentic, save, seal } from './verify.mjs'
 
 const reasons = new Set(['approval','redirect','choice','recovery'])
 const read = path => JSON.parse(readFileSync(path,'utf8'))
@@ -68,7 +67,7 @@ export function summarize(records) {
   }
 }
 
-export function metrics(dir,key,args) {
+export function metrics(dir,key,args,{authentic,save,seal}) {
   function signed(path,number) {
     const envelope=read(path)
     if (!authentic(envelope,key)) throw new Error('invalid_history_signature')
