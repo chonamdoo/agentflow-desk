@@ -5678,9 +5678,9 @@ function mountMobileConversation(kind,platform,screenId){
  }
  const styles=create('style')
  styles.textContent=`
- .af-handheld .setnav .setindex h2{display:flex;align-items:center;justify-content:space-between;gap:var(--af-s2u)}
- .af-handheld .setnav .setindex h2 .exitHub{display:inline-flex;justify-content:center;align-items:center;width:var(--mh-hit);height:var(--mh-hit)!important;min-height:var(--mh-hit)!important;max-height:var(--mh-hit)!important;padding:0;border:0;border-radius:var(--af-r_pill);color:var(--mh-text)}
- .af-handheld .setnav .setindex h2 .exitHub svg{width:var(--af-icon_lg);height:var(--af-icon_lg)}
+ .af-handheld .setnav .setindex .mh-settings-head{display:flex;align-items:center;justify-content:space-between;gap:var(--af-s2u)}
+ .af-handheld .setnav .setindex .mh-settings-head .mh-settings-close{display:inline-flex;justify-content:center;align-items:center;width:var(--mh-hit);height:var(--mh-hit);min-height:var(--mh-hit);max-height:var(--mh-hit);padding:0;border:0;border-radius:var(--af-r_pill);color:var(--mh-text)}
+ .af-handheld .setnav .setindex .mh-settings-head .mh-settings-close svg{width:var(--af-icon_lg);height:var(--af-icon_lg)}
 
  @layer mobileFlow{
  .af-handheld .aq-overview .aq-unit button.mh-brief{display:grid!important;grid-template-columns:minmax(0,1fr) auto 16px!important;gap:8px!important;min-height:var(--mh-hit)!important;padding:10px 12px!important;align-items:center!important}
@@ -6100,7 +6100,10 @@ function mountMobileConversation(kind,platform,screenId){
    exit.removeAttribute('data-edge')
    exit.setAttribute('aria-label','설정 닫기')
    exit.innerHTML=glyph('M6 6l12 12M18 6 6 18')
-   title.append(exit)
+   const head=create('div','mh-settings-head')
+   title.before(head)
+   exit.classList.replace('exitHub','mh-settings-close')
+   head.append(title,exit)
   }
   mobileTabs()
   accountRows()
@@ -6668,7 +6671,7 @@ if(location.hash==='#models'){rvView='models';change(3)}
 else change(0,initial?.id||'setup-boot')
 rvLoad()
 function showMobileFlow(){
- const flowCSS="*{box-sizing:border-box} .page{color:var(--af-fg);background:var(--af-bg);font:500 var(--af-type_ui)/1.55 -apple-system,BlinkMacSystemFont,\"Apple SD Gothic Neo\",sans-serif;letter-spacing:-.025em;min-height:100dvh;--g:var(--af-s4u,16px);--gap:var(--af-s2u,8px);--round:var(--af-r_lg,16px);--tap:var(--mh-hit);--deviceW:362px;--deviceH:672px;--pad:22px;--deviceR:36px}\nbutton,.bar,.head,.tools,.head>div,.actions,.value,.status,nav,.row{display:flex;align-items:center;gap:var(--gap)}button{font:inherit;letter-spacing:inherit;cursor:pointer;color:inherit;min-height:var(--tap);justify-content:center;border:0;background:transparent;border-radius:var(--af-r_md,12px);padding:0 12px;font-weight:600}button:hover{background:var(--af-s2)}button[aria-pressed=true]{background:var(--af-selected);color:var(--af-selectedInk)}button:disabled{opacity:.44;cursor:default}button:focus-visible{outline:2px solid var(--af-brand)}button[title]{width:var(--tap);padding:0}svg{flex:none;width:20px;height:20px}img{width:34px;height:34px}.head,.status,.value,.bar,nav{justify-content:space-between}.head{padding:12px 4vw;border-bottom:1px solid var(--af-stroke);background:var(--af-s1);flex-wrap:wrap}.head>div:first-child{font-size:21px;font-weight:780;letter-spacing:-.05em}.tools{font-size:var(--af-type_ui);flex-wrap:wrap}.layout{margin:auto;padding:28px 4vw;max-width:1040px;display:grid;grid-template-columns:minmax(0,1fr) var(--deviceW);align-items:center;gap:8vw}.wide{--deviceW:584px;max-width:1220px;gap:5vw}.phone{display:flex;flex-direction:column;border-radius:var(--deviceR);background:var(--af-s1);box-shadow:0 15px 52px var(--af-stroke);border:1px solid var(--af-line2);overflow:hidden;height:var(--deviceH);isolation:isolate;text-align:left}.body{position:relative;display:flex;flex-direction:column;flex:1;min-height:0}.status{font-size:var(--af-type_xs2);font-weight:700;padding:10px var(--pad) 2px}.status span{font-size:10px}.safe{display:grid;place-items:center;height:26px}.safe i{width:34%;height:4px;background:var(--af-fg);border-radius:9px}.android .safe i{width:26%;height:3px}.android .body>.bar{justify-content:space-between}.android .bar button[data-id=back]{padding-inline:4px}.bar>strong:first-child{padding-left:var(--g)}.android .bar strong{flex:1}.bar{min-height:56px;padding:0 var(--gap);border-bottom:1px solid var(--af-stroke)}.bar strong{font-size:var(--af-type_body)}.bar b{width:var(--tap)}.bar button{color:var(--af-fg2)}section{padding:var(--pad);flex:1;overflow:auto}.list{margin-top:var(--g);border:1px solid var(--af-stroke);border-radius:var(--round);padding:0 14px}.row,.value{width:100%;min-height:62px;text-align:left;padding:10px 0}.row span{flex:1}.row svg:first-child{color:var(--af-brand)}.row svg:last-child{color:var(--af-fg3);width:16px}.list>*+*{border-top:1px solid var(--af-stroke);border-radius:0}.pad{flex:1}nav{padding:4px;margin:0 12px;border:1px solid var(--af-stroke);border-radius:42px;background:var(--af-s2)}nav button{flex:1;flex-direction:column;gap:2px;border-radius:32px;font-size:var(--af-type_xs3);min-height:50px}nav button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--af-brand)}.mask{position:absolute;inset:0;display:flex;flex-direction:row-reverse;background:var(--af-scrim)}.mask>button{flex:1}.mask aside{display:flex;flex-direction:column;width:min(84%,330px);background:var(--af-bg);padding:0 var(--g);border-radius:0 var(--pad) var(--pad) 0;overflow:auto}.mask .bar{padding:0}.mask .row{min-height:52px}h1,h2,p{margin:0}h1{font-size:clamp(30px,3.5vw,42px);line-height:1.25;letter-spacing:-.055em;margin:10px 0 16px}h2{font-size:23px;margin:0 0 9px;letter-spacing:-.045em}small,p,.trace{color:var(--af-fg3)}small{display:block;font-size:var(--af-type_xs2);font-weight:500}article>small{font-weight:700;color:var(--af-brand)}p{line-height:1.75;word-break:keep-all}.path{display:grid;gap:var(--gap);margin:24px 0}.path button{justify-content:start;border:1px solid var(--af-stroke);min-height:53px;padding-left:var(--g);gap:14px}.path button[aria-pressed=true]{border-color:var(--af-brand)}.guide p{font-size:var(--af-type_ui);margin:4px 0 14px}section p{font-size:var(--af-type_ui);margin-top:var(--g)}.trace{text-align:center;font-weight:600;margin-top:15px;font-size:var(--af-type_xs2)}.actions{justify-content:center;font-size:var(--af-type_ui)}.actions button{padding:0 6px}@media(max-width:920px){.layout,.wide{grid-template-columns:1fr;max-width:640px;gap:24px}.phone{width:min(100%,var(--deviceW));margin:auto}.path{grid-template-columns:1fr 1fr;margin:var(--g) 0}.path button{font-size:var(--af-type_xs2);padding:5px;gap:4px;justify-content:center}.guide{display:none}.head{padding:10px}.tools{gap:1px}.tools button{padding:0 6px;font-size:var(--af-type_xs2)}.layout{padding:18px 10px}.page{--pad:16px;--deviceH:610px}.head>div:first-child{display:none}.path svg{display:none}}"
+ const flowCSS="*{box-sizing:border-box} .page{color:var(--af-fg);background:var(--af-bg);font:500 var(--af-type_ui)/1.55 -apple-system,BlinkMacSystemFont,\"Apple SD Gothic Neo\",sans-serif;letter-spacing:-.025em;min-height:100dvh;--g:var(--af-s4u,16px);--gap:var(--af-s2u,8px);--round:var(--af-r_lg,16px);--tap:var(--mh-hit);--deviceW:362px;--deviceH:672px;--pad:22px;--deviceR:36px}\nbutton,.bar,.head,.tools,.head>div,.actions,.value,.status,nav,.row{display:flex;align-items:center;gap:var(--gap)}button{font:inherit;letter-spacing:inherit;cursor:pointer;color:inherit;min-height:var(--tap);justify-content:center;border:0;background:transparent;border-radius:var(--af-r_md,12px);padding:0 12px;font-weight:600}button:hover{background:var(--af-s2)}button[aria-pressed=true]{background:var(--af-selected);color:var(--af-selectedInk)}button:disabled{opacity:.44;cursor:default}button:focus-visible{outline:2px solid var(--af-brand)}button[title]{width:var(--tap);padding:0}svg{flex:none;width:20px;height:20px}img{width:34px;height:34px}.head,.status,.value,.bar,nav{justify-content:space-between}.head{padding:12px 4vw;border-bottom:1px solid var(--af-stroke);background:var(--af-s1);flex-wrap:wrap}.head>div:first-child{font-size:var(--af-type_h2);font-weight:bold;letter-spacing:-.05em}.tools{font-size:var(--af-type_ui);flex-wrap:wrap}.layout{margin:auto;padding:28px 4vw;max-width:1040px;display:grid;grid-template-columns:minmax(0,1fr) var(--deviceW);align-items:center;gap:8vw}.wide{--deviceW:584px;max-width:1220px;gap:5vw}.phone{display:flex;flex-direction:column;border-radius:var(--deviceR);background:var(--af-s1);box-shadow:0 15px 52px var(--af-stroke);border:1px solid var(--af-line2);overflow:hidden;height:var(--deviceH);isolation:isolate;text-align:left}.body{position:relative;display:flex;flex-direction:column;flex:1;min-height:0}.status{font-size:var(--af-type_xs2);font-weight:700;padding:10px var(--pad) 2px}.status span{font-size:var(--af-type_xs3)}.safe{display:grid;place-items:center;height:26px}.safe i{width:34%;height:4px;background:var(--af-fg);border-radius:var(--af-r_xs)}.android .safe i{width:26%;height:3px}.android .body>.bar{justify-content:space-between}.android .bar button[data-id=back]{padding-inline:4px}.bar>strong:first-child{padding-left:var(--g)}.android .bar strong{flex:1}.bar{min-height:56px;padding:0 var(--gap);border-bottom:1px solid var(--af-stroke)}.bar strong{font-size:var(--af-type_body)}.bar b{width:var(--tap)}.bar button{color:var(--af-fg2)}section{padding:var(--pad);flex:1;overflow:auto}.list{margin-top:var(--g);border:1px solid var(--af-stroke);border-radius:var(--round);padding:0 14px}.row,.value{width:100%;min-height:62px;text-align:left;padding:10px 0}.row span{flex:1}.row svg:first-child{color:var(--af-brand)}.row svg:last-child{color:var(--af-fg3);width:16px}.list>*+*{border-top:1px solid var(--af-stroke);border-radius:0}.pad{flex:1}nav{padding:4px;margin:0 12px;border:1px solid var(--af-stroke);border-radius:var(--af-r_pill);background:var(--af-s2)}nav button{flex:1;flex-direction:column;gap:2px;border-radius:var(--af-r_xxl);font-size:var(--af-type_xs3);min-height:50px}nav button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--af-brand)}.mask{position:absolute;inset:0;display:flex;flex-direction:row-reverse;background:var(--af-scrim)}.mask>button{flex:1}.mask aside{display:flex;flex-direction:column;width:min(84%,330px);background:var(--af-bg);padding:0 var(--g);border-radius:0 var(--pad) var(--pad) 0;overflow:auto}.mask .bar{padding:0}.mask .row{min-height:52px}h1,h2,p{margin:0}h1{font-size:var(--af-type_hero);line-height:1.25;letter-spacing:-.055em;margin:10px 0 16px}h2{font-size:var(--af-type_h2);margin:0 0 9px;letter-spacing:-.045em}small,p,.trace{color:var(--af-fg3)}small{display:block;font-size:var(--af-type_xs2);font-weight:500}article>small{font-weight:700;color:var(--af-brand)}p{line-height:1.75;word-break:keep-all}.path{display:grid;gap:var(--gap);margin:24px 0}.path button{justify-content:start;border:1px solid var(--af-stroke);min-height:53px;padding-left:var(--g);gap:14px}.path button[aria-pressed=true]{border-color:var(--af-brand)}.guide p{font-size:var(--af-type_ui);margin:4px 0 14px}section p{font-size:var(--af-type_ui);margin-top:var(--g)}.trace{text-align:center;font-weight:600;margin-top:15px;font-size:var(--af-type_xs2)}.actions{justify-content:center;font-size:var(--af-type_ui)}.actions button{padding:0 6px}@media(max-width:920px){.layout,.wide{grid-template-columns:1fr;max-width:640px;gap:24px}.phone{width:min(100%,var(--deviceW));margin:auto}.path{grid-template-columns:1fr 1fr;margin:var(--g) 0}.path button{font-size:var(--af-type_xs2);padding:5px;gap:4px;justify-content:center}.guide{display:none}.head{padding:10px}.tools{gap:1px}.tools button{padding:0 6px;font-size:var(--af-type_xs2)}.layout{padding:18px 10px}.page{--pad:16px;--deviceH:610px}.head>div:first-child{display:none}.path svg{display:none}}"
  const host=document.createElement('dialog')
  host.setAttribute('aria-label','모바일 화면 이동 시안')
  document.body.append(host)
@@ -6682,7 +6685,7 @@ function showMobileFlow(){
  const preferences=['모델과 계정','알림과 음성','단축키','연결과 채널']
  const saved=[0,0,0,0]
  const glyph=name=>ic(name,20)
- const button=(id,title,icon,on=false)=>'<button type="button" data-id="'+id+'" aria-pressed="'+on+'">'+(icon?glyph(icon):'')+title+'</button>'
+ const button=(id,title,icon,on=null)=>'<button type="button" data-id="'+id+'"'+(on===null?'':' aria-pressed="'+on+'"')+'>'+(icon?glyph(icon):'')+title+'</button>'
  const control=(id,title,icon)=>'<button type="button" data-id="'+id+'" aria-label="'+title+'" title="'+title+'">'+glyph(icon)+'</button>'
  const closeAll=()=>{stack=[];drawer=false}
  const back=()=>{if(drawer)drawer=false;else stack.pop()}
@@ -6694,9 +6697,9 @@ function showMobileFlow(){
  const rootScreen='<div class="bar">'+control('drawer','메뉴 열기','menu')+'<strong>AgentFlow</strong>'+control('settings','설정 열기','settingsFlow')+'</div><section><h2>'+['무엇을 도와드릴까요?','확인이 필요한 작업','프로젝트','내 봇과 그룹'][active]+'</h2><small>'+['작업을 선택하거나 새 대화를 시작하세요.','검토할 항목 3개','최근 사용한 프로젝트','함께 작업할 봇을 선택하세요.'][active]+'</small><div class="list">'+rows[active].map((r,i)=>row('item'+i,r,icons[active],i===saved[active]?'최근 선택':'')).join('')+'</div></section><nav aria-label="기본 탭">'+visible.map((t,i)=>button('tab'+i,t,icons[i],active===i)).join('')+'</nav>'
  const parent=stack.at(-2)||tabs[active]
  const header='<div class="bar">'+(list&&stack.length===1?'<strong>설정</strong>':'<button data-id="back" aria-label="'+parent+' 화면으로 돌아가기">'+glyph('prev')+parent+'</button>')+control('close','전체 화면 닫기','close')+'</div>'
- const details=list?'<div class="list">'+preferences.map((p,i)=>row('pref'+i,p,['cube','bell','input','nav'][i])).join('')+'</div>':pref?
+ const details=top==='내 봇과 그룹'?'<div class="list">'+rows[3].map((label,i)=>row('botRow'+i,label,'bot')).join('')+'</div>':list?'<div class="list">'+preferences.map((p,i)=>row('pref'+i,p,['cube','bell','input','nav'][i])).join('')+'</div>':pref?
  '<small>'+['역할별 기본 모델','알림','대화','연결 상태'][preferences.indexOf(top)]+'</small><div class="list">'+[['총괄','프로젝트 매니저','계정 관리'],['새 메시지','승인 요청'],['보내기','줄 바꿈'],['연결된 기기','채널']][preferences.indexOf(top)].map((t,i)=>'<div class="value">'+t+'<small>'+[['기본 모델','기본 모델','2개'],['켜짐','켜짐'],['Enter','Shift + Enter'],['1대','2개']][preferences.indexOf(top)][i]+'</small></div>').join('')+'</div>':'<small>'+tabs[active]+'에서 열었습니다.</small><div class="list">'+row('settings','설정','settingsFlow')+'</div>'
- const covering=header+'<section>'+(list?'<small>개인 설정</small>':'<h2>'+top+'</h2>')+details+'</section>'
+ const covering=header+'<section>'+(list?(stack.length>1?'<h2>설정</h2>':'')+'<small>개인 설정</small>':'<h2>'+top+'</h2>')+details+'</section>'
  const menu='<div class="mask"><button aria-label="메뉴 닫기" data-id="dismiss"></button><aside><div class="bar"><strong>AgentFlow</strong>'+control('dismiss','닫기','close')+'</div>'+visible.map((t,i)=>row('tab'+i,t,icons[i])).join('')+(!tablet?row('bots','내 봇과 그룹','bot'):'')+'<div class="pad"></div>'+row('settings','설정','settingsFlow')+'</aside></div>'
  const home=tabs[active]
  ui.innerHTML='<style>:host{'+afVariables(tokens)+';--mh-hit:'+(os==='Android'?'48px':'44px')+'}'+flowCSS+'</style><div class="page"><div class="head"><div><img src="'+logoImage()+'" alt="">AgentFlow</div><div class="tools">'+platforms.map(p=>button(p,p,'',p===os)).join('')+button('phone','휴대폰','',!tablet)+button('tablet','태블릿','',tablet)+control('theme','테마 변경',dark?'sun':'moon')+control('exit','시안 목록','close')+'</div></div><div class="layout '+(tablet?'wide':'')+'"><article><small>모바일 내비게이션　/　시안</small><h1>탭과 전체 화면</h1><p>탭으로 작업 공간을 바꾸고, 설정은 그 위에 엽니다. 아래 단계나 기기 화면을 눌러 이동해 보세요.</p><div class="path">'+
@@ -6705,8 +6708,14 @@ function showMobileFlow(){
  ui.querySelector('.actions [data-id=close]').disabled=!top&&!drawer
  if(drawer)for(const el of ui.querySelectorAll('.body > :not(.mask)'))el.inert=true
  }
+ function restoreFocus(selector){
+  render()
+  const target=(selector&&ui.querySelector(selector))||(drawer?ui.querySelector('.mask aside [data-id=dismiss]'):ui.querySelector('.phone .bar button'))
+  target?.focus({preventScroll:true})
+ }
  ui.addEventListener('click',e=>{
- const id=e.target.closest('button')?.dataset.id
+ const trigger=e.target.closest('button')
+ const id=trigger?.dataset.id
  if(!id)return
  if(id==='exit'){host.close();host.remove();return}
  if(platforms.includes(id))os=id
@@ -6719,18 +6728,28 @@ function showMobileFlow(){
  if(id==='settings'){drawer=false;stack.push('설정')}
  if(id==='bots'){drawer=false;stack.push('내 봇과 그룹')}
  if(id.startsWith('tab')&&id!=='tablet'){active=Number(id.slice(3));closeAll()}
+ if(id.startsWith('botRow'))stack.push(rows[3][Number(id.slice(6))])
  if(id.startsWith('pref'))stack.push(preferences[Number(id.slice(4))])
  if(id.startsWith('item')){saved[active]=Number(id.slice(4));stack.push(rows[active][saved[active]])}
  if(id==='close'||id==='root')closeAll()
  if(id==='back')back()
- render()
- const target=ui.querySelector('.mask [data-id=dismiss][title],.phone .bar button')||ui.querySelector('[data-id=root]')
- target.focus({preventScroll:true})
+ const group=['.tools','.path','.actions','nav'].find(sel=>trigger.closest(sel))
+ restoreFocus(group&&group+' [data-id="'+id+'"]:enabled')
  })
- let down
- ui.addEventListener('pointerdown',e=>{const box=ui.querySelector('.phone').getBoundingClientRect();down=os==='iOS'&&e.clientX>=box.left&&e.clientX<box.left+28?e.clientX:null})
- ui.addEventListener('pointerup',e=>{if(down!==null&&e.clientX-down>80){back();render()}down=null})
- host.addEventListener('cancel',e=>{if(stack.length||drawer){e.preventDefault();back();render()}else host.remove()})
+ let down=null
+ ui.addEventListener('pointerdown',e=>{const box=ui.querySelector('.phone').getBoundingClientRect();down=os==='iOS'&&e.clientY>=box.top&&e.clientY<=box.bottom&&e.clientX>=box.left&&e.clientX<box.left+28?e.clientX:null})
+ ui.addEventListener('pointercancel',()=>{down=null})
+ ui.addEventListener('pointerup',e=>{if((stack.length||drawer)&&down!==null&&e.clientX-down>80){back();restoreFocus()}down=null})
+ function stepBack(e){
+  if(!stack.length&&!drawer)return
+  e.preventDefault()
+  e.stopPropagation()
+  back()
+  restoreFocus()
+ }
+ host.addEventListener('keydown',e=>{if(e.key==='Escape'&&!e.isComposing)stepBack(e)})
+ host.addEventListener('cancel',stepBack)
+ host.addEventListener('close',()=>host.remove(),{once:true})
  render()
  host.showModal()
 }
