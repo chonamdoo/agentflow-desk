@@ -1,5 +1,6 @@
 import AgentFlowAGUI
 import AgentFlowData
+import AgentFlowDesignSystem
 import AgentFlowDomain
 import Factory
 import Foundation
@@ -8,7 +9,8 @@ import Observation
 public enum AppRoute: Hashable, Sendable {
     case approval(approvalId: String)
     case runEvidence(cardId: String)
-    case projectSession(sessionId: String, projectName: String, initialTitle: String)
+    case projectWork(projectId: String)
+    case projectSession(projectId: String, sessionId: String, projectName: String, initialTitle: String)
     case newProjectSession(projectId: String, projectName: String)
     case botThread(botId: String, botName: String, runId: String?)
     case roomDetail(roomId: String, roomName: String)
@@ -42,11 +44,28 @@ public enum AppRoute: Hashable, Sendable {
 @MainActor
 @Observable
 public final class AppRouter {
-    public var selectedTab: AppTab = .home
-    public var homePath: [AppRoute] = []
-    public var confirmationsPath: [AppRoute] = []
-    public var projectsPath: [AppRoute] = []
-    public var botsPath: [AppRoute] = []
+    private var botsOrigin: AppTab = .home
+    private var presentationID = UUID()
+    public var selectedTab: AppTab = .home {
+        didSet {
+            guard selectedTab != oldValue else { return }
+            presentationID = UUID()
+            if selectedTab == .bots { botsOrigin = oldValue }
+        }
+    }
+    public var homePath: [AppRoute] = [] {
+        didSet { if selectedTab == .home && oldValue != homePath { presentationID = UUID() } }
+    }
+    public var confirmationsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .confirmations && oldValue != confirmationsPath { presentationID = UUID() } }
+    }
+    var projectDetailId: String?
+    public var projectsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .projects && oldValue != projectsPath { presentationID = UUID() } }
+    }
+    public var botsPath: [AppRoute] = [] {
+        didSet { if selectedTab == .bots && oldValue != botsPath { presentationID = UUID() } }
+    }
     public var isPairingPresented: Bool = false
     public var pendingDeepLinkURI: String?
 
@@ -72,13 +91,78 @@ public final class AppRouter {
         self[keyPath: selectedPath] = path
     }
 
-    public func push(_ route: AppRoute) {
-        switch selectedTab {
-        case .home: homePath.append(route)
-        case .confirmations: confirmationsPath.append(route)
-        case .projects: projectsPath.append(route)
-        case .bots: botsPath.append(route)
+    var shellDepth: AgentFlowMobileDepth {
+        if !self[keyPath: selectedPath].isEmpty { return .task }
+        if selectedTab == .bots { return .botDirectory }
+        if selectedTab == .projects, projectDetailId != nil { return .projectDetail }
+        return .root
+    }
+
+    func shellVisibility(layout: AgentFlowTabLayout, keyboardVisible: Bool) -> RootShellVisibility {
+        let depth = shellDepth
+        let wide = (depth == .botDirectory && layout.destinations.contains(.bots))
+            || (depth == .projectDetail && layout.projectListWidth != nil)
+        if !depth.showsTabs(wide: wide) { return depth == .botDirectory ? .botsBack : .hidden }
+        return keyboardVisible ? .hidden : .tabs
+    }
+
+    func changeWorkProject(from id: String, to next: String?) {
+        guard homePath.last == .projectWork(projectId: id) else { return }
+        if let next {
+            homePath[homePath.count - 1] = .projectWork(projectId: next)
+        } else {
+            homePath.removeLast()
         }
+    }
+
+    func reconcileProjects(_ ids: Set<String>) {
+        if let projectDetailId, !ids.contains(projectDetailId) {
+            self.projectDetailId = nil
+        }
+        homePath = reconciled(homePath, available: ids)
+        projectsPath = reconciled(projectsPath, available: ids)
+    }
+
+    private func reconciled(_ path: [AppRoute], available ids: Set<String>) -> [AppRoute] {
+        var include = true
+        return path.filter { route in
+            switch route {
+            case .projectWork(let id), .newProjectSession(let id, _), .projectSession(let id, _, _, _):
+                include = ids.contains(id)
+            default:
+                break
+            }
+            return include
+        }
+    }
+
+    public func push(_ route: AppRoute) {
+        self[keyPath: selectedPath].append(route)
+    }
+
+    func replace(_ expected: AppRoute, with route: AppRoute) {
+        guard self[keyPath: selectedPath].last == expected else { return }
+        let index = self[keyPath: selectedPath].count - 1
+        self[keyPath: selectedPath][index] = route
+    }
+
+    func pop() {
+        guard !self[keyPath: selectedPath].isEmpty else { return }
+        self[keyPath: selectedPath].removeLast()
+    }
+
+    func dismissal(for route: AppRoute) -> () -> Void {
+        let presentation = presentationID
+        return { [weak self] in
+            guard let self, self.presentationID == presentation,
+                  self[keyPath: self.selectedPath].last == route else { return }
+            self.pop()
+        }
+    }
+
+    func leaveCompactBots() {
+        guard selectedTab == .bots, botsPath.isEmpty else { return }
+        selectedTab = botsOrigin
     }
 
     public func handleQaPushPayload(_ payload: QaPushNotificationPayload) {

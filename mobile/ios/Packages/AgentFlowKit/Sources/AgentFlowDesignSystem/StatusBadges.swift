@@ -373,8 +373,11 @@ public struct ResultButton: View {
 public struct AgentFlowTabLayout: Equatable, Sendable {
     public static let phone = AgentFlowTabLayout(isTablet: false, width: .zero)
     public let destinations: [AppTab]
+    public let projectListWidth: CGFloat?
 
     public init(isTablet: Bool, width: CGFloat) {
+        projectListWidth = isTablet && width >= AgentFlowLayout.projectSplitMinWidth
+            ? AgentFlowLayout.projectListWidth : nil
         let primary: [AppTab] = [.home, .confirmations, .projects]
         destinations = isTablet && width >= AgentFlowLayout.tabletMinWidth ? primary + [.bots] : primary
     }

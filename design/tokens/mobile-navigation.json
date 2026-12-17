@@ -1,0 +1,7 @@
+{
+  "root": "always",
+  "botDirectory": "wide",
+  "projectDetail": "wide",
+  "task": "never",
+  "sheet": "never"
+}

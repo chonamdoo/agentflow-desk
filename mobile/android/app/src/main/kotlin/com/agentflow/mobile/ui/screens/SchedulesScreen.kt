@@ -112,7 +112,6 @@ fun SchedulesScreen(
         item(key = "back", contentType = "header") {
             BackHeader(
                 onBack = onBack,
-                label = "봇",
                 trailing = {
                     Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         TextAction(label = "새로고침", onClick = onRefresh)

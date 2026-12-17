@@ -1,3 +1,4 @@
+import { mobileNavigation } from "./mobile-navigation.mjs";
 import { readScreens } from "./preview.mjs";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
@@ -99,11 +100,14 @@ if (matches.length !== 1) throw new Error("Expected one shared theme block");
 const keySource = /^const keys=\(\)=>Object\.keys\(window\.afDesignTokens\[dev\.value\]\[theme\.value\]\)(?:\.filter\(id=>id!=='border_focus'\))?$/gm;
 const visibleKeys = "const keys=()=>Object.keys(window.afDesignTokens[dev.value][theme.value]).filter(id=>id!=='border_focus')";
 if ([...html.matchAll(keySource)].length !== 1) throw new Error("Expected one gallery key list");
-const generated = html.replace(block, () => output).replace(keySource, () => visibleKeys);
+const navigation = mobileNavigation(read("mobile-navigation"), html.replace(block, () => output).replace(keySource, () => visibleKeys));
+const generated = navigation.preview;
+const androidDepth = new URL("../../../mobile/android/core/designsystem/src/main/kotlin/com/agentflow/mobile/core/designsystem/theme/GeneratedMobileDepth.kt", import.meta.url);
+const iosDepth = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedMobileDepth.swift", import.meta.url);
 const iosShell = new URL("../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem/GeneratedAgentFlowShell.swift", import.meta.url);
 const mobileShell = read("mobile-shell");
 const shellKeys = [
-  "tabletMinWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
+  "tabletMinWidth", "projectSplitMinWidth", "projectListWidth", "tabHeight", "tabHorizontalInset", "tabGap", "tabPadding", "tabBottomGap",
   "composerHeight", "composerHorizontalInset", "composerTabGap", "iosStartCardHeight",
   "startHeadingSize", "startHeadingMax", "startHeadingWidthPermille", "startHeadingLinePercent",
   "statusDotSize", "statusDotBorder", "drawerShadowOffsetX", "drawerShadowBlur"
@@ -148,10 +152,12 @@ const args = process.argv.slice(2);
 if (!args.length) {
   writeFileSync(target, generated);
   writeFileSync(iosShell, swiftShell);
+  writeFileSync(androidDepth, navigation.kotlin);
+  writeFileSync(iosDepth, navigation.swift);
 } else if (args.length === 1 && args[0] === "--check") {
   const entries = readdirSync(new URL("./", target), { recursive: true }).filter(n => n.endsWith(".html"));
   if (entries.length !== 1 || entries[0] !== "index.html") throw new Error("Expected a single design gallery");
-  if (html !== generated || readFileSync(iosShell, "utf8") !== swiftShell) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
+  if (readFileSync(androidDepth, "utf8") !== navigation.kotlin || readFileSync(iosDepth, "utf8") !== navigation.swift || html !== generated || readFileSync(iosShell, "utf8") !== swiftShell) throw new Error("Run node docs/design/agentflow-1215/generate-tokens.mjs");
   for (const name of ["afVariables", "mountProjectRail", "mountAgentSidebar", "mountComposerCandidates", "mountFinalComposer", "reviewRender", "openScreen"]) {
     const definition = "function " + name + "(";
     const start = html.indexOf(definition);
