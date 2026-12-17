@@ -14,24 +14,60 @@ export function EmptyState({
   title,
   children,
   action,
+  tone,
   className,
 }: {
   icon: ReactNode;
   title: string;
   children?: ReactNode;
   action?: ReactNode;
+  tone?: "done" | "action";
   className?: string;
 }) {
   return (
     <div
-      className={cn("flex flex-col items-center justify-center gap-2.5 p-8 text-center", className)}
+      className={cn(
+        "flex flex-col items-center justify-center gap-2.5 p-8 text-center",
+        tone &&
+          "gap-[calc(var(--s3u)-var(--border-hairline))] px-3.5 font-[family-name:var(--set-font)] tracking-[var(--set-tracking)]",
+        className,
+      )}
     >
-      <div className="mb-1 flex size-10 items-center justify-center rounded-[var(--r-lg)] border border-line bg-s1 text-fg3 shadow-[var(--lift-1)] [&_svg]:size-[18px]">
+      <div
+        className={cn(
+          "mb-1 flex items-center justify-center [&_svg]:size-[18px]",
+          !tone &&
+            "size-10 rounded-[var(--r-lg)] border border-line bg-s1 text-fg3 shadow-[var(--lift-1)]",
+          tone && "size-12",
+          tone === "done" && "rounded-full bg-done/10 text-done",
+          tone === "action" && "rounded-[var(--r-xl)] bg-[var(--tile-bg)] text-[var(--tile-fg)]",
+        )}
+      >
         {icon}
       </div>
-      <p className="t-title text-fg">{title}</p>
-      {children && <div className="max-w-72 t-2xs leading-relaxed text-fg3">{children}</div>}
-      {action && <div className="mt-2">{action}</div>}
+      <p
+        className={cn(
+          "text-fg",
+          tone
+            ? "mb-1.5 text-[length:var(--t-message)] tracking-[var(--interface-heading-tracking)] leading-6 font-bold"
+            : "t-title",
+        )}
+      >
+        {title}
+      </p>
+      {children && (
+        <div
+          className={cn(
+            "text-fg3",
+            tone
+              ? "max-w-full text-[length:var(--set-help-size)] leading-[var(--set-subtitle-leading)]"
+              : "max-w-72 t-2xs leading-relaxed",
+          )}
+        >
+          {children}
+        </div>
+      )}
+      {action && <div className={cn(!tone && "mt-2")}>{action}</div>}
     </div>
   );
 }

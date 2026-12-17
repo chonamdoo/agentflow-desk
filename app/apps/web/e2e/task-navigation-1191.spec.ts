@@ -1330,14 +1330,11 @@ test.describe("Task detail reopen & large Issues/PRs navigation (#1191)", () => 
         .evaluate((el) => Number.parseFloat(getComputedStyle(el).paddingRight));
       expect(Math.abs(runBtnPadRight - 12)).toBeLessThanOrEqual(1);
 
-      const stateSelectArrowRight = await page
-        .getByTestId("af-task-state-filter")
-        .evaluate((el) => {
-          const icon = el.parentElement?.querySelector("svg");
-          if (!icon) return -1;
-          return Number.parseFloat(getComputedStyle(icon).right);
-        });
-      expect(Math.abs(stateSelectArrowRight - 12)).toBeLessThanOrEqual(1);
+      const stateFilter = page.getByTestId("af-task-state-filter");
+      await expect(stateFilter).toHaveCSS("background-image", /image\/svg\+xml/);
+      await expect(stateFilter).toHaveCSS("background-position-x", "calc(100% - 12px)");
+      await expect(stateFilter).toHaveCSS("background-size", "16px 16px");
+      await expect(stateFilter).toHaveCSS("padding-inline-end", "38px");
 
       await page.getByTestId("github-tab-issues").click();
       await expect(page.getByTestId("project-github")).toBeVisible();

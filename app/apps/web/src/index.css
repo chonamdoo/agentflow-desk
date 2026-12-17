@@ -3437,6 +3437,9 @@
   --shell-filter-control: calc(var(--sz-control-md) + var(--s0_5u));
   --set-font: -apple-system, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", Arial, sans-serif;
   --interface-leading: 1.4;
+  --interface-heading-tracking: -0.035em;
+  --interface-action-weight: 570;
+  --interface-active-weight: 680;
   --composer-shortcut-tracking: -0.02em;
   --set-heading-leading: var(--interface-leading);
   --set-text-leading: 1.55;
