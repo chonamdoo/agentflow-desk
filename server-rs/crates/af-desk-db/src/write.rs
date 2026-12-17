@@ -683,6 +683,36 @@ impl DeskDb {
         patch: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        if patch.get("personalAssist").is_some() {
+            if !is_owner {
+                return Err(DbError::Forbidden {
+                    code: "owner_required",
+                    message: "Only the installation owner can change reply style settings.".into(),
+                });
+            }
+            if patch == &json!({"personalAssist":{"replyStyleEnabled":true}}) {
+                return Err(DbError::Conflict {
+                    code: "reply_style_unavailable",
+                    message: "Reply style is not available in this release.".into(),
+                });
+            }
+            if patch != &json!({"personalAssist":{"replyStyleEnabled":false}}) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
+                });
+            }
+            return self.with_conn(|conn| {
+                with_write_tx(conn, |tx| {
+                    let mut current = try_read_persisted_settings_json(data_dir)?;
+                    if current["personalAssist"]["replyStyleEnabled"] != false {
+                        merge_settings_value(&mut current, patch);
+                        persist_settings_on_conn(tx, data_dir, &current)?;
+                    }
+                    Ok(project_settings_for_read(&current))
+                })
+            });
+        }
         if !is_owner
             && patch
                 .get("providers")
@@ -4820,6 +4850,7 @@ fn apply_settings_patch_on_conn(
         }
     }
     persist_settings_on_conn(tx, data_dir, &base)?;
+    crate::settings::normalize_unreleased_reply_style(&mut base);
     Ok(base)
 }
 

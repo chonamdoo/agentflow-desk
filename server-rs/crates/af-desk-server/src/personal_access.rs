@@ -209,6 +209,14 @@ impl PersonalAssistGrant {
     }
 }
 
+pub(crate) fn is_install_owner(ctx: &crate::routes_batch2::Batch2Context<'_>) -> bool {
+    match Principal::from_session(ctx.state, ctx.ingress_mode, ctx.actor, None, None) {
+        Some(Principal::Local) => true,
+        Some(principal @ Principal::Attach(_)) => principal.generation(ctx.state, "").is_some(),
+        _ => false,
+    }
+}
+
 pub(crate) fn capture(
     db: &Arc<DeskDb>,
     b2: &Arc<Batch2State>,
