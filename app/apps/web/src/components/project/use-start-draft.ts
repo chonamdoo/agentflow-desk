@@ -602,7 +602,7 @@ export function useStartDraft(
       return result;
     } catch (error) {
       const unauthorized = lockIfUnauthorized(error, submitted.epoch);
-      if (!isCurrent(visit)) throw new StaleConflictAttemptError();
+      if (!isCurrent(visit) || !isCurrentDraft(attempt)) throw new StaleConflictAttemptError();
       if (!skip) {
         const refusal = recallRefused(error, attempt);
         if (refusal === "stale") throw new StaleConflictAttemptError();

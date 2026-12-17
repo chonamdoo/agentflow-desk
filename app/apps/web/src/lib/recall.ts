@@ -122,22 +122,21 @@ export async function verifyRecallForSend(
   if (!onlineManager.isOnline() || useConnectionStore.getState().disconnected) return "offline";
   const results = check.refs.map(async (ref): Promise<RecallBlockReason | null> => {
     try {
-      const source = await queryClient.fetchQuery({
-        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
-        queryFn: () => recall.source(ref.sessionId, ref.itemId),
-        staleTime: 0,
-        gcTime: 0,
-        retry: false,
-        networkMode: "always",
-      });
+      const source = await recall.source(ref.sessionId, ref.itemId);
       return sameRevision(ref, source) ? null : "revision_changed";
     } catch (error) {
       return recallErrorReason(error);
     }
   });
-  for (const result of results) {
-    const reason = await result;
-    if (reason !== null) return reason;
+  for (const [index, ref] of check.refs.entries()) {
+    const reason = await results[index];
+    if (reason) {
+      void queryClient.invalidateQueries({
+        queryKey: ["recall", "source", ref.sessionId, ref.itemId],
+        exact: true,
+      });
+      return reason;
+    }
   }
   return null;
 }

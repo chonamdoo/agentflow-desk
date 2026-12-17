@@ -707,6 +707,23 @@ describe("send-time recall checks", () => {
     expect(await result).toBe("revision_changed");
   });
 
+  it("checks new revisions on immediate retry while an earlier source is pending", async () => {
+    const late = Promise.withResolvers<OwnerItemSource>();
+    const lookup = vi
+      .fn<Recall["source"]>()
+      .mockResolvedValueOnce({ ...source, contentRevision: 99 })
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(source)
+      .mockResolvedValueOnce({ ...source, itemId: "second", contentRevision: 99 });
+    const client = clientWith(null, recallFake({ source: lookup }));
+    const cache = new QueryClient();
+    expect(await verifyRecallForSend(client, cache, check)).toBe("revision_changed");
+    const retry = verifyRecallForSend(client, cache, check);
+    late.resolve({ ...source, itemId: "second" });
+    expect(await retry).toBe("revision_changed");
+    expect(lookup).toHaveBeenCalledTimes(4);
+  });
+
   it("returns a confirmed failure while a later lookup is still pending", async () => {
     const late = Promise.withResolvers<OwnerItemSource>();
     const lookup = vi
@@ -729,7 +746,7 @@ describe("send-time recall checks", () => {
     expect(completed).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["current", "removed quote", "edited text"])(
+  it.each(["current", "removed quote", "edited text", "late server error"])(
     "reports conflict refusal only for the original draft (%s)",
     async (mode) => {
       const error = vi.spyOn(toast, "error").mockImplementation(() => "toast");
@@ -751,9 +768,14 @@ describe("send-time recall checks", () => {
         await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
         if (mode === "removed quote")
           act(() => useNewSessionStore.getState().removeQuoteRef(PROJECT, ref));
-        if (mode === "edited text") fireEvent.change(box, { target: { value: "수정한 초안" } });
+        if (mode === "edited text" || mode === "late server error")
+          fireEvent.change(box, { target: { value: "수정한 초안" } });
         await act(async () =>
-          response.reject(new ApiRequestError(409, "cross_scope_recall_forbidden", "no")),
+          response.reject(
+            mode === "late server error"
+              ? new ApiRequestError(500, "database_error", "server")
+              : new ApiRequestError(409, "cross_scope_recall_forbidden", "no"),
+          ),
         );
         await waitFor(() => expect(wait).toHaveProperty("disabled", false));
         if (mode === "current") {
