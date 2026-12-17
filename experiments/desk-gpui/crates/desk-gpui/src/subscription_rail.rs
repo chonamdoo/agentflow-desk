@@ -115,7 +115,7 @@ pub(super) fn visible_services(width: f32, count: usize) -> usize {
     }
 }
 
-fn mark(id: &str) -> gpui::AnyElement {
+fn mark(id: &str, size: f32) -> gpui::AnyElement {
     macro_rules! logo {
         ($kind:ident,$name:literal) => {{
             static IMAGE: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
@@ -129,7 +129,7 @@ fn mark(id: &str) -> gpui::AnyElement {
                 ))
             });
             gpui::img(Arc::clone(&IMAGE))
-                .size(px(component_size::ICON_MD))
+                .size(px(size))
                 .into_any_element()
         }};
     }
@@ -315,7 +315,7 @@ impl DeskApp {
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(mark(&service.id))
+                    .child(mark(&service.id, component_size::ICON_MD + space::S0_5U))
                     .child(
                         div()
                             .relative()
@@ -440,7 +440,7 @@ impl DeskApp {
                                 palette,
                             ),
                         ))
-                        .child(mark(&group.id)),
+                        .child(mark(&group.id, component_size::ICON_MD)),
                 );
         }
         if groups.len() > visible {
@@ -542,7 +542,15 @@ impl DeskApp {
             .shadow(palette.lift_2())
             .text_size(px(type_scale::UI))
             .text_color(rgb(palette.fg))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                if this.open_subscription == Some(Selection::All)
+                    && this
+                        .subscription_anchor
+                        .get()
+                        .is_some_and(|b| b.contains(&event.position))
+                {
+                    return;
+                }
                 this.open_subscription = None;
                 cx.notify();
             }))
@@ -559,7 +567,9 @@ impl DeskApp {
                             .flex_1()
                             .min_w_0()
                             .gap(px(space::S2U))
-                            .when(single, |row| row.child(mark(&groups[0].id)))
+                            .when(single, |row| {
+                                row.child(mark(&groups[0].id, component_size::ICON_MD))
+                            })
                             .child(
                                 div()
                                     .flex()
