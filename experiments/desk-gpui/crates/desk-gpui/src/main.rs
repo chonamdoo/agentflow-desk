@@ -334,6 +334,30 @@ struct SettingsLink {
     page: SettingsPage,
 }
 
+impl SettingsLink {
+    fn current(page: SettingsPage) -> &'static Self {
+        SETTINGS_LINKS
+            .iter()
+            .find(|link| link.page == page)
+            .expect("settings page")
+    }
+
+    fn heading(&self) -> String {
+        if self.page == SettingsPage::Native(SettingsTab::Models) {
+            format!("설정 / {}", self.group)
+        } else {
+            format!("{} · {}", self.group, self.title)
+        }
+    }
+
+    fn shares_workspace_header(&self, viewport: f32, rail: f32) -> bool {
+        self.page == SettingsPage::Native(SettingsTab::Models)
+            && rail > 0.
+            && available_workspace_width(viewport, rail)
+                >= theme::workspace_content::WIDE_HEADER_MIN
+    }
+}
+
 const SETTINGS_LINKS: &[SettingsLink] = &[
     SettingsLink {
         group: "개인 설정",
@@ -4197,6 +4221,10 @@ impl DeskApp {
                     );
                 }
             }));
+            let pages = backend.clone();
+            pane.on_pages = Some(Arc::new(move |bot, page, serial| {
+                pages.load_bot_pages(bot, page, serial)
+            }));
             let backend_for_skill_import = backend.clone();
             pane.on_import_bot_skill_zip = Some(Arc::new(move |bot_id, zip_base64, filename| {
                 backend_for_skill_import.import_bot_skill_zip(bot_id, zip_base64, filename);
@@ -5306,8 +5334,16 @@ impl DeskApp {
             }
         })
         .detach();
-        cx.observe(&app.bots_pane, |this, _, cx| {
+        let mut viewing_pages = false;
+        cx.observe(&app.bots_pane, move |this, pane, cx| {
             this.sync_bot_usage(cx);
+            let active = pane.read(cx).viewing_pages();
+            if viewing_pages != active {
+                viewing_pages = active;
+                if this.center_mode == CenterMode::Bots {
+                    cx.notify();
+                }
+            }
         })
         .detach();
         app.sync_factory_stop(cx);
@@ -10675,6 +10711,15 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::BotPagesLoaded {
+                bot_id,
+                serial,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.receive_pages(&bot_id, serial, result, cx)
+                });
+            }
             BackendMsg::BotSkillsLoaded { bot_id, skills } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_bot_skills(&bot_id, skills, cx);
@@ -15028,7 +15073,15 @@ impl DeskApp {
         let sidebar_open = rail_width > 0.;
         let width = available_workspace_width(viewport_width, rail_width);
         let compact = width < dim::legacy::D800;
-        let narrow = width < dim::legacy::D600;
+        let narrow = width < theme::workspace_content::WIDE_HEADER_MIN;
+        let context_label = if self.center_mode == CenterMode::Settings
+            && SettingsLink::current(self.settings_page)
+                .shares_workspace_header(viewport_width, rail_width)
+        {
+            SettingsLink::current(self.settings_page).heading()
+        } else {
+            context_label
+        };
         let is_cloud_target = self.is_cloud_target_selected();
         let switcher_open = self.show_target_switcher_menu;
         let target_label = self.current_target_pill_label();
@@ -18360,10 +18413,9 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let page = self.settings_page;
-        let current = SETTINGS_LINKS
-            .iter()
-            .find(|link| link.page == page)
-            .expect("settings page");
+        let current = SettingsLink::current(page);
+        let shared_header = current
+            .shares_workspace_header(viewport_width, self.workspace_rail_width(viewport_width));
         let heading = div()
             .w_full()
             .flex_shrink_0()
@@ -18389,11 +18441,7 @@ impl DeskApp {
                     .truncate()
                     .text_color(rgb(palette.fg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if page == SettingsPage::Native(SettingsTab::Models) {
-                        format!("설정 / {}", current.group)
-                    } else {
-                        format!("{} · {}", current.group, current.title)
-                    }),
+                    .child(current.heading()),
             )
             .when(self.workspace_rail_width(viewport_width) == 0., |row| {
                 row.child(
@@ -18481,14 +18529,17 @@ impl DeskApp {
                 );
                 div()
                     .w_full()
-                    .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(type_scale::H2))
+                            .text_size(px(if shared_header {
+                                type_scale::DISPLAY
+                            } else {
+                                type_scale::H2
+                            }))
                             .font_weight(FontWeight::BOLD)
                             .child(current.title),
                     )
@@ -18496,23 +18547,37 @@ impl DeskApp {
                         div()
                             .text_size(px(type_scale::BODY))
                             .text_color(rgb(palette.fg2))
-                            .pb(px(space::S4U))
+                            .pb(px(if shared_header {
+                                space::S7U
+                            } else {
+                                space::S4U
+                            }))
                             .child("기본 모델, 프로바이더와 계정 전환"),
                     )
                     .child(
                         self.settings_pane
-                            .update(cx, |pane, cx| pane.render_primary_roles(palette, cx)),
+                            .update(cx, |pane, cx| pane.render_primary_roles(palette, cx))
+                            .when(shared_header, |roles| roles.gap(px(space::legacy::PX22))),
                     )
                     .child(
                         div()
-                            .pt(px(space::S3U))
+                            .pt(px(if shared_header {
+                                space::S7U
+                            } else {
+                                space::S3U
+                            }))
                             .text_size(px(type_scale::BODY))
                             .text_color(palette.selected_ink())
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("계정"),
                     )
                     .children(self.settings_subscriptions(palette, cx))
-                    .child(self.render_account_controls(view_generation, palette, cx))
+                    .child(
+                        self.render_account_controls(view_generation, palette, cx)
+                            .when(shared_header, |controls| {
+                                controls.pt(px(space::S4U)).gap(px(space::S3U))
+                            }),
+                    )
                     .when(self.provider_accounts_state.show_accounts(), |d| {
                         d.child(self.provider_account_search_input.clone())
                     })
@@ -19227,13 +19292,20 @@ impl DeskApp {
             );
         }
 
-        let body_col = div()
-            .w_full()
-            .px(px(space::S6U))
-            .py(px(space::S6U))
-            .flex()
-            .justify_center()
-            .child(settings_column);
+        let body_col = if shared_header {
+            ui_components::render_workspace_content(
+                theme::workspace_content::SETTINGS,
+                settings_column,
+            )
+        } else {
+            div()
+                .w_full()
+                .px(px(space::S6U))
+                .py(px(space::S6U))
+                .flex()
+                .justify_center()
+                .child(settings_column)
+        };
 
         let scroll =
             render_block_scroll_viewport("settings-body-scroll", &self.settings_scroll, body_col);
@@ -19270,7 +19342,7 @@ impl DeskApp {
                     cx.stop_propagation();
                 }
             }))
-            .child(heading)
+            .when(!shared_header, |body| body.child(heading))
             .child(render_fill_column().child(scroll))
     }
 
@@ -20622,7 +20694,11 @@ impl Render for DeskApp {
 
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
-            surface_capabilities_for_mode(self.center_mode, self.project_tab),
+            workspace_capabilities(
+                self.center_mode,
+                self.project_tab,
+                self.bots_pane.read(cx).viewing_pages(),
+            ),
         );
         if let Some(cap_banner) = render_surface_capability_banner(palette, &unavailable_caps) {
             workspace_col = workspace_col.child(cap_banner);
@@ -21254,6 +21330,18 @@ pub fn should_auto_ensure_orchestrator(
     already_ensured: bool,
 ) -> bool {
     has_snapshot && orchestrator_session_id.is_none() && can_start_work && !already_ensured
+}
+
+fn workspace_capabilities(
+    mode: CenterMode,
+    project_tab: ProjectTab,
+    viewing_pages: bool,
+) -> &'static [desk_protocol::CapabilityId] {
+    if mode == CenterMode::Bots && viewing_pages {
+        &[]
+    } else {
+        surface_capabilities_for_mode(mode, project_tab)
+    }
 }
 
 pub fn surface_capabilities_for_mode(
@@ -25355,6 +25443,32 @@ mod tests {
         assert!(listed_keystrokes.contains(&normalize("secondary-3")));
         assert!(listed_keystrokes.contains(&normalize("secondary-,")));
         assert!(listed_keystrokes.contains(&normalize("secondary-k")));
+    }
+
+    #[test]
+    fn workspace_content_models_keep_navigation_when_the_toolbar_cannot_show_it() {
+        let models = SettingsLink::current(SettingsPage::Native(SettingsTab::Models));
+        let rail = theme::settings_layout::NAVIGATION_WIDTH_PX;
+        let split = theme::workspace_content::WIDE_HEADER_MIN + rail;
+        assert!(models.shares_workspace_header(split, rail));
+        assert!(!models.shares_workspace_header(split - space::S1U, rail));
+        assert!(!models.shares_workspace_header(split, 0.));
+        assert!(!SettingsLink::current(SettingsPage::Usage).shares_workspace_header(split, rail));
+        assert!(models.heading().contains(models.group));
+    }
+
+    #[test]
+    fn workspace_content_stored_pages_leave_other_capability_warnings_intact() {
+        use desk_protocol::CapabilityId;
+        assert!(workspace_capabilities(CenterMode::Bots, ProjectTab::Chat, true).is_empty());
+        assert!(
+            workspace_capabilities(CenterMode::Bots, ProjectTab::Chat, false)
+                .contains(&CapabilityId::BotsComputerControl)
+        );
+        assert!(
+            workspace_capabilities(CenterMode::Project, ProjectTab::Qa, true)
+                .contains(&CapabilityId::QaMobileTooling)
+        );
     }
 
     #[test]

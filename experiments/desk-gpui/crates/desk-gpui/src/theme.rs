@@ -422,9 +422,42 @@ pub mod channels_ops {
     pub const CONFIRM_CODE_INPUT_W_PX: f32 = 170.0;
 }
 
+pub mod workspace_content {
+    use super::{dim, space, thread_layout};
+
+    pub const WIDE_HEADER_MIN: f32 = dim::legacy::D600;
+    pub const REPORT_MAX: f32 = 1060.0;
+
+    #[derive(Clone, Copy)]
+    pub struct Frame {
+        pub width: f32,
+        pub top: f32,
+        pub inset: f32,
+    }
+
+    pub const SETTINGS: Frame = Frame {
+        width: thread_layout::READING_MAX_WIDTH_PX,
+        top: space::legacy::PX34,
+        inset: space::S6U,
+    };
+
+    pub const REPORT: Frame = Frame {
+        width: REPORT_MAX,
+        top: space::S5U,
+        inset: space::S4U,
+    };
+}
+
 pub mod settings_layout {
     pub const NAVIGATION_WIDTH_PX: f32 = 272.0;
     pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
+}
+
+pub mod stored_page_layout {
+    pub const GRID_MIN: f32 = 760.0;
+    pub const TITLE_MIN_WIDTH: f32 = 200.0;
+    pub const CHART_MAX_HEIGHT: f32 = 64.0;
+    pub const COLUMN_MIN_WIDTH: f32 = 60.0;
 }
 
 pub mod project_home_layout {

@@ -264,6 +264,17 @@ pub fn render_fill_column_wide() -> Div {
         .gap(px(space::S0_5U))
 }
 
+pub fn render_workspace_content(frame: crate::theme::workspace_content::Frame, column: Div) -> Div {
+    div()
+        .w_full()
+        .px(px(frame.inset))
+        .pt(px(frame.top))
+        .pb(px(space::S6U))
+        .flex()
+        .justify_center()
+        .child(column.flex_1().min_w_0().max_w(px(frame.width)))
+}
+
 pub fn render_padded_section_column() -> Div {
     div()
         .w_full()

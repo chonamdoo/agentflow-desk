@@ -18,6 +18,7 @@ pub mod auth;
 pub mod automations;
 pub mod bindings;
 pub mod bot_guard;
+pub mod bot_pages;
 pub mod bots;
 pub mod client;
 pub mod computer;
