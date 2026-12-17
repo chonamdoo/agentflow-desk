@@ -599,7 +599,7 @@ fun BriefingScreen(
     }
 
     if (showQuickMenu) {
-        HomeQuickMenuSheet(
+        MobileQuickMenuSheet(
             statusPill = topStatusPill,
             projects = projects,
             onSearch = { showQuickMenu = false; onOpenSearch() },
@@ -675,7 +675,7 @@ private fun HomeTopChrome(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FloatingDrawerButton(onClick = onOpenDrawer)
+        FloatingDrawerButton(onClick = onOpenDrawer, modifier = Modifier.testTag("home-drawer-button"))
         if (projectSlot != null) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { projectSlot() }
         } else Text(
@@ -698,7 +698,7 @@ private fun HomeTopChrome(
 }
 
 @Composable
-private fun FloatingDrawerButton(
+internal fun FloatingDrawerButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -717,7 +717,6 @@ private fun FloatingDrawerButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .testTag("home-drawer-button")
             .semantics { contentDescription = "빠른 메뉴 열기" }
             .clickable(
                 interactionSource = interactionSource,
@@ -1721,8 +1720,9 @@ internal fun recentDrawerSessions(projects: List<RegisteredProject>) =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HomeQuickMenuSheet(
-    statusPill: HomeStatusPill,
+internal fun MobileQuickMenuSheet(
+    statusPill: HomeStatusPill?,
+    initiallyRecent: Boolean = false,
     projects: List<RegisteredProject>,
     onOpenApprovals: () -> Unit,
     onSearch: () -> Unit,
@@ -1761,13 +1761,13 @@ private fun HomeQuickMenuSheet(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (statusPill.tone != StatusTone.DONE) {
+                if (statusPill != null && statusPill.tone != StatusTone.DONE) {
                     StatusPill(text = statusPill.label, tone = statusPill.tone)
                 }
             }
         },
     ) {
-        var recent by rememberSaveable { mutableStateOf(false) }
+        var recent by rememberSaveable { mutableStateOf(initiallyRecent) }
         if (actions != null) {
             MobileDrawerActions(
                 onNew = { onDismiss(); actions.onProjectTool(ProjectStart.NEW_CHAT) },

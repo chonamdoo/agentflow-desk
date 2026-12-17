@@ -149,8 +149,8 @@ class FourTabShellRealServerE2eTest {
             }
             composeRule.onAllNodesWithText("조회 실패").assertCountEquals(0)
 
-            composeRule.onNodeWithText("프로젝트 목록").performClick()
-            composeRule.openBotsFromHeader()
+            composeRule.onNodeWithContentDescription("프로젝트 목록").performClick()
+            composeRule.openBotsFromProjectMenu()
             val botsTopBar = composeRule.onNodeWithTag("agentflow-top-bar").assertIsDisplayed().getUnclippedBoundsInRoot()
             waitForText("개인 봇", 15_000L)
             val personalBounds = composeRule.onNodeWithText("개인 봇").assertIsDisplayed().getUnclippedBoundsInRoot()

@@ -143,7 +143,7 @@ class ProjectHome1193RealServerE2eTest {
                     bots.assertIsSelected()
                     composeRule.onAllNodes(tab).assertCountEquals(4)
                 } else {
-                    composeRule.openBotsFromHeader()
+                    if (label == "프로젝트") composeRule.openBotsFromProjectMenu() else composeRule.openBotsFromHeader()
                     composeRule.onAllNodes(tab).assertCountEquals(0)
                 }
                 composeRule.closeBotList()
