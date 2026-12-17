@@ -12,10 +12,12 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.BuildConfig
@@ -139,6 +141,17 @@ object AgentFlowComponentSize {
 }
 
 object AgentFlowDrawerMetrics {
+    val panelShadow = Shadow(
+        radius = BuildConfig.MOBILE_DRAWER_SHADOW_BLUR.dp,
+        offset = DpOffset(BuildConfig.MOBILE_DRAWER_SHADOW_OFFSET_X.dp, 0.dp),
+        color = Color(
+            red = BuildConfig.MOBILE_DRAWER_SHADOW_RED,
+            green = BuildConfig.MOBILE_DRAWER_SHADOW_GREEN,
+            blue = BuildConfig.MOBILE_DRAWER_SHADOW_BLUE,
+            alpha = BuildConfig.MOBILE_DRAWER_SHADOW_ALPHA_BYTE,
+        ),
+    )
+
     fun widthFor(viewport: Dp): Dp =
         minOf(BuildConfig.DRAWER_MAX_WIDTH.dp, viewport * BuildConfig.DRAWER_VIEWPORT_SHARE)
 
@@ -148,21 +161,32 @@ object AgentFlowDrawerMetrics {
 }
 
 object AgentFlowDockMetrics {
-    val horizontalInset = 14.dp
-    val bottomGap = AgentFlowSpacing.s3u
-    val capsulePadding = 6.dp
-    val tabMinHeight = 49.dp
-    val tabGap = AgentFlowSpacing.s0_5u
+    val horizontalInset = BuildConfig.MOBILE_TAB_HORIZONTAL_INSET.dp
+    val bottomGap = BuildConfig.MOBILE_TAB_BOTTOM_GAP.dp
+    val capsulePadding = BuildConfig.MOBILE_TAB_PADDING.dp
+    val tabMinHeight = BuildConfig.MOBILE_TAB_HEIGHT.dp
+    val tabGap = BuildConfig.MOBILE_TAB_GAP.dp
     val labelSize = GeneratedAgentFlowTypeScale.xs3Size
     val labelHeight = GeneratedAgentFlowTypeScale.xs3LineHeight
 }
 
 object AgentFlowStartMetrics {
-    val logo = 46.dp
-    val heading = 20.sp
-    val cardMinHeight = 58.dp
-    val statusDot = 11.dp
-    val statusBorder = AgentFlowSpacing.s0_5u
+    val logo = BuildConfig.START_LOGO.dp
+    fun heading(width: Int) = (width * BuildConfig.MOBILE_START_HEADING_WIDTH_PERMILLE / 1000f)
+        .coerceIn(BuildConfig.MOBILE_START_HEADING_SIZE.toFloat(), BuildConfig.MOBILE_START_HEADING_MAX.toFloat()).sp
+
+    val headingLineRatio = BuildConfig.MOBILE_START_HEADING_LINE_PERCENT / 100f
+    val cardMinHeight = BuildConfig.MOBILE_START_CARD_HEIGHT.dp
+    val statusBorder = BuildConfig.MOBILE_STATUS_DOT_BORDER.dp
+    val statusDot = BuildConfig.MOBILE_STATUS_DOT_SIZE.dp + statusBorder * 2
+}
+
+object AgentFlowComposerMetrics {
+    val horizontalInset = BuildConfig.MOBILE_COMPOSER_HORIZONTAL_INSET.dp
+    val minHeight = BuildConfig.MOBILE_ANDROID_COMPOSER_HEIGHT.dp
+    val controlInset = BuildConfig.MOBILE_ANDROID_COMPOSER_CONTROL_INSET.dp
+    val bottomGap = BuildConfig.MOBILE_COMPOSER_TAB_GAP.dp
+    val topInset = (minHeight - AgentFlowComponentSize.controlMd * 2 - controlInset).coerceAtLeast(AgentFlowSpacing.s0_5u)
 }
 
 object AgentFlowWorkingCardMetrics {
@@ -260,7 +284,7 @@ data class AgentFlowColors(
         get() = Color(if (isDark) BuildConfig.DRAWER_DARK else BuildConfig.DRAWER_LIGHT)
 
     val menuScrim: Color
-        get() = Color.Black.copy(alpha = if (isDark) AgentFlowOpacity.SCRIM else AgentFlowOpacity.TINT_BG)
+        get() = Color.Transparent
 
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2

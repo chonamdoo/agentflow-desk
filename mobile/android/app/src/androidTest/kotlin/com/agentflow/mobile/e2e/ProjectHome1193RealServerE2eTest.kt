@@ -142,7 +142,7 @@ class ProjectHome1193RealServerE2eTest {
         val bounds = drawer.getUnclippedBoundsInRoot()
         assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
         drawer.performTouchInput { click() }
-        waitForText("빠른 이동", timeoutMs = 10_000L)
+        waitForTag("home-drawer-heading", timeoutMs = 10_000L)
         composeRule.onNodeWithText("전체 대화 검색").assertIsDisplayed()
     }
 

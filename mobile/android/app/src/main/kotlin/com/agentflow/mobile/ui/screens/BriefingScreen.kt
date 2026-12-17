@@ -68,6 +68,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -743,7 +745,7 @@ private fun FloatingConnectionStatusPill(
                 scaleY = scale
             }
             .testTag("home-status-pill")
-            .semantics { if (pill.tone == StatusTone.DONE) contentDescription = pill.label }
+            .semantics { if (pill.tone == StatusTone.DONE) text = AnnotatedString(pill.label) }
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
@@ -904,10 +906,15 @@ private fun HomeIdleCanvas(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
+                val headingSize = AgentFlowStartMetrics.heading(LocalConfiguration.current.screenWidthDp)
                 BrandLogo(size = AgentFlowStartMetrics.logo)
                 Text(
                     text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                    style = MaterialTheme.typography.titleLarge.copy(fontSize = AgentFlowStartMetrics.heading, fontWeight = FontWeight.Bold),
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontSize = headingSize,
+                        lineHeight = headingSize * AgentFlowStartMetrics.headingLineRatio,
+                        fontWeight = FontWeight.Bold,
+                    ),
                     color = tokens.fg,
                     textAlign = TextAlign.Center,
                 )
@@ -1714,18 +1721,23 @@ private fun HomeQuickMenuSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 BrandLogo(size = AgentFlowComponentSize.avatarMd)
-                Column(Modifier.weight(1f)) {
-                    Text("AgentFlow", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
-                    Text("빠른 이동", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
+                Text(
+                    "AgentFlow",
+                    modifier = Modifier.weight(1f).testTag("home-drawer-heading"),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (statusPill.tone != StatusTone.DONE) {
+                    StatusPill(text = statusPill.label, tone = statusPill.tone)
                 }
-                StatusPill(text = statusPill.label, tone = statusPill.tone)
             }
         },
     ) {
-        SearchInput("목록 필터", query, { query = it })
         MobileActionRow("전체 대화 검색", Icons.Rounded.Search, onClick = onSearch)
         MobileActionRow("프로젝트", DsIcons.Folder, onClick = onOpenProjects)
-        MobileActionRow("내 봇과 그룹", DsIcons.TabBots, onClick = onOpenBots)
+        MobileActionRow("내 봇과 그룹", DsIcons.BotFace, onClick = onOpenBots)
         MobileActionRow("확인함", DsIcons.TabApprovals, onClick = onOpenApprovals)
         SectionLabel("작업 도구")
         if (actions != null) {
@@ -1736,6 +1748,7 @@ private fun HomeQuickMenuSheet(
         MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
         MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
         MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
+        if (projects.isNotEmpty()) SearchInput("목록 필터", query, { query = it })
         projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
             MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
         }

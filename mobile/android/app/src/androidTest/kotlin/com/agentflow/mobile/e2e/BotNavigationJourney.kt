@@ -21,7 +21,7 @@ internal fun ComposeTestRule.openBotsFromDrawer() {
     onNode(home).assertIsDisplayed().performClick()
     waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-button").fetchSemanticsNodes().isNotEmpty() }
     onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
-    waitUntil(timeoutMillis = 10_000L) { onAllNodesWithText("빠른 이동").fetchSemanticsNodes().isNotEmpty() }
+    waitUntil(timeoutMillis = 10_000L) { onAllNodesWithTag("home-drawer-heading").fetchSemanticsNodes().isNotEmpty() }
     val drawer = hasScrollAction() and hasAnyDescendant(hasText("전체 대화 검색"))
     onNode(hasText("내 봇과 그룹") and hasAnyAncestor(drawer)).performScrollTo().assertIsDisplayed().performClick()
     waitForBotList()

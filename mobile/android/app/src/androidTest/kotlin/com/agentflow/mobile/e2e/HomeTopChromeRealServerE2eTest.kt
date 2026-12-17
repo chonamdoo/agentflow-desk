@@ -18,6 +18,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
@@ -49,6 +50,10 @@ class HomeTopChromeRealServerE2eTest {
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")
+            composeRule.onNodeWithTag("home-status-pill")
+                .assertIsDisplayed()
+                .assertTouchWidthIsEqualTo(48.dp)
+                .assertTouchHeightIsEqualTo(48.dp)
 
             waitForContentDescription("빠른 메뉴 열기", timeoutMs = 20_000L)
             composeRule.onNodeWithContentDescription("빠른 메뉴 열기")

@@ -66,7 +66,7 @@ class SpacingTokensLayoutRealServerE2eTest {
 
             waitForTag("home-drawer-button", timeoutMs = 15_000L)
             composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed().performClick()
-            waitForText("빠른 이동", timeoutMs = 10_000L)
+            waitForTag("home-drawer-heading", timeoutMs = 10_000L)
             composeRule.waitForIdle()
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-drawer")
 

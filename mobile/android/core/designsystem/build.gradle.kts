@@ -11,7 +11,9 @@ fun shellTokens(name: String): Map<*, *> {
     return JsonSlurper().parseText(providers.fileContents(file).asText.get()) as Map<*, *>
 }
 
-val drawer = shellTokens("web-shell")["mobileDrawer"] as Map<*, *>
+val shell = shellTokens("web-shell")
+val drawer = shell["mobileDrawer"] as Map<*, *>
+val dimensions = shellTokens("mobile-shell")
 val palette = shellTokens("preview")
 val shellColors = (shellTokens("colors")["tokens"] as List<*>).filterIsInstance<Map<*, *>>().associateBy { it["id"] }
 val drawerWidth = drawer["maxWidth"] as Int
@@ -24,6 +26,12 @@ android {
 
     defaultConfig {
         minSdk = 26
+        buildConfigField("int", "START_LOGO", (shell["compactHomeLogo"] as Int).toString())
+        for ((key, value) in dimensions) {
+            require(key is String && key.matches(Regex("[a-z][A-Za-z]+")) && value is Int && value > 0)
+            val field = key.replace(Regex("[A-Z]")) { "_" + it.value }.uppercase()
+            buildConfigField("int", "MOBILE_$field", value.toString())
+        }
         buildConfigField("int", "DRAWER_MAX_WIDTH", drawerWidth.toString())
         buildConfigField("float", "DRAWER_VIEWPORT_SHARE", "${drawerShare}f")
         for (theme in listOf("light", "dark")) {

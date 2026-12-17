@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -75,6 +76,7 @@ internal fun MobileMenuDrawer(
         BoxWithConstraints {
             ModalDrawerSheet(
                 modifier = Modifier.width(metrics.widthFor(maxWidth)).fillMaxHeight()
+                    .dropShadow(RectangleShape, metrics.panelShadow)
                     .focusRequester(panel).onFocusChanged { focused = it.isFocused }.focusable(),
                 drawerShape = RectangleShape,
                 drawerContainerColor = colors.menuBackground,
