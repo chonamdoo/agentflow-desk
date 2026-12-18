@@ -7698,6 +7698,7 @@ impl DeskApp {
                     }
                     ConnectionState::Disconnected => {
                         self.ensured_orchestrator = false;
+                        self.active_session_usage_sync.clear();
                         self.surface_state.on_transport_closed(
                             crate::banners::format_disconnect_reason_ko("realtime disconnected"),
                         );
@@ -9183,16 +9184,20 @@ impl DeskApp {
                         let payload_provider = payload.provider;
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
-                        let (pane_was_active, new_settled_assistant_reply) =
+                        let (pane_was_active, new_settled_turn_item) =
                             self.thread_pane.update(cx, |pane, cx| {
-                                let pane_was_active = is_active_turn_status(&pane.session_status)
-                                    || pane.awaiting_turn_confirmation;
-                                let new_settled_assistant_reply = has_new_settled_assistant_reply(
-                                    pane.displayed_session_id.as_deref(),
-                                    &session_id,
-                                    &pane.items,
-                                    &payload.items,
-                                );
+                                let same_pane_session =
+                                    pane.session_id.as_deref() == Some(session_id.as_str());
+                                let pane_was_active = same_pane_session
+                                    && (is_active_turn_status(&pane.session_status)
+                                        || pane.awaiting_turn_confirmation);
+                                let new_settled_turn_item = !now_running
+                                    && has_new_settled_turn_item(
+                                        pane.displayed_session_id.as_deref(),
+                                        &session_id,
+                                        &pane.items,
+                                        &payload.items,
+                                    );
                                 if let Some(projection) = subagents {
                                     pane.set_subagents(&session_id, projection, subagent_support);
                                 }
@@ -9215,7 +9220,7 @@ impl DeskApp {
                                 pane.sync_working_timer(cx);
                                 pane.error_message = None;
                                 cx.notify();
-                                (pane_was_active, new_settled_assistant_reply)
+                                (pane_was_active, new_settled_turn_item)
                             });
                         if let Some(recovered) =
                             self.pending_auth_expired_sessions.remove(&session_id)
@@ -9233,10 +9238,11 @@ impl DeskApp {
                         }
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
+                            generation,
                             prev_running,
                             pane_was_active,
                             now_running,
-                            new_settled_assistant_reply,
+                            new_settled_turn_item,
                         ) {
                             SessionUsageSyncAction::Immediate => self.sync_status_bar_usage(true),
                             SessionUsageSyncAction::Throttled => self.sync_status_bar_usage(false),
@@ -9248,6 +9254,7 @@ impl DeskApp {
                             .mark_thread_loaded(payload.raw_item_count);
                     }
                     Err(err) => {
+                        self.active_session_usage_sync.clear();
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.loading = false;
                             pane.awaiting_turn_confirmation = false;
@@ -9366,6 +9373,7 @@ impl DeskApp {
                 } else if let thread_pane::chat_send::Chat::Existing(sid) = &intent.origin.chat
                     && self.active_session_id.as_deref() == Some(sid.as_ref())
                 {
+                    self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
                 }
@@ -14402,19 +14410,24 @@ impl DeskApp {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
             }
+            let post_idle_thread_gen = if should_request_thread {
+                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.backend.request_thread(active_sid.clone(), t_gen);
+                Some(t_gen)
+            } else {
+                None
+            };
             match self.active_session_usage_sync.on_desk_state(
                 &active_sid,
                 prev_running,
                 pane_was_running,
                 now_running,
+                self.surface_state.connection.connected,
+                post_idle_thread_gen,
             ) {
                 SessionUsageSyncAction::Immediate => self.sync_status_bar_usage(true),
                 SessionUsageSyncAction::Throttled => self.sync_status_bar_usage(false),
                 SessionUsageSyncAction::None => {}
-            }
-            if should_request_thread {
-                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                self.backend.request_thread(active_sid, t_gen);
             }
         }
         let bot_picker_providers = self.picker_providers.clone();
@@ -20907,12 +20920,12 @@ pub(crate) enum SessionUsageSyncAction {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ActiveSessionUsageSyncState {
-    refreshed_on_idle_session_id: Option<String>,
+    refreshed_on_idle: Option<(String, u64)>,
 }
 
 impl ActiveSessionUsageSyncState {
     fn clear(&mut self) {
-        self.refreshed_on_idle_session_id = None;
+        self.refreshed_on_idle = None;
     }
 
     fn on_desk_state(
@@ -20921,13 +20934,16 @@ impl ActiveSessionUsageSyncState {
         prev_running: bool,
         pane_was_running: bool,
         now_running: bool,
+        connected: bool,
+        post_idle_thread_gen: Option<u64>,
     ) -> SessionUsageSyncAction {
-        if now_running {
-            self.refreshed_on_idle_session_id = None;
+        if !connected || now_running {
+            self.refreshed_on_idle = None;
             return SessionUsageSyncAction::None;
         }
         if prev_running || pane_was_running {
-            self.refreshed_on_idle_session_id = Some(session_id.to_string());
+            self.refreshed_on_idle =
+                post_idle_thread_gen.map(|thread_gen| (session_id.to_string(), thread_gen));
             SessionUsageSyncAction::Immediate
         } else {
             SessionUsageSyncAction::None
@@ -20937,26 +20953,29 @@ impl ActiveSessionUsageSyncState {
     fn on_thread_loaded(
         &mut self,
         session_id: &str,
+        generation: u64,
         prev_running: bool,
         pane_was_active: bool,
         now_running: bool,
-        new_settled_assistant_reply: bool,
+        new_settled_turn_item: bool,
     ) -> SessionUsageSyncAction {
         if now_running {
-            self.refreshed_on_idle_session_id = None;
+            self.refreshed_on_idle = None;
             return SessionUsageSyncAction::Throttled;
         }
-        let already_refreshed = self.refreshed_on_idle_session_id.as_deref() == Some(session_id);
-        if already_refreshed {
-            self.refreshed_on_idle_session_id = None;
-        }
+        let already_refreshed =
+            self.refreshed_on_idle
+                .take()
+                .is_some_and(|(refreshed_sid, refreshed_gen)| {
+                    refreshed_sid == session_id && refreshed_gen == generation
+                });
         if prev_running || pane_was_active {
             if already_refreshed {
                 SessionUsageSyncAction::None
             } else {
                 SessionUsageSyncAction::Immediate
             }
-        } else if new_settled_assistant_reply && !already_refreshed {
+        } else if new_settled_turn_item && !already_refreshed {
             SessionUsageSyncAction::Immediate
         } else {
             SessionUsageSyncAction::None
@@ -20964,7 +20983,14 @@ impl ActiveSessionUsageSyncState {
     }
 }
 
-fn has_new_settled_assistant_reply(
+fn is_settled_turn_item_role(role_kind: thread_pane::ThreadRoleKind) -> bool {
+    matches!(
+        role_kind,
+        thread_pane::ThreadRoleKind::Assistant | thread_pane::ThreadRoleKind::Error
+    )
+}
+
+fn has_new_settled_turn_item(
     displayed_session_id: Option<&str>,
     session_id: &str,
     previous_items: &[thread_pane::ThreadItemView],
@@ -20973,11 +20999,13 @@ fn has_new_settled_assistant_reply(
     if displayed_session_id != Some(session_id) {
         return false;
     }
+    let previous_ids: HashSet<&str> = previous_items
+        .iter()
+        .filter(|prev| is_settled_turn_item_role(prev.role_kind))
+        .map(|prev| prev.id.as_str())
+        .collect();
     next_items.iter().any(|item| {
-        item.role_kind == thread_pane::ThreadRoleKind::Assistant
-            && !previous_items.iter().any(|prev| {
-                prev.role_kind == thread_pane::ThreadRoleKind::Assistant && prev.id == item.id
-            })
+        is_settled_turn_item_role(item.role_kind) && !previous_ids.contains(item.id.as_str())
     })
 }
 
@@ -25586,20 +25614,52 @@ mod tests {
     fn regular_session_usage_sync_refreshes_immediately_when_desk_state_clears_running_first() {
         let mut sync = ActiveSessionUsageSyncState::default();
         assert_eq!(
-            sync.on_desk_state("sess-1", false, false, true),
+            sync.on_desk_state("sess-1", false, false, true, true, Some(1)),
             SessionUsageSyncAction::None
         );
         assert_eq!(
-            sync.on_desk_state("sess-1", true, true, false),
+            sync.on_desk_state("sess-1", true, true, false, true, Some(2)),
             SessionUsageSyncAction::Immediate
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, false, false, true),
+            sync.on_thread_loaded("sess-1", 2, false, false, false, true),
             SessionUsageSyncAction::None
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, false, false, false),
+            sync.on_thread_loaded("sess-1", 3, false, false, false, false),
             SessionUsageSyncAction::None
+        );
+    }
+
+    #[test]
+    fn regular_session_usage_sync_handles_disconnected_desk_state_and_superseded_generations() {
+        let mut sync = ActiveSessionUsageSyncState::default();
+        assert_eq!(
+            sync.on_desk_state("sess-1", true, true, false, false, Some(2)),
+            SessionUsageSyncAction::None
+        );
+        assert_eq!(
+            sync.on_thread_loaded("sess-1", 2, false, false, false, true),
+            SessionUsageSyncAction::Immediate
+        );
+
+        assert_eq!(
+            sync.on_desk_state("sess-1", true, true, false, true, Some(3)),
+            SessionUsageSyncAction::Immediate
+        );
+        assert_eq!(
+            sync.on_thread_loaded("sess-1", 4, false, false, false, true),
+            SessionUsageSyncAction::Immediate
+        );
+
+        assert_eq!(
+            sync.on_desk_state("sess-1", true, true, false, true, Some(5)),
+            SessionUsageSyncAction::Immediate
+        );
+        sync.clear();
+        assert_eq!(
+            sync.on_thread_loaded("sess-1", 5, false, false, false, true),
+            SessionUsageSyncAction::Immediate
         );
     }
 
@@ -25607,38 +25667,38 @@ mod tests {
     fn regular_session_usage_sync_handles_thread_loaded_first_and_coalesced_fast_turns() {
         let mut sync = ActiveSessionUsageSyncState::default();
         assert_eq!(
-            sync.on_thread_loaded("sess-1", true, true, false, true),
+            sync.on_thread_loaded("sess-1", 1, true, true, false, true),
             SessionUsageSyncAction::Immediate
         );
         assert_eq!(
-            sync.on_desk_state("sess-1", false, false, false),
+            sync.on_desk_state("sess-1", false, false, false, true, None),
             SessionUsageSyncAction::None
         );
 
         assert_eq!(
-            sync.on_desk_state("sess-1", false, false, false),
+            sync.on_desk_state("sess-1", false, false, false, true, None),
             SessionUsageSyncAction::None
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, false, false, true),
+            sync.on_thread_loaded("sess-1", 2, false, false, false, true),
             SessionUsageSyncAction::Immediate
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, true, false, false),
+            sync.on_thread_loaded("sess-1", 3, false, true, false, false),
             SessionUsageSyncAction::Immediate
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, false, true, false),
+            sync.on_thread_loaded("sess-1", 4, false, false, true, false),
             SessionUsageSyncAction::Throttled
         );
         assert_eq!(
-            sync.on_thread_loaded("sess-1", false, false, false, false),
+            sync.on_thread_loaded("sess-1", 5, false, false, false, false),
             SessionUsageSyncAction::None
         );
     }
 
     #[test]
-    fn new_settled_assistant_reply_requires_same_displayed_session_and_unseen_assistant_id() {
+    fn new_settled_turn_item_detects_unseen_assistant_and_error_items_on_same_session() {
         let item = |id: &str, role_kind: thread_pane::ThreadRoleKind| thread_pane::ThreadItemView {
             id: id.to_string(),
             badge: String::new(),
@@ -25652,30 +25712,37 @@ mod tests {
         let u1 = item("u-1", thread_pane::ThreadRoleKind::User);
         let a1 = item("a-1", thread_pane::ThreadRoleKind::Assistant);
         let a2 = item("a-2", thread_pane::ThreadRoleKind::Assistant);
+        let e1 = item("e-1", thread_pane::ThreadRoleKind::Error);
 
-        assert!(!has_new_settled_assistant_reply(
+        assert!(!has_new_settled_turn_item(
             None,
             "sess-1",
             &[],
             std::slice::from_ref(&a1),
         ));
-        assert!(!has_new_settled_assistant_reply(
+        assert!(!has_new_settled_turn_item(
             Some("sess-0"),
             "sess-1",
             &[],
             std::slice::from_ref(&a1),
         ));
-        assert!(!has_new_settled_assistant_reply(
+        assert!(!has_new_settled_turn_item(
             Some("sess-1"),
             "sess-1",
             std::slice::from_ref(&a1),
             &[u1.clone(), a1.clone()],
         ));
-        assert!(has_new_settled_assistant_reply(
+        assert!(has_new_settled_turn_item(
             Some("sess-1"),
             "sess-1",
             &[u1.clone(), a1.clone()],
-            &[u1, a1, a2],
+            &[u1.clone(), a1.clone(), a2],
+        ));
+        assert!(has_new_settled_turn_item(
+            Some("sess-1"),
+            "sess-1",
+            &[u1.clone(), a1.clone()],
+            &[u1, a1, e1],
         ));
     }
 
