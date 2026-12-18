@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,6 +24,7 @@ const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_LSP_HEADERS: usize = 32;
 const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const SERVER_REPLY_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_ACTIVE_PROGRESS_TOKENS: usize = 256;
 
 const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "initialize",
@@ -136,6 +137,37 @@ pub struct NormalizedDiagnostic {
     pub document_version: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticsState {
+    Complete,
+    Indexing,
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentDiagnostics {
+    pub generation: Option<u64>,
+    pub document_version: Option<i64>,
+    pub items: Vec<NormalizedDiagnostic>,
+    pub state: DiagnosticsState,
+}
+
+#[derive(Debug, Default)]
+struct IndexingState {
+    active_progress_tokens: HashSet<String>,
+    server_quiescent: Option<bool>,
+    expects_quiescent_signal: bool,
+}
+
+impl IndexingState {
+    fn is_indexing(&self) -> bool {
+        !self.active_progress_tokens.is_empty()
+            || self.server_quiescent == Some(false)
+            || (self.expects_quiescent_signal && self.server_quiescent.is_none())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredDiagnostics {
     pub generation: u64,
@@ -242,6 +274,7 @@ pub struct LspConnection {
     pending: PendingResponseMap,
     diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>>,
     diagnostics_notify: Arc<Notify>,
+    indexing_state: Arc<Mutex<IndexingState>>,
     push_diagnostics_wait: Duration,
     open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>>,
     document_sync: Mutex<()>,
@@ -280,6 +313,7 @@ impl LspConnection {
         let diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics_notify = Arc::new(Notify::new());
+        let indexing_state = Arc::new(Mutex::new(IndexingState::default()));
         let open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let diagnostics_generation = Arc::new(AtomicU64::new(0));
@@ -297,6 +331,7 @@ impl LspConnection {
                 pending: Arc::clone(&pending),
                 diagnostics: Arc::clone(&diagnostics),
                 diagnostics_notify: Arc::clone(&diagnostics_notify),
+                indexing_state: Arc::clone(&indexing_state),
                 open_documents: Arc::clone(&open_documents),
                 diagnostics_generation: Arc::clone(&diagnostics_generation),
                 discarded_late_responses: Arc::clone(&discarded_late_responses),
@@ -313,6 +348,7 @@ impl LspConnection {
             pending,
             diagnostics,
             diagnostics_notify,
+            indexing_state,
             push_diagnostics_wait,
             open_documents,
             document_sync: Mutex::new(()),
@@ -339,9 +375,13 @@ impl LspConnection {
                 "general": {
                     "positionEncodings": ["utf-8", "utf-16"]
                 },
+                "window": {
+                    "workDoneProgress": true
+                },
                 "workspace": {
                     "applyEdit": false,
-                    "workspaceEdit": { "documentChanges": false }
+                    "workspaceEdit": { "documentChanges": false },
+                    "diagnostics": { "refreshSupport": true }
                 },
                 "textDocument": {
                     "synchronization": {
@@ -354,12 +394,16 @@ impl LspConnection {
                     "references": {},
                     "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
-                    "publishDiagnostics": { "versionSupport": true }
+                    "publishDiagnostics": { "versionSupport": true },
+                    "diagnostic": {}
                 }
             }
         });
 
         if language == LspLanguage::Rust {
+            init_params["capabilities"]["experimental"] = json!({
+                "serverStatusNotification": true
+            });
             init_params["initializationOptions"] = json!({
                 "cargo": {
                     "extraArgs": ["--frozen"],
@@ -374,6 +418,14 @@ impl LspConnection {
         let init_result = conn
             .send_request("initialize", init_params, init_timeout)
             .await?;
+        if init_result
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(Value::as_str)
+            == Some("rust-analyzer")
+        {
+            conn.indexing_state.lock().await.expects_quiescent_signal = true;
+        }
         conn.advertised_capabilities =
             AdvertisedLspCapabilities::from_server_capabilities(&init_result);
         let negotiated = init_result
@@ -689,7 +741,7 @@ impl LspConnection {
         language_id: &str,
         override_text: Option<&str>,
         pull_timeout: Duration,
-    ) -> Result<(u64, Option<i64>, Vec<NormalizedDiagnostic>), LspError> {
+    ) -> Result<DocumentDiagnostics, LspError> {
         let deadline = Instant::now() + pull_timeout;
         let (uri, text, version) = self
             .sync_document(
@@ -699,8 +751,15 @@ impl LspConnection {
                 remaining_from(deadline),
             )
             .await?;
-        if let Some(hit) = self.cached_diagnostics(&uri, version).await {
-            return Ok(hit);
+        if let Some((generation, document_version, items)) =
+            self.cached_diagnostics(&uri, version).await
+        {
+            return Ok(DocumentDiagnostics {
+                generation: Some(generation),
+                document_version,
+                items,
+                state: DiagnosticsState::Complete,
+            });
         }
         let pull_result = self
             .send_request(
@@ -712,6 +771,14 @@ impl LspConnection {
         match pull_result {
             Ok(pulled) => {
                 if let Some(items) = pulled.get("items").and_then(Value::as_array) {
+                    if items.is_empty() && self.is_indexing().await {
+                        return Ok(DocumentDiagnostics {
+                            generation: None,
+                            document_version: Some(version),
+                            items: Vec::new(),
+                            state: DiagnosticsState::Indexing,
+                        });
+                    }
                     let rel_path = self
                         .worktree_root
                         .normalize_returned_uri(&uri)
@@ -725,15 +792,12 @@ impl LspConnection {
                         gen_num,
                         Some(version),
                     );
-                    self.diagnostics.lock().await.insert(
-                        uri,
-                        StoredDiagnostics {
-                            generation: gen_num,
-                            document_version: Some(version),
-                            items: normalized.clone(),
-                        },
-                    );
-                    return Ok((gen_num, Some(version), normalized));
+                    return Ok(DocumentDiagnostics {
+                        generation: Some(gen_num),
+                        document_version: Some(version),
+                        items: normalized,
+                        state: DiagnosticsState::Complete,
+                    });
                 }
             }
             Err(err) => {
@@ -748,8 +812,15 @@ impl LspConnection {
             let notified = self.diagnostics_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(hit) = self.cached_diagnostics(&uri, version).await {
-                return Ok(hit);
+            if let Some((generation, document_version, items)) =
+                self.cached_diagnostics(&uri, version).await
+            {
+                return Ok(DocumentDiagnostics {
+                    generation: Some(generation),
+                    document_version,
+                    items,
+                    state: DiagnosticsState::Complete,
+                });
             }
             if self.unhealthy.load(Ordering::Acquire) {
                 return Err(LspError::new(
@@ -765,11 +836,24 @@ impl LspConnection {
                 break;
             }
         }
-        Ok((
-            self.diagnostics_generation.load(Ordering::Relaxed),
-            Some(version),
-            Vec::new(),
-        ))
+        if self.is_indexing().await {
+            return Ok(DocumentDiagnostics {
+                generation: None,
+                document_version: Some(version),
+                items: Vec::new(),
+                state: DiagnosticsState::Indexing,
+            });
+        }
+        Ok(DocumentDiagnostics {
+            generation: Some(self.diagnostics_generation.load(Ordering::Relaxed)),
+            document_version: Some(version),
+            items: Vec::new(),
+            state: DiagnosticsState::Pending,
+        })
+    }
+
+    async fn is_indexing(&self) -> bool {
+        self.indexing_state.lock().await.is_indexing()
     }
 
     async fn cached_diagnostics(
@@ -1221,6 +1305,7 @@ struct ReaderLoopContext {
     pending: PendingResponseMap,
     diagnostics: Arc<Mutex<HashMap<String, StoredDiagnostics>>>,
     diagnostics_notify: Arc<Notify>,
+    indexing_state: Arc<Mutex<IndexingState>>,
     open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>>,
     diagnostics_generation: Arc<AtomicU64>,
     discarded_late_responses: Arc<AtomicU64>,
@@ -1281,6 +1366,27 @@ async fn handle_incoming_message(ctx: &ReaderLoopContext, msg: Value) {
     }
 
     if let (Some(id), Some(method_name)) = (msg.get("id"), method) {
+        if matches!(
+            method_name,
+            "window/workDoneProgress/create" | "workspace/diagnostic/refresh"
+        ) {
+            if method_name == "workspace/diagnostic/refresh" {
+                ctx.diagnostics.lock().await.clear();
+                ctx.diagnostics_notify.notify_waiters();
+            }
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": Value::Null
+            });
+            if write_lsp_message_with_timeout(&ctx.stdin, &reply, SERVER_REPLY_WRITE_TIMEOUT)
+                .await
+                .is_err()
+            {
+                ctx.unhealthy.store(true, Ordering::Release);
+            }
+            return;
+        }
         ctx.blocked_server_edits.fetch_add(1, Ordering::Relaxed);
         let reply = json!({
             "jsonrpc": "2.0",
@@ -1299,10 +1405,67 @@ async fn handle_incoming_message(ctx: &ReaderLoopContext, msg: Value) {
         return;
     }
 
-    if method == Some("textDocument/publishDiagnostics")
-        && let Some(params) = msg.get("params")
-    {
-        handle_publish_diagnostics(ctx, params).await;
+    if let (Some(method_name), Some(params)) = (method, msg.get("params")) {
+        match method_name {
+            "textDocument/publishDiagnostics" => {
+                handle_publish_diagnostics(ctx, params).await;
+            }
+            "$/progress" => {
+                handle_progress_notification(ctx, params).await;
+            }
+            "experimental/serverStatus" => {
+                handle_server_status_notification(ctx, params).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn progress_token_key(token: &Value) -> Option<String> {
+    match token {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
+    }
+}
+
+async fn handle_progress_notification(ctx: &ReaderLoopContext, params: &Value) {
+    let Some(token_key) = params.get("token").and_then(progress_token_key) else {
+        return;
+    };
+    let Some(kind) = params
+        .get("value")
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    match kind {
+        "begin" => {
+            let mut state = ctx.indexing_state.lock().await;
+            if state.active_progress_tokens.len() < MAX_ACTIVE_PROGRESS_TOKENS {
+                state.active_progress_tokens.insert(token_key);
+            }
+        }
+        "end" => {
+            ctx.indexing_state
+                .lock()
+                .await
+                .active_progress_tokens
+                .remove(&token_key);
+            ctx.diagnostics_notify.notify_waiters();
+        }
+        _ => {}
+    }
+}
+
+async fn handle_server_status_notification(ctx: &ReaderLoopContext, params: &Value) {
+    let Some(quiescent) = params.get("quiescent").and_then(Value::as_bool) else {
+        return;
+    };
+    ctx.indexing_state.lock().await.server_quiescent = Some(quiescent);
+    if quiescent {
+        ctx.diagnostics_notify.notify_waiters();
     }
 }
 
@@ -1337,6 +1500,9 @@ async fn handle_publish_diagnostics(ctx: &ReaderLoopContext, params: &Value) {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    if items.is_empty() && ctx.indexing_state.lock().await.is_indexing() {
+        return;
+    }
     let encoding = *ctx.encoding_slot.lock().await;
     let gen_num = ctx.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
     let normalized = normalize_diagnostic_items(

@@ -993,3 +993,405 @@ async fn real_server_verifies_only_the_document_its_language_server_holds() {
     assert_eq!(status["activeInstances"], 0, "{status}");
     assert_eq!(status["totalSpawns"], 1, "{status}");
 }
+
+const INDEXING_LSP_JS: &str = r#"
+const fs = require("fs");
+const path = require("path");
+if (process.argv.includes("--version")) {
+  console.log("rust-analyzer 1.94.1");
+  process.exit(0);
+}
+const mode = "__INDEXING_LSP_MODE__";
+const readyFile = path.join(__dirname, "index-ready");
+const logFile = path.join(__dirname, "indexing-received.log");
+let buf = Buffer.alloc(0);
+let docs = new Map();
+let pullCounts = new Map();
+let finishedSent = false;
+
+function writeMsg(obj) {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+  process.stdout.write(body);
+}
+
+function maybeFinishIndexing() {
+  if (finishedSent || mode !== "rust_analyzer") return;
+  if (!fs.existsSync(readyFile)) return;
+  finishedSent = true;
+  writeMsg({ jsonrpc: "2.0", id: 101, method: "workspace/diagnostic/refresh", params: null });
+  writeMsg({
+    jsonrpc: "2.0",
+    method: "$/progress",
+    params: { token: "rustAnalyzer/Fetching", value: { kind: "end" } },
+  });
+  writeMsg({
+    jsonrpc: "2.0",
+    method: "experimental/serverStatus",
+    params: { health: "ok", quiescent: true, message: null },
+  });
+}
+
+setInterval(maybeFinishIndexing, 25).unref();
+
+function handle(msg) {
+  const { id, method, params } = msg;
+  if (!method) {
+    fs.appendFileSync(logFile, `response:${id}:${msg.error ? "err" : "ok"}\n`);
+    return;
+  }
+  const version = params && params.textDocument && params.textDocument.version;
+  fs.appendFileSync(logFile, version ? `${method}@${version}\n` : `${method}\n`);
+  if (method === "initialize") {
+    const result = {
+      capabilities: {
+        positionEncoding: "utf-8",
+        textDocumentSync: { openClose: true, change: 1 },
+        diagnosticProvider: { interFileDependencies: true, workspaceDiagnostics: false },
+      },
+    };
+    if (mode === "rust_analyzer") {
+      result.serverInfo = { name: "rust-analyzer", version: "1.94.1" };
+    }
+    writeMsg({ jsonrpc: "2.0", id, result });
+  } else if (method === "initialized") {
+    if (mode === "rust_analyzer") {
+      writeMsg({
+        jsonrpc: "2.0",
+        method: "experimental/serverStatus",
+        params: { health: "ok", quiescent: false, message: null },
+      });
+      writeMsg({
+        jsonrpc: "2.0",
+        id: 100,
+        method: "window/workDoneProgress/create",
+        params: { token: "rustAnalyzer/Fetching" },
+      });
+      writeMsg({
+        jsonrpc: "2.0",
+        method: "$/progress",
+        params: {
+          token: "rustAnalyzer/Fetching",
+          value: { kind: "begin", title: "Fetching", cancellable: false },
+        },
+      });
+    }
+  } else if (method === "textDocument/didOpen") {
+    const td = params.textDocument || {};
+    docs.set(td.uri, { version: td.version || 1, text: td.text || "" });
+  } else if (method === "textDocument/didChange") {
+    const td = params.textDocument || {};
+    const text = (params.contentChanges && params.contentChanges[0] && params.contentChanges[0].text) || "";
+    docs.set(td.uri, { version: td.version || 1, text });
+  } else if (method === "textDocument/diagnostic") {
+    maybeFinishIndexing();
+    const uri = (params && params.textDocument && params.textDocument.uri) || "";
+    const doc = docs.get(uri) || { version: 1, text: "" };
+    const count = (pullCounts.get(uri) || 0) + 1;
+    pullCounts.set(uri, count);
+    const ready = mode === "rust_analyzer" ? fs.existsSync(readyFile) : count >= 2;
+    const items = ready && doc.text.includes("BROKEN_TYPE")
+      ? [{
+          range: { start: { line: 0, character: 25 }, end: { line: 0, character: 38 } },
+          severity: 1,
+          code: "E0308",
+          source: "rust-analyzer",
+          message: "mismatched types",
+        }]
+      : [];
+    writeMsg({
+      jsonrpc: "2.0",
+      id,
+      result: { kind: "full", resultId: "rust-analyzer", items },
+    });
+  } else if (method === "shutdown") {
+    writeMsg({ jsonrpc: "2.0", id, result: null });
+  } else if (method === "exit") {
+    process.exit(0);
+  } else if (id !== undefined) {
+    writeMsg({ jsonrpc: "2.0", id, result: null });
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep < 0) break;
+    const len = parseInt(/Content-Length:\s*(\d+)/i.exec(buf.slice(0, sep).toString())[1], 10);
+    const total = sep + 4 + len;
+    if (buf.length < total) break;
+    const body = buf.slice(sep + 4, total).toString("utf8");
+    buf = buf.slice(total);
+    handle(JSON.parse(body));
+  }
+});
+"#;
+
+impl HeldDocumentServer {
+    fn start_with_script(script: &str) -> Self {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir")
+            .join(format!("af-lsp-idx-{}", uuid::Uuid::new_v4()));
+        for dir in ["bin", "data", "home", "lock", "other/src", "repo/src"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+        }
+        for file in ["repo/src/lib.rs", "repo/src/clean.rs", "other/src/lib.rs"] {
+            fs::write(root.join(file), ON_DISK).expect("write source");
+        }
+        fs::write(
+            root.join("data/settings.json"),
+            json!({ "lsp": { "enabled": true } }).to_string(),
+        )
+        .expect("write settings");
+
+        let node = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("locate node");
+        assert!(node.status.success());
+        let node = String::from_utf8(node.stdout).expect("node path");
+        let language_server = root.join("bin/rust-analyzer");
+        fs::write(&language_server, format!("#!{}\n{script}", node.trim()))
+            .expect("write language server");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&language_server, fs::Permissions::from_mode(0o755))
+                .expect("chmod language server");
+        }
+
+        let mut command = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        command
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .env("AFDESK_HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("AFDESK_TOKEN", TOKEN)
+            .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .env_remove("AFDESK_B_OFF")
+            .env_remove("AFDESK_LSP_OFF")
+            .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
+            .arg("--data-dir")
+            .arg(root.join("data"))
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--migrations-dir")
+            .arg(af_desk_db::test_support::migrations_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().expect("spawn af-desk-server");
+        let stdout = child.stdout.take().expect("server stdout");
+        let mut server = Self {
+            child,
+            port: 0,
+            root,
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+        server.port = ready["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("ready port");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        server
+    }
+}
+
+#[tokio::test]
+async fn real_server_indexing_empty_diagnostics_distinguished_and_requeried_for_same_version() {
+    let server = HeldDocumentServer::start_with_script(
+        &INDEXING_LSP_JS.replace("__INDEXING_LSP_MODE__", "rust_analyzer"),
+    );
+    let broken_src = "pub fn broken() -> i32 { \"BROKEN_TYPE\" }\n";
+    let clean_src = "pub fn clean() -> i32 { 42 }\n";
+
+    let (st_broken_idx, broken_idx) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "rust",
+                "worktreeRoot": server.worktree("repo"),
+                "operation": "diagnostics",
+                "path": "src/lib.rs",
+                "bufferText": broken_src,
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_broken_idx,
+        StatusCode::OK,
+        "broken indexing: {broken_idx}"
+    );
+    assert_eq!(broken_idx["diagnostics"].as_array().map(Vec::len), Some(0));
+    assert_eq!(broken_idx["documentVersion"], 1);
+    assert_eq!(broken_idx["diagnosticsState"], "indexing", "{broken_idx}");
+    assert!(
+        broken_idx["diagnosticsGeneration"].is_null(),
+        "indexing empty diagnostics must not emit a settled generation: {broken_idx}"
+    );
+
+    let (st_clean_idx, clean_idx) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "rust",
+                "worktreeRoot": server.worktree("repo"),
+                "operation": "diagnostics",
+                "path": "src/clean.rs",
+                "bufferText": clean_src,
+            })),
+        )
+        .await;
+    assert_eq!(st_clean_idx, StatusCode::OK, "clean indexing: {clean_idx}");
+    assert_eq!(clean_idx["diagnostics"].as_array().map(Vec::len), Some(0));
+    assert_eq!(clean_idx["documentVersion"], 1);
+    assert_eq!(clean_idx["diagnosticsState"], "indexing", "{clean_idx}");
+    assert!(clean_idx["diagnosticsGeneration"].is_null(), "{clean_idx}");
+
+    fs::write(server.root.join("bin/index-ready"), "ready\n").expect("write ready marker");
+
+    let mut broken_after = Value::Null;
+    for _ in 0..40 {
+        let (st, reply) = server
+            .owner(
+                Method::POST,
+                "/api/lsp/query",
+                Some(json!({
+                    "language": "rust",
+                    "worktreeRoot": server.worktree("repo"),
+                    "operation": "diagnostics",
+                    "path": "src/lib.rs",
+                    "bufferText": broken_src,
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "broken retry: {reply}");
+        if reply["diagnosticsState"] == "complete" {
+            broken_after = reply;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        broken_after["diagnosticsState"], "complete",
+        "re-querying identical content after indexing must yield real diagnostics: {broken_after}"
+    );
+    assert_eq!(broken_after["documentVersion"], 1);
+    assert!(
+        broken_after["diagnosticsGeneration"].as_u64().unwrap_or(0) >= 1,
+        "{broken_after}"
+    );
+    let broken_diags = broken_after["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(broken_diags.len(), 1, "{broken_after}");
+    assert_eq!(broken_diags[0]["code"], "E0308");
+    assert_eq!(broken_diags[0]["documentVersion"], 1);
+
+    let (st_clean_after, clean_after) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "rust",
+                "worktreeRoot": server.worktree("repo"),
+                "operation": "diagnostics",
+                "path": "src/clean.rs",
+                "bufferText": clean_src,
+            })),
+        )
+        .await;
+    assert_eq!(st_clean_after, StatusCode::OK, "clean after: {clean_after}");
+    assert_eq!(clean_after["diagnostics"].as_array().map(Vec::len), Some(0));
+    assert_eq!(clean_after["documentVersion"], 1);
+    assert_eq!(clean_after["diagnosticsState"], "complete", "{clean_after}");
+    assert!(
+        clean_after["diagnosticsGeneration"].as_u64().unwrap_or(0) >= 1,
+        "{clean_after}"
+    );
+    assert_ne!(
+        clean_idx["diagnosticsState"], clean_after["diagnosticsState"],
+        "indexing empty must be distinct from clean no-errors"
+    );
+    assert_ne!(
+        clean_idx["diagnosticsGeneration"], clean_after["diagnosticsGeneration"],
+        "indexing generation must be distinct from clean no-errors"
+    );
+
+    let (st_status, lsp_status) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(st_status, StatusCode::OK, "{lsp_status}");
+    assert_eq!(
+        lsp_status["blockedServerEdits"], 0,
+        "read-only progress and diagnostic refresh requests must not count as blocked edits: {lsp_status}"
+    );
+
+    let log_text =
+        fs::read_to_string(server.root.join("bin/indexing-received.log")).unwrap_or_default();
+    assert!(
+        log_text.contains("response:100:ok"),
+        "window/workDoneProgress/create must receive ok response: {log_text}"
+    );
+    assert!(
+        log_text.contains("response:101:ok"),
+        "workspace/diagnostic/refresh must receive ok response: {log_text}"
+    );
+
+    let silent_server = HeldDocumentServer::start_with_script(
+        &INDEXING_LSP_JS.replace("__INDEXING_LSP_MODE__", "silent_pull"),
+    );
+    let (st_first, first_pull) = silent_server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "rust",
+                "worktreeRoot": silent_server.worktree("repo"),
+                "operation": "diagnostics",
+                "path": "src/lib.rs",
+                "bufferText": broken_src,
+            })),
+        )
+        .await;
+    assert_eq!(st_first, StatusCode::OK, "{first_pull}");
+    assert_eq!(first_pull["diagnostics"].as_array().map(Vec::len), Some(0));
+    assert_eq!(first_pull["documentVersion"], 1);
+
+    let (st_second, second_pull) = silent_server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "rust",
+                "worktreeRoot": silent_server.worktree("repo"),
+                "operation": "diagnostics",
+                "path": "src/lib.rs",
+                "bufferText": broken_src,
+            })),
+        )
+        .await;
+    assert_eq!(st_second, StatusCode::OK, "{second_pull}");
+    assert_eq!(second_pull["documentVersion"], 1);
+    let second_diags = second_pull["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert_eq!(
+        second_diags.len(),
+        1,
+        "second pull for identical document version must re-query server: {second_pull}"
+    );
+    assert_eq!(second_diags[0]["code"], "E0308");
+}

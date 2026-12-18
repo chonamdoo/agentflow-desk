@@ -21,7 +21,8 @@ use super::install::{
     write_bytes_cancellable,
 };
 use super::jsonrpc::{
-    PositionEncoding, ReadQueryKind, convert_encoding_col_to_utf8, convert_utf8_col_to_encoding,
+    DiagnosticsState, PositionEncoding, ReadQueryKind, convert_encoding_col_to_utf8,
+    convert_utf8_col_to_encoding,
 };
 use super::path_guard::CanonicalWorktreeRoot;
 use super::process::{EnforcementGrade, MemoryEnforcementPolicy, RssSampler, SystemRssSampler};
@@ -3716,4 +3717,224 @@ async fn push_only_server_exit_mid_wait_wakes_diagnostics_with_connection_closed
 #[tokio::test]
 async fn server_exit_during_diagnostic_pull_returns_connection_closed_immediately() {
     assert_diagnostics_fail_fast_on_server_exit("pull-crash", "CRASH_ON_PULL\n").await;
+}
+
+const INDEXING_PUSH_LSP_PY: &str = r#"import json, os, sys, threading
+
+send_lock = threading.Lock()
+docs = {}
+ready_file = os.environ["FAKE_INDEX_READY_FILE"]
+finished_sent = False
+
+def send(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    with send_lock:
+        sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+        sys.stdout.buffer.flush()
+
+def read_msg():
+    content_len = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode("ascii", errors="replace").strip()
+        if not s:
+            break
+        if ":" in s:
+            k, v = s.split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_len = int(v.strip())
+    if not content_len:
+        return None
+    body = sys.stdin.buffer.read(content_len)
+    if not body:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+def finish_when_ready():
+    global finished_sent
+    if finished_sent or not os.path.exists(ready_file):
+        return
+    finished_sent = True
+    send({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": 7, "value": {"kind": "end"}}})
+    for uri, (ver, text) in list(docs.items()):
+        items = []
+        if "PUSH_BROKEN" in text:
+            items.append({
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                "severity": 1,
+                "code": "IDX01",
+                "source": "fake-push-indexer",
+                "message": f"after-index-v{ver}",
+            })
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "version": ver, "diagnostics": items},
+        })
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method is None:
+        continue
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "capabilities": {
+                    "positionEncoding": "utf-8",
+                    "textDocumentSync": {"openClose": True, "change": 1},
+                }
+            },
+        })
+    elif method == "initialized":
+        send({"jsonrpc": "2.0", "id": 500, "method": "window/workDoneProgress/create", "params": {"token": 7}})
+        send({
+            "jsonrpc": "2.0",
+            "method": "$/progress",
+            "params": {"token": 7, "value": {"kind": "begin", "title": "Indexing"}},
+        })
+    elif method == "textDocument/didOpen":
+        td = params.get("textDocument") or {}
+        uri = td.get("uri", "")
+        ver = td.get("version", 1)
+        text = td.get("text", "")
+        docs[uri] = (ver, text)
+        if not os.path.exists(ready_file):
+            send({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {"uri": uri, "version": ver, "diagnostics": []},
+            })
+    elif method == "textDocument/diagnostic":
+        finish_when_ready()
+        send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "pull unsupported"}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": None})
+    elif method == "exit":
+        break
+"#;
+
+#[tokio::test]
+async fn push_server_empty_diagnostics_during_progress_indexing_not_cached_as_clean() {
+    let tmp = TempTestDir::new("push-indexing");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let ready_file = tmp.path().join("index-ready");
+    let script = tmp.path().join("fake_push_idx.py");
+    fs::write(&script, INDEXING_PUSH_LSP_PY).expect("write script");
+    let wrapper = tmp.path().join("fake_push_idx_wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"rust-analyzer 1.0.0\"; exit 0; fi\nexport FAKE_INDEX_READY_FILE=\"{}\"\nexec python3 \"{}\" \"$@\"\n",
+            ready_file.display(),
+            script.display()
+        ),
+    )
+    .expect("write wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let wt = tmp.create_worktree("wt-a", &[("src/lib.rs", "PUSH_BROKEN\n")]);
+    let mut cfg = config_with_fake_rust(wrapper);
+    cfg.push_diagnostics_wait = Duration::from_millis(250);
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    let during = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            "PUSH_BROKEN\n",
+        ))
+        .await
+        .expect("indexing query succeeds");
+    assert!(during.diagnostics.is_empty());
+    assert_eq!(during.document_version, Some(1));
+    assert_eq!(during.diagnostics_generation, None);
+    assert_eq!(during.diagnostics_state, Some(DiagnosticsState::Indexing));
+
+    fs::write(&ready_file, "ready\n").expect("signal ready");
+
+    let after = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            "PUSH_BROKEN\n",
+        ))
+        .await
+        .expect("post-indexing query succeeds");
+    assert_eq!(after.document_version, Some(1));
+    assert_eq!(after.diagnostics_state, Some(DiagnosticsState::Complete));
+    assert!(after.diagnostics_generation.unwrap_or(0) >= 1);
+    assert_eq!(after.diagnostics.len(), 1);
+    assert_eq!(after.diagnostics[0].code.as_deref(), Some("IDX01"));
+    assert_eq!(after.diagnostics[0].message, "after-index-v1");
+
+    let status = manager.status().await;
+    assert_eq!(status.blocked_server_edits, 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn silent_push_server_state_is_pending_not_complete_and_empty_push_is_complete() {
+    let tmp = TempTestDir::new("push-state");
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[
+            ("src/silent.rs", "silent\n"),
+            ("src/clean.rs", "EMPTY_PUSH\n"),
+        ],
+    );
+    let (manager, _tx) = start_push_only_manager(&tmp, Some(Duration::from_millis(250)));
+
+    let silent = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/silent.rs",
+            "silent\n",
+        ))
+        .await
+        .expect("silent query");
+    assert!(silent.diagnostics.is_empty());
+    assert_eq!(silent.diagnostics_generation, Some(0));
+    assert_eq!(silent.diagnostics_state, Some(DiagnosticsState::Pending));
+
+    let clean = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/clean.rs",
+            "EMPTY_PUSH\n",
+        ))
+        .await
+        .expect("clean query");
+    assert!(clean.diagnostics.is_empty());
+    assert!(clean.diagnostics_generation.unwrap_or(0) >= 1);
+    assert_eq!(clean.diagnostics_state, Some(DiagnosticsState::Complete));
+
+    manager.shutdown().await;
 }

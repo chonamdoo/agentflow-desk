@@ -38,8 +38,9 @@ use install::{
     verify_managed_binary_integrity,
 };
 use jsonrpc::{
-    DocumentPositionQuery, LspConnection, NormalizedDiagnostic, NormalizedLocation,
-    NormalizedSymbol, PositionEncoding, ReadQueryKind, validate_readonly_method,
+    DiagnosticsState, DocumentPositionQuery, LspConnection, NormalizedDiagnostic,
+    NormalizedLocation, NormalizedSymbol, PositionEncoding, ReadQueryKind,
+    validate_readonly_method,
 };
 use path_guard::CanonicalWorktreeRoot;
 use process::{
@@ -198,6 +199,8 @@ pub struct LspReadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hover: Option<String>,
     pub diagnostics_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics_state: Option<DiagnosticsState>,
     pub document_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact: Option<PreEditImpact>,
@@ -802,6 +805,7 @@ impl LspManager {
                     diagnostics: Vec::new(),
                     hover: None,
                     diagnostics_generation: None,
+                    diagnostics_state: None,
                     document_version: None,
                     impact: None,
                 });
@@ -841,6 +845,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -882,6 +887,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -920,6 +926,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -989,6 +996,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: Some(impact),
                     })
@@ -1027,6 +1035,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -1058,6 +1067,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -1082,6 +1092,7 @@ impl LspManager {
                         diagnostics: Vec::new(),
                         hover: None,
                         diagnostics_generation: None,
+                        diagnostics_state: None,
                         document_version: None,
                         impact: None,
                     })
@@ -1095,7 +1106,7 @@ impl LspManager {
                         )
                     })?;
                     let doc = root.resolve_document(raw_path)?;
-                    let (generation, doc_version, diagnostics) = instance
+                    let report = instance
                         .connection
                         .diagnostics_for_document(
                             &doc,
@@ -1116,10 +1127,11 @@ impl LspManager {
                         pid: instance.pid,
                         locations: Vec::new(),
                         symbols: Vec::new(),
-                        diagnostics,
+                        diagnostics: report.items,
                         hover: None,
-                        diagnostics_generation: Some(generation),
-                        document_version: doc_version,
+                        diagnostics_generation: report.generation,
+                        diagnostics_state: Some(report.state),
+                        document_version: report.document_version,
                         impact: None,
                     })
                 }
