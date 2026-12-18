@@ -4,6 +4,7 @@ import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const WINDOW_MS = 1_500;
+const LOAD_FAILED = /워크플로우를 새로 불러오지 못했습니다/;
 const evidence = (name: string) =>
   process.env.AF_EVIDENCE_DIR ? { path: join(process.env.AF_EVIDENCE_DIR, name) } : {};
 
@@ -143,10 +144,14 @@ test("a failed workflow load is not retried until the panel opens again", async 
       await loadsWhile(() => page.getByTestId("bot-run-prompt-input").pressSequentially("typing")),
     ).toEqual([]);
     expect(refused).toBe(2);
+    const alert = page.getByTestId("workflow-builder").getByRole("alert");
+    await expect(alert).toHaveText(LOAD_FAILED);
     await cdp.send("Fetch.disable");
     await toggle.click();
     await expect(page.getByTestId("inspector-disclosure-workflows")).toHaveCount(0);
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
+    await expect(page.getByTestId("workflow-builder")).toBeAttached();
+    await expect(alert).toHaveCount(0);
   } finally {
     await server.stop();
   }
@@ -225,15 +230,73 @@ test("a save that finishes after switching bots leaves the other bot alone", asy
   }
 });
 
+test("a save that finishes after leaving and coming back reaches the open panel", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const { api, headers, ids, loadsDuring } = await openPage(page, server, [
+      "workflow-back",
+      "workflow-away",
+    ]);
+    const [saving, other] = ids;
+    const created = await page.request.post(`${api}/bots/${saving}/workflows`, {
+      headers,
+      data: { name: "Saved flow", steps: [readyCheck] },
+    });
+    expect(created.status()).toBe(201);
+    const cdp = await page.context().newCDPSession(page);
+    const held: string[] = [];
+    cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
+      if (request.method === "PATCH") held.push(requestId);
+      else void cdp.send("Fetch.continueRequest", { requestId });
+    });
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: `${server.url}/api/bots/${saving}/workflows/*` }],
+    });
+    const toggle = page.getByTestId("toggle-inspector-btn");
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    const go = async (botId: string | undefined) => {
+      await page.locator(`a[href="/bots/${botId}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/bots/${botId}$`));
+      if (!(await panel.count())) await toggle.click();
+    };
+    await toggle.click();
+    await panel.locator("summary").click();
+    await panel.getByRole("button", { name: "편집", exact: true }).click();
+    await page.getByTestId("workflow-name-input").fill("Saved late");
+    await page.getByTestId("workflow-save-btn").click();
+    await expect.poll(() => held.length).toBe(1);
+
+    expect(await loadsDuring(() => go(other))).toEqual(once(other));
+    expect(await loadsDuring(() => go(saving))).toEqual(once(saving));
+    await expect(panel).toContainText("Saved flow");
+    expect(
+      await loadsDuring(() => cdp.send("Fetch.continueRequest", { requestId: held[0] ?? "" })),
+    ).toEqual(once(saving));
+    await expect(panel).toContainText("Saved late");
+    await expect(panel).not.toContainText("Saved flow");
+    await panel.screenshot(evidence("workflow-saved-after-return.png"));
+  } finally {
+    await server.stop();
+  }
+});
+
 test("run status reaches its end on screen without polling or reopening", async ({ page }) => {
   test.setTimeout(90_000);
   await page.setViewportSize({ width: 1440, height: 900 });
+  let release = "";
   const server = await startE2eServer({
     useAfStub: true,
     env: (base, env) => {
-      const provider = join(base, "slow-provider");
+      release = join(base, "release-provider");
+      const provider = join(base, "held-provider");
       const result = { type: "result", subtype: "success", session_id: "slow", result: "ok" };
-      writeFileSync(provider, `#!/bin/sh\nsleep 3\nprintf '%s\\n' '${JSON.stringify(result)}'\n`);
+      writeFileSync(
+        provider,
+        `#!/bin/sh\nwhile [ ! -f '${release}' ]; do sleep 0.1; done\nprintf '%s\\n' '${JSON.stringify(result)}'\n`,
+      );
       chmodSync(provider, 0o755);
       return { ...env, AFDESK_TEST_PROVIDER_BIN: provider };
     },
@@ -288,6 +351,7 @@ test("run status reaches its end on screen without polling or reopening", async 
         await send(routineRun, {});
         await expect(panel).toContainText(/flow_linked \(0\/1\)RUNNING/);
         await panel.screenshot(evidence("workflow-run-running.png"));
+        writeFileSync(release, "");
         await expect(panel).toContainText(/flow_linked \(1\/1\)SUCCEEDED/);
         await panel.screenshot(evidence("workflow-run-done.png"));
       }),
@@ -307,6 +371,8 @@ test("run status reaches its end on screen without polling or reopening", async 
     ).toEqual(perRun);
     await expect(panel.locator("summary")).toHaveText("워크플로우3");
     await expect(page.getByTestId("workflow-card-flow_linked")).toBeAttached();
+    await expect(panel).toContainText(/flow_linked \(1\/1\)SUCCEEDED/);
+    await expect(panel.getByRole("alert")).toHaveText(LOAD_FAILED);
   } finally {
     await server.stop();
   }

@@ -566,13 +566,13 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
   it.each([200, 500])(
     "keeps a save answered with %i after a bot change away from the new bot",
     async (status) => {
-      let answerSave: (response: Response) => void = () => {};
+      const saves: ((response: Response) => void)[] = [];
       const reads: string[] = [];
       vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
         const { pathname } = new URL(String(input), "http://localhost");
         if (init?.method === "PATCH") {
           return new Promise((resolve) => {
-            answerSave = resolve;
+            saves.push(resolve);
           });
         }
         reads.push(pathname);
@@ -604,13 +604,14 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       await screen.findByText("Flow bot-1");
       fireEvent.click(screen.getByRole("button", { name: "편집" }));
       fireEvent.click(screen.getByTestId("workflow-save-btn"));
+      expect(saves).toHaveLength(1);
       rerender(ui("bot-2"));
       await screen.findByText("Flow bot-2");
       expect(screen.queryByTestId("workflow-editor-panel")).toBeNull();
       reads.length = 0;
       reports.length = 0;
       await act(async () => {
-        answerSave(Response.json({ error: { message: "save refused" } }, { status }));
+        saves[0]?.(Response.json({ error: { message: "save refused" } }, { status }));
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
       expect(reads).toEqual([]);

@@ -150,6 +150,11 @@ function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): Workfl
   }
 }
 
+const openPanels = new Set<{ readonly botId: string; readonly reload: () => Promise<void> }>();
+
+const reloadOpenPanels = (botId: string) =>
+  Promise.all([...openPanels].filter((panel) => panel.botId === botId).map((p) => p.reload()));
+
 export function WorkflowBuilder(props: WorkflowBuilderProps) {
   return <SingleBotWorkflowBuilder key={props.botId} {...props} />;
 }
@@ -199,43 +204,52 @@ function SingleBotWorkflowBuilder({
   const blockedByGuard = estopActive || bootHold;
 
   const mounted = useRef(false);
-  const latestLoad = useRef(0);
-  const reload = async ({ keepOnError = false } = {}) => {
-    if (!mounted.current) return;
-    const load = ++latestLoad.current;
+  const startedLoad = useRef(0);
+  const appliedLoad = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const reload = async () => {
+    const load = ++startedLoad.current;
     try {
       const [defs, runList] = await Promise.all([
         listBotWorkflowDefinitions(botId),
         listBotWorkflowRuns(botId),
       ]);
-      if (!mounted.current || load !== latestLoad.current) return;
+      if (!mounted.current || load < appliedLoad.current) return;
+      appliedLoad.current = load;
       const nextDefs = Array.isArray(defs) ? defs : [];
       const nextRuns = Array.isArray(runList) ? runList : [];
       setDefinitions(nextDefs);
       setRuns(nextRuns);
+      if (load === startedLoad.current) setLoadFailed(false);
       onDefinitionsChanged?.(nextDefs);
     } catch {
-      if (load === latestLoad.current && !keepOnError) setDefinitions([]);
+      if (load === startedLoad.current) setLoadFailed(true);
     }
   };
   const loadFirst = useEffectEvent(() => {
     onDefinitionsChanged?.([]);
     void reload();
   });
-  const refreshRuns = useEffectEvent(() => reload({ keepOnError: true }));
+  const reloadHere = useEffectEvent(() => reload());
 
   useEffect(() => {
     mounted.current = true;
     loadFirst();
+    const panel = { botId, reload: () => reloadHere() };
+    openPanels.add(panel);
     const stopListening = onLiveEvent((event) => {
       if (event.type !== "schedule.updated") return;
-      if (event.payload.botId === botId && event.payload.runId) void refreshRuns();
+      if (event.payload.botId === botId && event.payload.runId) void reloadHere();
     });
     return () => {
       mounted.current = false;
+      openPanels.delete(panel);
       stopListening();
     };
   }, [botId]);
+  const shownError =
+    errorMsg ??
+    (loadFailed ? "워크플로우를 새로 불러오지 못했습니다. 패널을 다시 열어 주세요." : null);
 
   const openCreator = () => {
     setEditingId(null);
@@ -302,7 +316,7 @@ function SingleBotWorkflowBuilder({
       }
       setCreating(false);
       setEditingId(null);
-      await reload();
+      await reloadOpenPanels(botId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "워크플로우 저장에 실패했습니다.");
     } finally {
@@ -315,7 +329,7 @@ function SingleBotWorkflowBuilder({
     setErrorMsg(null);
     try {
       await deleteBotWorkflowDefinition(botId, workflowId);
-      await reload();
+      await reloadOpenPanels(botId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "워크플로우 삭제에 실패했습니다.");
     } finally {
@@ -348,7 +362,7 @@ function SingleBotWorkflowBuilder({
       const res = await runBotWorkflowDefinition(botId, workflowId, {
         initialState: { ready: true },
       });
-      await reload();
+      await reloadOpenPanels(botId);
       if ("workflowRun" in res) {
         await inspectRun(res.workflowRun.workflowRunId);
       }
@@ -375,7 +389,7 @@ function SingleBotWorkflowBuilder({
     setErrorMsg(null);
     try {
       await completeBotWorkflowHandoff(runId, handoffId, { approved });
-      await reload();
+      await reloadOpenPanels(botId);
       await inspectRun(runId);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "승인 처리에 실패했습니다.");
@@ -443,13 +457,13 @@ function SingleBotWorkflowBuilder({
         </div>
       ) : null}
 
-      {errorMsg ? (
+      {shownError ? (
         <div
           role="alert"
           style={toneSurfaceStyle("failed")}
           className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
         >
-          {errorMsg}
+          {shownError}
         </div>
       ) : null}
 
@@ -800,7 +814,9 @@ function SingleBotWorkflowBuilder({
             <span className="font-mono font-semibold text-foreground">{inspectedRunId}</span>
             <button
               type="button"
-              onClick={() => void cancelBotWorkflowRun(inspectedRunId).then(() => reload())}
+              onClick={() =>
+                void cancelBotWorkflowRun(inspectedRunId).then(() => reloadOpenPanels(botId))
+              }
               className={`${AF_BTN_DANGER} px-2 py-0.5 text-[10px]`}
             >
               실행 중단
