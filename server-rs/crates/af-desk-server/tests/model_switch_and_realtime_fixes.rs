@@ -761,13 +761,39 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     );
 
     let archive_started = tokio::time::Instant::now();
-    let (status, archived_resp) = http_req(
-        port,
-        Method::POST,
-        &format!("/api/sessions/{sid}/archive"),
-        Some(json!({})),
-    )
-    .await;
+    let fast_deadline = archive_started + Duration::from_millis(600);
+    let archive_path = format!("/api/sessions/{sid}/archive");
+    let sid_ws = sid.clone();
+    let ((status, archived_resp), seen_session_archived) = tokio::join!(
+        http_req(port, Method::POST, &archive_path, Some(json!({}))),
+        async {
+            while tokio::time::Instant::now() < fast_deadline {
+                let remaining =
+                    fast_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Ok(Some(Ok(frame))) =
+                    tokio::time::timeout(remaining.min(Duration::from_millis(200)), ws.next())
+                        .await
+                else {
+                    continue;
+                };
+                let Ok(txt) = frame.to_text() else { continue };
+                let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+                    continue;
+                };
+                if msg["type"] != "events" {
+                    continue;
+                }
+                for ev in msg["events"].as_array().into_iter().flatten() {
+                    if ev["type"].as_str() == Some("session.archived")
+                        && ev["payload"]["sessionId"] == sid_ws
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    );
     assert_eq!(status, StatusCode::OK);
     assert_eq!(archived_resp["session"]["id"], sid);
     assert!(archived_resp["session"]["archivedAt"].is_string());
@@ -778,28 +804,6 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
         archived_resp["worktree"]
     );
     assert!(archived_resp["seq"].as_i64().unwrap_or(0) > 0);
-
-    let mut seen_session_archived = false;
-    let fast_deadline = archive_started + Duration::from_millis(600);
-    while tokio::time::Instant::now() < fast_deadline && !seen_session_archived {
-        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await
-        else {
-            continue;
-        };
-        let Ok(txt) = frame.to_text() else { continue };
-        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
-            continue;
-        };
-        if msg["type"] != "events" {
-            continue;
-        }
-        for ev in msg["events"].as_array().into_iter().flatten() {
-            if ev["type"].as_str() == Some("session.archived") && ev["payload"]["sessionId"] == sid
-            {
-                seen_session_archived = true;
-            }
-        }
-    }
     assert!(
         seen_session_archived,
         "session.archived must push over WS immediately before reconcile ticker"

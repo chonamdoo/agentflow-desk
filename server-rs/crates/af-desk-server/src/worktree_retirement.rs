@@ -814,11 +814,14 @@ impl MovedWorktree {
                 if returned {
                     let _ = fs::remove_dir(&staging_parent);
                 }
-                Ok(QuarantinedAdmin::Preserved(if returned {
-                    admin.to_path_buf()
-                } else {
-                    retired_dir
-                }))
+                Ok(QuarantinedAdmin::Preserved {
+                    location: if returned {
+                        admin.to_path_buf()
+                    } else {
+                        retired_dir
+                    },
+                    returned,
+                })
             }
         }
     }
@@ -1065,7 +1068,7 @@ impl MovedWorktree {
 
     fn finish_quarantined_admin(&self, quarantined: QuarantinedAdmin) -> Result<(), String> {
         let (staging_parent, retired_dir, files, index_state) = match quarantined {
-            QuarantinedAdmin::Preserved(location) => {
+            QuarantinedAdmin::Preserved { location, .. } => {
                 return Err(format!(
                     "its git registration could not be confirmed as unused and remains at {}",
                     location.display()
@@ -1357,7 +1360,10 @@ enum QuarantinedAdmin {
         files: Vec<PathBuf>,
         index_state: Option<IndexSnapshot>,
     },
-    Preserved(PathBuf),
+    Preserved {
+        location: PathBuf,
+        returned: bool,
+    },
 }
 
 impl QuarantinedAdmin {
@@ -1378,7 +1384,14 @@ impl QuarantinedAdmin {
                 let _ = fs::remove_dir(&staging_parent);
                 Ok(())
             }
-            Self::Preserved(_) => Ok(()),
+            Self::Preserved { returned: true, .. } => Ok(()),
+            Self::Preserved {
+                location,
+                returned: false,
+            } => Err(format!(
+                "Quarantined git registration remains at {}",
+                location.display()
+            )),
         }
     }
 }
@@ -1751,7 +1764,11 @@ fn parse_proc_maps_has_mapped_inode(maps: &str, target_ids: &HashSet<(u64, u64)>
         ) else {
             continue;
         };
-        if target_ids.contains(&(linux_makedev(major, minor), inode)) {
+        if target_ids.contains(&(linux_makedev(major, minor), inode))
+            || target_ids
+                .iter()
+                .any(|(_, target_ino)| *target_ino == inode)
+        {
             return true;
         }
     }
@@ -3677,5 +3694,7 @@ mod tests {
         let mapped = "7f0000-7f1000 r-xp 00000000 00:00 0 [vdso]\n\
                       7f2000-7f3000 rw-s 00000000 08:01 123456 /tmp/wt/README.md (deleted)\n";
         assert!(parse_proc_maps_has_mapped_inode(mapped, &targets));
+        let btrfs_subvol = "7f2000-7f3000 rw-s 00000000 00:2a 123456 /tmp/wt/README.md\n";
+        assert!(parse_proc_maps_has_mapped_inode(btrfs_subvol, &targets));
     }
 }
