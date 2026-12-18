@@ -684,6 +684,22 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
     expect(
       fetchMock.mock.calls.some(([input]) => String(input).includes("/api/oncall/repro-runs")),
     ).toBe(false);
+
+    const healthCallsBefore = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes("/api/bots/health-summary"),
+    ).length;
+    const refreshBtn = screen.getByTestId("health-studio-refresh-btn") as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      const healthCallsAfter = fetchMock.mock.calls.filter(([input]) =>
+        String(input).includes("/api/bots/health-summary"),
+      ).length;
+      expect(healthCallsAfter).toBeGreaterThan(healthCallsBefore);
+    });
+    expect(
+      fetchMock.mock.calls.some(([input]) => String(input).includes("/api/oncall/repro-runs")),
+    ).toBe(false);
   });
 
   it("shows load error when oncall repro endpoint is unavailable", async () => {

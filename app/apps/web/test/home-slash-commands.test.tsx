@@ -188,7 +188,7 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
 
     try {
       renderWithClient(<StartComposer kind="pm" projectId="p-storefront" />, client);
-      const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+      const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
 
       fireEvent.change(box, { target: { value: "@src", selectionStart: 4 } });
       fireEvent.select(box, { target: { selectionStart: 4 } });
@@ -251,8 +251,10 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
     };
 
     try {
-      renderWithClient(<StartComposer kind="pm" projectId="p-storefront" />, client);
-      const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+      renderWithClient(<StartComposer kind="pm" projectId="p-storefront" focusedStart />, client, {
+        withRouter: true,
+      });
+      const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
 
       fireEvent.change(box, { target: { value: "@src", selectionStart: 4 } });
       fireEvent.select(box, { target: { selectionStart: 4 } });
@@ -270,7 +272,12 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
         await snapshotPromise;
       });
 
-      expect(fileOption.getAttribute("aria-selected")).toBe("true");
+      const hydratedProviderLink = await screen.findByRole("link", { name: /Claude|Codex|Auto/ });
+      expect(hydratedProviderLink).toBeTruthy();
+
+      const liveListbox = screen.getByRole("listbox", { name: "Files" });
+      const liveOption = within(liveListbox).getByRole("option", { name: "src/app.ts, file" });
+      expect(liveOption.getAttribute("aria-selected")).toBe("true");
       fireEvent.keyDown(box, { key: "Enter" });
       await waitFor(() => {
         expect(getDraft(useComposerStore.getState(), "role:pm:p-storefront").text).toBe(
