@@ -332,7 +332,7 @@ pub struct CliCacheMetrics {
     pub compact_boundary_seen: bool,
     pub(crate) seen_message_ids: HashSet<String>,
     pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
-    pub(crate) active_stream_message_id: Option<String>,
+    pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

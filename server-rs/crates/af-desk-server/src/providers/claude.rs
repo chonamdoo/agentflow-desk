@@ -2017,6 +2017,21 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, sa
     apply_claude_message_usage_record(val, msg_id, model, usage, snapshot, saw_result);
 }
 
+fn claude_stream_scope_key(val: &Value) -> Option<String> {
+    val.get("parent_tool_use_id")
+        .or_else(|| val.get("parentToolUseId"))
+        .and_then(|v| match v {
+            Value::Null => None,
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            other @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_)) => {
+                Some(other.to_string())
+            }
+        })
+}
+
 fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: bool) {
     if val.get("type").and_then(Value::as_str) != Some("stream_event") {
         return;
@@ -2024,6 +2039,7 @@ fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot,
     let Some(event) = val.get("event").and_then(Value::as_object) else {
         return;
     };
+    let scope_key = claude_stream_scope_key(val);
     match event.get("type").and_then(Value::as_str) {
         Some("message_start") => {
             let Some(message) = event.get("message").and_then(Value::as_object) else {
@@ -2034,8 +2050,13 @@ fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot,
             if snapshot.model.is_none() && model.is_some() {
                 snapshot.model = model.clone();
             }
-            if msg_id.is_some() {
-                snapshot.cache_metrics_mut().active_stream_message_id = msg_id.clone();
+            if let Some(id) = msg_id.clone() {
+                snapshot
+                    .cache_metrics_mut()
+                    .active_stream_message_ids
+                    .insert(scope_key, id);
+            } else if let Some(metrics) = snapshot.cache_metrics.as_deref_mut() {
+                metrics.active_stream_message_ids.remove(&scope_key);
             }
             if let Some(usage) = message.get("usage").filter(|u| u.is_object()) {
                 apply_claude_message_usage_record(val, msg_id, model, usage, snapshot, saw_result);
@@ -2045,15 +2066,18 @@ fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot,
             let Some(usage) = event.get("usage").filter(|u| u.is_object()) else {
                 return;
             };
-            let msg_id = snapshot
+            let Some(msg_id) = snapshot
                 .cache_metrics
                 .as_deref()
-                .and_then(|m| m.active_stream_message_id.clone());
-            apply_claude_message_usage_record(val, msg_id, None, usage, snapshot, saw_result);
+                .and_then(|m| m.active_stream_message_ids.get(&scope_key).cloned())
+            else {
+                return;
+            };
+            apply_claude_message_usage_record(val, Some(msg_id), None, usage, snapshot, saw_result);
         }
         Some("message_stop") => {
             if let Some(metrics) = snapshot.cache_metrics.as_deref_mut() {
-                metrics.active_stream_message_id = None;
+                metrics.active_stream_message_ids.remove(&scope_key);
             }
         }
         _ => {}
@@ -2061,7 +2085,10 @@ fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot,
 }
 
 fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
-    let mut parsed = CliUsageSnapshot::default();
+    let mut parsed = CliUsageSnapshot {
+        model: snapshot.model.clone(),
+        ..CliUsageSnapshot::default()
+    };
     if let Some(m) = non_empty_trimmed(res.get("model")) {
         parsed.model = Some(m);
     }
@@ -3890,5 +3917,79 @@ mod tests {
         assert_eq!(snapshot.cache_read_tokens, 800);
         assert_eq!(snapshot.cache_write_tokens, 100);
         assert_eq!(snapshot.api_request_count(), Some(1));
+    }
+
+    #[test]
+    fn claude_model_usage_does_not_overwrite_observed_turn_model() {
+        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-opus-4-6"
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_opus_1",
+                    "model": "claude-opus-4-6",
+                    "usage": {
+                        "input_tokens": 2000,
+                        "output_tokens": 120
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "usage": {
+                    "input_tokens": 2000,
+                    "output_tokens": 120
+                },
+                "modelUsage": {
+                    "claude-opus-4-6": {
+                        "inputTokens": 2000,
+                        "outputTokens": 120
+                    },
+                    "claude-haiku-4-5": {
+                        "inputTokens": 500,
+                        "cacheReadInputTokens": 50000,
+                        "outputTokens": 40
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert_eq!(snapshot.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(snapshot.input_tokens, 2000);
+        assert_eq!(snapshot.output_tokens, 120);
+
+        let mut fallback_snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut fallback_saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": {
+                    "claude-haiku-4-5": {
+                        "inputTokens": 500,
+                        "outputTokens": 40
+                    }
+                }
+            }),
+            &mut fallback_snapshot,
+            &mut fallback_saw_result,
+        );
+        assert_eq!(fallback_snapshot.model.as_deref(), Some("claude-haiku-4-5"));
     }
 }
