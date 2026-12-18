@@ -260,6 +260,19 @@ impl LspChildProcess {
         if language_tag == super::install::LspLanguage::Rust.as_str() {
             cmd.env("CARGO_TARGET_DIR", cache_dir.join("target"));
         }
+        if language_tag == super::install::LspLanguage::Swift.as_str()
+            && !has_swift_scratch_arg(args)
+        {
+            let scratch_dir = cache_dir.join("scratch");
+            create_private_dir(&scratch_dir).map_err(|_| {
+                LspError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lsp_cache_dir_failed",
+                    "Could not prepare isolated Swift LSP scratch directory",
+                )
+            })?;
+            cmd.arg("--scratch-path").arg(&scratch_dir);
+        }
         cmd.env("XDG_CACHE_HOME", &cache_dir)
             .env("TMPDIR", &tmp_dir);
 
@@ -379,6 +392,15 @@ fn prepare_isolated_cache_dir(
     Ok(isolated)
 }
 
+fn has_swift_scratch_arg(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--scratch-path"
+            || arg.starts_with("--scratch-path=")
+            || arg == "--build-path"
+            || arg.starts_with("--build-path=")
+    })
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -387,4 +409,158 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use uuid::Uuid;
+
+    struct ScopedTempDir {
+        root: PathBuf,
+    }
+
+    impl ScopedTempDir {
+        fn new(label: &str) -> Self {
+            let root = env::temp_dir().join(format!("af-lsp-proc-{label}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).expect("create temp dir");
+            Self { root }
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_arg_echo_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("echo-args.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
+        )
+        .expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        script
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swift_spawn_passes_isolated_scratch_path_outside_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = ScopedTempDir::new("swift-scratch");
+        let data_dir = tmp.root.join("data");
+        let worktree = tmp.root.join("swift-pkg");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let root =
+            CanonicalWorktreeRoot::parse(&worktree.display().to_string()).expect("canonical root");
+        let script = write_arg_echo_script(&tmp.root);
+
+        let (child, stdin, mut stdout) =
+            LspChildProcess::spawn(&script, &[], &root, &data_dir, "swift").expect("spawn swift");
+        drop(stdin);
+        let mut output = String::new();
+        stdout
+            .read_to_string(&mut output)
+            .await
+            .expect("read stdout");
+        let cache_dir = child.cache_dir().to_path_buf();
+        child.wait_or_reap().await;
+
+        let args: Vec<&str> = output.lines().collect();
+        let expected_scratch = cache_dir.join("scratch");
+        assert_eq!(args.len(), 2, "unexpected swift args: {args:?}");
+        assert_eq!(args[0], "--scratch-path");
+        assert_eq!(Path::new(args[1]), expected_scratch.as_path());
+        assert!(expected_scratch.is_dir());
+        assert!(!expected_scratch.starts_with(root.path()));
+        let mode = fs::metadata(&expected_scratch)
+            .expect("scratch metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(
+            fs::read_dir(root.path())
+                .expect("read worktree")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swift_spawn_preserves_explicit_scratch_or_build_path_arg() {
+        let tmp = ScopedTempDir::new("swift-explicit");
+        let data_dir = tmp.root.join("data");
+        let worktree = tmp.root.join("swift-pkg");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let root =
+            CanonicalWorktreeRoot::parse(&worktree.display().to_string()).expect("canonical root");
+        let script = write_arg_echo_script(&tmp.root);
+
+        for explicit in [
+            vec!["--scratch-path".to_string(), "/tmp/custom-a".to_string()],
+            vec!["--scratch-path=/tmp/custom-b".to_string()],
+            vec!["--build-path".to_string(), "/tmp/custom-c".to_string()],
+            vec!["--build-path=/tmp/custom-d".to_string()],
+        ] {
+            let (child, stdin, mut stdout) =
+                LspChildProcess::spawn(&script, &explicit, &root, &data_dir, "swift")
+                    .expect("spawn swift with explicit arg");
+            drop(stdin);
+            let mut output = String::new();
+            stdout
+                .read_to_string(&mut output)
+                .await
+                .expect("read stdout");
+            let cache_dir = child.cache_dir().to_path_buf();
+            child.wait_or_reap().await;
+
+            let actual: Vec<String> = output.lines().map(ToOwned::to_owned).collect();
+            assert_eq!(actual, explicit);
+            assert!(!cache_dir.join("scratch").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_swift_spawn_omits_swift_scratch_path() {
+        let tmp = ScopedTempDir::new("non-swift");
+        let data_dir = tmp.root.join("data");
+        let worktree = tmp.root.join("repo");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let root =
+            CanonicalWorktreeRoot::parse(&worktree.display().to_string()).expect("canonical root");
+        let script = write_arg_echo_script(&tmp.root);
+
+        for language_tag in ["rust", "typescript", "kotlin"] {
+            let (child, stdin, mut stdout) =
+                LspChildProcess::spawn(&script, &[], &root, &data_dir, language_tag)
+                    .expect("spawn non-swift");
+            drop(stdin);
+            let mut output = String::new();
+            stdout
+                .read_to_string(&mut output)
+                .await
+                .expect("read stdout");
+            let cache_dir = child.cache_dir().to_path_buf();
+            child.wait_or_reap().await;
+
+            assert!(
+                output.is_empty(),
+                "{language_tag} received unexpected args: {output}"
+            );
+            assert!(!cache_dir.join("scratch").exists());
+        }
+    }
 }

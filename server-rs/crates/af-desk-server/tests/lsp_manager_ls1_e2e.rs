@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -1636,4 +1636,360 @@ async fn real_server_kotlin_project_model_queries_and_dynamic_memory_budget() {
     assert_eq!(st_after, StatusCode::OK, "{after}");
     assert_eq!(after["activeInstances"], 0, "{after}");
     assert_eq!(after["globalRssLimitBytes"], 2 * one_gib, "{after}");
+}
+
+const FAKE_SOURCEKIT_LSP_JS: &str = r#"
+const fs = require("node:fs");
+const path = require("node:path");
+
+const args = process.argv.slice(2);
+const scratchIdx = args.indexOf("--scratch-path");
+const scratchPath = scratchIdx >= 0 ? args[scratchIdx + 1] : null;
+fs.writeFileSync(
+  path.join(__dirname, "spawn-meta.json"),
+  JSON.stringify({ args, cwd: process.cwd(), scratchPath })
+);
+
+const buildDir = scratchPath ? path.join(scratchPath, "index-build") : path.join(process.cwd(), ".build", "index-build");
+fs.mkdirSync(buildDir, { recursive: true });
+fs.writeFileSync(path.join(buildDir, "marker.txt"), "indexed\n");
+
+let buf = Buffer.alloc(0);
+function send(obj) {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+  process.stdout.write(body);
+}
+
+function handle(msg) {
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        capabilities: {
+          positionEncoding: "utf-16",
+          definitionProvider: true,
+          referencesProvider: true,
+          diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+          textDocumentSync: 1
+        }
+      }
+    });
+  } else if (method === "textDocument/definition") {
+    const uri = params.textDocument.uri;
+    const base = uri.slice(0, uri.lastIndexOf("/"));
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: [
+        {
+          uri: `${base}/Helper.swift`,
+          range: { start: { line: 0, character: 14 }, end: { line: 0, character: 21 } }
+        }
+      ]
+    });
+  } else if (method === "textDocument/references") {
+    const uri = params.textDocument.uri;
+    const base = uri.slice(0, uri.lastIndexOf("/"));
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: [
+        {
+          uri: `${base}/Helper.swift`,
+          range: { start: { line: 2, character: 16 }, end: { line: 2, character: 21 } }
+        },
+        {
+          uri,
+          range: { start: { line: 3, character: 13 }, end: { line: 3, character: 18 } }
+        }
+      ]
+    });
+  } else if (method === "textDocument/diagnostic") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        kind: "full",
+        items: [
+          {
+            range: { start: { line: 2, character: 22 }, end: { line: 2, character: 29 } },
+            severity: 1,
+            source: "SourceKit",
+            message: "Cannot convert value of type 'String' to specified type 'Int'"
+          }
+        ]
+      }
+    });
+  } else if (method === "shutdown") {
+    send({ jsonrpc: "2.0", id, result: null });
+  } else if (method === "exit") {
+    process.exit(0);
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep < 0) break;
+    const header = buf.slice(0, sep).toString("utf8");
+    const match = /Content-Length:\s*(\d+)/i.exec(header);
+    if (!match) break;
+    const len = parseInt(match[1], 10);
+    const total = sep + 4 + len;
+    if (buf.length < total) break;
+    const body = buf.slice(sep + 4, total).toString("utf8");
+    buf = buf.slice(total);
+    try { handle(JSON.parse(body)); } catch (_) {}
+  }
+});
+"#;
+
+fn collect_relative_paths(root: &Path, current: &Path, out: &mut Vec<String>) {
+    let mut entries: Vec<_> = fs::read_dir(current)
+        .expect("read dir")
+        .map(|entry| entry.expect("dir entry"))
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .expect("strip prefix")
+            .to_string_lossy()
+            .into_owned();
+        out.push(rel);
+        if path.is_dir() {
+            collect_relative_paths(root, &path, out);
+        }
+    }
+}
+
+fn snapshot_tree(root: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    collect_relative_paths(root, root, &mut paths);
+    paths
+}
+
+struct SwiftLspTestServer {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl SwiftLspTestServer {
+    fn start() -> Self {
+        let root = std::env::temp_dir().join(format!("af-swift-lsp-e2e-{}", uuid::Uuid::new_v4()));
+        for dir in ["data", "lock", "home", "bin", "pkg/Sources/Demo"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+        }
+        fs::write(
+            root.join("data/settings.json"),
+            serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
+        fs::write(
+            root.join("pkg/Package.swift"),
+            "import PackageDescription\nlet package = Package(name: \"Demo\", targets: [.target(name: \"Demo\")])\n",
+        )
+        .expect("write Package.swift");
+        fs::write(
+            root.join("pkg/Sources/Demo/Helper.swift"),
+            "public struct Greeter {\n    public init() {}\n    public func greet() -> String { \"hi\" }\n}\n",
+        )
+        .expect("write Helper.swift");
+        fs::write(
+            root.join("pkg/Sources/Demo/Main.swift"),
+            "public func run() -> String {\n    let g = Greeter()\n    let broken: Int = \"wrong\"\n    return g.greet()\n}\n",
+        )
+        .expect("write Main.swift");
+
+        let node = Command::new("which")
+            .arg("node")
+            .output()
+            .expect("locate node");
+        assert!(node.status.success(), "node must be on PATH");
+        let node = String::from_utf8(node.stdout).expect("node path");
+        let fake_sourcekit = root.join("bin/sourcekit-lsp");
+        fs::write(
+            &fake_sourcekit,
+            format!("#!{}\n{FAKE_SOURCEKIT_LSP_JS}", node.trim()),
+        )
+        .expect("write fake sourcekit-lsp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_sourcekit, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake sourcekit-lsp");
+        }
+
+        let mut command = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        let mut child = command
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .env("AFDESK_HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("AFDESK_TOKEN", TOKEN)
+            .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .env_remove("AFDESK_B_OFF")
+            .env_remove("AFDESK_LSP_OFF")
+            .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
+            .arg("--data-dir")
+            .arg(root.join("data"))
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--migrations-dir")
+            .arg(af_desk_db::test_support::migrations_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let stdout = child.stdout.take().expect("server stdout");
+        let mut server = Self {
+            child,
+            port: 0,
+            root,
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+        server.port = ready["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("ready port");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        server
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let auth = format!("Bearer {TOKEN}");
+        let headers = [("authorization", auth.as_str())];
+        let (status, _, value) = send_http(self.port, method, path, &headers, body).await;
+        (status, value)
+    }
+}
+
+impl Drop for SwiftLspTestServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_lsp_queries_isolate_scratch_path_and_leave_zero_files_in_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = SwiftLspTestServer::start();
+    let worktree = server.root.join("pkg");
+    let before = snapshot_tree(&worktree);
+    let worktree_str = worktree.display().to_string();
+
+    let (def_status, def_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "swift",
+                "worktreeRoot": worktree_str,
+                "operation": "definition",
+                "path": "Sources/Demo/Main.swift",
+                "line": 1,
+                "character": 12
+            })),
+        )
+        .await;
+    assert_eq!(def_status, StatusCode::OK, "definition: {def_body}");
+    assert_eq!(
+        def_body["locations"][0]["path"], "Sources/Demo/Helper.swift",
+        "definition locations: {def_body}"
+    );
+
+    let (ref_status, ref_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "swift",
+                "worktreeRoot": worktree_str,
+                "operation": "references",
+                "path": "Sources/Demo/Main.swift",
+                "line": 3,
+                "character": 13,
+                "includeDeclaration": true
+            })),
+        )
+        .await;
+    assert_eq!(ref_status, StatusCode::OK, "references: {ref_body}");
+    assert_eq!(
+        ref_body["locations"].as_array().map(Vec::len),
+        Some(2),
+        "reference locations: {ref_body}"
+    );
+
+    let (diag_status, diag_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "swift",
+                "worktreeRoot": worktree_str,
+                "operation": "diagnostics",
+                "path": "Sources/Demo/Main.swift"
+            })),
+        )
+        .await;
+    assert_eq!(diag_status, StatusCode::OK, "diagnostics: {diag_body}");
+    assert_eq!(
+        diag_body["diagnostics"][0]["message"],
+        "Cannot convert value of type 'String' to specified type 'Int'",
+        "diagnostics: {diag_body}"
+    );
+
+    let after = snapshot_tree(&worktree);
+    assert_eq!(before, after, "worktree must have zero new files");
+    assert!(!worktree.join(".build").exists());
+
+    let meta_raw =
+        fs::read_to_string(server.root.join("bin/spawn-meta.json")).expect("read spawn-meta.json");
+    let meta: Value = serde_json::from_str(&meta_raw).expect("parse spawn-meta.json");
+    let args: Vec<&str> = meta["args"]
+        .as_array()
+        .expect("args array")
+        .iter()
+        .map(|v| v.as_str().expect("arg str"))
+        .collect();
+    let scratch_path = PathBuf::from(meta["scratchPath"].as_str().expect("scratchPath"));
+    let expected_cache_root = fs::canonicalize(server.root.join("data"))
+        .unwrap_or_else(|_| server.root.join("data"))
+        .join("lsp-cache");
+    let canonical_scratch = fs::canonicalize(&scratch_path).expect("canonical scratch");
+    let canonical_worktree = fs::canonicalize(&worktree).expect("canonical worktree");
+
+    assert_eq!(args.len(), 2, "expected --scratch-path <dir>: {args:?}");
+    assert_eq!(args[0], "--scratch-path");
+    assert_eq!(Path::new(args[1]), scratch_path.as_path());
+    assert!(canonical_scratch.starts_with(&expected_cache_root));
+    assert!(!canonical_scratch.starts_with(&canonical_worktree));
+    assert!(scratch_path.join("index-build/marker.txt").is_file());
+    let mode = fs::metadata(&scratch_path)
+        .expect("scratch metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
 }
