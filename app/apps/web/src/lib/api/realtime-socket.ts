@@ -28,6 +28,7 @@ function normalizeServerMessage(raw: unknown): unknown {
 
 export interface RealtimeSocketOptions {
   readonly onAuthRevoked?: (reason: string) => void;
+  readonly checkRevoked?: () => Promise<boolean>;
 }
 
 interface Subscription {
@@ -43,6 +44,7 @@ export class RealtimeSocket {
   private delay = 500;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private onlineCleanup: (() => void) | undefined;
+  private checkingRevoked = false;
 
   constructor(
     private readonly url: string,
@@ -85,7 +87,9 @@ export class RealtimeSocket {
     this.setState("connecting");
     const ws = new WebSocket(this.url);
     this.ws = ws;
+    let opened = false;
     ws.onopen = () => {
+      opened = true;
       this.delay = 500;
       this.sendSubscribe();
     };
@@ -99,9 +103,20 @@ export class RealtimeSocket {
         return;
       }
       if (!this.subscription) return;
+      if (!opened) void this.stopIfRevoked();
       this.timer = setTimeout(() => this.connect(), this.delay);
       this.delay = Math.min(this.delay * 2, 10_000);
     };
+  }
+
+  private async stopIfRevoked(): Promise<void> {
+    if (this.checkingRevoked || !this.options.checkRevoked) return;
+    this.checkingRevoked = true;
+    try {
+      if (await this.options.checkRevoked()) this.disconnect();
+    } finally {
+      this.checkingRevoked = false;
+    }
   }
 
   private onMessage(data: unknown): void {
@@ -169,6 +184,10 @@ export class RealtimeSocket {
   private closeIfIdle(): void {
     if (this.subscription) return;
     this.onlineCleanup?.();
+    this.disconnect();
+  }
+
+  private disconnect(): void {
     const ws = this.ws;
     this.ws = undefined;
     if (this.timer) clearTimeout(this.timer);
