@@ -168,6 +168,8 @@ beforeEach(() => {
     rightSheetOpen: false,
     rightTab: "details",
     childThread: null,
+    activeRightSessionId: null,
+    dismissedRightForSession: {},
   });
 });
 
@@ -295,6 +297,9 @@ describe("the right panel of a session without a worktree (#409)", () => {
   it("keeps the panel of a worktree session", async () => {
     await renderShell("s-checkout", createMockClient());
     await screen.findByRole("button", { name: "Toggle right panel" });
+    await waitFor(() => expect(panel()).not.toBeNull());
+    pressCtrlBackslash();
+    await waitFor(() => expect(panel()).toBeNull());
     pressCtrlBackslash();
     await waitFor(() => expect(panel()).not.toBeNull());
   });

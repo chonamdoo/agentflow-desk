@@ -42,6 +42,12 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
       : source.kind === "project"
         ? ["project", source.projectId, source.provider]
         : ["role", source.role, source.projectId, source.provider];
+  const mentionSourceKey =
+    source.kind === "session"
+      ? [source.sessionId]
+      : source.kind === "project"
+        ? ["project", source.projectId]
+        : ["role", source.role, source.projectId];
 
   const epoch = useComposerDraftAuthEpoch();
   const home = source.kind === "role" && source.role === "orchestrator" && !source.projectId;
@@ -58,7 +64,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     gcTime: 0,
   });
   const mentions = useQuery({
-    queryKey: ["mentions", ...sourceKey, trigger?.kind === "mention" ? trigger.query : null],
+    queryKey: ["mentions", ...mentionSourceKey, trigger?.kind === "mention" ? trigger.query : null],
     queryFn: () => {
       const query = trigger?.query ?? "";
       if (source.kind === "session") return client.searchMentions(source.sessionId, query);
@@ -143,7 +149,8 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     lang,
   ]);
 
-  const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${sourceKey.join("\0")}`;
+  const activeSourceKey = trigger?.kind === "mention" ? mentionSourceKey : sourceKey;
+  const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${activeSourceKey.join("\0")}`;
   const prevResetKeyRef = useRef(resetKey);
   useEffect(() => {
     if (prevResetKeyRef.current !== resetKey) {

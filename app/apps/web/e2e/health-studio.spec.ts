@@ -285,6 +285,19 @@ test.describe("HealthStudio real server E2E", () => {
     await expect(page.getByTestId("hill-climb-run-list")).toContainText("ops-audit");
     await expect(page.getByTestId("hill-climb-stat-total")).toContainText("1");
   });
+
+  test("preserves direct hill-climb tab form input without remounting during snapshot hydration", async ({
+    page,
+  }) => {
+    await openHealthStudio(page, server);
+    const origin = new URL(server.launchUrl).origin;
+    await page.goto(`${origin}/health-studio?tab=hill-climb`);
+    const skillInput = page.getByTestId("hill-climb-skill-id-input");
+    await expect(skillInput).toBeVisible();
+    await skillInput.fill("ops-audit-draft");
+    await expect(page.getByTestId("health-studio-page")).toContainText("봇 1개");
+    await expect(skillInput).toHaveValue("ops-audit-draft");
+  });
 });
 
 test.describe("HealthStudio Class B off gate E2E", () => {
@@ -307,6 +320,12 @@ test.describe("HealthStudio Class B off gate E2E", () => {
   test("renders plain Korean capability error when AFDESK_B_OFF=1 disables oncall repro", async ({
     page,
   }) => {
+    const reproRequests: string[] = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/api/oncall/repro")) {
+        reproRequests.push(request.url());
+      }
+    });
     await openHealthStudio(page, serverBOff);
     await page.getByTestId("health-studio-tab-repro").click();
     await expect(page.getByTestId("health-studio-repro-error")).toBeVisible();
@@ -314,5 +333,6 @@ test.describe("HealthStudio Class B off gate E2E", () => {
     await expect(page.getByTestId("health-studio-repro-error")).not.toContainText(
       "capability_unavailable",
     );
+    expect(reproRequests).toEqual([]);
   });
 });

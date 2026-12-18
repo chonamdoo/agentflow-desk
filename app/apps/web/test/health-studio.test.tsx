@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type BotSkillHealthSummary,
@@ -12,6 +12,7 @@ import {
   type OncallReproRunsResponse,
   translateStudioErrorMessage,
 } from "@/components/health-studio";
+import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
 
 const SAMPLE_HEALTH_7D: BotSkillHealthSummary = {
@@ -555,6 +556,134 @@ describe("Track C Bot/Skill Health & Hill-Climb Studio UI", () => {
         maxRounds: 3,
       },
     ]);
+  });
+
+  it("preserves hill-climb last-run notice when snapshot capabilities hydrate after submission", async () => {
+    const baseClient = createMockClient();
+    const initialSnapshot = await baseClient.getSnapshot();
+    let resolveSnapshot: (value: typeof initialSnapshot) => void = () => {};
+    const snapshotPromise = new Promise<typeof initialSnapshot>((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    const client = {
+      ...baseClient,
+      getSnapshot: () => snapshotPromise,
+    };
+
+    let hillRuns: HillClimbRunsResponse = {
+      ...SAMPLE_HILL_CLIMB,
+      totalRuns: 0,
+      passingRuns: 0,
+      escalatedRuns: 0,
+      runs: [],
+    };
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/bots/health-summary")) {
+        return Response.json(SAMPLE_HEALTH_7D);
+      }
+      if (url.includes("/api/oncall/repro-runs")) {
+        return Response.json({
+          schemaVersion: "oncall-repro/1",
+          generatedAt: "2026-12-03T06:00:00Z",
+          total: 0,
+          awaitingApproval: 0,
+          approved: 0,
+          rejected: 0,
+          runs: [],
+        });
+      }
+      if (method === "POST" && url.includes("/api/bots/hill-climb-runs")) {
+        const baseRun = SAMPLE_HILL_CLIMB.runs[0];
+        if (!baseRun) {
+          throw new Error("missing sample run");
+        }
+        const createdRun = {
+          ...baseRun,
+          runId: "20261207-delayed-snapshot-run",
+          skillId: "ops-audit",
+          verdict: "improved",
+        };
+        hillRuns = {
+          ...SAMPLE_HILL_CLIMB,
+          totalRuns: 1,
+          passingRuns: 1,
+          runs: [createdRun],
+        };
+        return Response.json({ run: createdRun, exitCode: 0 }, { status: 201 });
+      }
+      if (url.includes("/api/bots/hill-climb-runs")) {
+        return Response.json(hillRuns);
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<HealthStudioPage initialTab="hill-climb" />, client, { withRouter: true });
+    expect(await screen.findByTestId("hill-climb-empty")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("hill-climb-skill-id-input"), {
+      target: { value: "ops-audit" },
+    });
+    fireEvent.change(screen.getByTestId("hill-climb-skill-path-input"), {
+      target: { value: "skill-eval-loop/inputs/base/SKILL.md" },
+    });
+    fireEvent.change(screen.getByTestId("hill-climb-benchmark-path-input"), {
+      target: { value: "skill-eval-loop/inputs/bench.json" },
+    });
+    fireEvent.submit(screen.getByTestId("hill-climb-start-form"));
+
+    expect(await screen.findByTestId("hill-climb-last-run-notice")).toBeTruthy();
+
+    await act(async () => {
+      resolveSnapshot(initialSnapshot);
+      await snapshotPromise;
+    });
+
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([input]) => String(input).includes("/api/oncall/repro-runs")),
+      ).toBe(true);
+    });
+    expect(screen.getByTestId("hill-climb-last-run-notice")).toBeTruthy();
+    expect(screen.getByTestId("hill-climb-card-20261207-delayed-snapshot-run")).toBeTruthy();
+  });
+
+  it("skips oncall repro fetches when oncall.repro capability is unavailable", async () => {
+    const baseClient = createMockClient();
+    const initialSnapshot = await baseClient.getSnapshot();
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => ({
+        ...initialSnapshot,
+        capabilities: {
+          schema: initialSnapshot.capabilities?.schema ?? 1,
+          items: {
+            ...(initialSnapshot.capabilities?.items ?? {}),
+            "oncall.repro": { state: "unavailable" as const, reason: "disabled" as const },
+          },
+        },
+      }),
+    };
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/api/bots/health-summary")) {
+        return Response.json(SAMPLE_HEALTH_7D);
+      }
+      if (url.includes("/api/bots/hill-climb-runs")) {
+        return Response.json(SAMPLE_HILL_CLIMB);
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<HealthStudioPage initialTab="repro" />, client, { withRouter: true });
+    expect(await screen.findByTestId("health-studio-repro-error")).toBeTruthy();
+    expect(screen.getByTestId("health-studio-repro-error").textContent).toContain("비활성화");
+    expect(
+      fetchMock.mock.calls.some(([input]) => String(input).includes("/api/oncall/repro-runs")),
+    ).toBe(false);
   });
 
   it("shows load error when oncall repro endpoint is unavailable", async () => {
