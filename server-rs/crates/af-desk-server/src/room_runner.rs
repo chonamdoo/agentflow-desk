@@ -2351,7 +2351,7 @@ async fn run_room_cli_pass(
         }
         _ => None,
     };
-    let is_acp = transport.is_acp();
+    let cancel_timeout = crate::session_runner::cancel_timeout_duration();
     let provider_id = params.provider.id();
 
     emit_room_progress(
@@ -2710,9 +2710,7 @@ async fn run_room_cli_pass(
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                if is_acp {
-                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                }
+                let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                 let estop_now = run_db(&params.runtime.db, |db| {
                     Ok(crate::policy_shadow::read_estop_fail_closed(db))
                 })
@@ -2734,9 +2732,7 @@ async fn run_room_cli_pass(
                 if let Some(tx) = acp_cancel_tx.take() {
                     let _ = tx.send(());
                 }
-                if is_acp {
-                    let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                }
+                let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                 RoomPassOutcome::Stopped(trigger)
             }
             output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
