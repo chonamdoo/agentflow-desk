@@ -23,7 +23,7 @@ use af_desk_db::DeskDb;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OnceCell, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
@@ -337,17 +337,60 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
+type SpawnOutcome = Option<Result<Arc<ManagedInstance>, LspError>>;
+
 struct InFlightSpawn {
-    cell: OnceCell<Result<Arc<ManagedInstance>, LspError>>,
+    callers: mpsc::WeakSender<()>,
     worktree_removed: watch::Sender<bool>,
+    outcome: watch::Receiver<SpawnOutcome>,
 }
 
-impl InFlightSpawn {
-    fn new() -> Self {
-        Self {
-            cell: OnceCell::new(),
-            worktree_removed: watch::Sender::new(false),
+struct SpawnCancellation {
+    worktree_removed: watch::Receiver<bool>,
+    callers: mpsc::Receiver<()>,
+}
+
+impl SpawnCancellation {
+    async fn cancelled(&mut self) -> LspError {
+        tokio::select! {
+            biased;
+            _ = async { let _ = self.worktree_removed.wait_for(|removed| *removed).await; } => {
+                worktree_removed_error()
+            }
+            _ = self.callers.recv() => LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lsp_spawn_abandoned",
+                "Every caller left during LSP spawn; child reaped",
+            ),
         }
+    }
+}
+
+enum SpawnAttempt {
+    Ready(Arc<ManagedInstance>, ActiveRequestGuard),
+    RemovalPending(watch::Receiver<()>),
+    Retry,
+}
+
+pub struct WorktreeRemoval<'a> {
+    manager: &'a LspManager,
+    root: PathBuf,
+    _released: watch::Sender<()>,
+}
+
+impl WorktreeRemoval<'_> {
+    pub async fn retire(self) -> usize {
+        self.manager.retire_worktree(&self.root).await
+    }
+}
+
+impl Drop for WorktreeRemoval<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .worktree_removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.root);
     }
 }
 
@@ -370,9 +413,10 @@ pub struct LspManager {
     db: Option<Arc<DeskDb>>,
     instances: Mutex<BTreeMap<InstanceKey, Arc<ManagedInstance>>>,
     in_flight_spawns: Mutex<HashMap<InstanceKey, Arc<InFlightSpawn>>>,
+    worktree_removals: std::sync::Mutex<HashMap<PathBuf, watch::Receiver<()>>>,
     spawn_budget_lock: Mutex<()>,
     oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
-    lifecycle: RwLock<()>,
+    lifecycle: Arc<RwLock<()>>,
     shutdown: watch::Receiver<bool>,
     total_spawns: AtomicU64,
     idle_reaps: AtomicU64,
@@ -430,9 +474,10 @@ impl LspManager {
             db,
             instances: Mutex::new(BTreeMap::new()),
             in_flight_spawns: Mutex::new(HashMap::new()),
+            worktree_removals: std::sync::Mutex::new(HashMap::new()),
             spawn_budget_lock: Mutex::new(()),
             oom_trips: std::sync::Mutex::new(HashMap::new()),
-            lifecycle: RwLock::new(()),
+            lifecycle: Arc::new(RwLock::new(())),
             shutdown: shutdown.clone(),
             total_spawns: AtomicU64::new(0),
             idle_reaps: AtomicU64::new(0),
@@ -1071,16 +1116,57 @@ impl LspManager {
         Ok(false)
     }
 
-    pub async fn retire_removed_worktree(&self, canonical_root: &std::path::Path) -> usize {
-        let retired: Vec<Arc<ManagedInstance>> = {
-            let mut in_flight = self.in_flight_spawns.lock().await;
-            in_flight.retain(|key, spawn| {
-                if key.worktree_root != canonical_root {
-                    return true;
+    pub async fn begin_worktree_removal(
+        &self,
+        canonical_root: &std::path::Path,
+    ) -> WorktreeRemoval<'_> {
+        loop {
+            let mut pending = {
+                let mut removals = self
+                    .worktree_removals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match removals.get(canonical_root) {
+                    Some(pending) => pending.clone(),
+                    None => {
+                        let (released, pending) = watch::channel(());
+                        removals.insert(canonical_root.to_path_buf(), pending);
+                        return WorktreeRemoval {
+                            manager: self,
+                            root: canonical_root.to_path_buf(),
+                            _released: released,
+                        };
+                    }
                 }
+            };
+            let _ = pending.changed().await;
+        }
+    }
+
+    fn pending_worktree_removal(&self, root: &std::path::Path) -> Option<watch::Receiver<()>> {
+        self.worktree_removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(root)
+            .cloned()
+    }
+
+    async fn retire_worktree(&self, canonical_root: &std::path::Path) -> usize {
+        let settling: Vec<watch::Receiver<SpawnOutcome>> = self
+            .in_flight_spawns
+            .lock()
+            .await
+            .iter()
+            .filter(|(key, _)| key.worktree_root == canonical_root)
+            .map(|(_, spawn)| {
                 spawn.worktree_removed.send_replace(true);
-                false
-            });
+                spawn.outcome.clone()
+            })
+            .collect();
+        for mut outcome in settling {
+            let _ = outcome.wait_for(Option::is_some).await;
+        }
+        let retired: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.instances.lock().await;
             let keys: Vec<InstanceKey> = instances
                 .keys()
@@ -1189,7 +1275,6 @@ impl LspManager {
         let _budget_guard = self.spawn_budget_lock.lock().await;
         self.installs.cancel_all_active();
         let all = std::mem::take(&mut *self.instances.lock().await);
-        self.in_flight_spawns.lock().await.clear();
         futures_util::future::join_all(all.into_values().map(|inst| async move {
             self.record_retired_metrics(&inst);
             inst.close_forcefully().await;
@@ -1202,13 +1287,33 @@ impl LspManager {
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
     ) -> Result<(Arc<ManagedInstance>, ActiveRequestGuard), LspError> {
-        let _lifecycle = self.lifecycle.read().await;
+        loop {
+            match self.try_get_or_spawn(key, root).await? {
+                SpawnAttempt::Ready(instance, guard) => return Ok((instance, guard)),
+                SpawnAttempt::RemovalPending(mut pending) => {
+                    let _ = pending.changed().await;
+                    root.ensure_present()?;
+                }
+                SpawnAttempt::Retry => {}
+            }
+        }
+    }
+
+    async fn try_get_or_spawn(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+        root: &CanonicalWorktreeRoot,
+    ) -> Result<SpawnAttempt, LspError> {
+        let lifecycle = Arc::new(Arc::clone(&self.lifecycle).read_owned().await);
         {
             let mut map = self.instances.lock().await;
+            if let Some(pending) = self.pending_worktree_removal(&key.worktree_root) {
+                return Ok(SpawnAttempt::RemovalPending(pending));
+            }
             if let Some(existing) = map.get(key).cloned() {
                 if !existing.is_exited().await {
                     let guard = existing.acquire_request_guard();
-                    return Ok((existing, guard));
+                    return Ok(SpawnAttempt::Ready(existing, guard));
                 }
                 map.remove(key);
                 self.record_retired_metrics(&existing);
@@ -1217,49 +1322,88 @@ impl LspManager {
 
         self.check_circuit_breaker(key)?;
 
-        let spawn = {
+        let (caller, spawn) = {
             let mut in_flight = self.in_flight_spawns.lock().await;
-            Arc::clone(
-                in_flight
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(InFlightSpawn::new())),
-            )
+            if let Some(pending) = self.pending_worktree_removal(&key.worktree_root) {
+                return Ok(SpawnAttempt::RemovalPending(pending));
+            }
+            match in_flight.get(key).cloned() {
+                Some(spawn) => (spawn.callers.upgrade(), spawn),
+                None => {
+                    let (caller, callers) = mpsc::channel(1);
+                    let (settled, outcome) = watch::channel(None);
+                    let spawn = Arc::new(InFlightSpawn {
+                        callers: caller.downgrade(),
+                        worktree_removed: watch::Sender::new(false),
+                        outcome,
+                    });
+                    in_flight.insert(key.clone(), Arc::clone(&spawn));
+                    let cancellation = SpawnCancellation {
+                        worktree_removed: spawn.worktree_removed.subscribe(),
+                        callers,
+                    };
+                    let manager = Arc::clone(self);
+                    let key = key.clone();
+                    let root = root.clone();
+                    let owned = Arc::clone(&spawn);
+                    let lifecycle = Arc::clone(&lifecycle);
+                    tokio::spawn(async move {
+                        let result = manager
+                            .spawn_instance_with_budget(&key, &root, cancellation)
+                            .await;
+                        manager.forget_spawn(&key, &owned).await;
+                        settled.send_replace(Some(result));
+                        drop(lifecycle);
+                    });
+                    (Some(caller), spawn)
+                }
+            }
         };
 
-        let result = spawn
-            .cell
-            .get_or_init(|| async {
-                self.spawn_instance_with_budget(key, root, spawn.worktree_removed.subscribe())
-                    .await
-            })
+        let mut outcome = spawn.outcome.clone();
+        let settled = outcome
+            .wait_for(Option::is_some)
             .await
-            .clone();
-
-        {
-            let mut in_flight = self.in_flight_spawns.lock().await;
-            if in_flight
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &spawn))
-            {
-                in_flight.remove(key);
-            }
+            .ok()
+            .and_then(|result| result.clone());
+        if settled.is_none() {
+            self.forget_spawn(key, &spawn).await;
         }
-
-        let instance = result?;
+        if caller.is_none() {
+            return Ok(SpawnAttempt::Retry);
+        }
+        let instance = settled.unwrap_or_else(|| {
+            Err(LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_spawn_aborted",
+                "LSP spawn ended without a result",
+            ))
+        })?;
         let guard = instance.acquire_request_guard();
-        Ok((instance, guard))
+        Ok(SpawnAttempt::Ready(instance, guard))
+    }
+
+    async fn forget_spawn(&self, key: &InstanceKey, spawn: &Arc<InFlightSpawn>) {
+        let mut in_flight = self.in_flight_spawns.lock().await;
+        if in_flight
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, spawn))
+        {
+            in_flight.remove(key);
+        }
     }
 
     async fn spawn_instance_with_budget(
         &self,
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
-        mut worktree_removed: watch::Receiver<bool>,
+        mut cancellation: SpawnCancellation,
     ) -> Result<Arc<ManagedInstance>, LspError> {
-        let _budget_guard = self.spawn_budget_lock.lock().await;
-        if *worktree_removed.borrow() {
-            return Err(worktree_removed_error());
-        }
+        let _budget_guard = tokio::select! {
+            biased;
+            err = cancellation.cancelled() => return Err(err),
+            guard = self.spawn_budget_lock.lock() => guard,
+        };
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1291,9 +1435,7 @@ impl LspManager {
 
         let handshake = tokio::select! {
             biased;
-            _ = async { let _ = worktree_removed.wait_for(|removed| *removed).await; } => {
-                Err(worktree_removed_error())
-            }
+            err = cancellation.cancelled() => Err(err),
             connected = LspConnection::handshake(
                 root.clone(),
                 key.language,
@@ -1346,7 +1488,7 @@ impl LspManager {
                 "Desk server shutting down during LSP spawn; child reaped",
             ));
         }
-        if *worktree_removed.borrow() {
+        if *cancellation.worktree_removed.borrow() {
             drop(map);
             instance.close_forcefully().await;
             return Err(worktree_removed_error());

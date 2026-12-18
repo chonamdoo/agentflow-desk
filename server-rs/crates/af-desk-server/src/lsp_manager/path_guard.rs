@@ -85,6 +85,18 @@ impl CanonicalWorktreeRoot {
         &self.0
     }
 
+    pub(super) fn ensure_present(&self) -> Result<(), LspError> {
+        let unchanged = std::fs::canonicalize(&self.0).is_ok_and(|current| current == self.0);
+        if unchanged && self.0.is_dir() {
+            return Ok(());
+        }
+        Err(LspError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_worktree_root",
+            "Worktree root directory does not exist",
+        ))
+    }
+
     pub fn to_file_uri(&self) -> Result<String, LspError> {
         path_to_file_uri(&self.0)
     }

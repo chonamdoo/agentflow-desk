@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
@@ -3743,6 +3745,195 @@ async fn warm_worktree(manager: &Arc<LspManager>, root: &Path, language: LspLang
     manager.query(req).await.expect("warm LSP instance").pid
 }
 
+async fn retire_worktree(manager: &LspManager, root: &Path) -> usize {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        manager.begin_worktree_removal(root).await.retire().await
+    })
+    .await
+    .expect("worktree retirement must not deadlock")
+}
+
+async fn is_pending_after_poll<F: Future>(mut future: Pin<&mut F>) -> bool {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+}
+
+#[cfg(unix)]
+fn write_hang_once_wrapper(tmp: &TempTestDir, pid_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let real = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let hang_once = tmp.path().join("hang-once.sh");
+    fs::write(
+        &hang_once,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{pid}' ]; then\n  echo $$ > '{pid}.tmp'\n  mv '{pid}.tmp' '{pid}'\n  exec sleep 30\nfi\nexec '{real}'\n",
+            pid = pid_file.display(),
+            real = real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hang_once, fs::Permissions::from_mode(0o755)).unwrap();
+    hang_once
+}
+
+#[cfg(unix)]
+async fn start_hung_query(
+    manager: &Arc<LspManager>,
+    root: &Path,
+    pid_file: &Path,
+) -> (
+    tokio::task::JoinHandle<Result<super::LspReadResponse, LspError>>,
+    u32,
+) {
+    let pending = {
+        let manager = Arc::clone(manager);
+        let req = read_request(root, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
+        tokio::spawn(async move { manager.query(req).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.exists() {
+        assert!(Instant::now() < deadline, "hung LSP never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(is_process_group_alive(pid));
+    (pending, pid)
+}
+
+#[tokio::test]
+async fn worktree_recreated_during_removal_gets_fresh_lsp_after_old_one_is_gone() {
+    let tmp = TempTestDir::new("retire-recreated");
+    let files = [("src/lib.rs", "warm\n")];
+    let wt = tmp.create_worktree("wt", &files);
+    let sibling = tmp.create_worktree("wt-sibling", &files);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let old_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+    let sibling_pid = warm_worktree(&manager, &sibling, LspLanguage::Rust).await;
+
+    let removal = manager.begin_worktree_removal(&canonical).await;
+    fs::remove_dir_all(&wt).unwrap();
+    tmp.create_worktree("wt", &files);
+    let mut recreated = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
+    assert!(is_pending_after_poll(recreated.as_mut()).await);
+    assert_eq!(
+        warm_worktree(&manager, &sibling, LspLanguage::Rust).await,
+        sibling_pid
+    );
+    assert_eq!(manager.status().await.total_spawns, 2);
+
+    assert_eq!(removal.retire().await, 1);
+    assert!(!is_process_group_alive(old_pid));
+    let fresh_pid = tokio::time::timeout(Duration::from_secs(10), recreated)
+        .await
+        .expect("recreated worktree must be released after removal");
+    assert_ne!(fresh_pid, old_pid);
+    assert!(is_process_group_alive(fresh_pid));
+    assert!(is_process_group_alive(sibling_pid));
+    let status = manager.status().await;
+    assert_eq!(status.total_spawns, 3);
+    assert_eq!(status.active_instances, 2);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn abandoned_removal_keeps_lsp_and_finished_removal_rejects_missing_worktree() {
+    let tmp = TempTestDir::new("retire-abandoned");
+    let wt = tmp.create_worktree("wt", &[("src/lib.rs", "warm\n")]);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+
+    let kept = manager.begin_worktree_removal(&canonical).await;
+    {
+        let mut waiting = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
+        assert!(is_pending_after_poll(waiting.as_mut()).await);
+        drop(kept);
+        let reused = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("dropped removal must release waiting queries");
+        assert_eq!(reused, pid);
+    }
+
+    let removal = manager.begin_worktree_removal(&canonical).await;
+    let req = read_request(&wt, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
+    let mut waiting = std::pin::pin!(manager.query(req));
+    assert!(is_pending_after_poll(waiting.as_mut()).await);
+    fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(removal.retire().await, 1);
+    let err = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("finished removal must release waiting queries")
+        .expect_err("missing worktree must be rejected");
+    assert_eq!(err.code, "invalid_worktree_root");
+    assert_eq!(manager.status().await.total_spawns, 1);
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropped_query_during_spawn_is_reaped_before_retirement_returns() {
+    let tmp = TempTestDir::new("retire-dropped");
+    let wt = tmp.create_worktree("wt", &[("src/lib.rs", "warm\n")]);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let pid_file = tmp.path().join("hung.pid");
+    let wrapper = write_hang_once_wrapper(&tmp, &pid_file);
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let (pending, hung_pid) = start_hung_query(&manager, &wt, &pid_file).await;
+
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert_eq!(retire_worktree(&manager, &canonical).await, 0);
+    assert!(!is_process_group_alive(hung_pid));
+
+    let fresh_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+    assert!(is_process_group_alive(fresh_pid));
+    assert_eq!(manager.status().await.total_spawns, 1);
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_cleanup_reports_removed_only_after_starting_child_group_is_gone() {
+    let tmp = TempTestDir::new("retire-starting");
+    let repo = tmp.create_worktree("repo", &[("src/lib.rs", "warm\n")]);
+    run_fixture_git(&repo, &["init"]);
+    run_fixture_git(&repo, &["add", "."]);
+    run_fixture_git(&repo, &["commit", "-m", "init"]);
+    let wt = tmp.path().join("wt");
+    run_fixture_git(
+        &repo,
+        &["worktree", "add", "-b", "br-wt", wt.to_str().unwrap()],
+    );
+    let pid_file = tmp.path().join("hung.pid");
+    let wrapper = write_hang_once_wrapper(&tmp, &pid_file);
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let (pending, hung_pid) = start_hung_query(&manager, &wt, &pid_file).await;
+
+    let outcome = crate::routes_batch3::sessions_inbox_orch::remove_session_worktree_safely(
+        Some(&*manager),
+        Some(&repo),
+        &wt,
+    )
+    .await;
+    assert!(!is_process_group_alive(hung_pid));
+    assert_eq!(outcome.status, "removed", "{outcome:?}");
+    assert!(!wt.exists());
+    let err = pending.await.unwrap().expect_err("spawn must be cancelled");
+    assert_eq!(err.code, "worktree_removed");
+
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn removed_worktree_retires_every_language_of_exact_root_only() {
     let tmp = TempTestDir::new("retire-exact");
@@ -3767,17 +3958,17 @@ async fn removed_worktree_retires_every_language_of_exact_root_only() {
     let sibling_pid = warm_worktree(&manager, &sibling, LspLanguage::Rust).await;
 
     let parent = fs::canonicalize(tmp.path()).unwrap();
-    assert_eq!(manager.retire_removed_worktree(&parent).await, 0);
+    assert_eq!(retire_worktree(&manager, &parent).await, 0);
     assert_eq!(manager.status().await.active_instances, 4);
 
     let canonical = fs::canonicalize(&wt).unwrap();
-    assert_eq!(manager.retire_removed_worktree(&canonical).await, 2);
+    assert_eq!(retire_worktree(&manager, &canonical).await, 2);
     assert!(!is_process_group_alive(rust_pid));
     assert!(!is_process_group_alive(ts_pid));
     assert!(is_process_group_alive(nested_pid));
     assert!(is_process_group_alive(sibling_pid));
     assert_eq!(manager.status().await.active_instances, 2);
-    assert_eq!(manager.retire_removed_worktree(&canonical).await, 0);
+    assert_eq!(retire_worktree(&manager, &canonical).await, 0);
     assert_eq!(
         warm_worktree(&manager, &sibling, LspLanguage::Rust).await,
         sibling_pid
@@ -3789,46 +3980,18 @@ async fn removed_worktree_retires_every_language_of_exact_root_only() {
 #[cfg(unix)]
 #[tokio::test]
 async fn removed_worktree_cancels_in_flight_spawn_and_recreated_path_starts_fresh() {
-    use std::os::unix::fs::PermissionsExt;
-
     let tmp = TempTestDir::new("retire-in-flight");
     let files = [("src/lib.rs", "warm\n")];
     let wt = tmp.create_worktree("wt", &files);
     let canonical = fs::canonicalize(&wt).unwrap();
-    let spawn_log = tmp.path().join("spawns.log");
-    let real = tmp.write_fake_lsp_wrapper(&spawn_log, "utf-16");
     let hung_pid_file = tmp.path().join("hung.pid");
-    let hang_once = tmp.path().join("hang-once.sh");
-    fs::write(
-        &hang_once,
-        format!(
-            "#!/bin/sh\nif [ ! -e '{pid}' ]; then\n  echo $$ > '{pid}.tmp'\n  mv '{pid}.tmp' '{pid}'\n  exec sleep 30\nfi\nexec '{real}'\n",
-            pid = hung_pid_file.display(),
-            real = real.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hang_once, fs::Permissions::from_mode(0o755)).unwrap();
+    let hang_once = write_hang_once_wrapper(&tmp, &hung_pid_file);
     let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(hang_once));
-
-    let pending = {
-        let manager = Arc::clone(&manager);
-        let req = read_request(&wt, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
-        tokio::spawn(async move { manager.query(req).await })
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !hung_pid_file.exists() {
-        assert!(Instant::now() < deadline, "hung LSP never started");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let hung_pid: u32 = fs::read_to_string(&hung_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let (pending, hung_pid) = start_hung_query(&manager, &wt, &hung_pid_file).await;
 
     fs::remove_dir_all(&wt).unwrap();
-    assert_eq!(manager.retire_removed_worktree(&canonical).await, 0);
+    assert_eq!(retire_worktree(&manager, &canonical).await, 0);
+    assert!(!is_process_group_alive(hung_pid));
     tmp.create_worktree("wt", &files);
     let fresh_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
 

@@ -4303,6 +4303,13 @@ pub(crate) async fn remove_session_worktree_safely(
             ),
         };
     }
+    let removal = match lsp_manager {
+        Some(manager) => Some(manager.begin_worktree_removal(&canon_wt).await),
+        None => None,
+    };
+    if !canon_wt.exists() {
+        return WorktreeRemovalOutcome::none();
+    }
     let git_entry = canon_wt.join(".git");
     let is_linked_gitfile = fs::symlink_metadata(&git_entry)
         .map(|meta| meta.file_type().is_file())
@@ -4377,8 +4384,8 @@ pub(crate) async fn remove_session_worktree_safely(
         .await;
     match remove_out {
         Ok(out) if out.status.success() => {
-            if let Some(manager) = lsp_manager {
-                manager.retire_removed_worktree(&canon_wt).await;
+            if let Some(removal) = removal {
+                removal.retire().await;
             }
             WorktreeRemovalOutcome {
                 status: "removed",
