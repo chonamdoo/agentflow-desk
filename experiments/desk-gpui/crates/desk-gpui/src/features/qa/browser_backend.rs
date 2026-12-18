@@ -132,47 +132,41 @@ pub async fn execute_web_action(
     id: &str,
     action: BrowserAction,
 ) -> Result<BrowserUpdate, String> {
-    action.execute(client, id).await
-}
-
-impl BrowserAction {
-    async fn execute(self, client: &DeskClient, id: &str) -> Result<BrowserUpdate, String> {
-        let response = match self {
-            Self::Navigate(url) => {
-                client
-                    .navigate_qa_browser(id, &QaBrowserNavigateRequest { url })
-                    .await
-            }
-            Self::Viewport(preset) => {
-                client
-                    .set_qa_browser_viewport(id, &QaBrowserViewportRequest { preset })
-                    .await
-            }
-            Self::Input(input) => client.send_qa_browser_input(id, &input).await,
-            Self::Assert(request) => {
-                return client
-                    .assert_qa_browser(id, &request)
-                    .await
-                    .map(BrowserUpdate::Assertion)
-                    .map_err(|err| err.to_string());
-            }
-            Self::Close => {
-                let response = client
-                    .close_qa_browser_session(id)
-                    .await
-                    .map_err(|err| err.to_string())?;
-                if !response.closed || response.session_id != id {
-                    return Err("브라우저 세션 종료를 확인하지 못했어요.".to_string());
-                }
-                return Ok(BrowserUpdate::Closed(response.session_id));
-            }
+    let response = match action {
+        BrowserAction::Navigate(url) => {
+            client
+                .navigate_qa_browser(id, &QaBrowserNavigateRequest { url })
+                .await
         }
-        .map_err(|err| err.to_string())?;
-        if response.session.session_id != id {
-            return Err("브라우저 세션 응답이 현재 세션과 일치하지 않아요.".to_string());
+        BrowserAction::Viewport(preset) => {
+            client
+                .set_qa_browser_viewport(id, &QaBrowserViewportRequest { preset })
+                .await
         }
-        Ok(BrowserUpdate::Session(response.session))
+        BrowserAction::Input(input) => client.send_qa_browser_input(id, &input).await,
+        BrowserAction::Assert(request) => {
+            return client
+                .assert_qa_browser(id, &request)
+                .await
+                .map(BrowserUpdate::Assertion)
+                .map_err(|err| err.to_string());
+        }
+        BrowserAction::Close => {
+            let response = client
+                .close_qa_browser_session(id)
+                .await
+                .map_err(|err| err.to_string())?;
+            if !response.closed || response.session_id != id {
+                return Err("브라우저 세션 종료를 확인하지 못했어요.".to_string());
+            }
+            return Ok(BrowserUpdate::Closed(response.session_id));
+        }
     }
+    .map_err(|err| err.to_string())?;
+    if response.session.session_id != id {
+        return Err("브라우저 세션 응답이 현재 세션과 일치하지 않아요.".to_string());
+    }
+    Ok(BrowserUpdate::Session(response.session))
 }
 
 pub async fn execute_web_poll(

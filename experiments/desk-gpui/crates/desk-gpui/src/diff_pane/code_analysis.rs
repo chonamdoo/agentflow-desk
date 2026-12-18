@@ -253,7 +253,7 @@ fn connected(client: &DeskClient, cycle: u64) -> bool {
         && client.gate().connection_cycle() == cycle
 }
 
-async fn send(
+async fn send_lsp_query(
     client: &DeskClient,
     mut doc: OwnedMutexGuard<Doc>,
     target: Target,
@@ -752,7 +752,7 @@ impl AnalysisRequest {
         let paths = self.project_files(client).await?;
         self.check_binding(client).await?;
         let proofs = self.ledger.proofs(&self.target.root, self.epoch);
-        let (trusted, result) = send(
+        let (trusted, result) = send_lsp_query(
             client,
             doc,
             self.target.clone(),
@@ -1399,7 +1399,7 @@ mod tests {
             let text = text.to_owned();
             self.runtime.spawn(async move {
                 let doc = slot.lock_owned().await;
-                send(&client, doc, sent, text, epoch, cycle).await
+                send_lsp_query(&client, doc, sent, text, epoch, cycle).await
             })
         }
 
