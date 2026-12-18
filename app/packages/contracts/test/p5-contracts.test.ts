@@ -59,8 +59,12 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
         providerInvoked: false,
         estopActive: false,
         botArchived: false,
+        botPaused: false,
         paused: true,
         activeRunExists: false,
+        inQuietHoursNow: false,
+        firstChatPending: false,
+        firstChatTriggered: false,
         scheduleMode: "daily",
         scheduleSummary: "매일 09:00",
         cron: "0 9 * * *",
@@ -71,6 +75,8 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
         missedPolicy: "run_once_on_wake",
         overlapPolicy: "skip",
         quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
+        critical: false,
+        workflowId: null,
         deepDrill: false,
         promptPreview: "매일 PR 요약을 작성해 주세요.",
         warnings: ["routine_paused"],
@@ -81,6 +87,25 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(parsedDryRun.externalWritesAttempted).toBe(0);
     expect(parsedDryRun.dryRun.botRunCreated).toBe(false);
     expect(parsedDryRun.dryRun.providerInvoked).toBe(false);
+    for (const field of [
+      "botPaused",
+      "inQuietHoursNow",
+      "firstChatPending",
+      "firstChatTriggered",
+      "critical",
+      "workflowId",
+    ]) {
+      const { [field]: _omitted, ...dryRun } = dryRunSample.dryRun as Record<string, unknown>;
+      expect(RoutineSafeDryRunResultSchema.safeParse({ ...dryRunSample, dryRun }).success).toBe(
+        false,
+      );
+    }
+    expect(
+      RoutineSafeDryRunResultSchema.safeParse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, unknownField: true },
+      }).success,
+    ).toBe(false);
 
     expect(
       RoutineSafeDryRunResultSchema.parse({
