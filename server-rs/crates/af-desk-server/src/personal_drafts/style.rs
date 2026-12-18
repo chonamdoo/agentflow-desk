@@ -149,7 +149,8 @@ async fn apply<A: DraftAccess>(
     id: &str,
     executor: impl FnOnce(A, DraftJob, model::Prompt, Cancel) -> DraftCompletion + Send + 'static,
 ) -> Reply {
-    let scope = match access.scope() {
+    let available = access.clone();
+    let scope = match run_db(req.db, move |_| available.available()).await {
         Ok(value) => value,
         Err(e) => return db_error(req, e),
     };
@@ -217,6 +218,7 @@ async fn apply<A: DraftAccess>(
     let host = req.csp_host.map(str::to_owned);
     let skip = req.skip_csp;
     let current = scope.clone();
+    let observer = access.clone();
     let final_response = run_db(req.db, move |db| {
         access.confirm(|| {
             verify(&access, &current)?;
@@ -237,7 +239,13 @@ async fn apply<A: DraftAccess>(
         Ok(reply) => reply,
         Err(err) => {
             if access_lost(&err) {
-                let _ = run_db(req.db, move |db| db.purge_personal_draft_scope(&scope)).await;
+                let _ = run_db(req.db, move |db| {
+                    if let Err(error) = db.purge_personal_draft_scope(&scope) {
+                        observer.observe_error(&error);
+                    }
+                    Ok(())
+                })
+                .await;
             }
             db_error(req, err)
         }
