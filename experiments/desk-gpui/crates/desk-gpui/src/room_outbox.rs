@@ -39,10 +39,35 @@ pub struct Session {
     pub saved: bool,
     scope: String,
     binding: hmac::Tag,
+    dir: Option<PathBuf>,
+}
+
+fn non_empty_path(path: Option<&Path>) -> Option<&Path> {
+    path.filter(|path| {
+        path.to_str()
+            .map_or(!path.as_os_str().is_empty(), |s| !s.trim().is_empty())
+    })
+}
+
+pub(crate) fn explicit_dir(explicit_home: Option<&Path>) -> Option<PathBuf> {
+    non_empty_path(explicit_home).map(|home| home.join("pending-rooms"))
+}
+
+pub(crate) fn resolve_dir(explicit_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit_dir(explicit_home) {
+        return Some(dir);
+    }
+    crate::cloud_targets::resolve_registry_path(None)
+        .map(|path| path.with_file_name("pending-rooms"))
 }
 
 impl Session {
-    pub(crate) fn new(client: &DeskClient, scope: String, generation: u64) -> Self {
+    pub(crate) fn new(
+        client: &DeskClient,
+        scope: String,
+        generation: u64,
+        dir: Option<PathBuf>,
+    ) -> Self {
         let config = client.config();
         let credential = config.cookie_header().unwrap_or_else(|| config.token());
         let binding = hmac::sign(
@@ -54,10 +79,12 @@ impl Session {
         } else {
             scope
         };
+        let dir = dir.filter(|path| non_empty_path(Some(path.as_path())).is_some());
         Self {
             generation,
             scope,
             binding,
+            dir,
             online: true,
             revision: std::time::Instant::now(),
             saved: false,
@@ -75,7 +102,13 @@ impl Session {
         client_id: &str,
         token: Option<&str>,
     ) -> Option<desk_protocol::rooms::RoomExecutionStatus> {
-        if !self.matches(&Self::new(client, self.scope.clone(), self.generation)) || !self.online {
+        if !self.matches(&Self::new(
+            client,
+            self.scope.clone(),
+            self.generation,
+            self.dir.clone(),
+        )) || !self.online
+        {
             return None;
         }
         client
@@ -85,17 +118,17 @@ impl Session {
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.scope == other.scope && self.binding.as_ref() == other.binding.as_ref()
+        self.scope == other.scope
+            && self.binding.as_ref() == other.binding.as_ref()
+            && self.dir == other.dir
     }
 
     fn store(&self) -> Result<Store> {
-        let home = crate::cloud_targets::resolve_registry_path(None)
-            .context("홈 폴더를 찾지 못했어요.")?;
-        Store::open(
-            &home.with_file_name("pending-rooms"),
-            &self.scope,
-            self.binding.as_ref(),
-        )
+        let dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None => resolve_dir(None).context("홈 폴더를 찾지 못했어요.")?,
+        };
+        Store::open(&dir, &self.scope, self.binding.as_ref())
     }
 }
 
@@ -403,6 +436,128 @@ mod tests {
         assert!(store.read()?.is_none());
         drop(guard);
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_dir_isolates_pending_rooms_from_real_user_home() -> Result<()> {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn snapshot_entries(
+            dir: Option<&Path>,
+        ) -> Result<(bool, std::collections::BTreeSet<std::ffi::OsString>)> {
+            let Some(dir) = dir else {
+                return Ok((false, std::collections::BTreeSet::new()));
+            };
+            match fs::read_dir(dir) {
+                Ok(iter) => {
+                    let mut entries = std::collections::BTreeSet::new();
+                    for entry in iter {
+                        entries.insert(entry?.file_name());
+                    }
+                    Ok((true, entries))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Ok((false, std::collections::BTreeSet::new()))
+                }
+                Err(err) => Err(err.into()),
+            }
+        }
+
+        assert_eq!(explicit_dir(None), None);
+        assert_eq!(explicit_dir(Some(Path::new(""))), None);
+        assert_eq!(explicit_dir(Some(Path::new("   "))), None);
+        let custom_home = Path::new("/tmp/custom-desk-home");
+        assert_eq!(
+            explicit_dir(Some(custom_home)),
+            Some(custom_home.join("pending-rooms"))
+        );
+        assert_eq!(
+            resolve_dir(Some(custom_home)),
+            Some(custom_home.join("pending-rooms"))
+        );
+
+        let root =
+            std::env::temp_dir().join(format!("af-room-outbox-test-{}", hex(&random::<16>()?)));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root)?;
+        let _cleanup = Cleanup(root.clone());
+        let isolated_dir = explicit_dir(Some(&root)).context("isolated dir")?;
+
+        let real_dir = resolve_dir(None);
+        let (real_existed_before, real_entries_before) = snapshot_entries(real_dir.as_deref())?;
+
+        let client = DeskClient::new(desk_protocol::DeskConfig::new(
+            "http://127.0.0.1:1",
+            "t".repeat(32),
+        )?)?;
+        let scope = "a".repeat(64);
+        let mut session = Session::new(&client, scope.clone(), 1, Some(isolated_dir.clone()));
+        let other_dir_session =
+            Session::new(&client, scope, 1, Some(root.join("other-pending-rooms")));
+        assert!(!session.matches(&other_dir_session));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        rt.block_on(async {
+            let err = deliver(
+                None,
+                "room-1",
+                &mut session,
+                Action::Send(
+                    SendRoomMessageRequest {
+                        content: "isolated offline draft".into(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+                &epoch,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("기기에 보관했어요"));
+            let saved = preview(session.clone()).await?.context("saved preview")?;
+            assert!(saved.label.contains("isolated offline draft"));
+            deliver(
+                None,
+                "room-1",
+                &mut session,
+                Action::Discard(saved.id),
+                &epoch,
+            )
+            .await?;
+            assert!(preview(session.clone()).await?.is_none());
+            Ok::<(), anyhow::Error>(())
+        })?;
+
+        let isolated_locks = fs::read_dir(&isolated_dir)?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("lock"))
+            .count();
+        assert_eq!(isolated_locks, 1);
+
+        let (real_existed_after, real_entries_after) = snapshot_entries(real_dir.as_deref())?;
+        assert_eq!(real_existed_after, real_existed_before);
+        let added: Vec<_> = real_entries_after
+            .difference(&real_entries_before)
+            .cloned()
+            .collect();
+        assert!(
+            added.is_empty(),
+            "unexpected writes to real pending-rooms: {added:?}"
+        );
         Ok(())
     }
 }
