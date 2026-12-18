@@ -1186,6 +1186,7 @@ fun AgentFlowAppShell(
                         onOpenApproval = onOpenApproval,
                         onBack = ::pop,
                         scope = actionScope,
+                        grantedScope = activeHost?.scope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
                         browserScreenshotsFlow = botLiveViewModel.browserScreenshots,

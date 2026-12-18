@@ -118,6 +118,7 @@ internal fun UnifiedChatComposer(
     onEdit: (String) -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     isRunning: Boolean = false,
     isStopping: Boolean = false,
     onStop: (() -> Unit)? = null,
@@ -203,19 +204,24 @@ internal fun UnifiedChatComposer(
     val primaryAction = resolveComposerPrimaryAction(
         value = value,
         attachmentsCount = attachments.size,
-        canSend = canSend,
+        canSend = canSend && enabled,
         isSending = isSending,
         isRunning = isRunning,
-        hasStopAction = onStop != null,
+        hasStopAction = onStop != null || !enabled,
         isStopping = isStopping,
     )
-    val isActionClickable = primaryAction == ComposerPrimaryActionMode.STOP ||
-        primaryAction == ComposerPrimaryActionMode.SEND_ENABLED
+    val isActionClickable = enabled && (
+        primaryAction == ComposerPrimaryActionMode.STOP ||
+            primaryAction == ComposerPrimaryActionMode.SEND_ENABLED
+        )
     val actionScale by animateFloatAsState(
         targetValue = if (isActionClickable && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
+    LaunchedEffect(enabled) {
+        if (!enabled) activeVoice.stopListening()
+    }
     val handleSend = {
         activeVoice.stopListening()
         onSend()
@@ -313,7 +319,7 @@ internal fun UnifiedChatComposer(
                     attachments.forEach { attachment ->
                         ComposerAttachmentChip(
                             attachment = attachment,
-                            onRemove = onRemoveAttachment?.let { remove -> { remove(attachment.id) } },
+                            onRemove = onRemoveAttachment?.takeIf { enabled }?.let { remove -> { remove(attachment.id) } },
                         )
                     }
                 }
@@ -383,18 +389,19 @@ internal fun UnifiedChatComposer(
                                     .testTag("composer-input")
                                     .onFocusChanged { isInputFocused = it.isFocused }
                                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                                enabled = enabled,
                                 textStyle = MaterialTheme.typography.bodyLarge.copy(
                                     lineHeight = AgentFlowLegacyTypeScale.lh24,
                                     lineHeightStyle = LineHeightStyle(
                                         alignment = LineHeightStyle.Alignment.Center,
                                         trim = LineHeightStyle.Trim.None,
                                     ),
-                                    color = tokens.fg,
+                                    color = if (enabled) tokens.fg else tokens.fg4,
                                 ),
                                 cursorBrush = SolidColor(tokens.ring),
                                 maxLines = 4,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
+                                keyboardActions = KeyboardActions(onSend = { if (canSend && enabled) handleSend() }),
                             )
                         }
                     }
@@ -412,6 +419,7 @@ internal fun UnifiedChatComposer(
                             voice = if (showVoiceButton) activeVoice::toggleListening else null,
                             listening = activeVoice.state.isListening,
                             additionalActions = inputToolsSlot,
+                            enabled = enabled,
                         )
                         Row(
                             modifier = Modifier.weight(1f),
@@ -432,7 +440,7 @@ internal fun UnifiedChatComposer(
                             }
                         }
                         val actionBg = when (primaryAction) {
-                            ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
+                            ComposerPrimaryActionMode.STOP -> if (tokens.isDark || !enabled) tokens.s3 else tokens.action
                             ComposerPrimaryActionMode.SEND_ENABLED -> tokens.action
                             ComposerPrimaryActionMode.SENDING,
                             ComposerPrimaryActionMode.STOPPING,
@@ -440,7 +448,11 @@ internal fun UnifiedChatComposer(
                             -> tokens.s3
                         }
                         val actionFg = when (primaryAction) {
-                            ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.fg else tokens.actionInk
+                            ComposerPrimaryActionMode.STOP -> when {
+                                !enabled -> tokens.fg4
+                                tokens.isDark -> tokens.fg
+                                else -> tokens.actionInk
+                            }
                             ComposerPrimaryActionMode.SEND_ENABLED -> tokens.actionInk
                             ComposerPrimaryActionMode.SENDING,
                             ComposerPrimaryActionMode.STOPPING,
@@ -476,6 +488,7 @@ internal fun UnifiedChatComposer(
                                 .then(
                                     when (primaryAction) {
                                         ComposerPrimaryActionMode.STOP -> Modifier.clickable(
+                                            enabled = enabled,
                                             interactionSource = interactionSource,
                                             indication = null,
                                             role = Role.Button,
@@ -498,7 +511,7 @@ internal fun UnifiedChatComposer(
                                             disabled()
                                         }
                                         ComposerPrimaryActionMode.SEND_DISABLED -> Modifier.semantics(mergeDescendants = true) {
-                                            contentDescription = "보내기, 입력 필요"
+                                            contentDescription = if (enabled) "보내기, 입력 필요" else "보내기"
                                             disabled()
                                         }
                                     },

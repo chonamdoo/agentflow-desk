@@ -476,6 +476,7 @@ fun BotThreadScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     scope: String = MobileScope.MOBILE_STANDARD.wire,
+    grantedScope: String? = scope,
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
     browserScreenshotsFlow: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
@@ -706,38 +707,29 @@ fun BotThreadScreen(
             if (timelineRows.isEmpty() && live.mcpPreviewServers.isNotEmpty()) {
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
-            if (MobileScope.isMobileOwner(scope)) {
-                BotChatComposerSlot(
-                    composerStateFlow = composerStateFlow,
-                    placeholder = "${bot.displayName}에게 말하기",
-                    botId = bot.botId,
-                    botModel = bot.model,
-                    canSelectModel = MobileScope.isMobileOwner(scope),
-                    canAttach = MobileScope.isMobileOwner(scope) &&
-                        !estopActive &&
-                        hostMode != HostMode.QUARANTINE &&
-                        hostMode != HostMode.ADOPTING,
-                    onLoadModels = onLoadModels,
-                    onSelectModel = onSelectModel,
-                    onEdit = onEditChatInput,
-                    onAddAttachment = onAddChatAttachment,
-                    onRemoveAttachment = onRemoveChatAttachment,
-                    onAttachmentError = onChatAttachmentError,
-                    onToggleDeepDrill = onToggleDeepDrill,
-                    onSend = onSendChatMessage,
-                    isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
-                    isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
-                    onStop = onStopWorking,
-                )
-            } else {
-                HorizontalDivider(thickness = 1.dp, color = tokens.line)
-                Text(
-                    text = projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.fg3,
-                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
-                )
-            }
+            BotChatComposerSlot(
+                composerStateFlow = composerStateFlow,
+                placeholder = "${bot.displayName}에게 말하기",
+                botId = bot.botId,
+                botModel = bot.model,
+                lockReason = botComposerLockReason(grantedScope),
+                canSelectModel = MobileScope.isMobileOwner(scope),
+                canAttach = MobileScope.isMobileOwner(scope) &&
+                    !estopActive &&
+                    hostMode != HostMode.QUARANTINE &&
+                    hostMode != HostMode.ADOPTING,
+                onLoadModels = onLoadModels,
+                onSelectModel = onSelectModel,
+                onEdit = onEditChatInput,
+                onAddAttachment = onAddChatAttachment,
+                onRemoveAttachment = onRemoveChatAttachment,
+                onAttachmentError = onChatAttachmentError,
+                onToggleDeepDrill = onToggleDeepDrill,
+                onSend = onSendChatMessage,
+                isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
+                isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
+                onStop = onStopWorking,
+            )
         }
     }
 
@@ -1891,10 +1883,17 @@ private fun BotChatMessageItem(
     }
 }
 
+internal fun botComposerLockReason(grantedScope: String?): ProjectSessionComposerLockReason? = when {
+    grantedScope.isNullOrBlank() -> ProjectSessionComposerLockReason.SYNCING
+    MobileScope.isMobileOwner(grantedScope) -> null
+    else -> ProjectSessionComposerLockReason.READ_ONLY
+}
+
 @Composable
 private fun BotChatComposerSlot(
     botId: String,
     botModel: String?,
+    lockReason: ProjectSessionComposerLockReason?,
     canSelectModel: Boolean,
     canAttach: Boolean,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
@@ -1912,10 +1911,11 @@ private fun BotChatComposerSlot(
     onStop: (() -> Unit)? = null,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
+    val enabled = lockReason == null
     val canSend = (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) && !composer.isSending
-    var showAttachmentSheet by remember(botId) { mutableStateOf(false) }
+    var showAttachmentSheet by remember(botId, enabled) { mutableStateOf(false) }
     val picker = com.agentflow.mobile.ui.components.rememberChatAttachmentPicker(
-        onAttachmentReady = onAddAttachment,
+        onAttachmentReady = { if (enabled) onAddAttachment(it) },
         onError = onAttachmentError,
     )
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -1929,6 +1929,7 @@ private fun BotChatComposerSlot(
             FilterPill(
                 label = if (composer.deepDrill) "딥 드릴 ON" else "딥 드릴",
                 selected = composer.deepDrill,
+                enabled = enabled,
                 onClick = onToggleDeepDrill,
             )
         }
@@ -1939,6 +1940,7 @@ private fun BotChatComposerSlot(
         isSending = composer.isSending,
         onEdit = onEdit,
         onSend = onSend,
+        enabled = enabled,
         isRunning = isRunning,
         isStopping = isStopping,
         onStop = onStop,
@@ -1951,15 +1953,25 @@ private fun BotChatComposerSlot(
         usageSessionId = "bot:$botId",
         currentModel = botModel,
         selectedModel = composer.selectedModel,
-        showModelPicker = canSelectModel,
-        modelEnabled = canSelectModel && !composer.isSending && botId.isNotBlank(),
+        showModelPicker = canSelectModel || !enabled,
+        modelEnabled = enabled && canSelectModel && !composer.isSending && botId.isNotBlank(),
         onLoadModels = onLoadModels,
-        onSelectModel = onSelectModel,
+        onSelectModel = { if (enabled) onSelectModel(it) },
         attachments = composer.attachments,
         onRemoveAttachment = onRemoveAttachment,
             errorBanner = composer.errorMessage?.let { error ->
                 {
                     NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)
+                }
+            },
+            footerSlot = lockReason?.let { reason ->
+                {
+                    Text(
+                        text = projectSessionLockNoticeText(reason),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AgentFlowTokens.colors.fg3,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
+                    )
                 }
             },
         )
