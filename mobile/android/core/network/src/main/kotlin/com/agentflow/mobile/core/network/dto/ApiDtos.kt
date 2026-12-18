@@ -905,7 +905,12 @@ data class SessionContextDto(
     val remainingTokens: Long? = null,
     val contextWindowTokens: Long? = null,
     val usedPercent: Double? = null,
+    val model: String? = null,
+    val compaction: SessionCompactionDto? = null,
 )
+
+@Serializable
+data class SessionCompactionDto(val owner: String? = null)
 
 @Serializable
 data class UsageReportDto(

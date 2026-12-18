@@ -166,7 +166,14 @@ class UsageRepositoryImpl @Inject constructor(
             else -> false
         }
         check(valid && (summary.contextWindowTokens ?: 0L) >= 0) { "컨텍스트 사용량을 확인할 수 없어요." }
-        ComposerUsage(summary.usedTokens, summary.remainingTokens, summary.contextWindowTokens, summary.usedPercent)
+        ComposerUsage(
+            used = summary.usedTokens,
+            remaining = summary.remainingTokens,
+            capacity = summary.contextWindowTokens,
+            percent = summary.usedPercent,
+            model = summary.model?.takeIf(String::isNotBlank),
+            compactionOwner = summary.compaction?.owner?.takeIf(String::isNotBlank),
+        )
     }
 
     override suspend fun load(): Result<UsageSnapshot> = runCatching {

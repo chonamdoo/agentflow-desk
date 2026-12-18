@@ -18,6 +18,8 @@ data class ComposerUsage(
     val remaining: Long?,
     val capacity: Long?,
     val percent: Double?,
+    val model: String? = null,
+    val compactionOwner: String? = null,
 )
 
 enum class LimitLevel { OK, WARNING, LIMITED }
