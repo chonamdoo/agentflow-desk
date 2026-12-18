@@ -52,6 +52,24 @@ it.each([
   expect(reduceDraft(pending, { type: "styled", at, run, body: styled })).toBe(pending);
   const stale = { ...applied.version, ...patch };
   expect(reduceDraft(applied, { type: "undo", at: stale })).toBe(applied);
+  expect(reduceDraft(applied, { type: "edit", at: stale, body: "late" })).toBe(applied);
+  expect(reduceDraft(applied, { type: "recheckFailed", at: stale })).toBe(applied);
+});
+
+it("accepts rapid sequential edits and refuses a delayed one", () => {
+  const store = createDraftStore(open());
+  const first = store.read().version;
+  for (const body of ["a", "ab", "abc"])
+    store.dispatch({ type: "edit", at: store.read().version, body });
+  expect(store.read()).toMatchObject({ body: "abc", version: { revision: 3 } });
+  store.dispatch({ type: "edit", at: first, body: "delayed" });
+  expect(store.read()).toMatchObject({ body: "abc", version: { revision: 3 } });
+});
+
+it("refuses an edit made against the text before the style was applied", () => {
+  const applied = appliedState();
+  const at = { ...applied.version, revision: 0 };
+  expect(reduceDraft(applied, { type: "edit", at, body: "delayed" })).toBe(applied);
 });
 
 it("refuses a result from another run of the same revision", () => {
@@ -101,6 +119,7 @@ it.each([["ready"], ["pending"], ["applied"]])("ends for good and erases every c
     { type: "undo", at: ended.version },
     { type: "cancel" },
     { type: "examplesChanged" },
+    { type: "recheckFailed", at: ended.version },
     { type: "end" },
   ] satisfies DraftAction[])
     expect(reduceDraft(ended, action)).toBe(ended);

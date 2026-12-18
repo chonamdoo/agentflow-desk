@@ -16,6 +16,7 @@ export type DraftNotice =
   | PersonalDraftStyleErrorCode
   | "unconfirmed"
   | "invalid_reply"
+  | "recheck_failed"
   | "cancelled";
 
 export interface DraftState {
@@ -45,21 +46,19 @@ export type DraftAction =
   | { readonly type: "undo"; readonly at: DraftVersion }
   | { readonly type: "cancel" }
   | { readonly type: "examplesChanged" }
+  | { readonly type: "recheckFailed"; readonly at: DraftVersion }
   | { readonly type: "end" };
 
 const SETTLED = { run: null, original: null } as const;
 
-function sameDraft(a: DraftVersion, b: DraftVersion) {
+function sameVersion(a: DraftVersion, b: DraftVersion) {
   return (
     a.session === b.session &&
     a.accountId === b.accountId &&
     a.deviceId === b.deviceId &&
-    a.requestId === b.requestId
+    a.requestId === b.requestId &&
+    a.revision === b.revision
   );
-}
-
-function sameVersion(a: DraftVersion, b: DraftVersion) {
-  return sameDraft(a, b) && a.revision === b.revision;
 }
 
 function write(
@@ -99,7 +98,7 @@ export function reduceDraft(state: DraftState, action: DraftAction): DraftState 
   if (state.phase === "ended") return state;
   switch (action.type) {
     case "edit":
-      if (!sameDraft(state.version, action.at)) return state;
+      if (!sameVersion(state.version, action.at)) return state;
       return write(state, action.body, { ...SETTLED, phase: "closed", notice: null });
     case "start":
       if (state.phase !== "ready" || !sameVersion(state.version, action.at)) return state;
@@ -134,6 +133,8 @@ export function reduceDraft(state: DraftState, action: DraftAction): DraftState 
       if (state.phase === "pending")
         return { ...state, ...SETTLED, phase: "closed", notice: "style_changed" };
       return restore(state, "style_changed");
+    case "recheckFailed":
+      return sameVersion(state.version, action.at) ? restore(state, "recheck_failed") : state;
     case "end":
       return write(state, "", { ...SETTLED, phase: "ended", notice: null });
   }

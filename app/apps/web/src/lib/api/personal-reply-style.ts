@@ -14,6 +14,7 @@ import {
 } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
 import { isClientDisconnected } from "@/lib/offline-guard";
+import { announcePersonalExamplesChanged } from "@/lib/personal-example-changes";
 import { useConnectionStore } from "@/stores/connection";
 
 export type PersonalStyleChange =
@@ -30,19 +31,6 @@ export class StyleApplyRefused extends Error {
   }
 }
 class DeviceMissing extends StyleSessionEnded {}
-
-const exampleListeners = new Set<(accountId: string) => void>();
-
-export function onPersonalExamplesChanged(listener: (accountId: string) => void) {
-  exampleListeners.add(listener);
-  return () => {
-    exampleListeners.delete(listener);
-  };
-}
-
-function examplesChanged(accountId: string) {
-  for (const listener of [...exampleListeners]) listener(accountId);
-}
 
 export async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
@@ -110,7 +98,13 @@ export async function openPersonalContext(signal: AbortSignal) {
     if (next.accountId !== accountId || next.deviceId !== context.deviceId)
       throw new StyleSessionEnded("Session changed");
   }
-  return { context, request, verify, checkSession };
+  async function readStyle() {
+    const query = new URLSearchParams({ accountId });
+    const style = PersonalReplyStyle.parse(await request(`style?${query}`));
+    if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
+    return style;
+  }
+  return { context, request, verify, checkSession, readStyle };
 }
 
 export async function openPersonalStyle(signal: AbortSignal) {
@@ -118,13 +112,9 @@ export async function openPersonalStyle(signal: AbortSignal) {
     context: { accountId },
     request,
     verify,
+    readStyle: read,
   } = await openPersonalContext(signal);
   const query = new URLSearchParams({ accountId });
-  async function read() {
-    const style = PersonalReplyStyle.parse(await request(`style?${query}`));
-    if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
-    return style;
-  }
   async function changeExamples(path: string, method: string, body?: object) {
     let rejected = false;
     try {
@@ -133,7 +123,7 @@ export async function openPersonalStyle(signal: AbortSignal) {
       rejected = error instanceof StyleChangeRejected;
       throw error;
     } finally {
-      if (!rejected) examplesChanged(accountId);
+      if (!rejected) announcePersonalExamplesChanged(accountId);
     }
   }
   let style = await read();

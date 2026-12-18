@@ -5,13 +5,18 @@ import {
   PersonalStyledDraft,
 } from "@codeden/contracts";
 import {
-  onPersonalExamplesChanged,
   openPersonalContext,
   StyleApplyRefused,
   StyleSessionEnded,
   StyleUnavailable,
 } from "@/lib/api/personal-reply-style";
-import { createDraftStore, type DraftVersion, openDraftState } from "@/lib/personal-draft-state";
+import {
+  createDraftStore,
+  type DraftAction,
+  type DraftVersion,
+  openDraftState,
+} from "@/lib/personal-draft-state";
+import { onPersonalExamplesChanged } from "@/lib/personal-example-changes";
 import { useConnectionStore } from "@/stores/connection";
 
 const RETRYABLE: ReadonlySet<PersonalDraftStyleErrorCode> = new Set([
@@ -50,22 +55,66 @@ export async function openPersonalDraft(
       return false;
     }
   }
-  function leaveScreen() {
-    if (document.hidden) store.dispatch({ type: "cancel" });
+  let appliedExamples: string | null = null;
+  async function readExamples() {
+    const { examples } = await session.readStyle();
+    return JSON.stringify(examples.map((item) => item.exampleId).sort());
   }
-  const unsubscribeConnection = useConnectionStore.subscribe(checkAccess);
+  async function recheck() {
+    const at = store.read().version;
+    try {
+      await session.verify();
+      if (!checkAccess() || store.read().phase !== "applied") return;
+      const current = await readExamples();
+      if (checkAccess() && store.read().phase === "applied" && current !== appliedExamples)
+        store.dispatch({ type: "examplesChanged" });
+    } catch (error) {
+      if (isPersonalAccessLost(error)) end();
+      else if (checkAccess()) store.dispatch({ type: "recheckFailed", at });
+    }
+  }
+  let checking = false;
+  let queued = false;
+  async function revalidate() {
+    if (document.hidden || !checkAccess()) return;
+    queued = true;
+    if (checking) return;
+    checking = true;
+    try {
+      while (queued && checkAccess()) {
+        queued = false;
+        await recheck();
+      }
+    } finally {
+      checking = false;
+    }
+  }
+  function visibilityChanged() {
+    if (document.hidden) store.dispatch({ type: "cancel" });
+    else void revalidate();
+  }
+  const unsubscribeConnection = useConnectionStore.subscribe((next, prev) => {
+    if (checkAccess() && next.socket === "open" && prev.socket !== "open") void revalidate();
+  });
   const unsubscribeExamples = onPersonalExamplesChanged((accountId) => {
-    if (accountId === owner.accountId && checkAccess()) store.dispatch({ type: "examplesChanged" });
+    if (accountId !== null && accountId !== owner.accountId) return;
+    if (!checkAccess()) return;
+    store.dispatch({ type: "examplesChanged" });
+    if (accountId === null) void revalidate();
   });
   window.addEventListener("offline", checkAccess);
-  document.addEventListener("visibilitychange", leaveScreen);
+  window.addEventListener("focus", revalidate);
+  window.addEventListener("pageshow", revalidate);
+  document.addEventListener("visibilitychange", visibilityChanged);
   signal.addEventListener("abort", end);
 
   function end() {
     unsubscribeConnection();
     unsubscribeExamples();
     window.removeEventListener("offline", checkAccess);
-    document.removeEventListener("visibilitychange", leaveScreen);
+    window.removeEventListener("focus", revalidate);
+    window.removeEventListener("pageshow", revalidate);
+    document.removeEventListener("visibilitychange", visibilityChanged);
     signal.removeEventListener("abort", end);
     store.dispatch({ type: "end" });
   }
@@ -89,50 +138,48 @@ export async function openPersonalDraft(
       const active = () => checkAccess() && store.read().run === run;
       store.dispatch({ type: "start", at, run });
       if (!active()) return;
-      let posting = false;
+      const unconfirmed: DraftAction = { type: "failed", run, notice: "unconfirmed", retry: true };
+      let posted = false;
+      let outcome: DraftAction;
       try {
+        const before = await readExamples();
+        if (!active()) return;
         await session.verify();
         if (!active()) return;
-        posting = true;
+        appliedExamples = before;
+        posted = true;
         const reply = PersonalStyledDraft.safeParse(await session.request(path, "POST", {}));
-        posting = false;
-        if (!active()) return;
-        await session.verify();
-        if (!active()) return;
         if (
           !reply.success ||
           reply.data.requestId !== draft.requestId ||
           reply.data.styledDraft === draft.draft
-        ) {
-          store.dispatch({ type: "failed", run, notice: "invalid_reply", retry: false });
-          return;
-        }
-        store.dispatch({ type: "styled", at, run, body: reply.data.styledDraft });
+        )
+          outcome = { type: "failed", run, notice: "invalid_reply", retry: false };
+        else if (active() && (await readExamples()) !== before)
+          outcome = { type: "failed", run, notice: "style_changed", retry: false };
+        else outcome = { type: "styled", at, run, body: reply.data.styledDraft };
       } catch (error) {
         if (isPersonalAccessLost(error)) {
           end();
           return;
         }
-        if (!active()) return;
-        if (posting) {
-          try {
-            await session.verify();
-          } catch (verifyError) {
-            if (isPersonalAccessLost(verifyError)) {
-              end();
-              return;
-            }
-          }
-          if (!active()) return;
-        }
         const refused = error instanceof StyleApplyRefused ? error.code : null;
-        store.dispatch({
-          type: "failed",
-          run,
-          notice: refused ?? "unconfirmed",
-          retry: refused === null || RETRYABLE.has(refused),
-        });
+        outcome = refused
+          ? { type: "failed", run, notice: refused, retry: RETRYABLE.has(refused) }
+          : unconfirmed;
       }
+      if (posted && checkAccess()) {
+        try {
+          await session.verify();
+        } catch (error) {
+          if (isPersonalAccessLost(error)) {
+            end();
+            return;
+          }
+          outcome = unconfirmed;
+        }
+      }
+      if (active()) store.dispatch(outcome);
     },
   };
 }

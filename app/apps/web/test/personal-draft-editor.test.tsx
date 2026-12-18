@@ -6,6 +6,7 @@ import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
+import { FakeBroadcastChannel } from "./fake-broadcast-channel";
 import { renderWithClient } from "./utils";
 
 const owner = { accountId: "mine", deviceId: "browser" };
@@ -14,12 +15,15 @@ const draft = "목요일 오후 2시에 뵙겠습니다";
 const styledDraft = "좋아요, 목요일 오후 2시에 뵐게요!";
 
 beforeEach(() => {
+  FakeBroadcastChannel.reset();
+  vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
   useConnectionStore.setState({ auth: "ok", disconnected: false, checkingDrafts: false });
   useLocaleStore.getState().setLanguage("en");
 });
 afterEach(() => {
   vi.restoreAllMocks();
   act(() => useConnectionStore.setState(useConnectionStore.getInitialState()));
+  vi.unstubAllGlobals();
 });
 
 function Parent() {
@@ -36,11 +40,12 @@ function Parent() {
 
 function setup(available = true, reply?: () => Response | Promise<Response>) {
   const respond = reply ?? (() => Response.json({ requestId, styledDraft }));
-  const request = vi
-    .spyOn(globalThis, "fetch")
-    .mockImplementation(async (url) =>
-      String(url).endsWith("/personal-assist/context") ? Response.json(owner) : respond(),
-    );
+  const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    if (String(url).endsWith("/personal-assist/context")) return Response.json(owner);
+    if (String(url).includes("/personal-assist/style?"))
+      return Response.json({ accountId: owner.accountId, styleActive: false, examples: [] });
+    return respond();
+  });
   const client = createMockClient();
   const get = client.getSnapshot;
   client.getSnapshot = async () => ({
@@ -63,7 +68,21 @@ it("shows nothing and sends nothing while the capability is disabled", async () 
   const { queryClient, request } = setup(false);
   await waitFor(() => expect(queryClient.getQueryData(snapshotKey)).toBeDefined());
   expect(screen.queryByRole("textbox")).toBeNull();
+  act(() => {
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
   expect(request).not.toHaveBeenCalled();
+  expect(FakeBroadcastChannel.created).toBe(0);
+});
+
+it("keeps every one of several inputs dispatched in one batch", async () => {
+  setup();
+  const input = await screen.findByRole("textbox");
+  act(() => {
+    for (const value of ["a", "ab", "abc"]) fireEvent.change(input, { target: { value } });
+  });
+  expect(input).toHaveProperty("value", "abc");
 });
 
 it("applies only on request and undoes to the exact original", async () => {
