@@ -7688,7 +7688,7 @@ impl DeskApp {
                     ConnectionState::Disconnected => {
                         self.ensured_orchestrator = false;
                         self.surface_state.on_transport_closed(
-                            crate::banners::format_connection_error_ko("realtime disconnected"),
+                            crate::banners::format_disconnect_reason_ko("realtime disconnected"),
                         );
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
@@ -13358,7 +13358,7 @@ impl DeskApp {
         let last_error = state
             .last_error
             .as_deref()
-            .map(crate::banners::format_connection_error_ko);
+            .map(crate::banners::format_disconnect_reason_ko);
         let ws_open = matches!(state.connection, ConnectionState::Open);
         self.thread_pane
             .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
@@ -15003,14 +15003,7 @@ impl DeskApp {
 
     fn is_auth_locked_reason(raw: &str) -> bool {
         let lower = raw.to_ascii_lowercase();
-        let has_401_status = lower.match_indices("401").any(|(idx, _)| {
-            let prev = lower[..idx].chars().next_back();
-            let next = lower[idx + 3..].chars().next();
-            let prev_ok = prev.is_none_or(|c| !c.is_ascii_digit() && c != ':' && c != '.');
-            let next_ok = next.is_none_or(|c| !c.is_ascii_digit() && c != '.');
-            prev_ok && next_ok
-        });
-        has_401_status
+        crate::banners::has_http_status_token(&lower, "401")
             || lower.contains("unauthorized")
             || lower.contains("revoked")
             || lower.contains("sign_in_required")

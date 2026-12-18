@@ -40,128 +40,6 @@ pub fn render_remote_local_only_badge(palette: &'static ThemePalette) -> Div {
 }
 
 /// Renders the `<=15s` disconnect banner (`"연결 끊김 — hh:mm:ss 기준"`) when offline.
-pub fn format_connection_error_ko(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "서버 연결 상태를 확인한 뒤 다시 연결해 주세요.".to_string();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("realtime disconnected") {
-        return "실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.".to_string();
-    }
-    if lower.contains("heartbeat timeout") {
-        return "서버 응답이 없어 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
-            .to_string();
-    }
-    if lower.contains("connection refused")
-        || lower.contains("os error 61")
-        || lower.contains("econnrefused")
-    {
-        return "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요."
-            .to_string();
-    }
-    if lower.contains("connection reset")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
-        || lower.contains("connection closed")
-        || lower.contains("without closing handshake")
-        || lower.contains("os error 54")
-        || lower.contains("os error 32")
-        || lower.contains("channel closed")
-        || lower.contains("connection aborted")
-    {
-        return "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요."
-            .to_string();
-    }
-    if lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("os error 60")
-        || lower.contains("etimedout")
-    {
-        return "서버 응답 시간이 초과됐습니다. 네트워크와 서버 상태를 확인한 뒤 다시 시도해 주세요."
-            .to_string();
-    }
-    let has_401 = has_status_token(&lower, "401");
-    if has_401
-        || lower.contains("unauthorized")
-        || lower.contains("revoked")
-        || lower.contains("sign_in_required")
-    {
-        return "인증이 만료됐거나 거부됐습니다. 다시 로그인하거나 연결을 재설정해 주세요."
-            .to_string();
-    }
-    if lower.contains("http error 403") || lower.contains("forbidden") {
-        return "서버 접근 권한이 없습니다. 계정과 연결 설정을 확인해 주세요.".to_string();
-    }
-    if lower.contains("ssh exited") || lower.contains("tunnel exited") {
-        return "원격 SSH 터널이 종료됐습니다. 네트워크와 원격 호스트 상태를 확인한 뒤 다시 붙기를 눌러 주세요."
-            .to_string();
-    }
-    if lower == "offline"
-        || lower.contains("not connected to desk server")
-        || lower.contains("not connected")
-    {
-        return "Desk 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요.".to_string();
-    }
-    if lower.contains("dns error")
-        || lower.contains("failed to lookup")
-        || lower.contains("name or service not known")
-        || lower.contains("network is unreachable")
-        || lower.contains("host is unreachable")
-        || lower.contains("no route to host")
-    {
-        return "서버 주소를 찾거나 네트워크에 닿을 수 없습니다. 주소와 네트워크 상태를 확인한 뒤 다시 시도해 주세요."
-            .to_string();
-    }
-    if lower.contains("http error 500")
-        || lower.contains("http error 502")
-        || lower.contains("http error 503")
-        || lower.contains("http error 504")
-        || lower.contains("bad gateway")
-        || lower.contains("service unavailable")
-    {
-        return "서버가 일시적으로 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
-            .to_string();
-    }
-    let has_korean = trimmed
-        .chars()
-        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-    let has_raw_tech_marker = lower.starts_with("io error:")
-        || lower.starts_with("transport error:")
-        || lower.starts_with("http error")
-        || lower.starts_with("protocol error:")
-        || lower.starts_with("protocol decode error:")
-        || lower.starts_with("websocket")
-        || lower.starts_with("error sending request")
-        || lower.starts_with("invalid configuration:")
-        || lower.starts_with("remote server instance mismatch:")
-        || lower.contains("(os error ");
-    if has_korean && !has_raw_tech_marker {
-        return trimmed.to_string();
-    }
-    "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요.".to_string()
-}
-
-fn has_status_token(lower: &str, code: &str) -> bool {
-    lower.match_indices(code).any(|(idx, _)| {
-        let prev = lower[..idx].chars().next_back();
-        let next = lower[idx + code.len()..].chars().next();
-        let prev_ok = prev.is_none_or(|c| !c.is_ascii_digit() && c != ':' && c != '.');
-        let next_ok = next.is_none_or(|c| !c.is_ascii_digit() && c != '.');
-        prev_ok && next_ok
-    })
-}
-
-pub fn disconnect_banner_detail(connection: &ConnectionHealth) -> String {
-    connection
-        .disconnect_reason
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(format_connection_error_ko)
-        .map(|r| format!("상태를 바꾸는 버튼이 잠겼습니다 · {r}"))
-        .unwrap_or_else(|| "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요.".to_string())
-}
-
 pub fn render_disconnect_banner(
     connection: &ConnectionHealth,
     palette: &'static ThemePalette,
@@ -784,9 +662,7 @@ pub fn render_remote_attach_card_with_local_switch(
             RemoteAttachStepState::Failed(_) => "!",
             _ => num,
         };
-        let detail_text = err_msg
-            .map(|msg| truncate_remote_label(msg, 50))
-            .unwrap_or(desc);
+        let detail_text = err_msg.map(remote_attach_step_error_detail).unwrap_or(desc);
         card = card.child(
             div()
                 .relative()
@@ -1123,9 +999,213 @@ pub fn render_surface_capability_banner(
     )
 }
 
+fn contains_korean(text: &str) -> bool {
+    text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+}
+
+fn has_raw_tech_marker(lower: &str) -> bool {
+    lower.starts_with("io error:")
+        || lower.starts_with("transport error:")
+        || lower.starts_with("http error")
+        || lower.starts_with("protocol error:")
+        || lower.starts_with("protocol decode error:")
+        || lower.starts_with("websocket")
+        || lower.starts_with("error sending request")
+        || lower.starts_with("invalid configuration:")
+        || lower.starts_with("remote server instance mismatch:")
+        || lower.contains("(os error ")
+}
+
+pub(crate) fn has_http_status_token(lower: &str, code: &str) -> bool {
+    lower.match_indices(code).any(|(idx, _)| {
+        let prev = lower[..idx].chars().next_back();
+        let next = lower[idx + code.len()..].chars().next();
+        let prev_ok =
+            prev.is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, ':' | '.' | '_' | '-'));
+        let next_ok =
+            next.is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-'));
+        prev_ok && next_ok
+    })
+}
+
+fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("realtime disconnected") {
+        return Some("실시간 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.");
+    }
+    if lower.contains("heartbeat timeout") {
+        return Some(
+            "서버 응답이 없어 연결이 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
+        );
+    }
+    if lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("econnrefused")
+    {
+        return Some(
+            "서버가 응답하지 않아 연결이 거부됐습니다. 서버가 켜져 있는지 확인한 뒤 다시 연결해 주세요.",
+        );
+    }
+    if lower.contains("address already in use") || lower.contains("os error 48") {
+        return Some("사용 중인 로컬 포트입니다. 기존 연결을 정리하거나 다시 시도해 주세요.");
+    }
+    if lower.contains("instance mismatch") {
+        return Some(
+            "원격 서버 신원이 일치하지 않습니다. 연결 대상과 일회용 코드를 다시 확인해 주세요.",
+        );
+    }
+    if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("without closing handshake")
+        || lower.contains("os error 54")
+        || lower.contains("os error 32")
+        || lower.contains("channel closed")
+        || lower.contains("connection aborted")
+    {
+        return Some(
+            "서버와의 연결이 예기치 않게 끊겼습니다. 서버 상태를 확인한 뒤 다시 연결해 주세요.",
+        );
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("os error 60")
+        || lower.contains("etimedout")
+    {
+        return Some(
+            "서버 응답 시간이 초과됐습니다. 네트워크와 서버 상태를 확인한 뒤 다시 시도해 주세요.",
+        );
+    }
+    if has_http_status_token(&lower, "401")
+        || lower.contains("unauthorized")
+        || lower.contains("revoked")
+        || lower.contains("sign_in_required")
+    {
+        return Some("인증이 만료됐거나 거부됐습니다. 다시 로그인하거나 연결을 재설정해 주세요.");
+    }
+    if lower.contains("http error 403") || lower.contains("forbidden") {
+        return Some("서버 접근 권한이 없습니다. 계정과 연결 설정을 확인해 주세요.");
+    }
+    if lower.contains("ssh exited") || lower.contains("tunnel exited") {
+        return Some(
+            "원격 SSH 터널이 종료됐습니다. 네트워크와 원격 호스트 상태를 확인한 뒤 다시 붙기를 눌러 주세요.",
+        );
+    }
+    if lower == "offline"
+        || lower.contains("not connected to desk server")
+        || lower.contains("not connected")
+    {
+        return Some("Desk 서버에 연결되지 않았습니다. 서버를 실행한 뒤 다시 연결해 주세요.");
+    }
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup")
+        || lower.contains("name or service not known")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host")
+    {
+        return Some(
+            "서버 주소를 찾거나 네트워크에 닿을 수 없습니다. 주소와 네트워크 상태를 확인한 뒤 다시 시도해 주세요.",
+        );
+    }
+    if lower.contains("http error 500")
+        || lower.contains("http error 502")
+        || lower.contains("http error 503")
+        || lower.contains("http error 504")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+    {
+        return Some("서버가 일시적으로 요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.");
+    }
+    if has_raw_tech_marker(&lower) {
+        return Some(
+            "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요.",
+        );
+    }
+    None
+}
+
+fn format_with_optional_korean_prefix(trimmed: &str, fallback_to_generic: bool) -> String {
+    if let Some((prefix, suffix)) = trimmed.split_once(": ") {
+        let prefix_lower = prefix.to_ascii_lowercase();
+        if contains_korean(prefix) && !has_raw_tech_marker(&prefix_lower) {
+            if let Some(translated) = classify_connection_error_ko(suffix) {
+                return format!("{prefix}: {translated}");
+            }
+            if !contains_korean(suffix) && fallback_to_generic {
+                return format!(
+                    "{prefix}: 서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요."
+                );
+            }
+            return trimmed.to_string();
+        }
+    }
+    if let Some(translated) = classify_connection_error_ko(trimmed) {
+        return translated.to_string();
+    }
+    if fallback_to_generic && !contains_korean(trimmed) {
+        return "서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요."
+            .to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn format_connection_error_ko(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "서버 연결 상태를 확인한 뒤 다시 연결해 주세요.".to_string();
+    }
+    format_with_optional_korean_prefix(trimmed, false)
+}
+
+pub fn format_disconnect_reason_ko(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "서버 연결 상태를 확인한 뒤 다시 연결해 주세요.".to_string();
+    }
+    format_with_optional_korean_prefix(trimmed, true)
+}
+
+pub fn disconnect_banner_detail(connection: &ConnectionHealth) -> String {
+    connection
+        .disconnect_reason
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(format_disconnect_reason_ko)
+        .map(|r| format!("상태를 바꾸는 버튼이 잠겼습니다 · {r}"))
+        .unwrap_or_else(|| "상태를 바꾸는 버튼이 잠겼습니다 · 연결을 확인해 주세요.".to_string())
+}
+
+fn truncate_remote_width(raw: &str, max_units: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "미지정".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in trimmed.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if used + w > max_units {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+pub fn remote_attach_step_error_detail(msg: &str) -> String {
+    truncate_remote_width(&format_disconnect_reason_ko(msg), 60)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{disconnect_banner_detail, format_connection_error_ko};
+    use super::{
+        disconnect_banner_detail, format_connection_error_ko, format_disconnect_reason_ko,
+        has_http_status_token, remote_attach_step_error_detail,
+    };
     use crate::surface_state::ConnectionHealth;
 
     #[test]
@@ -1161,10 +1241,6 @@ mod tests {
                 "일시적으로 요청을 처리",
             ),
             (
-                "unexpected websocket failure",
-                "서버 연결에 문제가 생겼습니다",
-            ),
-            (
                 "IO error: 알 수 없는 오류 (os error 99)",
                 "서버 연결에 문제가 생겼습니다",
             ),
@@ -1198,10 +1274,17 @@ mod tests {
                 "formatter must be idempotent for {raw:?}"
             );
         }
+
+        let generic_disconnect = format_disconnect_reason_ko("unexpected websocket failure");
+        assert!(generic_disconnect.contains("서버 연결에 문제가 생겼습니다"));
+        assert_eq!(
+            format_disconnect_reason_ko(&generic_disconnect),
+            generic_disconnect
+        );
     }
 
     #[test]
-    fn format_connection_error_ko_preserves_existing_korean_copy_and_port_numbers() {
+    fn format_connection_error_ko_preserves_non_transport_and_korean_messages() {
         let preserved = [
             "SSH 포워드 응답 지연",
             "매우긴원격터널종료사유-네트워크인터페이스변경및재협상시간초과-확인필요",
@@ -1210,14 +1293,58 @@ mod tests {
             "연결이 끊겨 새 작업을 시작할 수 없습니다.",
             "로컬 브라우저 열기: 원격 VM 모드에서 비활성 (로컬 전용)",
             "포트 4327 포워드 연결이 거부되었습니다.",
+            "Select Claude or Codex instead",
+            "Session f401a not found",
+            "local Desk server exited early (exit status: 1) before becoming ready (log: /tmp/desk.log)",
+            "could not locate af-desk-server binary (checked ../Resources/bin/af-desk-server); build with `cargo build --release`",
         ];
         for msg in preserved {
             assert_eq!(format_connection_error_ko(msg), msg);
         }
 
-        let port_401_err = format_connection_error_ko("connect failed on 127.0.0.1:4010");
-        assert!(!port_401_err.contains("인증이 만료"));
-        assert!(port_401_err.contains("서버 연결에 문제가 생겼습니다"));
+        assert!(!has_http_status_token("session f401a not found", "401"));
+        assert!(!has_http_status_token("run-401-id", "401"));
+        assert!(!has_http_status_token(
+            "connect failed on 127.0.0.1:4010",
+            "401"
+        ));
+        assert!(has_http_status_token("http error 401: unauthorized", "401"));
+        assert!(has_http_status_token("status (401)", "401"));
+    }
+
+    #[test]
+    fn mixed_korean_and_remote_attach_errors_preserve_stage_prefix_and_translate_suffix() {
+        let mismatch = format_connection_error_ko(
+            "4단계(서버 신원 확인) 실패: remote server instance mismatch: expected 'a', got 'b'",
+        );
+        assert!(mismatch.starts_with("4단계(서버 신원 확인) 실패: "));
+        assert!(mismatch.contains("원격 서버 신원이 일치하지 않습니다"));
+        assert!(!mismatch.contains("instance mismatch"));
+        assert_eq!(format_connection_error_ko(&mismatch), mismatch);
+
+        let refused = format_connection_error_ko(
+            "3단계(SSH 포워드 및 헬스 확인) 실패 — 로컬 서버를 대신 띄우지 않았습니다: IO error: Connection refused (os error 61)",
+        );
+        assert!(refused.starts_with(
+            "3단계(SSH 포워드 및 헬스 확인) 실패 — 로컬 서버를 대신 띄우지 않았습니다: "
+        ));
+        assert!(refused.contains("연결이 거부"));
+        assert!(!refused.contains("Connection refused"));
+
+        let addr_in_use = format_connection_error_ko(
+            "3단계(SSH 포워드 및 헬스 확인) 실패: bind Address already in use",
+        );
+        assert!(addr_in_use.starts_with("3단계(SSH 포워드 및 헬스 확인) 실패: "));
+        assert!(addr_in_use.contains("사용 중인 로컬 포트"));
+        assert!(!addr_in_use.contains("Address already in use"));
+
+        let remote_ssh = remote_attach_step_error_detail("ssh exited with exit status: 255");
+        assert!(remote_ssh.contains("원격 SSH 터널"));
+        assert!(!remote_ssh.contains("ssh exited"));
+
+        let remote_korean =
+            remote_attach_step_error_detail("포트 4327 포워드 연결이 거부되었습니다.");
+        assert_eq!(remote_korean, "포트 4327 포워드 연결이 거부되었습니다.");
     }
 
     #[test]
