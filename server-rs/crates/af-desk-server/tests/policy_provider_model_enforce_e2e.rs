@@ -1846,6 +1846,8 @@ async fn reply_style_settings_require_an_owner_and_cannot_enable_before_release(
         json!({"personalAssist":{"replyStyleEnabled":"false"}}),
         json!({"personalAssist":{"replyStyleEnabled":false,"other":true}}),
         json!({"personalAssist":{"replyStyleEnabled":true},"theme":"dark"}),
+        json!({"personalAssist":{"replyStyleEnabled":false},"theme":"dark"}),
+        json!({"personalAssist":{"replyStyleEnabled":null}}),
     ] {
         let (status, _) = fx.req(Method::PATCH, path, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);

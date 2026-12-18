@@ -878,6 +878,173 @@ async fn personal_access_revoke_during_draft_suppresses_result_and_signal() {
     assert_eq!(counts, (0, 0, 0));
 }
 
+#[tokio::test]
+async fn personal_access_disable_during_draft_rejects_every_earlier_grant() {
+    use af_desk_db::personal_drafts::DraftCompletion;
+    let (db, state, before) = setup();
+    let data_dir = std::env::temp_dir().join(format!("af-pa-disable-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let connection = Some(PersonalConnection(Uuid::new_v4()));
+    let access = |mut grant: PersonalAssistGrant| {
+        grant.connection = connection;
+        DraftGrant {
+            grant,
+            capability: || State::Available,
+        }
+    };
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: LOCAL,
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let draft = crate::personal_drafts::submit(&req, access(before.clone()), {
+        let db = Arc::clone(&db);
+        let state = Arc::clone(&state);
+        let data_dir = data_dir.clone();
+        move |_, _, _, _| {
+            let off = json!({"personalAssist": {"replyStyleEnabled": false}});
+            let saved = change_owner_settings(&db, &state, &data_dir, &off, true).unwrap();
+            assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
+            DraftCompletion::Success("discarded".into())
+        }
+    })
+    .await;
+    assert_eq!(draft.status(), StatusCode::FORBIDDEN);
+    assert!(
+        before
+            .confirm::<()>(|| panic!("stale feature generation"))
+            .is_err()
+    );
+    let stale = crate::personal_drafts::submit(&req, access(before), |_, _, _, _| {
+        panic!("stale execution")
+    })
+    .await;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+
+    let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
+    assert!(after.is_current());
+    let retry = crate::personal_drafts::submit(&req, access(after), |_, _, _, _| {
+        panic!("unexpected retry")
+    })
+    .await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    let counts = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(draft), count(input_mac),
+                        (SELECT COUNT(*) FROM personal_assist_signals)
+                 FROM personal_reply_drafts",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn personal_access_failed_disable_save_still_retires_earlier_grants() {
+    let (db, state, before) = setup();
+    assert!(before.is_current());
+    let data_dir = std::env::temp_dir().join(format!("af-pa-save-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("settings.json"),
+        r#"{"personalAssist":{"replyStyleEnabled":true}}"#,
+    )
+    .unwrap();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER fail_save BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT,'settings save'); END;",
+        )?)
+    })
+    .unwrap();
+    let off = json!({"personalAssist": {"replyStyleEnabled": false}});
+    let error = change_owner_settings(&db, &state, &data_dir, &off, true).unwrap_err();
+    assert!(error.to_string().contains("settings save"), "{error}");
+    assert!(!before.is_current());
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
+#[test]
+fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disable() {
+    let (db, state, before) = setup();
+    let data_dir = std::env::temp_dir().join(format!("af-pa-reject-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let settings = data_dir.join("settings.json");
+    let enabled = r#"{"personalAssist":{"replyStyleEnabled":true}}"#;
+    std::fs::write(&settings, enabled).unwrap();
+    let off = json!({"personalAssist": {"replyStyleEnabled": false}});
+    let on = json!({"personalAssist": {"replyStyleEnabled": true}});
+    let rejected = [
+        (off.clone(), false, "owner_required"),
+        (json!({"personalAssist": null}), false, "owner_required"),
+        (on, true, "reply_style_unavailable"),
+        (
+            json!({"personalAssist": {"replyStyleEnabled": false}, "theme": "dark"}),
+            true,
+            "invalid_settings_patch",
+        ),
+        (
+            json!({"personalAssist": {"replyStyleEnabled": false, "other": true}}),
+            true,
+            "invalid_settings_patch",
+        ),
+        (
+            json!({"personalAssist": null}),
+            true,
+            "invalid_settings_patch",
+        ),
+        (
+            json!({"personalAssist": {"replyStyleEnabled": null}}),
+            true,
+            "invalid_settings_patch",
+        ),
+    ];
+    let assert_all_rejected = |grant: &PersonalAssistGrant, saved: &[u8]| {
+        for (patch, is_owner, expected) in &rejected {
+            let error =
+                change_owner_settings(&db, &state, &data_dir, patch, *is_owner).unwrap_err();
+            let code = match error {
+                DbError::Forbidden { code, .. }
+                | DbError::Conflict { code, .. }
+                | DbError::InvalidInput { code, .. } => code,
+                other => panic!("{patch}: {other}"),
+            };
+            assert_eq!(code, *expected, "{patch}");
+            assert!(grant.is_current(), "{patch}");
+            assert_eq!(std::fs::read(&settings).unwrap(), saved, "{patch}");
+        }
+    };
+    assert_all_rejected(&before, enabled.as_bytes());
+
+    change_owner_settings(&db, &state, &data_dir, &off, true).unwrap();
+    assert!(!before.is_current());
+    let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
+    let disabled = std::fs::read(&settings).unwrap();
+    assert_all_rejected(&after, &disabled);
+    assert!(
+        before
+            .confirm::<()>(|| panic!("stale feature generation"))
+            .is_err()
+    );
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
 async fn personal_assist_http(
     listener: tokio::net::TcpListener,
     db: Arc<DeskDb>,
