@@ -279,13 +279,15 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
         return Err(crate::policy_shadow::stop_deny_db_error(reason));
     }
 
-    let conv_id = body
+    let conv_id = match body
         .get("conversationId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
+    {
+        Some(cid) => cid.to_string(),
+        None => db.resolve_default_bot_conversation_id(&canonical_bot_id)?,
+    };
     let title = body.get("title").and_then(Value::as_str);
 
     let proposed = parse_proposed_action(body);

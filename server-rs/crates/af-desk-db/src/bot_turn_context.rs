@@ -1005,7 +1005,7 @@ impl DeskDb {
             None => format!("turn-{}", now_millis()),
         };
 
-        let conversation_id = match input
+        let explicit_conversation_id = match input
             .get("conversationId")
             .or_else(|| input.get("conversation_id"))
             .and_then(Value::as_str)
@@ -1019,9 +1019,9 @@ impl DeskDb {
                     });
                 }
                 inspect_text_clean(trimmed)?;
-                trimmed.to_string()
+                Some(trimmed.to_string())
             }
-            None => format!("conv-{canonical_bot_id}"),
+            None => None,
         };
 
         let now = now_override.unwrap_or_else(now_millis);
@@ -1047,6 +1047,14 @@ impl DeskDb {
                         message: format!("Bot {} is estopped", meta.bot_id),
                     });
                 }
+
+                let conversation_id = match explicit_conversation_id.as_deref() {
+                    Some(cid) => cid.to_string(),
+                    None => crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        tx,
+                        &canonical_bot_id,
+                    )?,
+                };
 
                 let conv_owner: Option<String> = tx
                     .query_row(

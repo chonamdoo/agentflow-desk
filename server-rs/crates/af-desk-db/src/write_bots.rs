@@ -555,6 +555,109 @@ pub(crate) fn bump_memory_generation_on_conn(
     Ok(next_gen)
 }
 
+fn is_default_bot_conversation_unavailable_on_conn(
+    conn: &Connection,
+    canonical_bot_id: &str,
+    conversation_id: &str,
+    has_history_purge: bool,
+    has_bot_conversations: bool,
+) -> Result<bool, DbError> {
+    if has_history_purge {
+        let purged: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM history_purge
+                 WHERE kind = 'bot_conversation' AND owner_id = ?1
+             )",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        if purged {
+            return Ok(true);
+        }
+    }
+    if has_bot_conversations {
+        let sql = if has_history_purge {
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_conversations
+                 WHERE conversation_id = ?1
+                   AND (archived_at IS NOT NULL OR bot_id != ?2)
+             )"
+        } else {
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_conversations
+                 WHERE conversation_id = ?1 AND bot_id != ?2
+             )"
+        };
+        let blocked: bool =
+            conn.query_row(sql, params![conversation_id, canonical_bot_id], |r| {
+                r.get(0)
+            })?;
+        if blocked {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn resolve_default_bot_conversation_id_on_conn(
+    conn: &Connection,
+    canonical_bot_id: &str,
+) -> Result<String, DbError> {
+    let base = format!("conv-{canonical_bot_id}");
+    let has_history_purge = crate::write_sessions::table_exists_on_conn(conn, "history_purge")?;
+    let has_bot_conversations =
+        crate::write_sessions::table_exists_on_conn(conn, "bot_conversations")?;
+    if !is_default_bot_conversation_unavailable_on_conn(
+        conn,
+        canonical_bot_id,
+        &base,
+        has_history_purge,
+        has_bot_conversations,
+    )? {
+        return Ok(base);
+    }
+
+    let prefix = format!("{base}-");
+    let prefix_hi = format!("{base}.");
+    let mut unavailable = std::collections::HashSet::<String>::new();
+    if has_history_purge {
+        let mut stmt = conn.prepare(
+            "SELECT owner_id FROM history_purge
+             WHERE kind = 'bot_conversation' AND owner_id >= ?1 AND owner_id < ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![&prefix, &prefix_hi], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        unavailable.extend(rows);
+    }
+    if has_bot_conversations {
+        let sql = if has_history_purge {
+            "SELECT conversation_id FROM bot_conversations
+             WHERE conversation_id >= ?1 AND conversation_id < ?2
+               AND (archived_at IS NOT NULL OR bot_id != ?3)"
+        } else {
+            "SELECT conversation_id FROM bot_conversations
+             WHERE conversation_id >= ?1 AND conversation_id < ?2 AND bot_id != ?3"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt
+            .query_map(params![&prefix, &prefix_hi, canonical_bot_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        unavailable.extend(rows);
+    }
+
+    let mut generation: u64 = 2;
+    loop {
+        let candidate = format!("{prefix}{generation}");
+        if !unavailable.contains(&candidate) {
+            return Ok(candidate);
+        }
+        generation = generation.saturating_add(1);
+    }
+}
+
 pub(crate) fn upsert_bot_conversation_with_floor_on_conn(
     tx: &Connection,
     conversation_id: &str,
@@ -4130,6 +4233,16 @@ impl DeskDb {
         )
     }
 
+    pub fn resolve_default_bot_conversation_id(&self, bot_id: &str) -> Result<String, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        self.with_conn(|conn| resolve_default_bot_conversation_id_on_conn(conn, &bid))
+    }
+
     pub fn upsert_checked_bot_chat_turn_with_hook(
         &self,
         bot_id: &str,
@@ -4144,13 +4257,12 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(bot_id)
             .to_string();
-        let conv_id = body
+        let explicit_conv_id = body
             .get("conversationId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("conv-{bid}"));
+            .map(ToString::to_string);
         let client_msg_id = body
             .get("clientMessageId")
             .and_then(Value::as_str)
@@ -4172,7 +4284,9 @@ impl DeskDb {
         if let Some(tools_json) = initial_tool_events_json.as_deref() {
             inspect_json_str_clean(tools_json)?;
         }
-        inspect_text_clean(&conv_id)?;
+        if let Some(cid) = explicit_conv_id.as_deref() {
+            inspect_text_clean(cid)?;
+        }
         inspect_opt_text_clean(client_msg_id.as_deref())?;
         inspect_text_clean(&content)?;
         inspect_opt_text_clean(body.get("title").and_then(Value::as_str))?;
@@ -4181,17 +4295,27 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
-                let conv_purging: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                    [&conv_id],
-                    |r| r.get(0),
-                )?;
-                if conv_purging {
-                    return Err(DbError::NotFound {
-                        code: "conversation_not_found",
-                        message: format!("Conversation {conv_id} is queued for purge"),
-                    });
-                }
+                let conv_id = match explicit_conv_id.as_deref() {
+                    Some(cid) => {
+                        let conv_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [cid],
+                            |r| r.get(0),
+                        )?;
+                        if conv_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {cid} is queued for purge"),
+                            });
+                        }
+                        cid.to_string()
+                    }
+                    None => {
+                        let resolved = resolve_default_bot_conversation_id_on_conn(tx, &bid)?;
+                        inspect_text_clean(&resolved)?;
+                        resolved
+                    }
+                };
                 if let Some(cmid) = client_msg_id.as_deref()
                     && let Some(dup_payload) =
                         load_duplicate_bot_chat_turn_on_conn(tx, &bid, cmid, true)?

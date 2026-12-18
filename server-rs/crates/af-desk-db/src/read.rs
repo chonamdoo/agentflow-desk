@@ -2592,16 +2592,35 @@ impl DeskDb {
             {
                 match conv_filter {
                     Some(cid) => Some(cid.to_string()),
-                    None if has_bot_conversations => conn
-                        .query_row(
-                            "SELECT conversation_id FROM bot_conversations
-                             WHERE bot_id = ?1 AND archived_at IS NULL
-                             ORDER BY updated_at DESC, rowid DESC
-                             LIMIT 1",
-                            [canonical_bot_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
+                    None if has_bot_conversations => {
+                        let has_history_purge = table_exists_on_conn(conn, "history_purge")?;
+                        if has_history_purge {
+                            conn.query_row(
+                                "SELECT conversation_id FROM bot_conversations
+                                 WHERE bot_id = ?1 AND archived_at IS NULL
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM history_purge hp
+                                       WHERE hp.kind = 'bot_conversation'
+                                         AND hp.owner_id = bot_conversations.conversation_id
+                                   )
+                                 ORDER BY updated_at DESC, rowid DESC
+                                 LIMIT 1",
+                                [canonical_bot_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                        } else {
+                            conn.query_row(
+                                "SELECT conversation_id FROM bot_conversations
+                                 WHERE bot_id = ?1 AND archived_at IS NULL
+                                 ORDER BY updated_at DESC, rowid DESC
+                                 LIMIT 1",
+                                [canonical_bot_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                        }
+                    }
                     None => None,
                 }
             } else {
@@ -2671,25 +2690,30 @@ impl DeskDb {
                         .collect::<Result<Vec<_>, _>>()?
                 }
             };
-            let effective_bot_conv: Option<String> =
-                bot_context.as_ref().map(|(canonical_bot_id, _)| {
+            let effective_bot_conv: Option<String> = bot_context
+                .as_ref()
+                .map(|(canonical_bot_id, _)| -> Result<String, DbError> {
                     if let Some(cid) = pre_resolved_bot_conv.clone() {
-                        return cid;
+                        return Ok(cid);
                     }
-                    collected_rows
-                        .iter()
-                        .find_map(|row| {
-                            if range.has_bounds() {
-                                let dt_utc = parse_ledger_ts_utc(&row.ts)?;
-                                if !range.contains(dt_utc) {
-                                    return None;
-                                }
+                    if let Some(cid) = collected_rows.iter().find_map(|row| {
+                        if range.has_bounds() {
+                            let dt_utc = parse_ledger_ts_utc(&row.ts)?;
+                            if !range.contains(dt_utc) {
+                                return None;
                             }
-                            let trimmed = row.thread_id.trim();
-                            (!trimmed.is_empty()).then(|| trimmed.to_string())
-                        })
-                        .unwrap_or_else(|| format!("conv-{canonical_bot_id}"))
-                });
+                        }
+                        let trimmed = row.thread_id.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }) {
+                        return Ok(cid);
+                    }
+                    crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        conn,
+                        canonical_bot_id,
+                    )
+                })
+                .transpose()?;
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -2853,9 +2877,13 @@ impl DeskDb {
                     }
                     _ => None,
                 };
-                let scoped_conv_id = effective_bot_conv
-                    .or(latest_turn_thread_id)
-                    .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
+                let scoped_conv_id = match effective_bot_conv.or(latest_turn_thread_id) {
+                    Some(cid) => cid,
+                    None => crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        conn,
+                        &canonical_bot_id,
+                    )?,
+                };
                 let is_deep_drill = bot_row
                     .as_ref()
                     .and_then(|v| v["executionMode"].as_str())

@@ -515,3 +515,181 @@ fn a07_a08_host_controlled_turn_sets_done_and_paged_history_always_returns_effec
     assert_eq!(dup_lookup["assistantMessage"]["phase"], "done");
     assert_eq!(dup_lookup["assistantMessage"]["isFinal"], true);
 }
+
+#[test]
+fn bot_delete_conversation_advances_default_and_preserves_tombstone() {
+    let db = setup_db_with_bot("bot-del-unit");
+    db.create_bot(&json!({
+        "botId": "bot-del-other",
+        "slug": "bot-del-other",
+        "displayName": "Other Bot",
+        "role": "assistant"
+    }))
+    .expect("create other bot");
+
+    assert_eq!(
+        db.resolve_default_bot_conversation_id("bot-del-unit")
+            .expect("initial default"),
+        "conv-bot-del-unit"
+    );
+
+    let first = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({ "content": "turn 1" }),
+            Some("pending 1"),
+        )
+        .expect("send turn 1");
+    assert_eq!(first["conversationId"], "conv-bot-del-unit");
+
+    db.enqueue_bot_conversation_purge("bot-del-unit", "conv-bot-del-unit")
+        .expect("delete default conversation");
+
+    let explicit_deleted_err = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({
+                "conversationId": "conv-bot-del-unit",
+                "content": "reuse deleted"
+            }),
+            None,
+        )
+        .expect_err("explicit reuse of deleted conv must fail");
+    assert!(matches!(
+        explicit_deleted_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+
+    let notice_deleted_err = db
+        .append_bot_chat_notice_message(
+            "bot-del-unit",
+            Some("conv-bot-del-unit"),
+            "explicit notice",
+            None,
+            None,
+        )
+        .expect_err("explicit notice to deleted conv must fail");
+    assert!(matches!(
+        notice_deleted_err,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+
+    assert_eq!(
+        db.resolve_default_bot_conversation_id("bot-del-unit")
+            .expect("post-delete default"),
+        "conv-bot-del-unit-2"
+    );
+    assert!(
+        db.bot_owns_conversation("bot-del-unit", "conv-bot-del-unit-2")
+            .expect("owns next default conv")
+    );
+
+    let eff_before_resend = db
+        .list_bot_chat_messages_effective("bot-del-unit", None)
+        .expect("effective before resend");
+    assert_eq!(eff_before_resend["conversationId"], "conv-bot-del-unit-2");
+    assert_eq!(
+        eff_before_resend["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        0
+    );
+
+    let page_before_resend = db
+        .list_bot_chat_messages_page("bot-del-unit", None, None, 20)
+        .expect("page before resend");
+    assert_eq!(page_before_resend["conversationId"], "conv-bot-del-unit-2");
+    assert_eq!(
+        page_before_resend["messages"]
+            .as_array()
+            .expect("messages")
+            .len(),
+        0
+    );
+
+    let second = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({ "content": "turn 2" }),
+            Some("pending 2"),
+        )
+        .expect("resend without conversationId succeeds");
+    assert_eq!(second["conversationId"], "conv-bot-del-unit-2");
+
+    let third = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({ "content": "turn 3" }),
+            Some("pending 3"),
+        )
+        .expect("follow-up without conversationId continues active default");
+    assert_eq!(third["conversationId"], "conv-bot-del-unit-2");
+
+    loop {
+        let out = db.run_history_purge_batch(50).expect("purge batch");
+        if out.deleted_rows == 0 && out.jobs_completed == 0 {
+            break;
+        }
+    }
+
+    let explicit_after_purge_done = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({
+                "conversationId": "conv-bot-del-unit",
+                "content": "reuse after done=1"
+            }),
+            None,
+        )
+        .expect_err("explicit reuse after purge done=1 must still fail");
+    assert!(matches!(
+        explicit_after_purge_done,
+        af_desk_db::DbError::NotFound {
+            code: "conversation_not_found",
+            ..
+        }
+    ));
+
+    db.upsert_bot_chat_turn_with_initial_content(
+        "bot-del-other",
+        &json!({
+            "conversationId": "conv-bot-del-unit-3",
+            "content": "foreign bot occupies slot 3"
+        }),
+        None,
+    )
+    .expect("foreign bot claims conv-bot-del-unit-3");
+
+    db.enqueue_bot_conversation_purge("bot-del-unit", "conv-bot-del-unit-2")
+        .expect("delete second conversation");
+
+    let fourth = db
+        .upsert_bot_chat_turn_with_initial_content(
+            "bot-del-unit",
+            &json!({ "content": "turn 4" }),
+            Some("pending 4"),
+        )
+        .expect("skips purged slot 2 and foreign slot 3");
+    assert_eq!(fourth["conversationId"], "conv-bot-del-unit-4");
+
+    let implicit_notice = db
+        .append_bot_chat_notice_message("bot-del-unit", None, "implicit notice", None, None)
+        .expect("implicit delegation notice lands in active default");
+    assert_eq!(implicit_notice["conversationId"], "conv-bot-del-unit-4");
+
+    let page_after = db
+        .list_bot_chat_messages_page("bot-del-unit", None, None, 20)
+        .expect("page after second delete");
+    assert_eq!(page_after["conversationId"], "conv-bot-del-unit-4");
+    assert_eq!(
+        page_after["messages"].as_array().expect("messages").len(),
+        3
+    );
+}

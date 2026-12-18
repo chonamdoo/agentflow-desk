@@ -342,16 +342,24 @@ pub async fn handle_genui_approval_outcome(
         return Ok(());
     };
 
-    let conv_id = delivery
-        .conversation_id
-        .unwrap_or_else(|| format!("conv-{}", delivery.bot_id));
     let prompt =
         format_genui_submission_prompt(&delivery.title, &delivery.block_id, &delivery.values);
-    let body = json!({
-        "conversationId": conv_id,
+    let mut body = json!({
         "clientMessageId": format!("genui-submit:{}", delivery.approval_id),
         "content": prompt,
     });
+    if let Some(conv_id) = delivery
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert(
+            "conversationId".to_string(),
+            Value::String(conv_id.to_string()),
+        );
+    }
     let delivery_bot_id = delivery.bot_id;
     let delivery_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
     let (_payload, maybe_turn) = run_db(ctx.db, move |db| {

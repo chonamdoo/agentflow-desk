@@ -844,26 +844,34 @@ impl DeskDb {
         }
         let bot = self.get_bot(bot_id)?;
         let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
-        let conv_id = conversation_id
+        let explicit_conv_id = conversation_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
+            .map(ToString::to_string);
         let now = now_millis();
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let conv_purging: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
-                    [&conv_id],
-                    |r| r.get(0),
-                )?;
-                if conv_purging {
-                    return Err(DbError::NotFound {
-                        code: "conversation_not_found",
-                        message: format!("Conversation {conv_id} is queued for purge"),
-                    });
-                }
+                let conv_id = match explicit_conv_id.as_deref() {
+                    Some(cid) => {
+                        let conv_purging: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                            [cid],
+                            |r| r.get(0),
+                        )?;
+                        if conv_purging {
+                            return Err(DbError::NotFound {
+                                code: "conversation_not_found",
+                                message: format!("Conversation {cid} is queued for purge"),
+                            });
+                        }
+                        cid.to_string()
+                    }
+                    None => crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        tx,
+                        &canonical_bot_id,
+                    )?,
+                };
                 let changed = crate::write_bots::upsert_bot_conversation_with_floor_on_conn(
                     tx,
                     &conv_id,

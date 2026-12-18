@@ -261,10 +261,19 @@ fn validate_bot_conversation_ownership(
         Some(_) => Err(conversation_mismatch(
             "Conversation does not belong to the target bot.",
         )),
-        None if conversation_id == format!("conv-{canonical_bot_id}") => Ok(()),
-        None => Err(conversation_mismatch(
-            "Conversation does not exist for the target bot.",
-        )),
+        None => {
+            let default_conv = crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                conn,
+                canonical_bot_id,
+            )?;
+            if conversation_id == default_conv {
+                Ok(())
+            } else {
+                Err(conversation_mismatch(
+                    "Conversation does not exist for the target bot.",
+                ))
+            }
+        }
     }
 }
 
