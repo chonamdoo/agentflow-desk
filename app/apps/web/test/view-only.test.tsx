@@ -93,6 +93,14 @@ describe("view-only device", () => {
     expect(viewOnly()).toBe(true);
 
     useConnectionStore.setState({ viewOnly: false });
+    refuse("/api/bots/rooms/r/messages", 403, "forbidden", DEVICE);
+    expect(await postBotRoomMessage("r", { content: "x", clientMessageId: "1" })).toMatchObject({
+      ok: false,
+      error: VIEW_ONLY_SEND_REASON,
+    });
+    expect(viewOnly()).toBe(true);
+
+    useConnectionStore.setState({ viewOnly: false });
     refuse("/api/bots/a", 403, "forbidden", DEVICE);
     expect(await patchBot("a", { state: "paused" })).toEqual({
       ok: false,
