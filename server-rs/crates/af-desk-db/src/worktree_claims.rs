@@ -130,18 +130,14 @@ pub fn worktree_fingerprint(path: &Path, meta: &Metadata) -> Option<String> {
 }
 
 fn holds_other_directory(path: &str, recorded: &str) -> bool {
-    let Some((expected_dir, expected_dev)) =
-        recorded.strip_prefix(FINGERPRINT_PREFIX).and_then(|rest| {
-            let mut parts = rest.split('|');
-            Some((parts.next()?, parts.next()?))
-        })
+    let Some(expected_dir) = recorded
+        .strip_prefix(FINGERPRINT_PREFIX)
+        .and_then(|rest| rest.split('|').next())
     else {
         return false;
     };
     fs::symlink_metadata(path).is_ok_and(|meta| {
-        !meta.is_dir()
-            || meta.dev().to_string() != expected_dev
-            || directory_key(&meta).is_some_and(|current| current != expected_dir)
+        !meta.is_dir() || directory_key(&meta).is_some_and(|current| current != expected_dir)
     })
 }
 
@@ -185,11 +181,16 @@ pub(crate) fn ensure_session_worktree_available_on_conn(
     if claimed_paths().is_empty() {
         return Ok(());
     }
-    let paths = conn.query_row(
-        "SELECT worktree_path, worktree_removed_at IS NOT NULL, cwd FROM sessions WHERE id = ?1",
-        [session_id],
-        |row| Ok(paths_in_use(row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+    let Some(paths) = conn
+        .query_row(
+            "SELECT worktree_path, worktree_removed_at IS NOT NULL, cwd FROM sessions WHERE id = ?1",
+            [session_id],
+            |row| Ok(paths_in_use(row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     ensure_paths_not_retiring(&paths)
 }
@@ -938,28 +939,55 @@ mod tests {
     }
 
     #[test]
-    fn worktree_identity_detects_different_device_with_same_inode_and_timestamp() {
+    fn worktree_identity_preserves_link_on_device_only_shift_and_still_blocks_deletion() {
         let fixture = Fixture::new();
+        fixture.register_worktree();
         let owner = fixture.session();
         let meta = fs::symlink_metadata(&fixture.worktree).expect("metadata");
         let dir_key = directory_key(&meta).expect("directory key");
         let other_dev = meta.dev().wrapping_add(1);
+        let current_fp = fixture.fingerprint().expect("current fingerprint");
         let other_device_id = format!("{FINGERPRINT_PREFIX}{dir_key}|{other_dev}|unregistered:x");
 
-        assert!(holds_other_directory(&fixture.path(), &other_device_id));
-        let same_device_id = format!(
-            "{FINGERPRINT_PREFIX}{dir_key}|{}|unregistered:x",
-            meta.dev()
-        );
-        assert!(!holds_other_directory(&fixture.path(), &same_device_id));
+        assert_ne!(current_fp, other_device_id);
+        assert!(!holds_other_directory(&fixture.path(), &other_device_id));
 
         fixture.set_identity(&owner, &other_device_id);
         fixture.archive(&owner);
+        let claim = fixture.claim(&owner).expect("claim");
+        assert_eq!(
+            claim.recorded_identity.as_deref(),
+            Some(other_device_id.as_str())
+        );
+        assert_ne!(
+            claim.recorded_identity.as_deref(),
+            Some(current_fp.as_str())
+        );
+        assert!(
+            fixture
+                .db
+                .ensure_session_worktree_available("missing-session")
+                .is_ok()
+        );
+        let kept = fixture
+            .db
+            .record_replaced_worktree(&owner, &fixture.path(), Some(&claim))
+            .expect("device-only shift must not detach");
+        assert!(kept.worktree_removed_at.is_none());
+        drop(claim);
+
         let (restored, _) = fixture
             .db
             .set_session_archived(&owner, false)
             .expect("unarchive");
-        assert!(restored.worktree_removed_at.is_some());
+        assert!(restored.worktree_removed_at.is_none());
+
+        let other_dir_id = format!(
+            "{FINGERPRINT_PREFIX}{}:0|{}|unregistered:x",
+            meta.ino().wrapping_add(1),
+            meta.dev()
+        );
+        assert!(holds_other_directory(&fixture.path(), &other_dir_id));
     }
 
     #[test]

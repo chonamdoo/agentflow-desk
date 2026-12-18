@@ -250,6 +250,16 @@ impl SessionWorktreeCleanup {
                 session: None,
             };
         }
+        let Some(_workspace_lease) =
+            crate::workspace_isolation::try_acquire_workspace_write_lease(original.path())
+        else {
+            return SessionWorktreeCleanupResult {
+                outcome: WorktreeRemovalOutcome::kept(
+                    "Another workspace operation is running on this worktree, so it was kept",
+                ),
+                session: None,
+            };
+        };
         let _fence = self.retirement.fence();
         let outcome = self.retirement.run_to_end().await;
         let session = record_cleanup(
@@ -379,6 +389,16 @@ impl VerifiedWorktreeRemoval {
             return WorktreeRemovalOutcome::kept(
                 "The worktree path no longer points to the verified worktree, so it was kept",
             );
+        }
+        let mut allowed_fds = HashSet::new();
+        allowed_fds.insert(self.worktree.raw_fd());
+        allowed_fds.insert(self.admin.raw_fd());
+        let roots = vec![
+            self.worktree.path().to_path_buf(),
+            self.admin.path().to_path_buf(),
+        ];
+        if let Err(reason) = ensure_no_external_open_handles(&roots, &allowed_fds).await {
+            return WorktreeRemovalOutcome::kept(format!("{reason}, so it was kept"));
         }
         match self.move_into_private().await {
             Ok(moved) => moved.finish().await,
@@ -671,17 +691,24 @@ impl MovedWorktree {
             }
         };
         if let Err(reason) = ensure_held_unchanged(files, &stamps, &held) {
-            let _ = quarantined.rollback();
-            return Emptied::Stranded(reason);
+            let notice = rollback_or_note(quarantined);
+            return Emptied::Stranded(join_notice(reason, notice));
         }
         let recovery_root = self.private.path().join("recovered");
-        for (file, stamp) in files.iter().zip(&stamps) {
+        for (removed_count, (file, stamp)) in files.iter().zip(&stamps).enumerate() {
             let path = held.join(&file.relative);
             if let Err(reason) =
                 unlink_held_entry(&path, &file.relative, stamp, &recovery_root, before_unlink)
             {
-                let _ = quarantined.rollback();
-                return Emptied::Stranded(reason);
+                let notice = rollback_or_note(quarantined);
+                let detail = if removed_count > 0 {
+                    format!(
+                        "{reason}. {removed_count} previously verified clean tracked file(s) were already unlinked and can be restored from HEAD"
+                    )
+                } else {
+                    reason
+                };
+                return Emptied::Stranded(join_notice(detail, notice));
             }
         }
         let _ = remove_tracked_folders(&held, files);
@@ -692,10 +719,10 @@ impl MovedWorktree {
     fn verify_open_handles(&self, quarantined: &QuarantinedAdmin) -> Result<(), String> {
         let mut allowed_fds = HashSet::new();
         allowed_fds.insert(self.original.raw_fd());
-        allowed_fds.insert(self.admin.raw_fd());
         allowed_fds.insert(self.private.raw_fd());
         let mut roots = vec![self.private.path().to_path_buf()];
         if let QuarantinedAdmin::Isolated { staging_parent, .. } = quarantined {
+            allowed_fds.insert(self.admin.raw_fd());
             roots.push(staging_parent.clone());
         }
         tokio::runtime::Handle::current()
@@ -753,11 +780,26 @@ impl MovedWorktree {
             .verify_quarantined_admin(&retired_dir, common, &registered, snapshot)
             .await;
         if let Err(failure) = verified {
-            if !matches!(failure, CheckFailure::GitStillRunning(_)) {
-                let _ = rename_no_replace(&retired_dir, admin);
-                let _ = fs::remove_dir(&staging_parent);
-            }
-            return Err(failure);
+            return match failure {
+                CheckFailure::GitStillRunning(reason) => {
+                    Err(CheckFailure::GitStillRunning(format!(
+                        "{reason}. Quarantined git registration remains at {}",
+                        retired_dir.display()
+                    )))
+                }
+                CheckFailure::Rejected(reason) => {
+                    let rollback = rename_no_replace(&retired_dir, admin);
+                    if rollback.is_ok() {
+                        let _ = fs::remove_dir(&staging_parent);
+                        Err(CheckFailure::Rejected(reason))
+                    } else {
+                        Err(CheckFailure::Rejected(format!(
+                            "{reason}. Quarantined git registration remains at {}",
+                            retired_dir.display()
+                        )))
+                    }
+                }
+            };
         }
         match known_registration_files(&retired_dir) {
             Some(files) => Ok(QuarantinedAdmin::Isolated {
@@ -1590,8 +1632,19 @@ fn unlink_held_entry(
     unlink_verified_file(&mut opened, recovery_root, before_unlink)
 }
 
-#[cfg(target_vendor = "apple")]
-fn parse_lsof_has_external_handle(
+fn rollback_or_note(quarantined: QuarantinedAdmin) -> Option<String> {
+    quarantined.rollback().err()
+}
+
+fn join_notice(reason: String, notice: Option<String>) -> String {
+    match notice {
+        Some(extra) => format!("{reason}. {extra}"),
+        None => reason,
+    }
+}
+
+#[cfg(any(target_vendor = "apple", test))]
+fn parse_lsof_open_handles(
     stdout: &[u8],
     self_pid: u32,
     allowed_fds: &HashSet<RawFd>,
@@ -1599,6 +1652,7 @@ fn parse_lsof_has_external_handle(
     let text = std::str::from_utf8(stdout)
         .map_err(|err| format!("Could not parse open-handle output: {err}"))?;
     let mut current_pid: Option<u32> = None;
+    let mut observed_own_fds = HashSet::new();
     for line in text.lines() {
         if let Some(pid_raw) = line.strip_prefix('p') {
             current_pid = Some(
@@ -1619,7 +1673,14 @@ fn parse_lsof_has_external_handle(
             if !allowed_fds.contains(&fd_num) {
                 return Ok(true);
             }
+            observed_own_fds.insert(fd_num);
         }
+    }
+    if observed_own_fds != *allowed_fds {
+        return Err(
+            "Open-handle inspection could not confirm this process's own directory handles"
+                .to_string(),
+        );
     }
     Ok(false)
 }
@@ -1630,7 +1691,7 @@ async fn ensure_no_external_open_handles(
     allowed_fds: &HashSet<RawFd>,
 ) -> Result<(), String> {
     let mut cmd = crate::git_env::command_tokio_without_git_env("/usr/sbin/lsof");
-    cmd.args(["-n", "-P", "-w", "-F", "pf"]);
+    cmd.args(["-n", "-P", "-F", "pf"]);
     for root in roots {
         cmd.arg("+D").arg(root);
     }
@@ -1648,10 +1709,53 @@ async fn ensure_no_external_open_handles(
             stderr.trim()
         ));
     }
-    if parse_lsof_has_external_handle(&output.stdout, std::process::id(), allowed_fds)? {
+    if parse_lsof_open_handles(&output.stdout, std::process::id(), allowed_fds)? {
         return Err("Another process or handle still has files open in this worktree".to_string());
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_makedev(major: u64, minor: u64) -> u64 {
+    ((major & 0x0000_0fff) << 8)
+        | ((major & 0xffff_f000) << 32)
+        | (minor & 0x0000_00ff)
+        | ((minor & 0xffff_ff00) << 12)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_maps_has_mapped_inode(maps: &str, target_ids: &HashSet<(u64, u64)>) -> bool {
+    for line in maps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(_addr), Some(_perms), Some(_offset), Some(dev_raw), Some(ino_raw)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let Ok(inode) = ino_raw.parse::<u64>() else {
+            continue;
+        };
+        if inode == 0 {
+            continue;
+        }
+        let Some((maj_raw, min_raw)) = dev_raw.split_once(':') else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (
+            u64::from_str_radix(maj_raw, 16),
+            u64::from_str_radix(min_raw, 16),
+        ) else {
+            continue;
+        };
+        if target_ids.contains(&(linux_makedev(major, minor), inode)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1684,6 +1788,7 @@ async fn ensure_no_external_open_handles(
             .map_err(|err| format!("Could not index worktree files for handle check: {err}"))?;
     }
     let self_pid = std::process::id();
+    let mut observed_own_fds = HashSet::new();
     let proc_entries = fs::read_dir("/proc")
         .map_err(|err| format!("Could not inspect /proc for open handles: {err}"))?;
     for entry in proc_entries {
@@ -1719,29 +1824,35 @@ async fn ensure_no_external_open_handles(
                 continue;
             }
             if pid == self_pid
-                && fd_entry
-                    .file_name()
-                    .to_string_lossy()
-                    .parse::<RawFd>()
-                    .is_ok_and(|fd_num| allowed_fds.contains(&fd_num))
+                && let Ok(fd_num) = fd_entry.file_name().to_string_lossy().parse::<RawFd>()
+                && allowed_fds.contains(&fd_num)
             {
+                observed_own_fds.insert(fd_num);
                 continue;
             }
             return Err(
                 "Another process or handle still has files open in this worktree".to_string(),
             );
         }
-        if let Ok(maps) = fs::read_dir(proc_dir.join("map_files")) {
-            for map_entry in maps.flatten() {
-                if let Ok(meta) = fs::metadata(map_entry.path())
-                    && target_ids.contains(&(meta.dev(), meta.ino()))
-                {
+        match fs::read_to_string(proc_dir.join("maps")) {
+            Ok(maps) => {
+                if parse_proc_maps_has_mapped_inode(&maps, &target_ids) {
                     return Err(
                         "Another process still has a worktree file mapped in memory".to_string()
                     );
                 }
             }
+            Err(err) if pid == self_pid => {
+                return Err(format!("Could not inspect own memory mappings: {err}"));
+            }
+            Err(_) => {}
         }
+    }
+    if observed_own_fds != *allowed_fds {
+        return Err(
+            "Open-handle inspection could not confirm this process's own directory handles"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -3500,5 +3611,71 @@ mod tests {
         assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
         assert!(fixture.worktree.join("README.md").exists());
         assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_worktree_while_workspace_write_lease_is_held() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        let lease =
+            crate::workspace_isolation::acquire_workspace_write_lease(&fixture.worktree).await;
+
+        let blocked = fixture
+            .cleanup_for(&db, &session_id)
+            .begin(None)
+            .await
+            .expect("cleanup while leased");
+        assert_eq!(
+            blocked.outcome.status, "kept_changes",
+            "{:?}",
+            blocked.outcome
+        );
+        assert!(blocked.session.is_none());
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
+
+        drop(lease);
+        let finished = fixture
+            .cleanup_for(&db, &session_id)
+            .begin(None)
+            .await
+            .expect("cleanup after lease release");
+        assert!(finished.outcome.is_removed(), "{:?}", finished.outcome);
+        assert!(!fixture.worktree.exists());
+    }
+
+    #[test]
+    fn worktree_retirement_lsof_parser_fails_closed_when_own_fds_are_missing() {
+        let allowed: HashSet<RawFd> = [3, 4].into_iter().collect();
+        assert!(parse_lsof_open_handles(b"", 100, &allowed).is_err());
+        assert!(parse_lsof_open_handles(b"p100\nf3\n", 100, &allowed).is_err());
+        assert_eq!(
+            parse_lsof_open_handles(b"p100\nf3\nf4\n", 100, &allowed),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_lsof_open_handles(b"p100\nf3\nf4\nf5\n", 100, &allowed),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_lsof_open_handles(b"p100\nf3\nf4\np200\nf3\n", 100, &allowed),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_lsof_open_handles(b"p100\nf3\nf4\nftxt\n", 100, &allowed),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn worktree_retirement_proc_maps_parser_detects_mapped_inodes() {
+        let dev = linux_makedev(0x08, 0x01);
+        let targets: HashSet<(u64, u64)> = [(dev, 123456)].into_iter().collect();
+        let clean = "7f0000-7f1000 r-xp 00000000 00:00 0 [vdso]\n\
+                     7f2000-7f3000 rw-p 00000000 08:01 999999 /tmp/other\n";
+        assert!(!parse_proc_maps_has_mapped_inode(clean, &targets));
+        let mapped = "7f0000-7f1000 r-xp 00000000 00:00 0 [vdso]\n\
+                      7f2000-7f3000 rw-s 00000000 08:01 123456 /tmp/wt/README.md (deleted)\n";
+        assert!(parse_proc_maps_has_mapped_inode(mapped, &targets));
     }
 }
