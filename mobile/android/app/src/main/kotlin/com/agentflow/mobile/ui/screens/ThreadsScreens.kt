@@ -706,28 +706,38 @@ fun BotThreadScreen(
             if (timelineRows.isEmpty() && live.mcpPreviewServers.isNotEmpty()) {
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
-            BotChatComposerSlot(
-                composerStateFlow = composerStateFlow,
-                placeholder = "${bot.displayName}에게 말하기",
-                botId = bot.botId,
-                botModel = bot.model,
-                canSelectModel = MobileScope.isMobileOwner(scope),
-                canAttach = MobileScope.isMobileOwner(scope) &&
-                    !estopActive &&
-                    hostMode != HostMode.QUARANTINE &&
-                    hostMode != HostMode.ADOPTING,
-                onLoadModels = onLoadModels,
-                onSelectModel = onSelectModel,
-                onEdit = onEditChatInput,
-                onAddAttachment = onAddChatAttachment,
-                onRemoveAttachment = onRemoveChatAttachment,
-                onAttachmentError = onChatAttachmentError,
-                onToggleDeepDrill = onToggleDeepDrill,
-                onSend = onSendChatMessage,
-                isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
-                isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
-                onStop = onStopWorking,
-            )
+            if (MobileScope.isMobileOwner(scope)) {
+                BotChatComposerSlot(
+                    composerStateFlow = composerStateFlow,
+                    placeholder = "${bot.displayName}에게 말하기",
+                    botId = bot.botId,
+                    botModel = bot.model,
+                    canSelectModel = MobileScope.isMobileOwner(scope),
+                    canAttach = MobileScope.isMobileOwner(scope) &&
+                        !estopActive &&
+                        hostMode != HostMode.QUARANTINE &&
+                        hostMode != HostMode.ADOPTING,
+                    onLoadModels = onLoadModels,
+                    onSelectModel = onSelectModel,
+                    onEdit = onEditChatInput,
+                    onAddAttachment = onAddChatAttachment,
+                    onRemoveAttachment = onRemoveChatAttachment,
+                    onAttachmentError = onChatAttachmentError,
+                    onToggleDeepDrill = onToggleDeepDrill,
+                    onSend = onSendChatMessage,
+                    isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
+                    isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
+                    onStop = onStopWorking,
+                )
+            } else {
+                HorizontalDivider(thickness = 1.dp, color = tokens.line)
+                Text(
+                    text = projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+                )
+            }
         }
     }
 
