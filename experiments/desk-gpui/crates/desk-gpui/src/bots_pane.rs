@@ -5225,6 +5225,13 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn settled_reply_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        match self.active_room_and_messages_ref() {
+            Some((_, messages)) => Box::new(settled_room_reply_ids(messages)),
+            None => Box::new(settled_bot_reply_ids(self.active_messages())),
+        }
+    }
+
     pub(crate) fn apply_usage_result(
         &mut self,
         id: &str,
@@ -21767,6 +21774,47 @@ fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, room
     });
 }
 
+fn room_reply_is_terminal(msg: &RoomMessage) -> bool {
+    matches!(
+        msg.status
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "done"
+            | "completed"
+            | "succeeded"
+            | "passed"
+            | "failed"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+    )
+}
+
+fn settled_room_reply_ids(messages: &[RoomMessage]) -> impl Iterator<Item = &str> {
+    messages
+        .iter()
+        .filter(|m| !m.is_user_sender() && room_reply_is_terminal(m))
+        .map(|m| m.message_id.as_str())
+}
+
+fn settled_bot_reply_ids(messages: &[BotChatMessageView]) -> impl Iterator<Item = &str> {
+    messages
+        .iter()
+        .filter(|m| m.role != "user" && is_final_bot_view_message(m))
+        .map(|m| m.message_id.as_str())
+}
+
+pub(crate) fn reply_settled_since<'a>(
+    seen: &HashSet<String>,
+    mut settled: impl Iterator<Item = &'a str>,
+) -> bool {
+    settled.any(|id| !seen.contains(id))
+}
+
 pub(crate) fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
     let duration = msg
         .duration_ms
@@ -26777,6 +26825,127 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn room_row(id: &str, role: &str, status: &str) -> RoomMessage {
+        RoomMessage {
+            message_id: id.into(),
+            sender_role: role.into(),
+            status: (!status.is_empty()).then(|| status.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn bot_row(id: &str, role: &str, phase: BotMessagePhase) -> BotChatMessageView {
+        BotChatMessageView {
+            message_id: id.into(),
+            role: role.into(),
+            phase,
+            ..Default::default()
+        }
+    }
+
+    fn room_usage_is_stale(at_fetch: &[RoomMessage], now: &[RoomMessage]) -> bool {
+        let seen = settled_room_reply_ids(at_fetch)
+            .map(str::to_owned)
+            .collect();
+        reply_settled_since(&seen, settled_room_reply_ids(now))
+    }
+
+    fn bot_usage_is_stale(at_fetch: &[BotChatMessageView], now: &[BotChatMessageView]) -> bool {
+        let seen = settled_bot_reply_ids(at_fetch).map(str::to_owned).collect();
+        reply_settled_since(&seen, settled_bot_reply_ids(now))
+    }
+
+    #[test]
+    fn usage_refetch_sees_room_replies_finishing_out_of_order() {
+        let a_open = room_row("a", "bot", "running");
+        let a_done = room_row("a", "bot", "done");
+        let b_open = room_row("b", "bot", "running");
+        let b_done = room_row("b", "bot", "done");
+        let first = [a_open.clone(), b_open];
+        let second = [a_open, b_done.clone()];
+        let third = [a_done, b_done];
+        assert!(room_usage_is_stale(&first, &second));
+        assert!(room_usage_is_stale(&second, &third));
+        assert!(!room_usage_is_stale(&third, &third));
+    }
+
+    #[test]
+    fn usage_refetch_ignores_room_rows_that_are_not_new_settled_replies() {
+        let settled = [room_row("a", "bot", "done"), room_row("b", "bot", "done")];
+        for (role, status) in [
+            ("bot", "running"),
+            ("bot", "queued"),
+            ("bot", ""),
+            ("summary", "summary"),
+            ("user", "done"),
+            ("owner", ""),
+        ] {
+            let mut now = settled.to_vec();
+            now.push(room_row("c", role, status));
+            assert!(!room_usage_is_stale(&settled, &now), "{role} {status}");
+        }
+        assert!(!room_usage_is_stale(&settled, &settled[1..]));
+        assert!(!room_usage_is_stale(&settled, &[]));
+    }
+
+    #[test]
+    fn usage_refetch_covers_every_terminal_room_status() {
+        for status in [
+            "done",
+            "completed",
+            "succeeded",
+            "passed",
+            "failed",
+            "error",
+            "cancelled",
+            "canceled",
+            "aborted",
+            " Done ",
+        ] {
+            assert!(
+                room_usage_is_stale(
+                    &[room_row("a", "bot", "running")],
+                    &[room_row("a", "bot", status)]
+                ),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn usage_refetch_follows_the_same_rule_for_a_single_bot() {
+        use BotMessagePhase::{Done, Failed, Pass1, Pass2, Pending, Unknown};
+        let a_open = bot_row("a", "assistant", Pass1);
+        let b_done = bot_row("b", "assistant", Done);
+        let out_of_order = [a_open.clone(), b_done.clone()];
+        for phase in [Done, Failed] {
+            let now = [bot_row("a", "assistant", phase), b_done.clone()];
+            assert!(bot_usage_is_stale(&out_of_order, &now), "{phase:?}");
+            assert!(!bot_usage_is_stale(&now, &now[1..]), "{phase:?}");
+        }
+        for (role, phase) in [
+            ("assistant", Pending),
+            ("assistant", Pass1),
+            ("assistant", Pass2),
+            ("assistant", Unknown),
+            ("user", Done),
+        ] {
+            let mut now = out_of_order.to_vec();
+            now.push(bot_row("c", role, phase));
+            assert!(!bot_usage_is_stale(&out_of_order, &now), "{role} {phase:?}");
+        }
+    }
+
+    #[test]
+    fn usage_refetch_runs_once_for_history_loaded_after_the_first_fetch() {
+        let history = [
+            bot_row("a", "assistant", BotMessagePhase::Done),
+            bot_row("b", "assistant", BotMessagePhase::Failed),
+        ];
+        assert!(bot_usage_is_stale(&[], &history));
+        assert!(!bot_usage_is_stale(&history, &history));
     }
 
     #[test]

@@ -108,7 +108,7 @@ use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     FontWeight, HighlightStyle, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, ScrollHandle, SharedString, Styled, StyledText, TextRun, TitlebarOptions,
+    Point, ScrollHandle, SharedString, Styled, StyledText, Task, TextRun, TitlebarOptions,
     UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, point,
     prelude::*, px, rgb, rgba, size,
 };
@@ -629,6 +629,7 @@ fn wrap_animated_right_drawer(
     right_drawer_container(center, drawer_slot, layout)
 }
 const MAX_SESSION_USAGE_CACHE_ENTRIES: usize = 64;
+const BOT_USAGE_REFETCH_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_AF_COMPOSITIONS_CACHE_ENTRIES: usize = 24;
 const MAX_QA_VERDICTS_CACHE_ENTRIES: usize = 128;
 
@@ -2308,6 +2309,12 @@ struct ProjectDefaultModel {
     effort: Option<String>,
 }
 
+struct BotUsageFetch {
+    session_id: String,
+    at: Instant,
+    settled_replies: HashSet<String>,
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -2388,7 +2395,8 @@ pub struct DeskApp {
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
-    bots_last_usage_fetch: Option<(String, Instant)>,
+    bots_last_usage_fetch: Option<BotUsageFetch>,
+    bots_usage_refetch: Option<Task<()>>,
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
@@ -5209,6 +5217,7 @@ impl DeskApp {
             status_bar_today_usage: None,
             status_bar_last_session_usage_fetch: None,
             bots_last_usage_fetch: None,
+            bots_usage_refetch: None,
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
@@ -6391,21 +6400,38 @@ impl DeskApp {
         if self.center_mode != CenterMode::Bots || !self.surface_state.connection.connected {
             return;
         }
-        let Some(sid) = self.bots_pane.read(cx).usage_id() else {
+        let pane = self.bots_pane.read(cx);
+        let Some(session_id) = pane.usage_id() else {
             return;
         };
-        let now = Instant::now();
-        if self
-            .bots_last_usage_fetch
-            .as_ref()
-            .is_some_and(|(last, ts)| {
-                last == &sid && now.duration_since(*ts) < Duration::from_secs(3)
-            })
+        let at = Instant::now();
+        if let Some(last) = &self.bots_last_usage_fetch
+            && last.session_id == session_id
+            && let Some(wait) = BOT_USAGE_REFETCH_INTERVAL
+                .checked_sub(at.duration_since(last.at))
+                .filter(|wait| !wait.is_zero())
         {
+            if self.bots_usage_refetch.is_none()
+                && bots_pane::reply_settled_since(&last.settled_replies, pane.settled_reply_ids())
+            {
+                self.bots_usage_refetch = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.bots_usage_refetch = None;
+                        app.sync_bot_usage(cx);
+                    });
+                }));
+            }
             return;
         }
-        self.bots_last_usage_fetch = Some((sid.clone(), now));
-        self.backend.refresh_status_bar_session_usage(sid);
+        let settled_replies = pane.settled_reply_ids().map(str::to_owned).collect();
+        self.bots_usage_refetch = None;
+        self.bots_last_usage_fetch = Some(BotUsageFetch {
+            session_id: session_id.clone(),
+            at,
+            settled_replies,
+        });
+        self.backend.refresh_status_bar_session_usage(session_id);
     }
 
     fn sync_status_bar_usage(&mut self, force: bool) {
