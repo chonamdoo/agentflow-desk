@@ -621,7 +621,7 @@ private struct ChannelDetails: View {
                         ChannelManagementPreview(account: item, projects: projects, bots: bots)
                             .id(ChannelPreviewScope(directory: scope, channel: entry.id))
                     }
-                if entry.status == .issue || item.lastError != nil {
+                if entry.status == .inactive || entry.status == .issue || item.lastError != nil {
                     Section("연결 복구") {
                         Text("데스크톱의 연결 관리에서 인증 만료 여부를 확인하고 다시 연결하세요.")
                     }

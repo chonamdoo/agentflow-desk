@@ -441,6 +441,17 @@ extension WorkspaceRealServerUITests {
         capture("channel-discovery")
         open("Gmail")
         XCTAssertTrue(app.staticTexts["Gmail · 미연결"].waitForExistence(timeout: 5))
+        let recovery = app.staticTexts["데스크톱의 연결 관리에서 인증 만료 여부를 확인하고 다시 연결하세요."]
+        XCTAssertTrue(recovery.waitForExistence(timeout: 5))
+        let notice = recovery.frame
+        let window = app.windows.firstMatch.frame
+        XCTAssertFalse(notice.isEmpty)
+        XCTAssertTrue(window.contains(notice))
+        let geometry = XCTAttachment(string: "recovery=\(notice), window=\(window)")
+        geometry.name = "disconnected-recovery-bounds"
+        geometry.lifetime = .keepAlways
+        add(geometry)
+        capture("disconnected-recovery")
         tap(app.buttons["연결 관리 미리보기"])
         let example = app.staticTexts["예시 연결입니다. 실제 계정에는 영향이 없습니다."]
         XCTAssertTrue(example.waitForExistence(timeout: 4))
