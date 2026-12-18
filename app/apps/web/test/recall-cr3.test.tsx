@@ -19,6 +19,7 @@ import {
   sendableExcludes,
   verifyRecallForSend,
 } from "@/lib/recall";
+import { snapshotKey } from "@/lib/snapshot-inbox";
 import { NewSessionPage } from "@/routes/new-session";
 import { SearchPage } from "@/routes/search";
 import { SettingsPage } from "@/routes/settings";
@@ -448,6 +449,29 @@ describe("managing approved memory in settings", () => {
       ),
     );
     expect(recall.listMemories).not.toHaveBeenCalled();
+  });
+
+  it("hides previously loaded memory and source when only memory access is withdrawn", async () => {
+    const recall = recallFake();
+    const { queryClient } = renderWithClient(
+      <SettingsPage section="memory" />,
+      clientWith({ quote: ON, memory: ON }, recall),
+      { withRouter: true },
+    );
+    const row = await screen.findByTestId("recall-settings-memory-mem-1");
+    fireEvent.click(within(row).getByRole("button", { name: "Check original" }));
+    await within(row).findByTestId("recall-memory-text");
+    fireEvent.click(within(row).getByRole("button", { name: "Revoke" }));
+    const disabled = await clientWith({ quote: ON, memory: OFF }, recall).getSnapshot();
+    act(() => {
+      queryClient.setQueryData(snapshotKey, disabled);
+    });
+    await screen.findByTestId("recall-settings-unavailable");
+    expect(screen.queryByTestId("recall-settings-memory-mem-1")).toBeNull();
+    expect(screen.queryByTestId("recall-memory-text")).toBeNull();
+    expect(recall.revokeMemory).not.toHaveBeenCalled();
+    expect(recall.source).toHaveBeenCalledTimes(1);
+    expect(recall.listMemories).toHaveBeenCalledTimes(1);
   });
 
   it("refuses to revoke while disconnected", async () => {

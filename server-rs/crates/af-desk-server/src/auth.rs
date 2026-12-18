@@ -175,6 +175,9 @@ impl SessionSubscription {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ReadonlyMobileDenial;
+
 pub enum AuthDecision {
     Allow {
         set_cookie: Option<String>,
@@ -764,13 +767,17 @@ pub fn authorize_request_with_verifiers_and_mode(
                         "This endpoint is not permitted for this mobile session.",
                     )
                 };
-                return AuthDecision::Respond(json_error_opts(
+                let mut denial = json_error_opts(
                     StatusCode::FORBIDDEN,
                     code,
                     message,
                     raw_host_header,
                     skip_csp,
-                ));
+                );
+                if scope == "mobile:readonly" {
+                    denial.extensions_mut().insert(ReadonlyMobileDenial);
+                }
+                return AuthDecision::Respond(denial);
             }
             return AuthDecision::Allow {
                 set_cookie: None,

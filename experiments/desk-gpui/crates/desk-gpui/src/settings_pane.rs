@@ -1536,7 +1536,7 @@ impl SettingsPane {
             self.capabilities = capabilities;
             if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
             {
-                self.refresh_personal_style(cx);
+                self.reset_personal_style();
             }
             if !self.is_capability_available(CapabilityId::ImagesConnectionTest) {
                 self.image_test_busy = false;
@@ -1590,7 +1590,8 @@ impl SettingsPane {
     /// Triggers initial data fetches relevant to the active tab.
     pub fn refresh_active_tab_data(&mut self, cx: &mut Context<Self>) {
         self.personal.entered = self.active_tab == SettingsTab::General;
-        self.refresh_personal_style(cx);
+        self.reset_personal_style();
+        cx.notify();
         match self.active_tab {
             SettingsTab::General => {
                 (self.callbacks.on_refresh_af_state)();
@@ -3151,8 +3152,13 @@ impl SettingsPane {
             ));
         col = col.child(appearance);
         col = col.child(self.render_response_style_card(palette, is_focused, caret_visible, cx));
-        if let Some(personal) = self.render_personal_style(palette, is_focused, caret_visible, cx) {
-            col = col.child(personal);
+        if self.is_capability_available(CapabilityId::PersonalAssistReplyStyle) {
+            self.reconcile_personal_connection(cx);
+            if let Some(personal) =
+                self.render_personal_style(palette, is_focused, caret_visible, cx)
+            {
+                col = col.child(personal);
+            }
         }
         col = col.child(self.render_computer_control_card(palette, cx));
 
@@ -6457,7 +6463,6 @@ impl gpui::Element for SettingsTextInputHook {
 
 impl Render for SettingsPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.reconcile_personal_connection(cx);
         let is_focused = self.focus_handle.is_focused(window);
         let caret_visible = CursorBlink::sync(
             self,

@@ -297,6 +297,31 @@ describe("lsp failure classification", () => {
 });
 
 describe("CodeIntelPanel", () => {
+  it.each([true, false])(
+    "keeps cached server actions hidden until capability confirmation (%s)",
+    async (installed) => {
+      stubFetch(() => json(status([server()])));
+      const { queryClient } = renderPanel(
+        {},
+        {
+          ...clientWithLsp(null),
+          getSnapshot: () => Promise.withResolvers<never>().promise,
+        },
+      );
+      queryClient.setQueryData(["lsp-status"], {
+        kind: "ready",
+        data: status([
+          server({ installed, installState: installed ? "installed" : "not_installed" }),
+        ]),
+      });
+      await openPanel();
+      expect(screen.getByText("상태 확인 중…")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /다시 확인/ })).toBeNull();
+      expect(calls).toHaveLength(0);
+    },
+  );
+
   it("does not call code analysis routes while the lsp.manager capability is turned off", async () => {
     stubFetch(() => json(status([server()])));
     renderPanel({}, clientWithLsp({ state: "unavailable", reason: "disabled" }));

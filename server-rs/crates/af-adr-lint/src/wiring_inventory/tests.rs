@@ -745,6 +745,9 @@ impl DeskClient {
     files.insert(
         "experiments/desk-gpui/crates/desk-gpui/src/controller.rs".into(),
         r#"
+fn unrelated_callback(start_terminal: impl FnOnce()) {
+    start_terminal();
+}
 impl BackendController {
     pub fn start_terminal(&self) {
         self.client.run_terminal();
@@ -785,6 +788,10 @@ impl Toolbar {
         .into(),
     );
 
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze gpui");
+    assert!(inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty"));
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "search.vector"));
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/no-entry", "terminal.pty"));
     let audit =
         verify_unavailable_ui_guards(&files, "gpui", "POST", "/api/terminal/run", "terminal.pty")
             .expect("all three GPUI entry points should be guarded");
@@ -932,6 +939,7 @@ impl PanelB {
         .into(),
     );
     let inv = analyze_sources_guard_inventory(&gpui).expect("analyze gpui m5");
+    assert!(!inv.endpoint_is_guarded("gpui", "POST", "/api/terminal/run", "terminal.pty"));
     let audit = inv.audit_endpoint("gpui", "POST", "/api/terminal/run", "terminal.pty");
     assert!(
         !audit.is_guarded(),
@@ -1554,6 +1562,10 @@ export const MemoPanel = React.memo(({ caps }: Props) => {
         .into(),
     );
 
+    let inv = analyze_sources_guard_inventory(&files).expect("analyze web");
+    assert!(inv.endpoint_is_guarded("web", "POST", "/api/terminal/run", "terminal.pty"));
+    assert!(!inv.endpoint_is_guarded("web", "POST", "/api/terminal/run", "search.vector"));
+    assert!(!inv.endpoint_is_guarded("web", "POST", "/api/no-entry", "terminal.pty"));
     let audit =
         verify_unavailable_ui_guards(&files, "web", "POST", "/api/terminal/run", "terminal.pty")
             .expect("all seven Web entry points should be guarded");
@@ -1904,4 +1916,692 @@ export function GoodItemsDisabledNotAvailable({ caps }: Props) {
             "{good} must pass via barrel namespace import: {audit:?}"
         );
     }
+}
+
+#[test]
+fn cap_guard_gpui_optional_element_requires_visibility_guard() {
+    let source = r#"
+impl DeskClient {
+    async fn fetch_card(&self) {
+        let url = self.config.http_url("api/card")?;
+        self.authorized_request(Method::GET, url)?;
+    }
+}
+impl Pane {
+    fn render_card(&self) -> Option<gpui::Div> {
+        if !self.is_capability_available(CapabilityId::SessionsApprovedRecall) {
+            return None;
+        }
+        Some(div().on_click(move |_, _, _| self.client.fetch_card()))
+    }
+}
+"#;
+    let guarded = |src: &str| {
+        let files = BTreeMap::from([(
+            "experiments/desk-gpui/crates/desk-gpui/src/pane.rs".into(),
+            src.to_owned(),
+        )]);
+        analyze_sources_guard_inventory(&files)
+            .expect("optional card")
+            .endpoint_is_guarded("gpui", "GET", "/api/card", "sessions.approved_recall")
+    };
+    assert!(guarded(source));
+    assert!(guarded(&source.replace("gpui::Div", "Div")));
+    assert!(!guarded(&source.replace("gpui::Div", "String")));
+    assert!(!guarded(
+        &source.replace("SessionsApprovedRecall", "SessionsConversationQuote")
+    ));
+    assert!(!guarded(&source.replace(
+        "!self.is_capability_available(CapabilityId::SessionsApprovedRecall)",
+        "false"
+    )));
+}
+
+#[test]
+fn web_client_methods_require_matching_usable_guards_on_every_caller() {
+    let api = r#"
+export function createHttpClient() {
+  return { notes: {
+     list: () => fetch("/api/notes"),
+     add: () => fetch("/api/notes", { method: "POST" }),
+  }};
+}"#;
+    let hook = r#"
+import { skipToken, useQuery } from "@tanstack/react-query";
+export function recallGate(capabilities, id, connection) {
+  const state = capabilityState(capabilities, id);
+  if (state.state === "available") return { ok: true, capability: id };
+  return { ok: false, reason: state.reason };
+}
+export function useRecallGate(id) {
+  const snapshot = useOptionalSnapshotData();
+  const connection = useRecallConnection();
+  const gate = recallGate(snapshot.capabilities, id, connection);
+  return gate;
+}
+export function useNotes() {
+  const gate = useRecallGate("notes.available");
+  const on = gate.ok && client.notes !== undefined;
+  return useQuery({ queryFn: on ? () => client.notes.list() : skipToken });
+}"#;
+    let ui = r#"
+import { useRecallGate } from "./lib/recall";
+export function Page() {
+  const gate = useRecallGate("notes.write");
+  const notes = client.notes;
+  return <div><button disabled={!gate.ok} onClick={() => notes.add()} /></div>;
+}"#;
+    let check = |hook: &str, ui: &str, get, post| {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/lib/recall.ts".into(), hook.into()),
+            ("src/Page.tsx".into(), ui.into()),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        for (verb, cap, expected) in [
+            ("GET", "notes.available", get),
+            ("POST", "notes.write", post),
+        ] {
+            let audit = inv.audit_endpoint("web", verb, "/api/notes", cap);
+            assert_eq!(audit.is_guarded(), expected, "{audit:?}");
+            assert_eq!(
+                inv.endpoint_is_guarded("web", verb, "/api/notes", cap),
+                expected
+            );
+        }
+    };
+    check(hook, ui, true, true);
+    for (before, after) in [
+        (
+            "const gate = recallGate",
+            r#"id = "other.available"; const gate = recallGate"#,
+        ),
+        ("const state =", r#"id = "other.available"; const state ="#),
+        ("useRecallGate(id)", "useRecallGate(other)"),
+        (
+            "recallGate(capabilities, id, connection)",
+            "recallGate(capabilities, other, connection)",
+        ),
+        ("const state =", "const id = other; const state ="),
+    ] {
+        assert!(hook.contains(before));
+        check(&hook.replace(before, after), ui, false, false);
+    }
+    for extra in [
+        r#"export const tabs = ["notes"];"#,
+        r#"export type NotesSlice = AppState["notes"];"#,
+        "export type Entry = (typeof ITEMS)[number];",
+        "export const first = labels.slice()[index];",
+        "const first = Object.keys(labels)[0];",
+        r#"const seg = path.split("/")[1];"#,
+        "export const first = getLabels().notes;",
+        "export const DEFAULT_NOTES = INITIAL_STATE.notes;",
+        "const list = INITIAL_STATE.notes ?? [];",
+        r#"const labels = { notes: "Notes" }; export const heading = labels.notes;"#,
+        r#"const labels = { notes: "Notes" }; export const heading = labels["notes"];"#,
+    ] {
+        check(hook, &format!("{ui} {extra}"), true, true);
+    }
+    for extra in [
+        "const send = api.notes.add; send();",
+        "const group = client.notes; const id = (group: string) => { return group; }\nexport function Other() { group.add(); }",
+        "const group = client.notes; export function Other() { for (const group of tabs) { render(group); } group.add(); }",
+        "var g = other; var g = client.notes; g.add();",
+        "if (c) { var g = client.notes; } g.add();",
+        "const g = client!.notes; g.add();",
+        "const g = (ok ? client : other).notes; g.add();",
+        "const service = other ?? client; const g = service.notes; g.add();",
+        "const g = getClient?.().notes; g.add();",
+        "const g = getClient<T>().notes; g.add();",
+        "const g = (await getClient()).notes; g.add();",
+        "const svc = getClient!(); const g = svc.notes; g.add();",
+        "const svc = getClient<T>(); const g = svc.notes; g.add();",
+        "const svc = lib.createHttpClient(); const g = svc.notes; g.add();",
+        "const svc = ok ? other as HttpClient : client; const g = svc.notes; g.add();",
+        "let a; const svc = a = client; const g = svc.notes; g.add();",
+        "const svc = (getClient)(); const g = svc.notes; g.add();",
+        "const x = 1, service: typeof client = client; const g = service.notes; g.add();",
+        "const notes = client.notes\nnotes.add()",
+        "const notes = (client.notes); notes.add();",
+        "const notes = client.notes!; notes.add();",
+        "const group = client.notes; group.add(); function identity(group: string) { return group; }",
+        "const group = client.notes; group.add(); const identity = (group: string) => group;",
+        "const group = client.notes; group.add(); function sibling() { const group = item.title; return group; }",
+        r#"const group = client["notes"]; const send = group["add"]; send();"#,
+        "let group = client.notes; const other = group; group = other; other.add();",
+        "const first = client.notes, second: typeof first = first; second.add();",
+        "const send = getClient().notes.add; send();",
+        "const notes = getClient().notes; const send = notes.add; send();",
+        "let notes; notes = client.notes; const send = notes.add; send();",
+        "const notes = client.notes, send = notes.add; send();",
+        "const notes = client.notes; const send = notes.add; send();",
+        "const notes = client.notes; notes.add();",
+        "const notes = client.notes; const more = notes; const send = more.add; send();",
+        "function sibling() { notes.add(); } const notes = client.notes;",
+        "const notes = client.notes; function sibling() { const send = notes.add; send(); }",
+    ] {
+        check(hook, &format!("{ui} {extra}"), true, false);
+    }
+    for extra in [
+        "const group = client.notes; group[key]();",
+        "const group = client.notes; sendElsewhere(group);",
+        "const group = client.notes; const { add } = group; add();",
+        "export const outside = client.notes;",
+        "const a = 1\nexport const b = 2, g = client.notes; g.add();",
+        "ambientGlobal = client.notes; ambientGlobal.add();",
+        "const svc = (client)\nconst g = svc.notes\ndispatch(g)",
+        "const { notes } = (client); notes.add();",
+        "client![name][key]();",
+        "const { notes } = getClient!(); notes.add();",
+        "const { notes } = getClient<T>(); notes.add();",
+        "const g = client.notes; g.add(); const f = (g: string) => g\n!sendElsewhere(g);",
+        "const g = client.notes; g.add(); const f = (g: string) => g\n{sendElsewhere(g)}",
+        "const svc = client; const g = (svc ?? other)[name]; g[key]();",
+        "const g = client.notes; g.add(); const f = (g: string) => g\nsendElsewhere(g);",
+        "const g = client.notes; g.add(); { for (const g of items) log(g); sendElsewhere(g); }",
+        "const g = client.notes; g.add(); { for (const g of items) { log(g); } sendElsewhere(g); }",
+        "export let out; out = client.notes; void out.tag;",
+        "let a; const b = a = client.notes; a.add(); b.toString();",
+        "client.notes.valueOf().add();",
+        "const g = client.notes; export function Other() { g.valueOf().add(); }",
+        "const api = client; const { notes } = api; notes.add();",
+        "const { notes } = createHttpClient(); notes.add();",
+        "const api = client; api[name][key]();",
+        "const service = (client); const g = service.notes; dispatch(g);",
+        "const service = createHttpClient(); const other = service; other[name][key]();",
+        "const x = 1, { notes } = client; notes.add();",
+        "const { notes }: typeof client = client; notes.add();",
+        "let notes; ({ notes } = client); notes.add();",
+        "let g; sendElsewhere(0, g = client.notes, 0); g.add();",
+        "export const version = 1, g = client.notes; g.add();",
+        "const { notes: group } = client; group.add();",
+        "const g = client.notes; receive(g);",
+        "const g = client.notes; const value = g;",
+        "client[name][key]();",
+    ] {
+        check(hook, &format!("{ui} {extra}"), false, false);
+    }
+    for (before, after) in [
+        ("return gate;", "return { ok: true };"),
+        ("return gate;", "gate.ok = true; return gate;"),
+        ("function useRecallGate", "function unrelated"),
+        ("capabilities, id);", "capabilities, other);"),
+        ("===", "!=="),
+        ("snapshot.capabilities, id", "snapshot.capabilities, other"),
+    ] {
+        check(&hook.replace(before, after), ui, false, false);
+    }
+    check(
+        hook,
+        &format!("{ui} const send = client.notes.add; send();"),
+        true,
+        false,
+    );
+    for body in [
+        "const send = client.notes.add; send();",
+        "const notes = client.notes; const send = notes.add; send();",
+        "return client.notes.add;",
+    ] {
+        check(
+            hook,
+            &format!("{ui} function sibling() {{ {body} }}"),
+            true,
+            false,
+        );
+    }
+    check(
+        &hook.replace("skipToken }", "client.notes.list }"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        &hook.replace("notes.available", "notes.write"),
+        ui,
+        false,
+        true,
+    );
+    check(hook, &ui.replace("!gate.ok", "false"), true, false);
+    check(
+        hook,
+        &format!("{ui}\nfunction sibling() {{ client.notes.add(); }}"),
+        true,
+        false,
+    );
+    check(
+        &hook.replace("@tanstack/react-query", "./unknown"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        &hook.replace("return useQuery", "const skipToken = fn; return useQuery"),
+        ui,
+        false,
+        true,
+    );
+    check(
+        hook,
+        &ui.replace("</div>", "<button onClick={() => notes.add()} /></div>"),
+        true,
+        false,
+    );
+    check("", "", false, false);
+}
+
+fn assert_web_alias_rejected_beside_guarded_call(sibling: &str) {
+    let api = r#"export function createHttpClient() {
+        return {
+            notes: { add: () => fetch("/api/notes", { method: "POST" }) },
+            users: { add: () => fetch("/api/users", { method: "POST" }) },
+        };
+    }"#;
+    let ui = r#"import { createHttpClient } from "./lib/api/http-client";
+        const client = createHttpClient();
+        export function Page() {
+            const on = isCapabilityAvailable(caps, "notes.write");
+            return <div><button disabled={!on} onClick={() => client.notes.add()} /></div>;
+        }"#;
+    for (extra, expected) in [("", true), (sibling, false)] {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/Page.tsx".into(), format!("{ui}\n{extra}")),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        let guarded = inv.endpoint_is_guarded("web", "POST", "/api/notes", "notes.write");
+        let audit = inv.audit_endpoint("web", "POST", "/api/notes", "notes.write");
+        assert_eq!(
+            (guarded, audit.is_guarded()),
+            (expected, expected),
+            "{extra}: {audit:?}"
+        );
+    }
+}
+
+#[test]
+fn web_client_resolves_module_bindings_per_http_method() {
+    let api = r#"export function createHttpClient() {
+        return { notes: { list: () => fetch("/api/notes"), add: () => fetch("/api/notes", {method:"POST"}) } };
+    }"#;
+    let page = r#"export function Page() {
+        const read = isCapabilityAvailable(caps, "notes.available");
+        const write = isCapabilityAvailable(caps, "notes.write");
+        return <div><button disabled={!read} onClick={() => client.notes.list()} />
+            <button disabled={!write} onClick={() => client.notes.add()} /></div>;
+    }"#;
+    let mut failures = Vec::new();
+    for (source, get, post) in [
+        (
+            "let c = client; export const get = () => c ??= fallback;",
+            false,
+            false,
+        ),
+        (
+            "let c = client; export const get = () => { return c ??= fallback; };",
+            false,
+            false,
+        ),
+        (
+            "let c = client; const get = () => { c ??= fallback; };",
+            true,
+            true,
+        ),
+        (
+            "let c = client; const get = () => { return c; };",
+            false,
+            false,
+        ),
+        ("let c = client; const get = () => c;", false, false),
+        ("let c = client; const x = {c};", false, false),
+        (
+            "let c = client; const get = () => c.notes.add();",
+            true,
+            false,
+        ),
+        (
+            "const c = client; function get() { return c; }",
+            false,
+            false,
+        ),
+        ("const c = client; forward(c);", false, false),
+        ("const c = client; c[which].list();", false, false),
+        (
+            "let g = client.notes; g.list(); const get = () => g ??= fallback; get().add();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => g ??= fallback; get().list();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => { return g ??= fallback; }; get().list();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => { g ??= fallback; };",
+            true,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ||= fallback);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (log(), g &&= fallback);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ??= fallback, 0);",
+            true,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g = client.notes);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ??= fallback).add();",
+            true,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); function use(){return g;}",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = [g];",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = {g};",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = () => g;",
+            false,
+            false,
+        ),
+        ("const c = client; startRealtime(c);", false, false),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; start(c, queryClient);",
+            true,
+            true,
+        ),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; start(c.notes, queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; function other(start){ start(c); }",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const q = new QueryClient(); send(q);",
+            true,
+            true,
+        ),
+        (
+            "const c = client; const layout = <ClientProvider client={c} />;",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.list(); const get = () => {return g = client.notes;};",
+            false,
+            false,
+        ),
+        (
+            "import { QueryClient } from '@tanstack/react-query'; const queryClient = new QueryClient(); send(queryClient);",
+            true,
+            true,
+        ),
+        (
+            "import { QueryClient } from './other'; const queryClient = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        ("const c = client; if (c) c.notes.add();", true, false),
+        (
+            "const c = client; if (!c) log(); c.notes.list();",
+            false,
+            true,
+        ),
+        (
+            "const c = client; if (c !== undefined) c.notes.list();",
+            false,
+            true,
+        ),
+        (
+            "let g = client.notes; g.add(); const clear = () => (g = null);",
+            true,
+            false,
+        ),
+        (
+            "let g; const f = () => (g = client.notes); f().list();",
+            false,
+            false,
+        ),
+        (
+            "const c = client; const f = () => c && c.notes.add();",
+            true,
+            false,
+        ),
+        (
+            "const c = client; const f = () => c || fallback;",
+            false,
+            false,
+        ),
+        ("client ??= fallback;", true, true),
+        ("holder.api ??= fallback;", true, true),
+        ("(client ??= fallback).notes.add();", true, false),
+        ("(client.notes ??= fallback).add();", true, false),
+        ("(holder.api ??= fallback).notes.list();", false, true),
+        ("(holder.api ??= fallback).notes.add();", true, false),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const {queryClient = connect()} = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const {foo: {queryClient}} = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient as QC} from '@tanstack/react-query'; const anotherClient = new QC(); send(anotherClient);",
+            true,
+            true,
+        ),
+        (
+            "import {QueryClient as QC} from '@tanstack/react-query'; let queryClient = new QC(); queryClient = client; send(queryClient);",
+            false,
+            false,
+        ),
+        ("", true, true),
+        (
+            "const g = (initialize(), client).notes; g.list();",
+            false,
+            true,
+        ),
+        (
+            "const g = client.notes; g.add(); export function Other() { const obj = {render(){var g=1;}}; sendElsewhere(g); }",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); for (const g of items) if(ok) log(g); else log(g);",
+            true,
+            false,
+        ),
+        (
+            "const g = (ok ? client : other).notes; g.add();",
+            true,
+            false,
+        ),
+        (
+            "const g = (ok ? other : client).notes; g.list();",
+            false,
+            true,
+        ),
+        ("const g = (client, other).notes; g.add();", true, true),
+        (
+            "let g = client.notes; g.list(); (g ??= fallback).add();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); (g ||= fallback).list();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g ??= fallback; g.add();",
+            true,
+            false,
+        ),
+        (
+            "let c = client; const g = (c ??= fallback).notes; g.add();",
+            true,
+            false,
+        ),
+        (
+            "let c = client; (c ||= fallback).notes[key]();",
+            false,
+            false,
+        ),
+        ("globalThis.api = client;", false, false),
+        (
+            "class Holder { constructor(){this.api = client;} }",
+            false,
+            false,
+        ),
+        (
+            "class Holder { constructor(){this.api = ctx.client;} }",
+            false,
+            false,
+        ),
+        (
+            "holder.api = options.api; const g = holder.api.notes; g.add();",
+            false,
+            false,
+        ),
+        ("const g = ctx.api.notes; g.add();", true, false),
+        (
+            "holder.api = client; const {api:c} = holder; const g = c.notes; g.add();",
+            false,
+            false,
+        ),
+        ("const {api:c} = sdkClient; c.notes[key]();", false, false),
+        (
+            "let c; ({ client: c } = appClient); const g = c.notes; g.add();",
+            false,
+            false,
+        ),
+        ("const g = new HttpClient().notes; g.list();", false, true),
+        ("new HttpClient().notes[key]();", false, false),
+        ("let g; g ??= client.notes; g.add();", true, false),
+        ("let g; (g = client.notes).add();", true, false),
+        ("const g = (ctx?.client)?.notes; g.add();", true, false),
+        (
+            "const c = ctx.client; const g = c.notes; g[key]();",
+            false,
+            false,
+        ),
+        (
+            "const c = ctx.api; const g = c.notes; g.list();",
+            false,
+            true,
+        ),
+        ("const {users} = client; users.list();", true, true),
+        ("let u; ({users:u} = client); u.list();", true, true),
+        (
+            "const { [key]: group } = client; group.add();",
+            false,
+            false,
+        ),
+        (
+            "const { users, ...rest } = client; rest.notes.list();",
+            false,
+            false,
+        ),
+        (
+            "class Cache { constructor(opts) { this.api = opts?.api ?? {}; } }",
+            true,
+            true,
+        ),
+        ("const g = (init(), client.notes); g.add();", true, false),
+        (
+            "const g = client.notes; const obj = { f(g) { g.list(); } }; g.add();",
+            true,
+            false,
+        ),
+        (
+            "const g = client.notes; export { g }; g.add();",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; function other(){ g[key]() }",
+            false,
+            false,
+        ),
+    ] {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/Page.tsx".into(), format!("{page}\n{source}")),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        for (verb, cap, expected) in [
+            ("GET", "notes.available", get),
+            ("POST", "notes.write", post),
+        ] {
+            let fast = inv.endpoint_is_guarded("web", verb, "/api/notes", cap);
+            let full = inv
+                .audit_endpoint("web", verb, "/api/notes", cap)
+                .is_guarded();
+            if (fast, full) != (expected, expected) {
+                failures.push((source, verb, expected, fast, full));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn web_client_rejects_detached_method_after_group_reassignment() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "let g; g = client.notes; const send = g.add; g = client.users; send();",
+    );
+}
+
+#[test]
+fn web_client_rejects_typed_alias_in_multi_declarator() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "const first = client.notes, second: typeof first = first; const send = second.add; send();",
+    );
+}
+
+#[test]
+fn web_client_rejects_call_before_group_overwrite() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "let notes = client.notes; notes.add(); notes = client.users;",
+    );
+}
+
+#[test]
+fn web_client_rejects_outer_alias_after_callback_shadowing() {
+    assert_web_alias_rejected_beside_guarded_call(
+        "const notes = client.notes; const labels = items.map((item) => { const notes = item.title; return notes; }); export function Other() { notes.add(); }",
+    );
 }

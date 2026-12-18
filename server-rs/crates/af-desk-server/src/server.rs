@@ -3105,6 +3105,25 @@ async fn handle_http_request(
                     }
                     return Ok(ws_rejected_response(boxed_response(resp), is_head));
                 }
+                if resp
+                    .extensions()
+                    .get::<crate::auth::ReadonlyMobileDenial>()
+                    .is_some()
+                    && let Some(db) = state.db.as_ref()
+                    && let Some(parent) =
+                        crate::routes_batch3::subagent_stop::parent_id(&parts.method, &decoded_path)
+                {
+                    let scope = crate::approved_recall::recall_scope_for_bearer(
+                        crate::routes_batch2::SCOPE_MOBILE_READONLY,
+                        bearer_token(&parts),
+                        |token| state.batch2_state.verify_cds_token(token),
+                    );
+                    let denial = crate::routes_batch3::subagent_stop::reject(
+                        db, parent, scope, None, csp_host, skip_csp,
+                    )
+                    .await;
+                    return Ok(finalize_local_response(denial, is_head));
+                }
                 return Ok(finalize_local_response(resp, is_head));
             }
         }

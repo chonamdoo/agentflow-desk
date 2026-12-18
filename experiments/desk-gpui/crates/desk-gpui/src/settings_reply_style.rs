@@ -21,6 +21,12 @@ enum Action {
 }
 
 impl Editor {
+    fn available(&self, tab: SettingsTab, caps: Option<&Capabilities>) -> bool {
+        self.entered
+            && tab == SettingsTab::General
+            && desk_protocol::is_capability_available(caps, CapabilityId::PersonalAssistReplyStyle)
+    }
+
     pub(super) fn editable(&self) -> bool {
         !self.busy
             && !self.confirming_revoke
@@ -68,16 +74,19 @@ impl Editor {
 
 impl SettingsPane {
     fn personal_available(&self) -> bool {
-        self.personal.entered
-            && self.active_tab == SettingsTab::General
-            && self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
+        self.personal
+            .available(self.active_tab, self.capabilities.as_ref())
     }
 
-    pub(super) fn refresh_personal_style(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_personal_style(&mut self) {
         if self.active_field == Some(SettingsTextField::PersonalExample) {
             self.active_field = None;
         }
         self.personal.reset();
+    }
+
+    fn refresh_personal_style(&mut self, cx: &mut Context<Self>) {
+        self.reset_personal_style();
         if self.personal_available() {
             self.run_personal_action(Action::Load, cx);
         }
@@ -327,6 +336,35 @@ impl SettingsPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_style_requires_enabled_capability_while_general_tab_is_active() {
+        let mut editor = Editor::default();
+        let mut caps = Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: Default::default(),
+        };
+        let id = CapabilityId::PersonalAssistReplyStyle.id();
+        let tab = SettingsTab::General;
+        editor.entered = true;
+        assert!(!editor.available(tab, None));
+        assert!(!editor.available(tab, Some(&caps)));
+        caps.items.insert(
+            id.into(),
+            CapabilityState::Unavailable {
+                reason: desk_protocol::CapabilityUnavailableReason::Disabled,
+            },
+        );
+        assert!(!editor.available(tab, Some(&caps)));
+        caps.items.insert(id.into(), CapabilityState::Available);
+        assert!(editor.available(tab, Some(&caps)));
+        assert!(!editor.available(SettingsTab::Models, Some(&caps)));
+        caps.schema += 1;
+        assert!(!editor.available(tab, Some(&caps)));
+        caps.schema = desk_protocol::CAPABILITIES_SCHEMA;
+        editor.entered = false;
+        assert!(!editor.available(tab, Some(&caps)));
+    }
 
     #[test]
     fn saved_confirmation_does_not_cross_client_or_connection_cycles() {

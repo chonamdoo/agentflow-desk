@@ -14,6 +14,7 @@ import {
 import {
   onlineManager,
   type QueryClient,
+  skipToken,
   useInfiniteQuery,
   useQueries,
   useQuery,
@@ -109,17 +110,21 @@ export interface RecallSendCheck {
   memoryState: "ready" | "loading" | "error";
 }
 
+export function recallSendBlock(check: RecallSendCheck): RecallBlockReason | null {
+  if (check.excludes.length > 0 && check.memoryGate.ok) {
+    if (check.memoryState === "loading") return "checking";
+    if (check.memoryState === "error") return "request_failed";
+  }
+  return check.refs.length > 0 && !check.quoteGate.ok ? check.quoteGate.reason : null;
+}
+
 export async function verifyRecallForSend(
   client: CodeDenClient,
   queryClient: QueryClient,
   check: RecallSendCheck,
 ): Promise<RecallBlockReason | null> {
-  if (check.excludes.length > 0 && check.memoryGate.ok) {
-    if (check.memoryState === "loading") return "checking";
-    if (check.memoryState === "error") return "request_failed";
-  }
-  if (check.refs.length === 0) return null;
-  if (!check.quoteGate.ok) return check.quoteGate.reason;
+  const blocked = recallSendBlock(check);
+  if (blocked || check.refs.length === 0) return blocked;
   const recall = client.recall;
   if (!recall) return "old_server";
   if (!onlineManager.isOnline() || useConnectionStore.getState().disconnected) return "offline";
@@ -247,20 +252,24 @@ export function useOwnerSearchPages(q: string, filters: OwnerSearchFilters, enab
   };
 }
 
-export function useOwnerSource(sessionId: string, itemId: string, enabled: boolean) {
+export function useOwnerSource(sessionId: string, itemId: string) {
   const client = useClient();
-  const on = enabled && client.recall !== undefined;
-  return useQuery({
+  const quoteGate = useRecallGate("sessions.conversation_quote");
+  const on = quoteGate.ok && client.recall !== undefined;
+  const source = useQuery({
     queryKey: ["recall", "source", sessionId, itemId],
-    queryFn: () => {
-      if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
-      return client.recall.source(sessionId, itemId);
-    },
+    queryFn: on
+      ? () => {
+          if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
+          return client.recall.source(sessionId, itemId);
+        }
+      : skipToken,
     enabled: on,
     gcTime: 0,
     staleTime: 0,
     retry: false,
   });
+  return { quoteGate, source };
 }
 
 export type QuoteCheck =
@@ -268,16 +277,19 @@ export type QuoteCheck =
   | { ref: QuoteRef; state: "ok"; source: OwnerItemSource }
   | { ref: QuoteRef; state: "blocked"; reason: RecallBlockReason };
 
-export function useQuoteChecks(refs: readonly QuoteRef[], gate: RecallGate): QuoteCheck[] {
+export function useQuoteChecks(refs: readonly QuoteRef[]): QuoteCheck[] {
   const client = useClient();
+  const gate = useRecallGate("sessions.conversation_quote");
   const on = gate.ok && client.recall !== undefined;
   const results = useQueries({
     queries: refs.map((ref) => ({
       queryKey: ["recall", "source", ref.sessionId, ref.itemId],
-      queryFn: () => {
-        if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
-        return client.recall.source(ref.sessionId, ref.itemId);
-      },
+      queryFn: on
+        ? () => {
+            if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
+            return client.recall.source(ref.sessionId, ref.itemId);
+          }
+        : skipToken,
       enabled: on,
       gcTime: 0,
       staleTime: 0,
@@ -296,20 +308,24 @@ export function useQuoteChecks(refs: readonly QuoteRef[], gate: RecallGate): Quo
   });
 }
 
-export function useRecallMemories(projectId: string | undefined, enabled: boolean) {
+export function useRecallMemories(projectId?: string) {
   const client = useClient();
-  const on = enabled && client.recall !== undefined;
-  return useQuery({
+  const gate = useRecallGate("sessions.approved_recall");
+  const on = gate.ok && client.recall !== undefined;
+  const memories = useQuery({
     queryKey: ["recall", "memories", projectId ?? null],
-    queryFn: () => {
-      if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
-      return client.recall.listMemories(projectId ? { projectId } : {});
-    },
+    queryFn: on
+      ? () => {
+          if (!client.recall) throw new ApiRequestError(404, "not_found", "recall unsupported");
+          return client.recall.listMemories(projectId ? { projectId } : {});
+        }
+      : skipToken,
     enabled: on,
     gcTime: 0,
     staleTime: 0,
     retry: false,
   });
+  return { gate, memories };
 }
 
 export interface RecallCopy {

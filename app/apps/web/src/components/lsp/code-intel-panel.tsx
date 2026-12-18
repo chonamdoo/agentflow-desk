@@ -1,5 +1,4 @@
 import {
-  type Capabilities,
   capabilityState,
   LSP_QUERY_BODY_LIMIT_BYTES,
   type LspDiagnostic,
@@ -104,14 +103,6 @@ function displayColumn(content: string | null, line: number, byteColumn: number)
 
 function lineColumnText(line: number, column: number | null): string {
   return column === null ? `${line}행` : `${line}행 ${column}열`;
-}
-
-function capabilityFailure(capabilities: Capabilities | undefined): LspFailure | null {
-  if (!capabilities) return { kind: "unsupported_server" };
-  const state = capabilityState(capabilities, "lsp.manager");
-  if (state.state === "available") return null;
-  if (state.reason === "not_built") return { kind: "unsupported_server" };
-  return { kind: "disabled", code: "capability_unavailable", fallback: null };
 }
 
 const ERROR_TEXT: Readonly<Record<string, string>> = {
@@ -240,7 +231,7 @@ export function CodeIntelPanel({
   const theme = useResolvedTheme();
   const queryClient = useQueryClient();
   const snapshot = useSnapshot();
-  const gated = snapshot.isPending ? undefined : capabilityFailure(snapshot.data?.capabilities);
+  const capability = capabilityState(snapshot.data?.capabilities, "lsp.manager");
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<Tab>("diagnostics");
   const [checking, setChecking] = useState(false);
@@ -264,7 +255,7 @@ export function CodeIntelPanel({
   const statusQuery = useQuery({
     queryKey: LSP_STATUS_KEY,
     queryFn: ({ signal }) => fetchLspStatus(signal),
-    enabled: open && gated === null && language !== null,
+    enabled: open && capability.state === "available" && language !== null,
     staleTime: 30_000,
     retry: false,
   });
@@ -309,9 +300,8 @@ export function CodeIntelPanel({
 
   const server =
     status?.kind === "ready" ? status.data.servers.find((s) => s.language === language) : undefined;
-  const statusFailure: LspFailure | null = gated
-    ? gated
-    : status && status.kind !== "ready"
+  const statusFailure: LspFailure | null =
+    status && status.kind !== "ready"
       ? status
       : status?.kind === "ready" && (!status.data.enabled || status.data.policyDisabled)
         ? { kind: "disabled", code: "lsp_disabled", fallback: null }
@@ -417,7 +407,17 @@ export function CodeIntelPanel({
           id={regionId}
           className="max-h-[45dvh] min-w-0 space-y-[var(--s2u)] overflow-auto px-3 pb-[var(--s2u)] scroll-thin"
         >
-          {status === null && !gated ? (
+          {capability.state !== "available" ? (
+            <p role="status" className="text-[var(--fg2,var(--foreground))]">
+              {snapshot.isPending
+                ? "상태 확인 중…"
+                : failureText(
+                    capability.reason === "not_built"
+                      ? { kind: "unsupported_server" }
+                      : { kind: "disabled", code: "capability_unavailable", fallback: null },
+                  )}
+            </p>
+          ) : status === null ? (
             <p role="status" className="text-[var(--fg3,var(--muted-foreground))]">
               상태 확인 중…
             </p>

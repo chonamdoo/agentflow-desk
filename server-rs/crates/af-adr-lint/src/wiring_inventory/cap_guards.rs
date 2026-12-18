@@ -248,18 +248,30 @@ pub fn verify_unavailable_ui_guards(
     ClientGuardInventory::from_sources(files)?.verify_guarded(client, method, path, cap_id)
 }
 
+enum PathQuery<'a> {
+    Collect(&'a mut Vec<(EntryPointCall, Vec<Claim>)>),
+    AllGuarded(&'a str),
+}
+
 struct Walk<'a> {
     callers: &'a BTreeMap<(&'a str, &'a str), Vec<Edge<'a>>>,
     terminals: &'a BTreeSet<FnKey>,
     req: (&'a str, &'a str, &'a str),
     visited: BTreeSet<(&'a str, &'a str)>,
-    out: Vec<(EntryPointCall, Vec<Claim>)>,
+    query: PathQuery<'a>,
 }
 
 impl<'a> Walk<'a> {
-    fn step(&mut self, file: &'a str, sym: &'a str, line: usize, acc: Vec<Claim>) {
+    fn step(&mut self, file: &'a str, sym: &'a str, line: usize, acc: Vec<Claim>) -> bool {
+        if let PathQuery::AllGuarded(cap_id) = &self.query
+            && acc
+                .iter()
+                .any(|(cap, behavior)| behavior.is_some() && cap.matches(cap_id))
+        {
+            return true;
+        }
         if !self.visited.insert((file, sym)) {
-            return;
+            return true;
         }
         let gpui = self.req.0 == "gpui";
         let (mut seen, mut stepped) = (BTreeSet::new(), false);
@@ -274,16 +286,21 @@ impl<'a> Walk<'a> {
                 .map(|s| ("", s));
             for k in [Some(k1), k2].into_iter().flatten() {
                 for &(cf, cs, site) in self.callers.get(&k).into_iter().flatten() {
-                    if seen.insert((cf, cs, site.0)) && !self.visited.contains(&(cf, cs)) {
+                    if seen.insert((cf, cs, site.0, &site.2)) && !self.visited.contains(&(cf, cs)) {
                         stepped = true;
                         let mut next = acc.clone();
                         next.extend(site.2.iter().cloned());
-                        self.step(cf, cs, site.0, next);
+                        if !self.step(cf, cs, site.0, next) {
+                            return false;
+                        }
                     }
                 }
             }
         }
         if !stepped {
+            let PathQuery::Collect(out) = &mut self.query else {
+                return false;
+            };
             let ep = EntryPointCall {
                 client: self.req.0.into(),
                 source_file: file.into(),
@@ -292,9 +309,10 @@ impl<'a> Walk<'a> {
                 path: self.req.2.into(),
                 line,
             };
-            self.out.push((ep, acc));
+            out.push((ep, acc));
         }
         self.visited.remove(&(file, sym));
+        true
     }
 }
 
@@ -440,10 +458,26 @@ impl ClientGuardInventory {
         method: &str,
         path: &str,
     ) -> Vec<(EntryPointCall, Vec<Claim>)> {
+        let mut out = vec![];
+        self.walk_paths(client, method, path, PathQuery::Collect(&mut out));
+        out
+    }
+
+    pub fn endpoint_is_guarded(
+        &self,
+        client: &str,
+        method: &str,
+        path: &str,
+        cap_id: &str,
+    ) -> bool {
+        self.walk_paths(client, method, path, PathQuery::AllGuarded(cap_id))
+    }
+
+    fn walk_paths(&self, client: &str, method: &str, path: &str, query: PathQuery<'_>) -> bool {
         let src_fns = match client {
             "gpui" => &self.rust_fns,
             "web" => &self.web_fns,
-            _ => return vec![],
+            _ => return false,
         };
         let mut callers: BTreeMap<(&str, &str), Vec<Edge<'_>>> = BTreeMap::new();
         let mut roots = vec![];
@@ -472,12 +506,12 @@ impl ClientGuardInventory {
             terminals: &self.rust_terminals,
             req: (client, method, path),
             visited: BTreeSet::new(),
-            out: vec![],
+            query,
         };
-        for (f, sym, site) in roots {
-            w.step(f, sym, site.0, site.2.clone());
-        }
-        w.out
+        !roots.is_empty()
+            && roots
+                .into_iter()
+                .all(|(f, sym, site)| w.step(f, sym, site.0, site.2.clone()))
     }
 }
 
@@ -598,6 +632,18 @@ fn sig_is_ui(sig: &syn::Signature, is_render: bool) -> bool {
     let syn::ReturnType::Type(_, ty) = &sig.output else {
         return false;
     };
+    if let syn::Type::Path(tp) = ty.as_ref()
+        && let Some(segment) = tp.path.segments.last()
+        && segment.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && args.args.len() == 1
+        && let Some(syn::GenericArgument::Type(syn::Type::Path(inner))) = args.args.first()
+    {
+        return matches!(
+            last_ident(&inner.path).as_deref(),
+            Some("AnyElement" | "Div" | "Stateful")
+        );
+    }
     let out = match ty.as_ref() {
         syn::Type::Path(tp) => last_ident(&tp.path).unwrap_or_default(),
         syn::Type::ImplTrait(it) => it
@@ -656,7 +702,15 @@ impl RsFileV<'_> {
             impl_ty: ty.map(Into::into),
             prefix: pfx,
             fields: &self.fields,
-            scopes: vec![BTreeMap::new()],
+            scopes: vec![
+                sig.inputs
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        syn::FnArg::Typed(arg) => extract_pat_ident(&arg.pat).map(|id| (id, None)),
+                        syn::FnArg::Receiver(_) => None,
+                    })
+                    .collect(),
+            ],
             local_handlers: BTreeSet::new(),
             extra_fns: vec![],
         };
@@ -1014,7 +1068,11 @@ impl<'ast> Visit<'ast> for RsFnV<'_> {
                 && self.local_handlers.contains(&id.to_string())
             {
                 self.emit_rust(sp.line, format!("{}#{id}", self.cur_sym), false);
-            } else {
+            } else if !ep.path.get_ident().is_some_and(|id| {
+                self.scopes
+                    .first()
+                    .is_some_and(|args| args.contains_key(&id.to_string()))
+            }) {
                 let q = self.qualify(&path_str(&ep.path));
                 self.emit_rust(sp.line, q, true);
             }

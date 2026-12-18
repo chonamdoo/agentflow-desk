@@ -22,13 +22,11 @@ import { useI18n } from "@/lib/i18n";
 import { useProject, useSession } from "@/lib/queries";
 import {
   getRecallCopy,
-  MEMORY_CAPABILITY,
   type OwnerSearchFilters,
   QUOTE_CAPABILITY,
   type QuoteCheck,
   type RecallBlockReason,
   type RecallCopy,
-  type RecallGate,
   recallErrorReason,
   sameMemoryRevision,
   useOwnerSearchPages,
@@ -89,16 +87,9 @@ function SourceText({ text, testId }: { text: string; testId: string }) {
   );
 }
 
-function RememberAction({
-  source,
-  memoryGate,
-  copy,
-}: {
-  source: OwnerItemSource;
-  memoryGate: RecallGate;
-  copy: RecallCopy;
-}) {
+function RememberAction({ source, copy }: { source: OwnerItemSource; copy: RecallCopy }) {
   const client = useClient();
+  const memoryGate = useRecallGate("sessions.approved_recall");
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -161,10 +152,8 @@ function RememberAction({
 }
 
 function OwnerSourcePanel({ hit, copy }: { hit: OwnerTranscriptSearchHit; copy: RecallCopy }) {
-  const quoteGate = useRecallGate(QUOTE_CAPABILITY);
-  const memoryGate = useRecallGate(MEMORY_CAPABILITY);
   const navigate = useNavigate();
-  const source = useOwnerSource(hit.sessionId, hit.itemId, quoteGate.ok);
+  const { quoteGate, source } = useOwnerSource(hit.sessionId, hit.itemId);
   if (!quoteGate.ok)
     return <Reason reason={quoteGate.reason} testId="recall-source-reason" copy={copy} />;
   if (source.isError) {
@@ -217,7 +206,7 @@ function OwnerSourcePanel({ hit, copy }: { hit: OwnerTranscriptSearchHit; copy: 
             <Reason reason="cross_scope_recall_forbidden" testId="recall-quote-scope" copy={copy} />
           )}
         </div>
-        <RememberAction source={data} memoryGate={memoryGate} copy={copy} />
+        <RememberAction source={data} copy={copy} />
       </div>
     </div>
   );
@@ -403,8 +392,7 @@ export function QuoteDraftBanner({
 }
 
 function MemoryText({ memory, copy }: { memory: RecallMemory; copy: RecallCopy }) {
-  const quoteGate = useRecallGate(QUOTE_CAPABILITY);
-  const source = useOwnerSource(memory.sourceSessionId, memory.sourceItemId, quoteGate.ok);
+  const { quoteGate, source } = useOwnerSource(memory.sourceSessionId, memory.sourceItemId);
   if (!quoteGate.ok) {
     return <Reason reason={quoteGate.reason} testId="recall-memory-source-reason" copy={copy} />;
   }
@@ -435,8 +423,7 @@ export function NextChatMemories({
   busy: boolean;
 }) {
   const copy = useCopy();
-  const gate = useRecallGate(MEMORY_CAPABILITY);
-  const memories = useRecallMemories(projectId, gate.ok);
+  const { gate, memories } = useRecallMemories(projectId);
   if (!gate.ok) {
     return (
       <div className="mt-[var(--s3u)] w-full text-left" data-testid="recall-memory-panel">
@@ -528,16 +515,15 @@ export function NextChatMemories({
 
 function SettingsMemoryRow({
   memory,
-  gate,
   copy,
   onRevoked,
 }: {
   memory: RecallMemory;
-  gate: RecallGate;
   copy: RecallCopy;
   onRevoked: (memory: RecallMemory) => void;
 }) {
   const client = useClient();
+  const gate = useRecallGate("sessions.approved_recall");
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<RecallBlockReason | null>(null);
@@ -571,7 +557,12 @@ function SettingsMemoryRow({
           <span className="font-mono text-3xs text-muted-foreground">{memory.statusReason}</span>
         )}
         <span className="ml-auto flex flex-wrap gap-2">
-          <Button variant="ghost" size="sm" onClick={() => setShowSource((v) => !v)}>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={!gate.ok}
+            onClick={() => setShowSource((v) => !v)}
+          >
             {showSource ? copy.hideSource : copy.showSource}
           </Button>
           {memory.status === "active" && !confirming && (
@@ -607,7 +598,7 @@ function SettingsMemoryRow({
           )}
         </span>
       </div>
-      {showSource && <MemoryText memory={memory} copy={copy} />}
+      {showSource && gate.ok && <MemoryText memory={memory} copy={copy} />}
       {failure && <Reason reason={failure} testId="recall-settings-failure" copy={copy} />}
     </div>
   );
@@ -615,9 +606,9 @@ function SettingsMemoryRow({
 
 export function RecallMemorySettings() {
   const copy = useCopy();
-  const gate = useRecallGate(MEMORY_CAPABILITY);
   const queryClient = useQueryClient();
-  const memories = useRecallMemories(undefined, gate.ok);
+  const { gate, memories } = useRecallMemories();
+  const visible = gate.ok || gate.reason === "offline" ? memories.data : undefined;
   const onRevoked = (next: RecallMemory) => {
     queryClient.setQueryData(
       ["recall", "memories", null],
@@ -639,7 +630,7 @@ export function RecallMemorySettings() {
           <Reason reason={gate.reason} testId="recall-settings-unavailable" copy={copy} />
         </div>
       )}
-      {memories.isError && (
+      {gate.ok && memories.isError && (
         <div className="px-[var(--s4u)] py-[var(--s3u)]">
           <Reason
             reason={recallErrorReason(memories.error)}
@@ -648,16 +639,15 @@ export function RecallMemorySettings() {
           />
         </div>
       )}
-      {memories.data?.items.length === 0 && (
+      {visible?.items.length === 0 && (
         <p className="px-[var(--s4u)] py-[var(--s3u)] text-xs text-muted-foreground">
           {copy.settingsEmpty}
         </p>
       )}
-      {memories.data?.items.map((memory) => (
+      {visible?.items.map((memory) => (
         <SettingsMemoryRow
           key={memory.memoryId}
           memory={memory}
-          gate={gate}
           copy={copy}
           onRevoked={onRevoked}
         />
