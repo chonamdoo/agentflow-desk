@@ -203,7 +203,10 @@ impl<'s> Walk<'_, 's> {
         };
         let decl = self.semantic.nodes().kind(scope.symbol_declaration(symbol));
         let ctor = match decl {
-            AstKind::VariableDeclarator(var) if !scope.symbol_is_mutated(symbol) => {
+            AstKind::VariableDeclarator(var)
+                if matches!(&var.id, BindingPattern::BindingIdentifier(binding) if binding.symbol_id.get() == Some(symbol))
+                    && !scope.symbol_is_mutated(symbol) =>
+            {
                 let Some(Expression::NewExpression(new)) = &var.init else {
                     return false;
                 };

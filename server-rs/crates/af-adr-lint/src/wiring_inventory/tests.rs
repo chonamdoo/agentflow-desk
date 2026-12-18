@@ -2408,6 +2408,26 @@ fn web_client_resolves_module_bindings_per_http_method() {
         ("(client.notes ??= fallback).add();", true, false),
         ("(holder.api ??= fallback).notes.list();", false, true),
         ("(holder.api ??= fallback).notes.add();", true, false),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const {queryClient = connect()} = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const {foo: {queryClient}} = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient as QC} from '@tanstack/react-query'; const anotherClient = new QC(); send(anotherClient);",
+            true,
+            true,
+        ),
+        (
+            "import {QueryClient as QC} from '@tanstack/react-query'; let queryClient = new QC(); queryClient = client; send(queryClient);",
+            false,
+            false,
+        ),
         ("", true, true),
         (
             "const g = (initialize(), client).notes; g.list();",
