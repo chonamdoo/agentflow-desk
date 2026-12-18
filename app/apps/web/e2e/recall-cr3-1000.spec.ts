@@ -30,10 +30,10 @@ async function ok<T>(server: E2eServer, page: Page, method: string, path: string
   return res.json as T;
 }
 
-function setFlags(server: E2eServer, quote: boolean) {
+function setFlags(server: E2eServer, quote: boolean, approvedRecall = false) {
   writeFileSync(
     join(server.home, "settings.json"),
-    JSON.stringify({ sessions: { conversationQuote: quote, approvedRecall: true } }),
+    JSON.stringify({ sessions: { conversationQuote: quote, approvedRecall } }),
   );
 }
 
@@ -344,4 +344,61 @@ test("after a restart the same original is found byte for byte, and turning quot
   expect(off.status).toBe(503);
   expect(JSON.stringify(off.json)).not.toContain("CR3-원문");
   await page.close();
+});
+
+test("owner approval survives restart and a second browser can revoke the memory", async ({
+  browser,
+}) => {
+  setFlags(server, true, true);
+  await server.restart();
+  const owner = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await openOwnerSearch(owner, "CR3-원문");
+  const hit = owner.locator('[data-testid^="recall-owner-hit-"]').first();
+  await hit.getByRole("button", { name: /^(Check original|원문 확인)$/ }).click();
+  await owner
+    .getByRole("button", { name: /^(Use in next chats too|다음 대화에서도 사용)$/ })
+    .click();
+  const dialog = owner.getByTestId("recall-remember-confirm");
+  await expect(dialog.getByTestId("recall-remember-exact")).toHaveText(INSTRUCTION);
+  const approval = owner.waitForResponse(
+    (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/recall/memories",
+  );
+  await dialog.getByRole("button", { name: /^(Approve|승인)$/ }).click();
+  const response = await approval;
+  expect(response.status()).toBe(201);
+  const id = (await response.json()).memory.memoryId;
+  expect(id).toBeTruthy();
+  await owner.close();
+  await server.restart();
+  const fresh = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await fresh.goto(server.launchUrl);
+  const open = () => fresh.goto(`${server.url}/projects/${projectId}/new`);
+  await open();
+  const panel = fresh.getByTestId("recall-memory-panel");
+  await expect(panel.getByTestId(`recall-memory-${id}`)).toContainText(INSTRUCTION);
+  await capture(fresh, "wide-8-approved-memory");
+  const phone = await browser.newPage({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  await phone.goto(server.launchUrl);
+  await phone.goto(`${server.url}/settings/memory`);
+  const row = phone.getByTestId(`recall-settings-memory-${id}`);
+  await row.getByRole("button", { name: /^(Revoke|철회)$/ }).tap();
+  await capture(phone, "touch-9-revoke");
+  const revocation = phone.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname === `/api/recall/memories/${id}/revoke`,
+  );
+  await row.getByRole("button", { name: /^(Confirm revoke|철회 확인)$/ }).tap();
+  expect((await revocation).status()).toBe(200);
+  await open();
+  await expect(panel).toContainText(/No memory will be added|들어갈 기억이 없습니다/);
+  await expect(panel).not.toContainText(INSTRUCTION);
+  await expect(panel.getByTestId(`recall-memory-${id}`)).toHaveCount(0);
+  await capture(fresh, "wide-10-revoked-memory");
+  await phone.close();
+  await fresh.close();
 });

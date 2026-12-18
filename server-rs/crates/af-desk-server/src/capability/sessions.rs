@@ -138,6 +138,9 @@ mod tests {
         assert_eq!(approved_recall_state_from(Some(&on)), State::Available);
         let disabled = State::Unavailable(Reason::Disabled);
         assert_eq!(approved_recall_state_from(None), disabled);
+        for settings in [serde_json::json!({}), serde_json::json!({"sessions": {}})] {
+            assert_eq!(approved_recall_state_from(Some(&settings)), disabled);
+        }
         for value in [
             serde_json::json!(false),
             serde_json::json!("true"),

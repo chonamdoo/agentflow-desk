@@ -558,8 +558,13 @@ async fn cr1_default_fail_closed_and_cr2_explicit_opt_in() {
         "contentRevision": source["contentRevision"],
         "contentSha256": source["contentSha256"]
     });
-    let (st, approved, _) =
-        http_req(port, Method::POST, "/api/recall/memories", Some(approval)).await;
+    let (st, approved, _) = http_req(
+        port,
+        Method::POST,
+        "/api/recall/memories",
+        Some(approval.clone()),
+    )
+    .await;
     assert_eq!(st, StatusCode::CREATED, "{approved}");
     let id = approved["memory"]["memoryId"].as_str().expect("memory id");
     let list = format!("/api/recall/memories?projectId={proj_id}");
@@ -576,6 +581,15 @@ async fn cr1_default_fail_closed_and_cr2_explicit_opt_in() {
         ],
     );
     let server = spawn_test_server_on_port(&root, port, Some(cli_path)).await;
+    let (st, _, _) = http_req_with_token(
+        port,
+        readonly,
+        Method::POST,
+        "/api/recall/memories",
+        Some(approval),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     let (st, _, _) =
         http_req_with_token(port, readonly, Method::POST, &revoke, Some(json!({}))).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
