@@ -11,6 +11,7 @@ import { startE2eServer } from "./support/server";
 type Server = Awaited<ReturnType<typeof startE2eServer>>;
 
 const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
+const botLinks = (page: Page) => page.locator('a[href^="/bots/"]');
 
 async function pairDevice(
   browser: Browser,
@@ -74,6 +75,7 @@ test("a revoked device locks on its own while another device keeps working", asy
   try {
     const lost = await pairDevice(browser, request, server, "Lost", contexts);
     const kept = await pairDevice(browser, request, server, "Kept", contexts);
+    await expect(botLinks(lost.page)).not.toHaveCount(0);
     await composer(lost.page).fill("unsent text");
     const checks: number[] = [];
     let handshakes = 0;
@@ -86,6 +88,7 @@ test("a revoked device locks on its own while another device keeps working", asy
     await lost.revoke();
     await expect(locked(lost.page)).toBeVisible({ timeout: 10_000 });
     await expect(composer(lost.page)).toHaveCount(0);
+    await expect(botLinks(lost.page)).toHaveCount(0);
     const handshakesAtLock = handshakes;
     expect(handshakesAtLock).toBeGreaterThan(0);
     await lost.page.waitForTimeout(5_000);
