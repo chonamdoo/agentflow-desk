@@ -1787,9 +1787,20 @@ struct SwiftLspTestServer {
 impl SwiftLspTestServer {
     fn start() -> Self {
         let root = std::env::temp_dir().join(format!("af-swift-lsp-e2e-{}", uuid::Uuid::new_v4()));
-        for dir in ["data", "lock", "home", "bin", "pkg/Sources/Demo"] {
+        for dir in [
+            "data/lsp-cache/swift-stale-orphan/scratch",
+            "lock",
+            "home",
+            "bin",
+            "pkg/Sources/Demo",
+        ] {
             fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
         }
+        fs::write(
+            root.join("data/lsp-cache/swift-stale-orphan/scratch/stale.txt"),
+            "orphan\n",
+        )
+        .expect("write stale orphan");
         fs::write(
             root.join("data/settings.json"),
             serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
@@ -1899,6 +1910,13 @@ async fn swift_lsp_queries_isolate_scratch_path_and_leave_zero_files_in_worktree
     use std::os::unix::fs::PermissionsExt;
 
     let server = SwiftLspTestServer::start();
+    assert!(
+        !server
+            .root
+            .join("data/lsp-cache/swift-stale-orphan")
+            .exists(),
+        "stale lsp-cache orphan must be swept on startup"
+    );
     let worktree = server.root.join("pkg");
     let before = snapshot_tree(&worktree);
     let worktree_str = worktree.display().to_string();
@@ -1997,6 +2015,70 @@ async fn swift_lsp_queries_isolate_scratch_path_and_leave_zero_files_in_worktree
         & 0o777;
     assert_eq!(mode, 0o700);
     let cache_dir = scratch_path.parent().expect("cache dir").to_path_buf();
+    let (_, status_before_crash) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    let first_pid = status_before_crash["instances"][0]["pid"]
+        .as_u64()
+        .expect("first swift lsp pid");
+    let kill_status = Command::new("/bin/kill")
+        .args(["-9", &first_pid.to_string()])
+        .status()
+        .expect("kill crashed swift lsp");
+    assert!(kill_status.success(), "kill -9 first swift lsp");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let probe = Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", &first_pid.to_string()])
+            .output()
+            .expect("probe pid state");
+        let state = String::from_utf8_lossy(&probe.stdout);
+        let state = state.trim();
+        if !probe.status.success() || state.is_empty() || state.starts_with('Z') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (respawn_status, respawn_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "swift",
+                "worktreeRoot": worktree_str,
+                "operation": "definition",
+                "path": "Sources/Demo/Main.swift",
+                "line": 1,
+                "character": 12
+            })),
+        )
+        .await;
+    assert_eq!(respawn_status, StatusCode::OK, "respawn: {respawn_body}");
+    let (_, status_after_crash) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    let second_pid = status_after_crash["instances"][0]["pid"]
+        .as_u64()
+        .expect("second swift lsp pid");
+    let second_cache_dir = PathBuf::from(
+        status_after_crash["instances"][0]["cacheDir"]
+            .as_str()
+            .expect("second cacheDir"),
+    );
+    let second_scratch_path = second_cache_dir.join("scratch");
+    assert_ne!(second_pid, first_pid);
+    assert_ne!(second_cache_dir, cache_dir);
+    assert!(second_scratch_path.is_dir());
+
+    let reclaim_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while cache_dir.exists() && std::time::Instant::now() < reclaim_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !cache_dir.exists(),
+        "crashed instance cache dir must be reclaimed on replacement"
+    );
+    assert!(
+        second_scratch_path.is_dir(),
+        "replacement instance scratch dir must remain intact"
+    );
 
     let (shut_status, shut_body) = server
         .owner(
@@ -2007,7 +2089,13 @@ async fn swift_lsp_queries_isolate_scratch_path_and_leave_zero_files_in_worktree
         .await;
     assert_eq!(shut_status, StatusCode::OK, "shutdown: {shut_body}");
     assert_eq!(shut_body["stopped"], true);
-    assert!(!scratch_path.exists(), "scratch dir must be reclaimed");
-    assert!(!cache_dir.exists(), "isolated cache dir must be reclaimed");
+    assert!(
+        !second_scratch_path.exists(),
+        "scratch dir must be reclaimed"
+    );
+    assert!(
+        !second_cache_dir.exists(),
+        "isolated cache dir must be reclaimed"
+    );
     assert_eq!(before, snapshot_tree(&worktree));
 }

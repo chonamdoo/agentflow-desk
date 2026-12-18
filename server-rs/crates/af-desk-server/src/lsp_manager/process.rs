@@ -235,6 +235,7 @@ pub struct LspChildProcess {
     pid: u32,
     pgid: Option<u32>,
     cache_dir: PathBuf,
+    cache_cleanup: CacheDirCleanupGuard,
 }
 
 impl LspChildProcess {
@@ -246,7 +247,7 @@ impl LspChildProcess {
         language_tag: &str,
     ) -> Result<(Self, ChildStdin, ChildStdout), LspError> {
         let cache_dir = prepare_isolated_cache_dir(data_dir, language_tag, worktree_root.path())?;
-        let mut cache_cleanup = CacheDirCleanupGuard::new(cache_dir.clone());
+        let cache_cleanup = CacheDirCleanupGuard::new(cache_dir.clone());
         let tmp_dir = cache_dir.join("tmp");
         create_private_dir(&tmp_dir).map_err(|_| {
             LspError::new(
@@ -314,14 +315,13 @@ impl LspChildProcess {
                 "Language server stdout pipe unavailable",
             )
         })?;
-        cache_cleanup.disarm();
-
         Ok((
             Self {
                 child,
                 pid,
                 pgid,
                 cache_dir,
+                cache_cleanup,
             },
             stdin,
             stdout,
@@ -352,7 +352,10 @@ impl LspChildProcess {
             reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
             let _ = self.child.kill().await;
             let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
+        } else {
+            reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
         }
+        self.cache_cleanup.disarm();
         reclaim_isolated_cache_dir(self.cache_dir).await;
     }
 
@@ -360,6 +363,7 @@ impl LspChildProcess {
         reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
         let _ = self.child.kill().await;
         let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
+        self.cache_cleanup.disarm();
         reclaim_isolated_cache_dir(self.cache_dir).await;
     }
 }
@@ -380,8 +384,14 @@ impl CacheDirCleanupGuard {
 
 impl Drop for CacheDirCleanupGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir_all(path);
+        if let Some(path) = self.path.take()
+            && let Err(err) = fs::remove_dir_all(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "Failed to reclaim isolated LSP cache directory `{}` on drop: {err}",
+                path.display()
+            );
         }
     }
 }
@@ -390,9 +400,48 @@ async fn reclaim_isolated_cache_dir(cache_dir: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || match fs::remove_dir_all(&cache_dir) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {}
+        Err(err) => {
+            eprintln!(
+                "Failed to reclaim isolated LSP cache directory `{}`: {err}",
+                cache_dir.display()
+            );
+        }
     })
     .await;
+}
+
+pub(crate) fn sweep_stale_lsp_cache_dir(data_dir: &Path) {
+    let root = data_dir.join("lsp-cache");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            eprintln!(
+                "Failed to read stale LSP cache root `{}`: {err}",
+                root.display()
+            );
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let res = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(err) = res
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "Failed to sweep stale LSP cache entry `{}`: {err}",
+                path.display()
+            );
+        }
+    }
 }
 
 fn prepare_isolated_cache_dir(
@@ -696,5 +745,40 @@ mod tests {
             );
             assert!(!cache_dir.join("scratch").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_child_process_reclaims_cache_dir_and_startup_sweep_cleans_orphans() {
+        let tmp = ScopedTempDir::new("drop-and-sweep");
+        let data_dir = tmp.root.join("data");
+        let worktree = tmp.root.join("swift-pkg");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let root =
+            CanonicalWorktreeRoot::parse(&worktree.display().to_string()).expect("canonical root");
+        let script = write_arg_echo_script(&tmp.root);
+
+        let (child, stdin, stdout) =
+            LspChildProcess::spawn(&script, &[], &root, &data_dir, "swift").expect("spawn swift");
+        let cache_dir = child.cache_dir().to_path_buf();
+        let scratch_dir = cache_dir.join("scratch");
+        assert!(cache_dir.is_dir());
+        assert!(scratch_dir.is_dir());
+        drop(stdin);
+        drop(stdout);
+        drop(child);
+        assert!(!scratch_dir.exists());
+        assert!(!cache_dir.exists());
+
+        let orphan = data_dir.join("lsp-cache/swift-orphan-deadbeef/scratch");
+        fs::create_dir_all(&orphan).expect("mkdir orphan");
+        fs::write(orphan.join("stale.txt"), "stale").expect("write orphan file");
+        let orphan_root = data_dir.join("lsp-cache/swift-orphan-deadbeef");
+        assert!(orphan_root.is_dir());
+
+        sweep_stale_lsp_cache_dir(&data_dir);
+        assert!(!orphan_root.exists());
+        assert!(data_dir.is_dir());
     }
 }
