@@ -19962,6 +19962,56 @@ impl DeskApp {
             on_open_confirm,
         )
     }
+
+    fn shell_footer_layout(&self, viewport_width: f32, confirm_count: usize) -> ShellFooterLayout {
+        let mut meters = self.provider_accounts_state.status_bar_meters();
+        let rail_width = self.workspace_rail_width(viewport_width);
+        let models_open = self.center_mode == CenterMode::Settings
+            && !self.show_settings_index()
+            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
+        let subscriptions = if rail_width > 0. || models_open {
+            subscription_rail::groups(
+                &self.provider_accounts_state,
+                &mut meters,
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions_meta.get(id))
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+            )
+        } else {
+            Vec::new()
+        };
+        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
+        let footer_height = status_bar_height(
+            self.server_error.is_some()
+                || !self.surface_state.connection.connected
+                || self.connection_mode.is_remote()
+                || self.bots_estop
+                || self.surface_state.show_quarantine_banner()
+                || self.surface_state.show_boot_hold_banner()
+                || self.refreshing_usage,
+            confirm_count,
+            self.total_working_count(),
+            !meters.is_empty(),
+        );
+        ShellFooterLayout {
+            rail_width,
+            models_open,
+            meters,
+            subscriptions,
+            visible,
+            footer_height,
+        }
+    }
+}
+
+struct ShellFooterLayout {
+    rail_width: f32,
+    models_open: bool,
+    meters: Vec<StatusBarQuotaMeter>,
+    subscriptions: Vec<subscription_rail::Service>,
+    visible: usize,
+    footer_height: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21188,36 +21238,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(self.render_target_switcher_overlay(palette, cx));
         }
 
-        let mut meters = self.provider_accounts_state.status_bar_meters();
-        let rail_width = self.workspace_rail_width(viewport_width);
-        let models_open = self.center_mode == CenterMode::Settings
-            && !self.show_settings_index()
-            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
-        let subscriptions = if rail_width > 0. || models_open {
-            subscription_rail::groups(
-                &self.provider_accounts_state,
-                &mut meters,
-                self.active_session_id
-                    .as_ref()
-                    .and_then(|id| self.sessions_meta.get(id))
-                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
-            )
-        } else {
-            Vec::new()
-        };
-        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
-        let footer_height = status_bar_height(
-            self.server_error.is_some()
-                || !self.surface_state.connection.connected
-                || self.connection_mode.is_remote()
-                || self.bots_estop
-                || self.surface_state.show_quarantine_banner()
-                || self.surface_state.show_boot_hold_banner()
-                || self.refreshing_usage,
-            confirm_count,
-            self.total_working_count(),
-            !meters.is_empty(),
-        );
+        let ShellFooterLayout {
+            rail_width,
+            models_open,
+            meters,
+            subscriptions,
+            visible,
+            footer_height,
+        } = self.shell_footer_layout(viewport_width, confirm_count);
         if self.root_modal_open()
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || self
