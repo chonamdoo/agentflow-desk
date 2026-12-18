@@ -11,7 +11,7 @@ use super::{gallery_entries, rt, sv};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, DiffViewMode, InspectorTab};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
-const SOURCES: &[&str] = &["diff_pane.rs"];
+const SOURCES: &[&str] = &["diff_pane.rs", "diff_pane/code_analysis.rs"];
 const LONG_ERROR: &str = "https://git.internal.example.com/repos/agentflow/compare/main...agy/release-check diff 계산 중 시간 초과가 발생했습니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(DiffInspector, SOURCES;
