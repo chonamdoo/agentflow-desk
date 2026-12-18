@@ -181,7 +181,14 @@ const STREAM_PATH = "/ws";
 
 const refusedCount = (link: StreamLink) => Math.max(link.proxyRefused, link.offlineAttempts);
 
+function pruneClosed(link: StreamLink) {
+  for (const ws of link.live.keys()) {
+    if (ws.isClosed()) link.live.delete(ws);
+  }
+}
+
 function readyFromSeq(link: StreamLink, after: number): number | null {
+  pruneClosed(link);
   const sockets = [...link.live.values()];
   const socket = sockets[0];
   if (sockets.length !== 1 || socket === undefined) return null;
@@ -262,16 +269,18 @@ async function openScreen(
     if (SEND_URL.test(req.url())) sends.push(req.postData() ?? "");
     if (INTERRUPT_URL.test(req.url())) interrupts.push(req.url());
   });
-  await page.goto(proxy.rewriteUrl(server.launchUrl));
+  const sessionLaunchUrl = new URL(proxy.rewriteUrl(server.launchUrl));
+  sessionLaunchUrl.pathname = `/sessions/${sessionId}`;
   const opened = link.opened;
-  link.live.clear();
-  await page.goto(`${proxy.url}/sessions/${sessionId}`);
+  await page.goto(sessionLaunchUrl.toString());
+  await expect(page).toHaveURL(`${proxy.url}/sessions/${sessionId}`);
   await expect.poll(() => readyFromSeq(link, opened), { timeout: 30_000 }).not.toBeNull();
   return { context, page, proxy, link, sends, interrupts };
 }
 
 async function dropStream(screen: Screen) {
   const { link, proxy } = screen;
+  pruneClosed(link);
   expect(link.live.size).toBe(1);
   const refused = refusedCount(link);
   link.offline = true;
