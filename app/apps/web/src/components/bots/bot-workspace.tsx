@@ -133,6 +133,7 @@ import { useBotChatProgress } from "./bot-chat-progress";
 import {
   compareBotChatMessages,
   formatBotChatTimestamp,
+  isBotChatRowTerminal,
   resolveBotChatPhaseMeta,
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
@@ -1819,6 +1820,9 @@ export function BotWorkspace({
   }, [botMessages]);
 
   const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+  const lastFinishedAnswerId = chronologicalMessages.findLast(
+    (message) => message.role === "assistant" && isBotChatRowTerminal(message),
+  )?.messageId;
 
   const liveBotProgress = useBotChatProgress(
     activeBot?.botId ?? null,
@@ -4642,7 +4646,7 @@ export function BotWorkspace({
                     <ComposerContext
                       key={activeBot.botId}
                       usageSessionId={`bot:${activeBot.botId}`}
-                      refreshKey={`${chronologicalMessages.at(-1)?.messageId}:${runBusy}:${streamingMessageId}`}
+                      refreshKey={lastFinishedAnswerId ?? ""}
                     />
                   )}
                   {(Boolean(streamingChatMessage) || runBusy) &&
