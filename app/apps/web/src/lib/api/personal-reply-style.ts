@@ -1,6 +1,8 @@
 import {
   type NetworkStatus,
   PersonalAssistContext,
+  PersonalDraftStyleError,
+  type PersonalDraftStyleErrorCode,
   PersonalReplyStyle,
   PersonalStyleAccess,
   PersonalStyleAdded,
@@ -22,9 +24,27 @@ export type PersonalStyleChange =
 export class StyleChangeRejected extends Error {}
 export class StyleSessionEnded extends Error {}
 export class StyleUnavailable extends Error {}
+export class StyleApplyRefused extends Error {
+  constructor(readonly code: PersonalDraftStyleErrorCode) {
+    super(code);
+  }
+}
 class DeviceMissing extends StyleSessionEnded {}
 
-async function openPersonalContext(signal: AbortSignal) {
+const exampleListeners = new Set<(accountId: string) => void>();
+
+export function onPersonalExamplesChanged(listener: (accountId: string) => void) {
+  exampleListeners.add(listener);
+  return () => {
+    exampleListeners.delete(listener);
+  };
+}
+
+function examplesChanged(accountId: string) {
+  for (const listener of [...exampleListeners]) listener(accountId);
+}
+
+export async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
   function checkSession() {
     const current = useConnectionStore.getState();
@@ -38,6 +58,13 @@ async function openPersonalContext(signal: AbortSignal) {
       isClientDisconnected()
     ) {
       throw new StyleSessionEnded("Session ended");
+    }
+  }
+  async function readJson(res: Response): Promise<unknown> {
+    try {
+      return await res.json();
+    } finally {
+      checkSession();
     }
   }
   async function request(path: string, method = "GET", body?: object) {
@@ -63,11 +90,13 @@ async function openPersonalContext(signal: AbortSignal) {
         (res.status === 400 || res.status === 422)
       )
         throw new StyleChangeRejected();
+      if (path.startsWith("drafts/")) {
+        const refusal = PersonalDraftStyleError.safeParse(await readJson(res));
+        if (refusal.success) throw new StyleApplyRefused(refusal.data.error.code);
+      }
       throw new Error("Style unavailable");
     }
-    const data: unknown = await res.json();
-    checkSession();
-    return data;
+    return readJson(res);
   }
   async function identity() {
     const result = PersonalAssistContext.safeParse(await request("context"));
@@ -81,7 +110,7 @@ async function openPersonalContext(signal: AbortSignal) {
     if (next.accountId !== accountId || next.deviceId !== context.deviceId)
       throw new StyleSessionEnded("Session changed");
   }
-  return { context, request, verify };
+  return { context, request, verify, checkSession };
 }
 
 export async function openPersonalStyle(signal: AbortSignal) {
@@ -96,6 +125,17 @@ export async function openPersonalStyle(signal: AbortSignal) {
     if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
     return style;
   }
+  async function changeExamples(path: string, method: string, body?: object) {
+    let rejected = false;
+    try {
+      return await request(path, method, body);
+    } catch (error) {
+      rejected = error instanceof StyleChangeRejected;
+      throw error;
+    } finally {
+      if (!rejected) examplesChanged(accountId);
+    }
+  }
   let style = await read();
   await verify();
   return {
@@ -107,20 +147,20 @@ export async function openPersonalStyle(signal: AbortSignal) {
       if (change.kind === "add") {
         const input = { accountId, text: PersonalStyleText.parse(change.text) };
         const { example } = PersonalStyleAdded.parse(
-          await request("style/examples", "POST", input),
+          await changeExamples("style/examples", "POST", input),
         );
         if (example.accountId !== accountId) throw new StyleSessionEnded("Account changed");
       } else if (change.kind === "remove") {
         const example = style.examples.find((item) => item.exampleId === change.exampleId);
         if (!example) throw new Error("Unknown example");
         PersonalStyleRemoved.parse(
-          await request(
+          await changeExamples(
             `style/examples/${encodeURIComponent(example.exampleId)}?${query}`,
             "DELETE",
           ),
         );
       } else {
-        PersonalStyleRevoked.parse(await request("style/revoke", "POST", { accountId }));
+        PersonalStyleRevoked.parse(await changeExamples("style/revoke", "POST", { accountId }));
         await verify();
         style = { accountId, styleActive: false, examples: [] };
         return style;
