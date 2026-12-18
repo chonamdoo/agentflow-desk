@@ -4,7 +4,10 @@ import { expect, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
-test("a finished bot answer refreshes the context once without a reload", async ({ page }) => {
+const usagePaths = ["/api/usage/sessions/bot:context", "/api/usage/sessions/bot%3Acontext"];
+const isUsageUrl = (url: string) => usagePaths.includes(new URL(url).pathname);
+
+test("every finished bot run refreshes the context once without a reload", async ({ page }) => {
   test.setTimeout(90_000);
   const server = await startE2eServer({
     env: (base, env) => {
@@ -13,9 +16,17 @@ test("a finished bot answer refreshes the context once without a reload", async 
         script,
         `import { readFileSync } from "node:fs";
 const input = process.argv.slice(2).join(" ") + readFileSync(0, "utf8");
-await new Promise((resolve) => setTimeout(resolve, 1500));
-const second = input.includes("SECOND-ASK");
-process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "s", result: second ? "ANSWER-TWO" : "ANSWER-ONE", usage: { input_tokens: second ? 5600 : 1234, output_tokens: 56 } }) + "\\n");
+const ask = [...input.matchAll(/ASK-(FIRST|SECOND|FAIL|STOP|COMPACT)/g)].at(-1)?.[1];
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const usage = { input_tokens: { FIRST: 1234, SECOND: 5600, FAIL: 3300, COMPACT: 2200 }[ask], output_tokens: 56 };
+if (ask === "STOP") await new Promise((resolve) => setTimeout(resolve, 60000));
+if (ask === "COMPACT") send({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 118000 } });
+if (ask === "FAIL") {
+  send({ type: "result", subtype: "error_during_execution", is_error: true, session_id: "s", result: "boom", usage });
+  process.exitCode = 1;
+} else {
+  send({ type: "result", subtype: "success", session_id: "s", result: "ANSWER-" + ask, usage });
+}
 `,
       );
       const bin = join(base, "af-bin", "context-provider");
@@ -33,7 +44,9 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
         data,
       });
       expect(response.ok(), `${method} ${path} ${response.status()}`).toBe(true);
+      return response.json();
     };
+    const lastRow = async () => (await call("GET", "/bots/context/messages")).messages.at(-1);
     await page.goto(server.launchUrl);
     await call("POST", "/setup/complete", {});
     await call("PATCH", "/settings", {
@@ -49,27 +62,51 @@ process.stdout.write(JSON.stringify({ type: "result", subtype: "success", sessio
       agentHarness: "claude",
       model: discoveredModel,
     });
+    const firstUsage = page.waitForResponse((response) => isUsageUrl(response.url()));
     await page.goto(`${server.url}/bots/context`);
+    await firstUsage;
     const form = page.getByTestId("bot-run-form");
-    await expect(form.getByLabel("컨텍스트 —", { exact: true })).toBeVisible();
+    const contextShows = (label: RegExp) => expect(form.getByLabel(label)).toBeVisible();
+    await contextShows(/^컨텍스트 —$/);
+    await page.evaluate(() => document.body.setAttribute("data-same-document", "yes"));
 
     let requests = 0;
     page.on("request", (request) => {
-      if (decodeURIComponent(request.url()).endsWith("/api/usage/sessions/bot:context")) {
-        requests += 1;
-      }
+      if (isUsageUrl(request.url())) requests += 1;
     });
-    const ask = async (prompt: string, answer: string, context: RegExp) => {
-      requests = 0;
+    const refreshed = (count: number) =>
+      expect.poll(() => requests, { timeout: 20_000 }).toBe(count);
+    const ask = async (prompt: string) => {
       await page.getByTestId("bot-run-prompt-input").fill(prompt);
       await page.getByTestId("bot-run-submit-btn").click();
-      await expect(page.getByTestId("bot-runs-list")).toContainText(answer, { timeout: 20_000 });
-      await expect(form.getByLabel(context)).toBeVisible({ timeout: 5_000 });
-      await page.waitForTimeout(4_000);
-      expect(requests).toBe(1);
     };
-    await ask("FIRST-ASK", "ANSWER-ONE", /^컨텍스트 1\.2K \//);
-    await ask("SECOND-ASK", "ANSWER-TWO", /^컨텍스트 5\.6K \//);
+
+    await ask("ASK-FIRST");
+    await refreshed(1);
+    await contextShows(/^컨텍스트 1\.2K \//);
+    await ask("ASK-SECOND");
+    await refreshed(2);
+    await contextShows(/^컨텍스트 5\.6K \//);
+
+    await ask("ASK-FAIL");
+    await refreshed(3);
+    expect(await lastRow()).toMatchObject({ role: "assistant", phase: "failed" });
+    await contextShows(/^컨텍스트 3\.3K \//);
+
+    await ask("ASK-STOP");
+    await expect.poll(async () => (await lastRow()).phase).toBe("pending");
+    expect(requests).toBe(3);
+    const conversation = encodeURIComponent((await lastRow()).conversationId);
+    await call("POST", `/bots/context/conversations/${conversation}/stop`);
+    await refreshed(4);
+    expect(await lastRow()).toMatchObject({ role: "assistant", phase: "failed" });
+
+    await ask("ASK-COMPACT");
+    await refreshed(5);
+    await contextShows(/^컨텍스트 2\.2K \//);
+    await page.waitForTimeout(2_000);
+    expect(requests).toBe(5);
+    await expect(page.locator("body")).toHaveAttribute("data-same-document", "yes");
   } finally {
     await server.stop();
   }
