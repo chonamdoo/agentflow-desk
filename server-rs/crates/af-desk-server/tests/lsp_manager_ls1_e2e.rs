@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use af_desk_server::config::{Config, HostMode};
@@ -12,10 +14,64 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
 const TOKEN: &str = "lsp-manager-real-server-e2e-token-0123456789";
 const REQ_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn send_http(
+    port: u16,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let io = TokioIo::new(
+        TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect tcp"),
+    );
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder().method(method).uri(path);
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        builder = builder.header(*k, *v);
+    }
+    if !has_host {
+        builder = builder.header("host", format!("127.0.0.1:{port}"));
+    }
+    let payload = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
+    } else {
+        Bytes::new()
+    };
+    let req = builder.body(Full::new(payload)).expect("build request");
+    let resp = tokio::time::timeout(REQ_TIMEOUT, sender.send_request(req))
+        .await
+        .expect("http timeout")
+        .expect("http response");
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    let json_val = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+    (status, resp_headers, json_val)
+}
 
 struct LspE2eFixture {
     srv: Option<RunningServer>,
@@ -93,50 +149,7 @@ impl LspE2eFixture {
         headers: &[(&str, &str)],
         body: Option<Value>,
     ) -> (StatusCode, HeaderMap, Value) {
-        let io = TokioIo::new(
-            TcpStream::connect(("127.0.0.1", port))
-                .await
-                .expect("connect tcp"),
-        );
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .expect("http1 handshake");
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder().method(method).uri(path);
-        let mut has_host = false;
-        for (k, v) in headers {
-            if k.eq_ignore_ascii_case("host") {
-                has_host = true;
-            }
-            builder = builder.header(*k, *v);
-        }
-        if !has_host {
-            builder = builder.header("host", format!("127.0.0.1:{port}"));
-        }
-        let payload = if let Some(val) = body {
-            builder = builder.header("content-type", "application/json");
-            Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
-        } else {
-            Bytes::new()
-        };
-        let req = builder.body(Full::new(payload)).expect("build request");
-        let resp = tokio::time::timeout(REQ_TIMEOUT, sender.send_request(req))
-            .await
-            .expect("http timeout")
-            .expect("http response");
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let raw = resp
-            .into_body()
-            .collect()
-            .await
-            .expect("collect body")
-            .to_bytes();
-        let json_val = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-        (status, resp_headers, json_val)
+        send_http(port, method, path, headers, body).await
     }
 
     async fn owner_req(
@@ -503,6 +516,7 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
                 "query": ""
             })),
         ),
+        (Method::POST, "/api/lsp/document/verify", Some(json!({}))),
         (Method::POST, "/api/lsp/install/preview", Some(json!({}))),
         (Method::POST, "/api/lsp/install/approve", Some(json!({}))),
         (Method::POST, "/api/lsp/install/cancel", Some(json!({}))),
@@ -546,6 +560,7 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
                     "query": ""
                 })),
             ),
+            (Method::POST, "/api/lsp/document/verify", Some(json!({}))),
             (Method::POST, "/api/lsp/install/preview", Some(json!({}))),
             (Method::POST, "/api/lsp/install/approve", Some(json!({}))),
             (Method::POST, "/api/lsp/install/cancel", Some(json!({}))),
@@ -569,4 +584,374 @@ async fn real_server_lsp_owner_lifecycle_and_ssh_mobile_denials() {
     assert_eq!(shut["stoppedAll"], Value::Bool(true));
 
     fx.shutdown().await;
+}
+
+const RECORDING_LSP_JS: &str = r#"
+const fs = require("fs");
+const path = require("path");
+if (process.argv.includes("--version")) {
+  console.log("rust-analyzer 1.0.0");
+  process.exit(0);
+}
+const log = path.join(__dirname, "received.log");
+let buf = Buffer.alloc(0);
+function reply(id, result) {
+  const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, result }), "utf8");
+  process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+  process.stdout.write(body);
+}
+function handle({ id, method, params }) {
+  const version = params && params.textDocument && params.textDocument.version;
+  fs.appendFileSync(log, version ? `${method}@${version}\n` : `${method}\n`);
+  if (method === "initialize") {
+    reply(id, { capabilities: { positionEncoding: "utf-8", diagnosticProvider: {} } });
+  } else if (method === "textDocument/diagnostic") {
+    reply(id, { kind: "full", items: [] });
+  } else if (method === "exit") {
+    process.exit(0);
+  } else if (id !== undefined) {
+    reply(id, null);
+  }
+}
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep < 0) break;
+    const len = parseInt(/Content-Length:\s*(\d+)/i.exec(buf.slice(0, sep).toString())[1], 10);
+    const total = sep + 4 + len;
+    if (buf.length < total) break;
+    const body = buf.slice(sep + 4, total).toString("utf8");
+    buf = buf.slice(total);
+    handle(JSON.parse(body));
+  }
+});
+"#;
+
+const VERIFY: &str = "/api/lsp/document/verify";
+const ON_DISK: &str = "pub fn on_disk() {}\n";
+
+struct HeldDocumentServer {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+}
+
+impl Drop for HeldDocumentServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl HeldDocumentServer {
+    fn start() -> Self {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir")
+            .join(format!("af-lsp-held-{}", uuid::Uuid::new_v4()));
+        for dir in ["bin", "data", "home", "lock", "other/src", "repo/src"] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+        }
+        for file in [
+            "repo/src/lib.rs",
+            "repo/src/unopened.rs",
+            "other/src/lib.rs",
+            "outside.rs",
+        ] {
+            fs::write(root.join(file), ON_DISK).expect("write source");
+        }
+        fs::write(
+            root.join("data/settings.json"),
+            json!({ "lsp": { "enabled": true } }).to_string(),
+        )
+        .expect("write settings");
+
+        let node = Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("locate node");
+        assert!(node.status.success());
+        let node = String::from_utf8(node.stdout).expect("node path");
+        let language_server = root.join("bin/rust-analyzer");
+        fs::write(
+            &language_server,
+            format!("#!{}\n{RECORDING_LSP_JS}", node.trim()),
+        )
+        .expect("write language server");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&language_server, fs::Permissions::from_mode(0o755))
+                .expect("chmod language server");
+            std::os::unix::fs::symlink("lib.rs", root.join("repo/src/link.rs"))
+                .expect("symlink source");
+        }
+
+        let mut command = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        let mut child = command
+            .current_dir(&root)
+            .env("HOME", root.join("home"))
+            .env("AFDESK_HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("AFDESK_TOKEN", TOKEN)
+            .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+            .env_remove("AFDESK_B_OFF")
+            .env_remove("AFDESK_LSP_OFF")
+            .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
+            .arg("--data-dir")
+            .arg(root.join("data"))
+            .arg("--lock-home")
+            .arg(root.join("lock"))
+            .arg("--migrations-dir")
+            .arg(af_desk_db::test_support::migrations_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server");
+        let stdout = child.stdout.take().expect("server stdout");
+        let mut server = Self {
+            child,
+            port: 0,
+            root,
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("ready line");
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+        server.port = ready["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .expect("ready port");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        server
+    }
+
+    fn worktree(&self, name: &str) -> String {
+        self.root.join(name).display().to_string()
+    }
+
+    fn received(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join("bin/received.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn owner(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let auth = format!("Bearer {TOKEN}");
+        let headers = [("authorization", auth.as_str())];
+        let (status, _, value) = send_http(self.port, method, path, &headers, body).await;
+        (status, value)
+    }
+
+    async fn hold(&self, text: &str) -> Value {
+        let (status, reply) = self
+            .owner(
+                Method::POST,
+                "/api/lsp/query",
+                Some(json!({
+                    "language": "rust",
+                    "worktreeRoot": self.worktree("repo"),
+                    "operation": "diagnostics",
+                    "path": "src/lib.rs",
+                    "bufferText": text,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "hold: {reply}");
+        json!({
+            "language": "rust",
+            "worktreeRoot": self.worktree("repo"),
+            "path": "src/lib.rs",
+            "pid": reply["pid"],
+            "documentVersion": reply["documentVersion"],
+            "contentSha256": sha256_hex(text),
+        })
+    }
+
+    async fn assert_verified(&self, identity: &Value) {
+        let (status, body) = self
+            .owner(Method::POST, VERIFY, Some(identity.clone()))
+            .await;
+        assert_eq!((status, &body), (StatusCode::OK, identity));
+    }
+
+    async fn assert_refused(
+        &self,
+        identity: &Value,
+        patch: Value,
+        status: StatusCode,
+        code: &str,
+    ) -> Value {
+        let mut request = identity.clone();
+        for (key, value) in patch.as_object().expect("patch object") {
+            request[key] = value.clone();
+        }
+        let (actual, body) = self.owner(Method::POST, VERIFY, Some(request)).await;
+        assert_eq!(actual, status, "{patch}: {body}");
+        assert_eq!(body["error"]["code"], code, "{patch}: {body}");
+        body
+    }
+
+    async fn assert_unverified(&self, identity: &Value, patch: Value) {
+        self.assert_refused(
+            identity,
+            patch,
+            StatusCode::CONFLICT,
+            "lsp_document_unverified",
+        )
+        .await;
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+#[tokio::test]
+async fn real_server_verifies_only_the_document_its_language_server_holds() {
+    let server = HeldDocumentServer::start();
+    let unopened = json!({
+        "language": "rust",
+        "worktreeRoot": server.worktree("repo"),
+        "path": "src/lib.rs",
+        "pid": 1,
+        "documentVersion": 1,
+        "contentSha256": sha256_hex(ON_DISK),
+    });
+    let (refused, body) = server.owner(Method::POST, VERIFY, Some(unopened)).await;
+    assert_eq!(refused, StatusCode::CONFLICT, "unopened: {body}");
+    assert_eq!(body["error"]["code"], "lsp_document_unverified");
+    let (_, status) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(status["totalSpawns"], 0, "verify must not spawn: {status}");
+    assert!(server.received().is_empty());
+
+    let held = "pub fn 한글() {}\r\n";
+    let first = server.hold(held).await;
+    assert_eq!(first["documentVersion"], 1);
+    let opened = [
+        "initialize",
+        "initialized",
+        "textDocument/didOpen@1",
+        "textDocument/diagnostic",
+    ];
+    assert_eq!(server.received(), opened);
+    server.assert_verified(&first).await;
+
+    let pid = first["pid"].as_u64().expect("pid");
+    for patch in [
+        json!({ "documentVersion": 2 }),
+        json!({ "contentSha256": sha256_hex(ON_DISK) }),
+        json!({ "contentSha256": sha256_hex("pub fn 한글() {}\n") }),
+        json!({ "pid": pid + 1 }),
+        json!({ "path": "src/unopened.rs", "contentSha256": sha256_hex(ON_DISK) }),
+        json!({ "worktreeRoot": server.worktree("other") }),
+        json!({ "language": "swift" }),
+    ] {
+        server.assert_unverified(&first, patch).await;
+    }
+    for patch in [
+        json!({ "pid": 0 }),
+        json!({ "documentVersion": 0 }),
+        json!({ "contentSha256": "draft-marker" }),
+        json!({ "language": "draft-marker" }),
+        json!({ "bufferText": "draft-marker" }),
+        json!({ "documentVersion": "draft-marker" }),
+    ] {
+        let body = server
+            .assert_refused(
+                &first,
+                patch,
+                StatusCode::BAD_REQUEST,
+                "invalid_lsp_request",
+            )
+            .await;
+        assert!(!body.to_string().contains("draft-marker"), "{body}");
+    }
+    for (path, status, code) in [
+        (
+            "../outside.rs",
+            StatusCode::FORBIDDEN,
+            "path_traversal_blocked",
+        ),
+        (
+            "src/missing.rs",
+            StatusCode::NOT_FOUND,
+            "document_not_found",
+        ),
+        #[cfg(unix)]
+        (
+            "src/link.rs",
+            StatusCode::FORBIDDEN,
+            "symlink_escape_blocked",
+        ),
+    ] {
+        server
+            .assert_refused(&first, json!({ "path": path }), status, code)
+            .await;
+    }
+    let wrong_token = [("authorization", "Bearer not-the-owner")];
+    for headers in [&wrong_token[..0], &wrong_token[..]] {
+        let (status, _, body) = send_http(
+            server.port,
+            Method::POST,
+            VERIFY,
+            headers,
+            Some(first.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+
+    let source = server.root.join("repo/src/lib.rs");
+    assert_eq!(fs::read_to_string(&source).expect("read source"), ON_DISK);
+    fs::write(&source, "changed on disk\n").expect("change source");
+    server.assert_verified(&first).await;
+    server
+        .assert_unverified(
+            &first,
+            json!({ "contentSha256": sha256_hex("changed on disk\n") }),
+        )
+        .await;
+    assert_eq!(server.received(), opened);
+
+    let newer = server.hold("pub fn newer() {}\n").await;
+    assert_eq!(newer["documentVersion"], 2);
+    assert_eq!(newer["pid"], first["pid"]);
+    server.assert_unverified(&first, json!({})).await;
+    server
+        .assert_unverified(&newer, json!({ "contentSha256": first["contentSha256"] }))
+        .await;
+    server
+        .assert_unverified(&newer, json!({ "documentVersion": 1 }))
+        .await;
+    server.assert_verified(&newer).await;
+    let mut synced = opened.to_vec();
+    synced.extend(["textDocument/didChange@2", "textDocument/diagnostic"]);
+    assert_eq!(server.received(), synced);
+
+    let (status, stopped) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/shutdown",
+            Some(json!({ "language": "rust", "worktreeRoot": server.worktree("repo") })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["stopped"], true);
+    server.assert_unverified(&newer, json!({})).await;
+    let (_, status) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(status["activeInstances"], 0, "{status}");
+    assert_eq!(status["totalSpawns"], 1, "{status}");
 }

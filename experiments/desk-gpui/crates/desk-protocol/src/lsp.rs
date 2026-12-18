@@ -1,4 +1,5 @@
 use crate::{DeskClient, DeskError};
+use af_protocol::lsp_document::LspDocumentIdentity;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 
@@ -39,6 +40,14 @@ pub struct ReadQuery<'a> {
     pub line: u32,
     pub character: u32,
     pub buffer_text: &'a str,
+}
+
+pub struct HeldDocument<'a> {
+    pub worktree_root: &'a str,
+    pub path: &'a str,
+    pub pid: u32,
+    pub version: i64,
+    pub content_sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,6 +148,27 @@ impl DeskClient {
         let result: ReadResult = self.post_url_json(url, &body).await?;
         result.check_response(&request, language)?;
         Ok(result)
+    }
+
+    pub async fn verify_lsp_document(&self, document: HeldDocument<'_>) -> Result<(), DeskError> {
+        let expected = LspDocumentIdentity {
+            language: self.local_language(document.path)?.to_owned(),
+            worktree_root: document.worktree_root.to_owned(),
+            path: document.path.to_owned(),
+            pid: document.pid,
+            document_version: document.version,
+            content_sha256: document.content_sha256,
+        };
+        if !expected.is_well_formed() || !Path::new(document.worktree_root).is_absolute() {
+            return Err(DeskError::InvalidConfig("document proof required".into()));
+        }
+        let url = self.config().http_url("api/lsp/document/verify")?;
+        let held: LspDocumentIdentity = self.post_url_json(url, &expected).await?;
+        if held == expected {
+            Ok(())
+        } else {
+            Err(DeskError::Protocol("unverified document".into()))
+        }
     }
 
     fn local_language(&self, path: &str) -> Result<&'static str, DeskError> {

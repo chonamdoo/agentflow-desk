@@ -2,7 +2,7 @@ use super::{DiffPane, FileFilterHook, InspectorTab};
 use crate::composer::ComposerBuffer;
 use crate::theme::{ThemePalette, dim, radius, space, type_scale};
 use desk_protocol::lsp::{
-    InstallState, Operation, ReadQuery, ReadResult, ServerStatus, language_for,
+    HeldDocument, InstallState, Operation, ReadQuery, ReadResult, ServerStatus, language_for,
 };
 use desk_protocol::types::SessionFileContentResponse;
 use desk_protocol::{DeskClient, DeskError};
@@ -39,6 +39,10 @@ type Outcome = Result<Report, &'static str>;
 
 fn fingerprint(text: &str) -> Vec<u8> {
     digest(&SHA256, text.as_bytes()).as_ref().to_vec()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(super) fn is_single_line(text: &str) -> bool {
@@ -522,6 +526,16 @@ fn failure(error: DeskError) -> &'static str {
     }
 }
 
+fn unverified(error: DeskError) -> &'static str {
+    match error {
+        DeskError::SessionRevoked
+        | DeskError::HttpStatus {
+            status: 401 | 503, ..
+        } => failure(error),
+        _ => UNVERIFIABLE,
+    }
+}
+
 fn unavailable_message(status: ServerStatus) -> &'static str {
     match status.install_state {
         InstallState::PendingApproval => {
@@ -561,7 +575,93 @@ struct AnalysisRequest {
     ledger: Ledger,
 }
 
+struct Jump {
+    source: AnalysisRequest,
+    path: String,
+    preview: Vec<u8>,
+    pid: u32,
+    version: i64,
+}
+
+impl Jump {
+    fn shows_expected(&self, file: &SessionFileContentResponse, drafts: &Drafts) -> bool {
+        drafts
+            .text(file)
+            .is_some_and(|text| fingerprint(&text) == self.preview)
+    }
+
+    async fn check_source(&self, client: &DeskClient) -> Result<(), &'static str> {
+        self.source.check_file(client).await?;
+        let paths = self.source.project_files(client).await?;
+        if !paths.contains(&self.path) {
+            return Err(CHANGED);
+        }
+        self.source.check_binding(client).await
+    }
+
+    async fn target(
+        &self,
+        client: &DeskClient,
+    ) -> Result<SessionFileContentResponse, &'static str> {
+        let file = self
+            .source
+            .read_text(client, &self.path)
+            .await
+            .ok_or(UNVERIFIABLE)?;
+        if self.shows_expected(&file, &self.source.drafts) {
+            Ok(file)
+        } else {
+            Err(MISMATCH)
+        }
+    }
+
+    async fn execute(
+        &self,
+        client: &DeskClient,
+    ) -> Result<SessionFileContentResponse, &'static str> {
+        let root = &self.source.target.root;
+        let doc = self
+            .source
+            .ledger
+            .slot(root, &self.path)
+            .try_lock_owned()
+            .map_err(|_| UNVERIFIABLE)?;
+        let proven = doc.held
+            && doc.last.as_ref().is_some_and(|last| {
+                (last.epoch, last.pid, last.version) == (self.source.epoch, self.pid, self.version)
+                    && last.preview == self.preview
+            });
+        if !proven {
+            return Err(UNVERIFIABLE);
+        }
+        self.check_source(client).await?;
+        let file = self.target(client).await?;
+        client
+            .verify_lsp_document(HeldDocument {
+                worktree_root: root,
+                path: &self.path,
+                pid: self.pid,
+                version: self.version,
+                content_sha256: hex(&self.preview),
+            })
+            .await
+            .map_err(unverified)?;
+        if self.target(client).await? != file {
+            return Err(CHANGED);
+        }
+        self.check_source(client).await?;
+        Ok(file)
+    }
+}
+
 impl AnalysisRequest {
+    fn same_place(&self, other: &Self) -> bool {
+        self.project == other.project
+            && self.target == other.target
+            && self.file == other.file
+            && (self.cycle, self.epoch) == (other.cycle, other.epoch)
+    }
+
     async fn check_file(&self, client: &DeskClient) -> Result<(), &'static str> {
         let file = client
             .read_session_file(&self.target.session, &self.target.path)
@@ -918,9 +1018,29 @@ impl DiffPane {
                 return;
             }
         };
-        if expected.revision.is_some() || self.selected_file_path.as_ref() != Some(&path) {
-            self.analysis.fail(UNVERIFIABLE);
-            return;
+        let same_file = self.selected_file_path.as_ref() == Some(&path);
+        match expected.revision {
+            None if same_file => {}
+            Some((pid, version)) if !same_file => {
+                match self.analysis_request(Operation::Definition) {
+                    Ok(source) => {
+                        let jump = Jump {
+                            source,
+                            path,
+                            preview: expected.preview,
+                            pid,
+                            version,
+                        };
+                        self.start_jump(jump, line, byte, cx);
+                    }
+                    Err(message) => self.analysis.fail(message),
+                }
+                return;
+            }
+            _ => {
+                self.analysis.fail(UNVERIFIABLE);
+                return;
+            }
         }
         let shown = self
             .loaded_file
@@ -931,6 +1051,48 @@ impl DiffPane {
         } else {
             self.analysis.fail(MISMATCH);
         }
+    }
+
+    fn start_jump(&mut self, jump: Jump, line: usize, byte: usize, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(client)) =
+            (self.live_runtime.clone(), self.workbench_client.clone())
+        else {
+            self.analysis.fail(CHANGED);
+            return;
+        };
+        let serial = self.analysis.begin();
+        let jump = Arc::new(jump);
+        let request = jump.clone();
+        let task = runtime.spawn(async move { request.execute(&client).await });
+        self.analysis.task = Some(task.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await.unwrap_or(Err(INTERRUPTED));
+            let _ = this.update(cx, |pane, cx| {
+                pane.sync_analysis_connection();
+                cx.notify();
+                if !pane.analysis.finish(serial) {
+                    return;
+                }
+                match outcome {
+                    Ok(file) if pane.may_finish_jump(&jump, &file) => {
+                        pane.open_file(jump.path.clone(), cx);
+                        pane.apply_file_content(&jump.path, file);
+                        pane.select_analysis_line(line, byte);
+                    }
+                    Ok(_) => pane.analysis.fail(CHANGED),
+                    Err(message) => pane.analysis.fail(message),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn may_finish_jump(&self, jump: &Jump, file: &SessionFileContentResponse) -> bool {
+        self.lists_file(&jump.path)
+            && jump.shows_expected(file, &self.analysis.drafts)
+            && self
+                .analysis_request(jump.source.target.operation)
+                .is_ok_and(|current| current.same_place(&jump.source))
     }
 
     pub(super) fn render_analysis(
@@ -1063,8 +1225,7 @@ impl DiffPane {
             let (path, line, byte) = (row.path.clone(), row.line, row.byte);
             let proof = row.proof.clone();
             let place = match proof {
-                Ok(Held { revision: None, .. }) => format!("{}열", row.column),
-                Ok(_) => "이동 불가(서버의 현재 내용 미확인)".to_owned(),
+                Ok(_) => format!("{}열", row.column),
                 Err(UNPROVEN) => "이동 불가(서버 분석 내용 미확인)".to_owned(),
                 Err(_) => "이동 불가(미리보기 불일치)".to_owned(),
             };
@@ -1185,6 +1346,7 @@ mod tests {
 
     type Sent = Result<(bool, Result<ReadResult, DeskError>), &'static str>;
     type Asked = tokio::task::JoinHandle<Sent>;
+    type Jumped = tokio::task::JoinHandle<Result<SessionFileContentResponse, &'static str>>;
 
     struct Wire {
         listener: TcpListener,
@@ -1235,20 +1397,76 @@ mod tests {
             self.trusted(asked)
         }
 
-        fn execute(&self) -> tokio::task::JoinHandle<Outcome> {
-            let client = self.client.clone();
-            let request = AnalysisRequest {
+        fn request(&self) -> AnalysisRequest {
+            AnalysisRequest {
                 project: "project".into(),
                 file: file("a.rs", "c"),
                 preview: "c".into(),
                 target: target("c", 0, 0),
-                cycle: client.gate().connection_cycle(),
+                cycle: self.client.gate().connection_cycle(),
                 epoch: 1,
                 drafts: Drafts::default(),
                 ledger: self.ledger.clone(),
-            };
+            }
+        }
+
+        fn execute(&self) -> tokio::task::JoinHandle<Outcome> {
+            let client = self.client.clone();
+            let request = self.request();
             self.runtime
                 .spawn(async move { request.execute(&client).await })
+        }
+
+        fn jump(&self) -> Jumped {
+            let client = self.client.clone();
+            let jump = Jump {
+                source: self.request(),
+                path: "b.rs".into(),
+                preview: fingerprint("one\n"),
+                pid: 7,
+                version: 4,
+            };
+            self.runtime
+                .spawn(async move { jump.execute(&client).await })
+        }
+
+        fn jumped(&self, jumped: Jumped) -> Result<SessionFileContentResponse, &'static str> {
+            self.assert_idle();
+            self.runtime.block_on(jumped).unwrap()
+        }
+
+        fn answer_source(&self, project: &str) {
+            self.answer_file();
+            self.answer(
+                "files",
+                &json!({"root":"/project","entries":[
+                    {"path":"a.rs","kind":"file"},{"path":"b.rs","kind":"file"}
+                ]}),
+            );
+            self.answer_binding(project);
+        }
+
+        fn answer_target(&self, content: &str) {
+            self.answer(
+                "files/content?path=b.rs",
+                &json!({"path":"b.rs","content":content}),
+            );
+        }
+
+        fn answer_verify(&self, status: &str, held_version: i64) {
+            let (socket, request, body) = accept_request(&self.listener);
+            assert_eq!(request, "POST /api/lsp/document/verify HTTP/1.1");
+            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "language":"rust","worktreeRoot":"/project","path":"b.rs",
+                    "pid":7,"documentVersion":4,
+                    "contentSha256":hex(&fingerprint("one\n"))
+                })
+            );
+            body["documentVersion"] = json!(held_version);
+            respond(socket, status, &body.to_string());
         }
 
         fn answer(&self, path: &str, body: &Value) {
@@ -1554,6 +1772,63 @@ mod tests {
         wire.answer_file();
         wire.answer_binding("other");
         wire.assert_changed(moved_after_reply);
+    }
+
+    #[test]
+    fn code_analysis_jump_needs_server_confirmation_and_unchanged_context() {
+        let wire = Wire::new();
+        let diagnose = |version: i64| {
+            let asked = wire.ask_in(1, "b.rs", "one\n", Operation::Diagnostics);
+            let body = reply(7, version, version.unsigned_abs()).to_string();
+            respond(wire.receive("one\n"), "200 OK", &body);
+            assert!(wire.trusted(asked));
+        };
+        assert_eq!(wire.jumped(wire.jump()), Err(UNVERIFIABLE));
+        diagnose(4);
+        let ask = || {
+            let jumped = wire.jump();
+            wire.answer_source("project");
+            wire.answer_target("one\n");
+            jumped
+        };
+
+        let jumped = ask();
+        wire.answer_verify("200 OK", 4);
+        wire.answer_target("one\n");
+        wire.answer_source("project");
+        assert_eq!(wire.jumped(jumped), Ok(file("b.rs", "one\n")));
+
+        for (status, held_version) in [("409 Conflict", 4), ("404 Not Found", 4), ("200 OK", 5)] {
+            let jumped = ask();
+            wire.answer_verify(status, held_version);
+            assert_eq!(wire.jumped(jumped), Err(UNVERIFIABLE), "{status}");
+        }
+
+        let jumped = wire.jump();
+        wire.answer_source("project");
+        wire.answer_target("new\none\n");
+        assert_eq!(wire.jumped(jumped), Err(MISMATCH));
+
+        let jumped = ask();
+        wire.answer_verify("200 OK", 4);
+        wire.answer_target("new\none\n");
+        assert_eq!(wire.jumped(jumped), Err(MISMATCH));
+
+        let jumped = ask();
+        wire.answer_verify("200 OK", 4);
+        wire.answer_target("one\n");
+        wire.answer_source("other");
+        assert_eq!(wire.jumped(jumped), Err(CHANGED));
+
+        let jumped = ask();
+        wire.client.gate().advance_connection_cycle();
+        wire.answer_verify("200 OK", 4);
+        wire.answer_target("one\n");
+        wire.answer_file();
+        assert_eq!(wire.jumped(jumped), Err(CHANGED));
+
+        diagnose(5);
+        assert_eq!(wire.jumped(wire.jump()), Err(UNVERIFIABLE));
     }
 
     #[test]

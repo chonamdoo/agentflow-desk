@@ -439,7 +439,7 @@ pub fn run() {
             }
             drop(fixture);
             println!(
-                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
+                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, server-confirmed cross-file navigation, cancelled navigation, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
             );
             std::process::exit(0);
         })
@@ -643,6 +643,42 @@ fn assert_blocked(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof, reas
     .unwrap();
 }
 
+async fn follow_linked(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof) {
+    pane.update(cx, |view, cx| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof, cx);
+        assert!(view.analysis.pending);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+    settled(pane, cx).await;
+}
+
+async fn assert_refused(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    proof: Proof,
+    reason: &'static str,
+) {
+    follow_linked(cx, pane, proof).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(error(view), reason);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+}
+
+async fn assert_followed(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof, text: &str) {
+    follow_linked(cx, pane, proof).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        assert!(view.analysis_enabled() && view.analysis.outcome.is_none());
+        let draft = view.analysis.draft.as_ref().unwrap();
+        assert_eq!(view.analysis.line, 0);
+        assert_eq!((draft.text(), draft.cursor_utf8()), (text, 3));
+    })
+    .unwrap();
+}
+
 async fn diagnose_linked(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
     pane.update(cx, |view, cx| {
         assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
@@ -692,17 +728,36 @@ async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: 
     open(cx, pane, FILE, 7);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
+    pane.update(cx, |view, cx| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof.clone(), cx);
+        assert!(view.analysis.pending);
+        view.select_analysis_line(1, 0);
+        assert!(!view.analysis.pending && view.analysis.outcome.is_none());
+        view.select_analysis_line(0, 7);
+    })
+    .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    assert_followed(cx, pane, proof, "    target").await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((LINKED_SOURCE.to_owned(), 1))
+    );
+    open(cx, pane, FILE, 7);
+    let proof = linked_reference(cx, pane).await;
     let newer = overshadow(cx, pane, LINKED_FILE);
     let held = Some(("other\n".to_owned(), newer));
     assert_eq!(server_document(bin, LINKED_FILE), held);
-    assert_blocked(cx, pane, proof, UNVERIFIABLE);
+    assert_refused(cx, pane, proof, UNVERIFIABLE).await;
+    assert_eq!(server_document(bin, LINKED_FILE), held);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(server_document(bin, LINKED_FILE), held);
     assert_eq!(overshadow(cx, pane, LINKED_FILE), newer);
     assert_eq!(server_document(bin, LINKED_FILE), held);
     assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
     fs::write(linked, shifted).unwrap();
-    assert_blocked(cx, pane, proof, UNVERIFIABLE);
+    assert_refused(cx, pane, proof, MISMATCH).await;
     let proof = linked_reference(cx, pane).await;
     assert_eq!(proof, Err(MISMATCH));
     assert_blocked(cx, pane, proof, MISMATCH);
@@ -745,13 +800,11 @@ async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: 
     open(cx, pane, FILE, 7);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(preview(&proof), fingerprint(edited));
-    assert_blocked(cx, pane, proof, UNVERIFIABLE);
-    open(cx, pane, LINKED_FILE, 3);
-    pane.read_with(cx, |view, _| {
-        let draft = view.analysis.draft.as_ref().unwrap();
-        assert_eq!((draft.text(), draft.cursor_utf8()), ("  edit", 3));
-    })
-    .unwrap();
+    assert_followed(cx, pane, proof, "  edit").await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((edited.to_owned(), newer + 1))
+    );
     open(cx, pane, FILE, 7);
 }
 

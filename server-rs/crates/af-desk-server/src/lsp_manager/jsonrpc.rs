@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -151,6 +151,19 @@ struct OpenDocument {
     text: String,
 }
 
+struct DocumentWriteGuard<'a> {
+    unhealthy: &'a AtomicBool,
+    recorded: bool,
+}
+
+impl Drop for DocumentWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.unhealthy.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub fn convert_utf8_col_to_encoding(
     line: &str,
     utf8_byte_col: u32,
@@ -231,6 +244,7 @@ pub struct LspConnection {
     diagnostics_notify: Arc<Notify>,
     push_diagnostics_wait: Duration,
     open_documents: Arc<Mutex<HashMap<PathBuf, OpenDocument>>>,
+    document_sync: Mutex<()>,
     next_id: AtomicU64,
     diagnostics_generation: Arc<AtomicU64>,
     discarded_late_responses: Arc<AtomicU64>,
@@ -301,6 +315,7 @@ impl LspConnection {
             diagnostics_notify,
             push_diagnostics_wait,
             open_documents,
+            document_sync: Mutex::new(()),
             next_id: AtomicU64::new(1),
             diagnostics_generation,
             discarded_late_responses,
@@ -406,6 +421,22 @@ impl LspConnection {
         self.open_documents.lock().await.len()
     }
 
+    pub async fn holds_document(
+        &self,
+        canonical_doc: &Path,
+        version: i64,
+        content_sha256: &str,
+    ) -> bool {
+        let Ok(_sync) = self.document_sync.try_lock() else {
+            return false;
+        };
+        let docs = self.open_documents.lock().await;
+        !self.is_unhealthy()
+            && docs
+                .get(canonical_doc)
+                .is_some_and(|doc| doc.version == version && doc.content_sha256 == content_sha256)
+    }
+
     pub async fn sync_document(
         &self,
         canonical_doc: &PathBuf,
@@ -427,6 +458,17 @@ impl LspConnection {
         };
         let uri = path_to_file_uri(canonical_doc)?;
         let digest = sha256_hex(text.as_bytes());
+        let deadline = Instant::now() + write_timeout;
+        let _sync = tokio::time::timeout(write_timeout, self.document_sync.lock())
+            .await
+            .map_err(|_| {
+                LspError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "lsp_request_timeout",
+                    "Timed out waiting for another document sync",
+                )
+            })?;
+        let write_timeout = remaining_from(deadline);
         let planned = {
             let docs = self.open_documents.lock().await;
             if let Some(existing) = docs.get(canonical_doc) {
@@ -438,6 +480,10 @@ impl LspConnection {
             } else {
                 Some((true, 1))
             }
+        };
+        let mut write = DocumentWriteGuard {
+            unhealthy: &self.unhealthy,
+            recorded: planned.is_none(),
         };
         let current_version = match planned {
             Some((true, version)) => {
@@ -494,6 +540,7 @@ impl LspConnection {
                 docs.get(canonical_doc).map(|d| d.version).unwrap_or(1)
             }
         };
+        write.recorded = true;
         Ok((uri, text, current_version))
     }
 

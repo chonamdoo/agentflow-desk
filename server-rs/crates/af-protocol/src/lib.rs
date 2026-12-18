@@ -6,6 +6,7 @@ pub mod capabilities;
 pub mod delegation;
 pub mod factory;
 pub mod host_mode;
+pub mod lsp_document;
 pub mod policy;
 pub mod provider_cli_update;
 pub mod review_outcomes;

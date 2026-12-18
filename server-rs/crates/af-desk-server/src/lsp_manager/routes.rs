@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_protocol::a2ui_express::{A2UiReplayMode, A2UiSurfaceIssuer};
+use af_protocol::lsp_document::LspDocumentIdentity;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -125,6 +126,29 @@ pub async fn try_handle_lsp(
                 Ok(reply) => Some(json_response_opts(
                     StatusCode::OK,
                     &reply,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )),
+                Err(err) => Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
+            }
+        }
+        (&Method::POST, "document/verify") => {
+            if matches!(ctx.host_mode, HostMode::BootHold) {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            let Ok(expected) = serde_json::from_slice::<LspDocumentIdentity>(ctx.body) else {
+                return Some(json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_lsp_request",
+                    "Invalid LSP document identity payload",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            match ctx.manager.verify_document(&expected).await {
+                Ok(held) => Some(json_response_opts(
+                    StatusCode::OK,
+                    &held,
                     ctx.csp_host,
                     ctx.skip_csp,
                 )),
