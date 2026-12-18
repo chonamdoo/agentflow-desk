@@ -1486,6 +1486,7 @@ public struct PendingOrchestratorPrompt: Sendable, Equatable {
 public struct OrchestratorState: Sendable, Equatable {
     public var sessionId: String?
     public var sessionStatus: String?
+    public var currentProvider: String?
     public var currentModel: String?
     public var selectedModel: ComposerModel?
     public var selectedProjectId: String?
@@ -1515,6 +1516,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var isAwaitingReply: Bool
     public var activeSendToken: Int?
     public var activeSendIsChoice: Bool
+    public var activeSendDefaultReset: Bool
     public var pendingChoiceBlockId: String?
     public var submittedChoiceBlockIds: Set<String>
     public var confirmedChoiceCount: Int
@@ -1524,6 +1526,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public init(
         sessionId: String? = nil,
         sessionStatus: String? = nil,
+        currentProvider: String? = nil,
         currentModel: String? = nil,
         selectedModel: ComposerModel? = nil,
         selectedProjectId: String? = nil,
@@ -1552,6 +1555,7 @@ public struct OrchestratorState: Sendable, Equatable {
         isAwaitingReply: Bool = false,
         activeSendToken: Int? = nil,
         activeSendIsChoice: Bool = false,
+        activeSendDefaultReset: Bool = false,
         pendingChoiceBlockId: String? = nil,
         submittedChoiceBlockIds: Set<String> = [],
         confirmedChoiceCount: Int = 0,
@@ -1560,6 +1564,7 @@ public struct OrchestratorState: Sendable, Equatable {
     ) {
         self.sessionId = sessionId
         self.sessionStatus = sessionStatus
+        self.currentProvider = currentProvider
         self.currentModel = currentModel
         self.selectedModel = selectedModel
         self.selectedProjectId = selectedProjectId
@@ -1588,6 +1593,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.isAwaitingReply = isAwaitingReply
         self.activeSendToken = activeSendToken
         self.activeSendIsChoice = activeSendIsChoice
+        self.activeSendDefaultReset = activeSendDefaultReset
         self.pendingChoiceBlockId = pendingChoiceBlockId
         self.submittedChoiceBlockIds = submittedChoiceBlockIds
         self.confirmedChoiceCount = confirmedChoiceCount
@@ -1715,9 +1721,20 @@ public struct OrchestratorReducer: MviReducer {
             next.isFetching = false
             next.isLoading = false
             next.errorMessage = nil
+            let sessionChanged = next.sessionId != nil && next.sessionId != detail.session.id
             next.sessionId = detail.session.id
             next.sessionStatus = detail.session.status
+            next.currentProvider = detail.session.provider
             next.currentModel = detail.session.model
+            if next.selectedModel?.isDefaultReset == true {
+                if sessionChanged {
+                    next.selectedModel = nil
+                } else if let provider = detail.session.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !provider.isEmpty,
+                          provider != next.selectedModel?.provider {
+                    next.selectedModel = ComposerModel.defaultReset(provider: provider)
+                }
+            }
 
             let persisted = detail.messages.map { message in
                 let role: OrchestratorMessage.Role
@@ -1928,6 +1945,7 @@ public struct OrchestratorReducer: MviReducer {
             let token = next.nextSendToken
             next.activeSendToken = token
             next.activeSendIsChoice = true
+            next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
             next.pendingChoiceBlockId = blockId
             next.pendingSentAttachments = []
             next.pendingSentRawText = nil
@@ -1982,6 +2000,7 @@ public struct OrchestratorReducer: MviReducer {
                 let token = next.nextSendToken
                 next.activeSendToken = token
                 next.activeSendIsChoice = false
+                next.activeSendDefaultReset = false
                 next.pendingChoiceBlockId = nil
                 next.pendingSentAttachments = []
                 next.pendingSentMaterialRef = next.attachedMaterial?.ref
@@ -2015,6 +2034,7 @@ public struct OrchestratorReducer: MviReducer {
                 let token = next.nextSendToken
                 next.activeSendToken = token
                 next.activeSendIsChoice = false
+                next.activeSendDefaultReset = false
                 next.pendingChoiceBlockId = nil
                 next.pendingSentAttachments = []
                 next.pendingSentMaterialRef = next.attachedMaterial?.ref
@@ -2048,6 +2068,7 @@ public struct OrchestratorReducer: MviReducer {
             let token = next.nextSendToken
             next.activeSendToken = token
             next.activeSendIsChoice = false
+            next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
             next.pendingChoiceBlockId = nil
             next.pendingSentAttachments = submittedAttachments
             next.pendingSentRawText = rawText
@@ -2130,8 +2151,16 @@ public struct OrchestratorReducer: MviReducer {
             }
             next.pendingChoiceBlockId = nil
             next.activeSendIsChoice = false
+            let sentDefaultReset = next.activeSendDefaultReset
+            next.activeSendDefaultReset = false
             next.isSending = false
             next.errorMessage = nil
+            if sentDefaultReset {
+                if next.selectedModel?.isDefaultReset == true {
+                    next.selectedModel = nil
+                }
+                next.currentModel = ComposerModel.defaultModelId
+            }
             if let sessionId, !sessionId.isEmpty {
                 next.sessionId = sessionId
             }
@@ -2167,6 +2196,7 @@ public struct OrchestratorReducer: MviReducer {
             next.pendingSentMaterialRef = nil
             next.pendingChoiceBlockId = nil
             next.activeSendIsChoice = false
+            next.activeSendDefaultReset = false
             next.isSending = false
             if let removedIdx = next.pendingMessages.firstIndex(where: { $0.sendToken == sendToken }) {
                 let removed = next.pendingMessages.remove(at: removedIdx)
@@ -2203,6 +2233,7 @@ public struct OrchestratorReducer: MviReducer {
         case .projectRequestResolved(let result, let content, let fallbackTargetName, let sendToken):
             guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
             next.activeSendToken = nil
+            next.activeSendDefaultReset = false
             next.isSending = false
             switch result {
             case .delivered(let bindingId, _, let projectId, let sessionId):
@@ -2237,6 +2268,7 @@ public struct OrchestratorReducer: MviReducer {
         case .projectRequestFailed(let targetLabel, let rawInput, let content, let message, let sendToken, let refusal):
             guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
             next.activeSendToken = nil
+            next.activeSendDefaultReset = false
             next.pendingSentMaterialRef = nil
             next.isSending = false
             if next.composerText.isEmpty {
@@ -2635,6 +2667,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeSendToken: Int?
     public var nextSendToken: Int
     public var activeSendIsChoice: Bool
+    public var activeSendDefaultReset: Bool
     public var confirmedChoiceCount: Int
     public var errorMessage: String?
 
@@ -2669,6 +2702,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
         activeSendIsChoice: Bool = false,
+        activeSendDefaultReset: Bool = false,
         confirmedChoiceCount: Int = 0,
         errorMessage: String? = nil
     ) {
@@ -2702,6 +2736,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
         self.activeSendIsChoice = activeSendIsChoice
+        self.activeSendDefaultReset = activeSendDefaultReset
         self.confirmedChoiceCount = confirmedChoiceCount
         self.errorMessage = errorMessage
     }
@@ -2845,6 +2880,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.activeSendIsChoice = false
+                next.activeSendDefaultReset = false
                 next.isSending = false
                 next.isInterrupting = false
                 next.isAwaitingReply = false
@@ -2913,6 +2949,12 @@ public struct ProjectSessionReducer: MviReducer {
             next.session = resolvedCardState == detail.session.linkedCardState
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
+            if next.selectedModel?.isDefaultReset == true,
+               let provider = detail.session.provider?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !provider.isEmpty,
+               provider != next.selectedModel?.provider {
+                next.selectedModel = ComposerModel.defaultReset(provider: provider)
+            }
             next.messages = detail.messages
             next.reportedTodoLists = detail.reportedTodoLists
             next.observedSubagents = detail.observedSubagents
@@ -3082,8 +3124,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.nextSendToken += 1
             let token = next.nextSendToken
+            let isDefaultReset = next.selectedModel?.isDefaultReset == true
             next.activeSendToken = token
             next.activeSendIsChoice = false
+            next.activeSendDefaultReset = isDefaultReset
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
             next.materialSendRefusal = nil
@@ -3096,7 +3140,8 @@ public struct ProjectSessionReducer: MviReducer {
                     sendToken: token,
                     text: attachedRef == nil ? trimmed : rawText,
                     attachmentIds: Set(next.attachments.map(\.id)),
-                    materialRef: attachedRef
+                    materialRef: attachedRef,
+                    sentDefaultReset: isDefaultReset
                 )
             )
             if !quoteRefs.isEmpty {
@@ -3147,8 +3192,10 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.nextSendToken += 1
             let token = next.nextSendToken
+            let isDefaultReset = next.selectedModel?.isDefaultReset == true
             next.activeSendToken = token
             next.activeSendIsChoice = false
+            next.activeSendDefaultReset = isDefaultReset
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
             next.materialSendRefusal = nil
@@ -3160,7 +3207,8 @@ public struct ProjectSessionReducer: MviReducer {
                     sendToken: token,
                     text: attachedRef == nil ? trimmed : rawText,
                     attachmentIds: Set(next.attachments.map(\.id)),
-                    materialRef: attachedRef
+                    materialRef: attachedRef,
+                    sentDefaultReset: isDefaultReset
                 )
             )
             if !canonicalQuotes.isEmpty {
@@ -3209,6 +3257,7 @@ public struct ProjectSessionReducer: MviReducer {
             let token = next.nextSendToken
             next.activeSendToken = token
             next.activeSendIsChoice = true
+            next.activeSendDefaultReset = next.selectedModel?.isDefaultReset == true
             next.isSending = true
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
@@ -3218,20 +3267,34 @@ public struct ProjectSessionReducer: MviReducer {
             )
 
         case .messageSent(let sentSessionId, let sentText, let sendToken):
-            let reconciledFromPending = Self.reconcileSubmittedSessionDraft(
+            let reconciledPending = Self.reconcileSubmittedSessionDraft(
                 in: &next,
                 sessionId: sentSessionId,
                 sendToken: sendToken
             )
+            let reconciledFromPending = reconciledPending != nil
+            let matchesActiveSend = next.sessionId == sentSessionId && next.activeSendToken == sendToken
             let returnedToSameSessionMidSend = next.sessionId == sentSessionId
                 && next.activeSendToken == nil
                 && reconciledFromPending
-            guard (next.sessionId == sentSessionId && next.activeSendToken == sendToken)
-                || returnedToSameSessionMidSend else {
+            guard matchesActiveSend || returnedToSameSessionMidSend else {
                 return ReduceResult(state: next)
             }
+            let sentDefaultReset = reconciledPending?.sentDefaultReset
+                ?? (matchesActiveSend && next.activeSendDefaultReset)
             next.activeSendToken = nil
+            if matchesActiveSend {
+                next.activeSendDefaultReset = false
+            }
             next.isSending = false
+            if sentDefaultReset {
+                if next.selectedModel?.isDefaultReset == true {
+                    next.selectedModel = nil
+                }
+                if let currentSession = next.session {
+                    next.session = currentSession.withModel(ComposerModel.defaultModelId)
+                }
+            }
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.messages.count
             next.awaitingReplyIdlePolls = 0
@@ -3270,6 +3333,7 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.activeSendToken = nil
             next.activeSendIsChoice = false
+            next.activeSendDefaultReset = false
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.materialSendRefusal = refusal
@@ -3348,13 +3412,13 @@ public struct ProjectSessionReducer: MviReducer {
         in state: inout ProjectSessionState,
         sessionId: String,
         sendToken: Int
-    ) -> Bool {
+    ) -> PendingComposerSubmission? {
         guard let pending = clearPendingSessionSubmission(
             in: &state,
             sessionId: sessionId,
             sendToken: sendToken
         ) else {
-            return false
+            return nil
         }
         if state.sessionId == sessionId {
             let reconciled = pending.reconciling(
@@ -3383,7 +3447,7 @@ public struct ProjectSessionReducer: MviReducer {
                 state.draftsBySessionId.removeValue(forKey: sessionId)
             }
         }
-        return true
+        return pending
     }
 
     @discardableResult

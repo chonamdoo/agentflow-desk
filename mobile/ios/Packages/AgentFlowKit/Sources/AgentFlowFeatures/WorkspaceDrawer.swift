@@ -73,7 +73,7 @@ struct WorkspaceDrawer: ViewModifier {
                         pendingOpenUpdatesAfterQuickAccess = true
                         quickAccessPresented = false
                     },
-                    selectedAccount: state.selectedModel?.accountId,
+                    selectedAccount: state.selectedModel?.isDefaultReset == true ? nil : state.selectedModel?.accountId,
                     workspaceAvailable: connection.state.activeProfile != nil && projects != nil
                 )
             }

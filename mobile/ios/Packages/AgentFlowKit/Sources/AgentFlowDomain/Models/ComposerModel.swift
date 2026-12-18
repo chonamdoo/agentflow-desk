@@ -1,6 +1,8 @@
 import Foundation
 
 public struct ComposerModel: Decodable, Hashable, Sendable {
+    public static let defaultModelId = "default"
+
     public let accountId: String
     public let provider: String
     public let providerLabel: String?
@@ -10,6 +12,7 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     public let defaultEffort: String?
     public let effort: String?
     public let clearEffort: Bool
+    public let isDefaultReset: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
@@ -31,7 +34,8 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         efforts: [String] = [],
         defaultEffort: String? = nil,
         effort: String? = nil,
-        clearEffort: Bool = false
+        clearEffort: Bool = false,
+        isDefaultReset: Bool = false
     ) {
         self.accountId = accountId
         self.provider = provider
@@ -42,6 +46,7 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         self.defaultEffort = defaultEffort
         self.effort = effort
         self.clearEffort = clearEffort
+        self.isDefaultReset = isDefaultReset
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,9 +60,32 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
         effort = try container.decodeIfPresent(String.self, forKey: .effort)
         clearEffort = false
+        isDefaultReset = false
+    }
+
+    public static func isDefaultModelName(_ raw: String?) -> Bool {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == defaultModelId
+    }
+
+    public static func defaultReset(provider: String) -> ComposerModel? {
+        let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return ComposerModel(
+            accountId: "",
+            provider: trimmed,
+            model: defaultModelId,
+            label: "기본 모델",
+            providerLabel: nil,
+            efforts: [],
+            defaultEffort: nil,
+            effort: nil,
+            clearEffort: false,
+            isDefaultReset: true
+        )
     }
 
     public func withEffort(_ selectedEffort: String?) -> ComposerModel {
+        guard !isDefaultReset else { return self }
         let normalized = selectedEffort?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -76,7 +104,8 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     }
 
     public func preservingDefaultEffortState() -> ComposerModel {
-        ComposerModel(
+        guard !isDefaultReset else { return self }
+        return ComposerModel(
             accountId: accountId,
             provider: provider,
             model: model,

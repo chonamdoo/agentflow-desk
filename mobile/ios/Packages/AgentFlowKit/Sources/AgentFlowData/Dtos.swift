@@ -559,7 +559,7 @@ public struct SendSessionMessageRequestDTO: Encodable, Sendable {
         excludeMemoryIds: [String]? = nil,
         clientMessageId: String? = nil
     ) {
-        self.modelSelection = model.map(ComposerSelectionDTO.init)
+        self.modelSelection = model.flatMap(ComposerSelectionDTO.init)
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         self.input = InputDTO(text: text, attachments: encodedAttachments)
         self.whenBusy = whenBusy
@@ -583,7 +583,7 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
         self.projectId = input.projectId
         self.title = input.title
         self.role = input.role
-        self.modelSelection = input.model.map(ComposerSelectionDTO.init)
+        self.modelSelection = input.model.flatMap { $0.isDefaultReset ? nil : ComposerSelectionDTO($0) }
         self.materialRef = input.materialRef
         let hasText = input.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         if hasText || !input.attachments.isEmpty {
@@ -617,19 +617,32 @@ struct ComposerCatalogDTO: Decodable {
 }
 
 public struct ComposerSelectionDTO: Encodable, Sendable {
-    let accountId: String
+    let accountId: String?
+    let provider: String?
     let model: String
     let effort: String?
     let clearEffort: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
+        case provider
         case model
         case effort
     }
 
-    init(_ selected: ComposerModel) {
+    init?(_ selected: ComposerModel) {
+        if selected.isDefaultReset {
+            let trimmedProvider = selected.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedProvider.isEmpty else { return nil }
+            accountId = nil
+            provider = trimmedProvider
+            model = ComposerModel.defaultModelId
+            effort = nil
+            clearEffort = false
+            return
+        }
         accountId = selected.accountId
+        provider = nil
         model = selected.model
         let normalized = selected.effort?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -640,7 +653,12 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(accountId, forKey: .accountId)
+        if let accountId {
+            try container.encode(accountId, forKey: .accountId)
+        }
+        if let provider {
+            try container.encode(provider, forKey: .provider)
+        }
         try container.encode(model, forKey: .model)
         if let effort {
             try container.encode(effort, forKey: .effort)

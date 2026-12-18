@@ -493,6 +493,7 @@ public struct ProjectSessionView: View {
                         UnifiedComposerModelConfig(
                             repository: repo,
                             target: .session(sessionId),
+                            currentProvider: session?.provider,
                             currentModel: session?.model,
                             selection: Binding(
                                 get: { store.state.selectedModel },

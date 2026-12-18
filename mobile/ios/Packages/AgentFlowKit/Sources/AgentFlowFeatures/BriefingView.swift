@@ -290,6 +290,7 @@ public struct BriefingView: View {
                         return UnifiedComposerModelConfig(
                             repository: repo,
                             target: target,
+                            currentProvider: state.currentProvider,
                             currentModel: state.currentModel,
                             selection: Binding(
                                 get: { orchestrator.state.selectedModel },

@@ -21,6 +21,7 @@ struct ComposerActionFramePreferenceKey: PreferenceKey {
 struct UnifiedComposerModelConfig {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget?
+    let currentProvider: String?
     let currentModel: String?
     let selection: Binding<ComposerModel?>
     let isDisabled: Bool
@@ -28,12 +29,14 @@ struct UnifiedComposerModelConfig {
     init(
         repository: any ComposerModelRepository,
         target: ComposerModelTarget?,
+        currentProvider: String? = nil,
         currentModel: String?,
         selection: Binding<ComposerModel?>,
         isDisabled: Bool = false
     ) {
         self.repository = repository
         self.target = target
+        self.currentProvider = currentProvider
         self.currentModel = currentModel
         self.selection = selection
         self.isDisabled = isDisabled
