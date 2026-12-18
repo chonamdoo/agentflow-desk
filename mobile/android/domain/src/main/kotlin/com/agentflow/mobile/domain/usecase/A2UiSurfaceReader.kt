@@ -4,7 +4,6 @@ import com.agentflow.mobile.core.model.A2UiComponentNode
 import com.agentflow.mobile.core.model.A2UiSpec
 import com.agentflow.mobile.core.model.A2UiSurface
 import java.text.Normalizer
-import kotlin.math.abs
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -28,7 +27,7 @@ internal object A2UiReplayLimits {
     const val STRING_BYTES = 8_192
     const val REPLAY_COST = 65_536
     const val NUMBER_BYTES = 64
-    const val SAFE_INTEGER = 9_007_199_254_740_991.0
+    const val SAFE_INTEGER = 9_007_199_254_740_991L
 }
 
 internal sealed interface A2UiIdentity {
@@ -237,7 +236,28 @@ internal object A2UiSurfaceReader {
     private fun checkLiteral(text: String) {
         if (text == "true" || text == "false") return
         if (text.length > A2UiReplayLimits.NUMBER_BYTES || !numberPattern.matches(text)) reject()
-        if (abs(text.toDouble()) > A2UiReplayLimits.SAFE_INTEGER) reject()
+        if (exceedsSafeInteger(text)) reject()
+    }
+
+    private fun exceedsSafeInteger(literal: String): Boolean {
+        val unsigned = literal.removePrefix("-").lowercase()
+        val mantissa = unsigned.substringBefore('e')
+        val digits = mantissa.replace(".", "")
+        val significant = digits.trimStart('0')
+        if (significant.isEmpty()) return false
+        val wholeCount = mantissa.substringBefore('.').length
+        val integerDigits = wholeCount - (digits.length - significant.length) + exponentValue(unsigned.substringAfter('e', ""))
+        val limit = A2UiReplayLimits.SAFE_INTEGER.toString()
+        if (integerDigits != limit.length) return integerDigits > limit.length
+        val head = significant.take(limit.length).padEnd(limit.length, '0')
+        if (head != limit) return head > limit
+        return significant.drop(limit.length).any { it != '0' }
+    }
+
+    private fun exponentValue(raw: String): Int {
+        val digits = raw.trimStart('+', '-', '0')
+        val magnitude = if (digits.length > 6) 1_000_000 else digits.toIntOrNull() ?: 0
+        return if (raw.startsWith('-')) -magnitude else magnitude
     }
 
     private fun textBytes(text: String): Int {

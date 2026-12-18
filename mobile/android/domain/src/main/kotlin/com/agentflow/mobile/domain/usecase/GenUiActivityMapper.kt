@@ -46,18 +46,29 @@ object GenUiActivityMapper {
             .map(GenUiPolicyGate::evaluate)
 
     fun evaluateStoredBlocks(botDisplayName: String, rawBlocks: List<JsonObject>): List<GenUiGateResult> =
-        evaluate(
+        rawBlocks.mapIndexedNotNull { index, block ->
+            val rawId = block.scalar("blockId")?.takeIf { A2UiIdentity.fits(it) && it.isNotBlank() }
+                ?: return@mapIndexedNotNull null
+            val identity = A2UiIdentity.classify(block["blockId"])
+            if (identity is A2UiIdentity.Exact) {
+                val content = storedContent(block)
+                toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX${identity.value}", ACTIVITY_TYPE, content, index.toLong()))
+            } else {
+                rejectedStoredRequest(botDisplayName, rejectedId(rawId), block)
+            }
+        }.map(GenUiPolicyGate::evaluate)
+
+    private fun rejectedStoredRequest(botDisplayName: String, safeId: String, block: JsonObject): GenUiRequest =
+        GenUiRequest(
+            id = "$MESSAGE_ID_PREFIX$safeId",
             botDisplayName = botDisplayName,
-            activities = rawBlocks.mapIndexedNotNull { index, block ->
-                val blockId = block.scalar("blockId")?.takeIf { A2UiIdentity.fits(it) }?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: return@mapIndexedNotNull null
-                AgUiActivity(
-                    messageId = "$MESSAGE_ID_PREFIX$blockId",
-                    activityType = ACTIVITY_TYPE,
-                    content = block,
-                    updatedAt = index.toLong(),
-                )
-            },
+            componentType = "a2ui_rejected:invalid_block_id",
+            title = block.scalar("title").orEmpty(),
+            payload = GenUiPayload(fallbackText = block.text("fallback") ?: "유효하지 않은 A2UI 블록입니다."),
+            blockId = safeId,
+            status = block.scalar("status")?.lowercase() ?: GenUiStatus.OPEN,
+            conversationId = block.scalar("conversationId")?.trim()?.takeIf { it.isNotEmpty() },
+            approvalId = block.scalar("approvalId")?.trim()?.takeIf { it.isNotEmpty() },
         )
 
     fun mergeMonotonic(
@@ -118,13 +129,23 @@ object GenUiActivityMapper {
             val entryObj = entry as? JsonObject ?: return@mapNotNull null
             val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
-            val blockId = entryObj.scalar("blockId")?.takeIf { A2UiIdentity.fits(it) && it.isNotBlank() } ?: "$itemId:$fenceIndex"
-            val source = if (isStoredChoice(block)) withoutSurface(block) else block
-            val content = JsonObject(source + ("blockId" to JsonPrimitive(blockId)))
+            val blockId = when (val identity = A2UiIdentity.classify(entryObj["blockId"])) {
+                A2UiIdentity.Absent, A2UiIdentity.Null -> "$itemId:$fenceIndex"
+                is A2UiIdentity.Exact -> identity.value
+                A2UiIdentity.Blank, A2UiIdentity.Malformed -> {
+                    val safeId = rejectedId("$itemId:$fenceIndex:${entryObj["blockId"]}")
+                    val rejected = rejectedStoredRequest(botDisplayName, safeId, block)
+                    return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
+                }
+            }
+            val content = JsonObject(storedContent(block) + ("blockId" to JsonPrimitive(blockId)))
             val request = toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt))
                 ?: return@mapNotNull null
             CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
         }
+
+    private fun storedContent(block: JsonObject): JsonObject =
+        if (isStoredChoice(block)) JsonObject(withoutSurface(block)) else block
 
     private fun isStoredChoice(block: JsonObject): Boolean {
         val kind = A2UiIdentity.classify(block["kind"]) as? A2UiIdentity.Exact ?: return false
@@ -141,14 +162,12 @@ object GenUiActivityMapper {
         return "rejected-" + digest.toString(16)
     }
 
-    private fun withoutSurface(block: JsonObject): Map<String, JsonElement> {
-        val outer = block.filterKeys { it !in surfaceKeys }
+    internal fun withoutSurface(block: JsonObject): Map<String, JsonElement> {
+        val removedKeys = surfaceKeys + A2UiSurfaceReader.operationNames
+        val outer = block.filterKeys { it !in removedKeys }
         return when (val nested = block["content"]) {
             is JsonArray -> outer.filterKeys { it != "content" }
-            is JsonObject -> {
-                val kept = nested.filterKeys { it !in surfaceKeys && it !in A2UiSurfaceReader.operationNames }
-                outer + ("content" to JsonObject(kept))
-            }
+            is JsonObject -> outer + ("content" to JsonObject(nested.filterKeys { it !in removedKeys }))
             else -> outer
         }
     }

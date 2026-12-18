@@ -323,6 +323,10 @@ public enum AgUiStateReducer {
                 break
             }
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+                guard canUpdate(next.activities[index], from: activityType) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
                 if replace {
                     next.activities[index].content = content
                 } else {
@@ -344,6 +348,10 @@ public enum AgUiStateReducer {
 
         case .activityDelta(let messageId, let activityType, let patch, let timestamp):
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+                guard canUpdate(next.activities[index], from: activityType) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
                 do {
                     next.activities[index].content = try JsonPatchReducer.apply(
                         patch,
@@ -575,6 +583,11 @@ public enum AgUiStateReducer {
         state.roomProgressByRoomId[progress.roomId] = progress
         state.lastProgressTimestampMs = timestamp
         state.lastHeartbeatSequence += 1
+    }
+
+    private static func canUpdate(_ activity: AgUiActivityItem, from activityType: String) -> Bool {
+        activity.activityType.lowercased() != GenUiActivityMapper.activityType
+            || activityType.lowercased() == GenUiActivityMapper.activityType
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {

@@ -1300,6 +1300,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             (#"{"e\u0301":2,"\u00e9":1}"#, "a2ui_rejected:invalid_surface"),
             (#"{"n":9007199254740993}"#, "a2ui_rejected:invalid_surface")
         ]
+        let deep = String(repeating: "[", count: 130) + String(repeating: "]", count: 130)
         for (model, expectedKind) in models {
             let nodes = #"""
             [{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["topic"]},
@@ -1309,7 +1310,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
               {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"카드","genuiBlocks":[
                 {"blockId":"m2:0","fenceIndex":0,"block":{"surfaceId":"express-0","root":"root","components":\#(nodes),"dataModel":\#(model)}}]}},
-              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"앞글"}}
+              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"앞글","metadata":\#(deep)}}
             ]}
             """#
             MockDeskURLProtocol.configure { request in

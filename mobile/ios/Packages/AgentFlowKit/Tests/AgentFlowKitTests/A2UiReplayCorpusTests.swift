@@ -176,17 +176,136 @@ final class A2UiReplayCorpusTests: XCTestCase {
 
             let stored = #"[{"blockId":"saved","fenceIndex":0,"block":\#(content)}]"#
             let core = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: stored, agentName: "봇").first, name)
-            XCTAssertEqual(core.block.rawKind == "form", isCard, name)
+            assertOutcome(core.block, isCard: isCard, name)
 
             let frame = SseFrame(
                 data: #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":\#(content)}"#
             )
-            var live: GenUiBlock?
-            if case .activitySnapshot(_, _, let decoded, _, _)? = try? SseLineParser.decodeAgUiEvent(from: frame) {
-                live = map(decoded)
+            let event: AgUiEvent
+            do {
+                event = try SseLineParser.decodeAgUiEvent(from: frame)
+            } catch {
+                XCTAssertTrue(error is DecodingError, "\(name): \(error)")
+                XCTAssertTrue(notRepresentable.contains(name), "\(name) failed to decode: \(error)")
+                continue
             }
-            XCTAssertEqual(live?.rawKind == "form", isCard, name)
+            guard case .activitySnapshot(_, _, let decoded, _, _) = event else {
+                XCTFail("\(name): unexpected event")
+                continue
+            }
+            assertOutcome(try XCTUnwrap(map(decoded), name), isCard: isCard, name)
         }
+    }
+
+    private let notRepresentable: Set<String> = ["exponent_not_finite", "exponent_negative_not_finite"]
+
+    private func assertOutcome(_ block: GenUiBlock, isCard: Bool, _ name: String) {
+        if isCard {
+            XCTAssertEqual(block.rawKind, "form", name)
+            return
+        }
+        XCTAssertTrue(block.rawKind.hasPrefix("a2ui_rejected:"), "\(name): \(block.rawKind)")
+        XCTAssertTrue(block.fields.isEmpty, name)
+        XCTAssertTrue(block.options.isEmpty, name)
+        guard case .fallbackToPlainText = GenUiGateEvaluator.evaluate(block) else {
+            return XCTFail("\(name) stayed interactive")
+        }
+    }
+
+    private func choiceEntry(_ fields: String, extra: String = "") -> String {
+        #"{\#(fields)"block":{"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]\#(extra)}}"#
+    }
+
+    private func nested(_ depth: Int) -> String {
+        String(repeating: "[", count: depth) + String(repeating: "]", count: depth)
+    }
+
+    func testStoredChoicesRejectAnExplicitInvalidIdAndOnlyFallBackWhenItIsMissing() throws {
+        func block(_ fields: String) throws -> GenUiBlock {
+            let json = "[\(choiceEntry(fields))]"
+            return try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first?.block, fields)
+        }
+        let longest = String(repeating: "a", count: A2UiReplayLimits.identifierBytes)
+        let accepted = [
+            ("", "core-fence-0"), (#""blockId":null,"#, "core-fence-0"),
+            (#""blockId":"saved","#, "saved"), (#""blockId":"\#(longest)","#, longest)
+        ]
+        for (fields, id) in accepted {
+            let choice = try block(fields)
+            XCTAssertEqual(choice.rawKind, "choice_list", fields)
+            XCTAssertEqual(choice.id, id, fields)
+            XCTAssertEqual(choice.options.map(\.id), ["a"], fields)
+        }
+        let multibyte = String(repeating: "가", count: A2UiReplayLimits.identifierBytes / 3 + 1)
+        let invalid = [
+            #""\#(longest)a""#, #""\#(multibyte)""#, #""bot-\u212a""#, #""a b""#, #"" ""#, "\"\"", "1", "true", "{}", "[]", nested(130)
+        ]
+        for raw in invalid {
+            let rejected = try block(#""blockId":\#(raw),"#)
+            assertOutcome(rejected, isCard: false, raw)
+            XCTAssertTrue(rejected.id.hasPrefix("rejected-"), raw)
+        }
+    }
+
+    func testDeepMetadataOnlyAffectsTheBlockThatContainsIt() throws {
+        let entries = [
+            choiceEntry(#""blockId":"first","#),
+            choiceEntry(#""blockId":"meta","metadata":\#(nested(100_000)),"#),
+            choiceEntry(#""blockId":"deep","#, extra: #","metadata":\#(nested(130))"#),
+            choiceEntry(#""blockId":"last","#)
+        ]
+        let source = "[\(entries.joined(separator: ","))]"
+        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇")
+        XCTAssertEqual(core.map(\.block.id), ["first", "meta", "deep", "last"])
+        XCTAssertEqual(core.map(\.block.rawKind), ["choice_list", "choice_list", "a2ui_rejected:invalid_surface", "choice_list"])
+
+        let detail = #"""
+        {"metadata":\#(nested(100_000)),"items":[{"metadata":\#(nested(130)),"item":{"text":"\"]}","metadata":{"a":\#(nested(130))},"genuiBlocks":\#(source)}},{"item":{"genuiBlocks":[]}}]}
+        """#
+        XCTAssertEqual(try A2UiLosslessJson.sessionBlockSources(in: Data(detail.utf8)), [source, "[]"])
+    }
+
+    func testOrdinaryActivitiesKeepTheDefaultDecodedValues() throws {
+        let zero = "0." + String(repeating: "0", count: 63)
+        let payloads = [
+            #"{"type":"ACTIVITY_SNAPSHOT","messageId":"plan:1","activityType":"plan","content":{"n":\#(zero),"list":[\#(zero)]},"replace":false,"timestamp":3}"#,
+            #"{"type":"ACTIVITY_DELTA","messageId":"plan:1","activityType":"plan","patch":[{"op":"add","path":"/n","value":\#(zero)}],"timestamp":4}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","messageId":"plan:1","activityType":"plan","content":{"n":9007199254740991.1,"deep":\#(nested(130))},"timestamp":5}"#
+        ]
+        for raw in payloads {
+            let expected = try JSONDecoder().decode(AgUiEvent.self, from: Data(raw.utf8))
+            XCTAssertEqual(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)), expected, raw)
+        }
+        let genui = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"GENUI","metadata":\#(nested(130)),"content":{"n":\#(zero)},"timestamp":6}"#
+        guard case .activitySnapshot(_, _, let content, let replace, let timestamp) = try SseLineParser.decodeAgUiEvent(
+            from: SseFrame(data: genui)
+        ) else { return XCTFail("unexpected event") }
+        XCTAssertEqual(content["n"], .double(.infinity))
+        XCTAssertTrue(replace)
+        XCTAssertEqual(timestamp, 6)
+    }
+
+    func testOrdinaryEventsCannotRewriteAGenUiActivity() {
+        let original: [String: JsonValue] = ["kind": .string("form")]
+        let saved = AgUiEvent.activitySnapshot(
+            messageId: "saved", activityType: "genui", content: original, replace: true, timestamp: 1
+        )
+        let state = AgUiStateReducer.apply(saved, to: AgUiSessionState())
+        let patch = [JsonPatchOp.add(path: "/n", value: .int(1))]
+        let foreign: [AgUiEvent] = [
+            .activityDelta(messageId: "saved", activityType: "plan", patch: patch, timestamp: 2),
+            .activitySnapshot(messageId: "saved", activityType: "plan", content: ["n": .int(1)], replace: false, timestamp: 2),
+            .activitySnapshot(messageId: "saved", activityType: "plan", content: ["n": .int(1)], replace: true, timestamp: 2)
+        ]
+        for event in foreign {
+            let next = AgUiStateReducer.apply(event, to: state)
+            XCTAssertEqual(next.activities.first?.content, original)
+            XCTAssertEqual(next.patchFailureCount, state.patchFailureCount + 1)
+        }
+        let own = AgUiStateReducer.apply(
+            .activityDelta(messageId: "saved", activityType: "GENUI", patch: patch, timestamp: 2), to: state
+        )
+        XCTAssertEqual(own.activities.first?.content["n"], .int(1))
     }
 
     func testActivityDeltaKeepsTheUnsafeKeySpelling() throws {
@@ -214,6 +333,34 @@ final class A2UiReplayCorpusTests: XCTestCase {
             XCTAssertEqual(core.block.title, "고르기", name)
             XCTAssertEqual(core.block.options.map(\.id), ["a"], name)
         }
+    }
+
+    func testStoredChoicesDropSurfaceAndOperationKeysAtBothLevels() {
+        let removedKeys = [
+            "a2ui", "components", "messages", "createSurface", "beginRendering", "updateComponents",
+            "surfaceUpdate", "updateDataModel", "dataModelUpdate", "deleteSurface"
+        ]
+        func polluted(_ object: [String: JsonValue]) -> [String: JsonValue] {
+            var result = object
+            for key in removedKeys { result[key] = .object(["surfaceId": .string("x")]) }
+            return result
+        }
+        let options: [String: JsonValue] = [
+            "options": .array([.object(["id": .string("a"), "title": .string("A")])]),
+            "impact": .array([.string("영향")])
+        ]
+        let root: [String: JsonValue] = [
+            "kind": .string("choice_list"), "title": .string("고르기"), "submitLabel": .string("보내기"),
+            "payload": .object(polluted(options))
+        ]
+        var dirty = polluted(root)
+        dirty["content"] = .object(polluted(options))
+        var clean = root
+        clean["content"] = .object(options)
+
+        XCTAssertEqual(GenUiActivityMapper.withoutSurface(dirty), clean)
+        XCTAssertEqual(GenUiActivityMapper.withoutSurface(clean), clean)
+        XCTAssertEqual(GenUiActivityMapper.withoutSurface(polluted(root)), root)
     }
 
     func testStoredSurfacesReplayEvenWhenTheyDeclareAChoice() throws {
@@ -249,9 +396,10 @@ final class A2UiReplayCorpusTests: XCTestCase {
             [#"[ {"K":1,"\u212a":2} ]"#, nil, "[1e400]"]
         )
         XCTAssertEqual(try A2UiLosslessJson.sessionBlockSources(in: Data(#"{"items":null}"#.utf8)), [])
+        let ambiguous = #"{"items":[{"item":{"genuiBlocks":[],"genuiBlocks":[]}},{"item":{},"item":{}},{"item":{"genuiBlocks":[1]}}]}"#
+        XCTAssertEqual(try A2UiLosslessJson.sessionBlockSources(in: Data(ambiguous.utf8)), [nil, nil, "[1]"])
         for broken in [
-            #"{"items":[{"item":{"genuiBlocks":[],"genuiBlocks":[]}}]}"#, #"{"items":[{"item":{},"item":{}}]}"#,
-            #"{"items":[],"items":[]}"#, #"{"items":[]"#, #"{"items":[]} 1"#
+            #"{"items":[],"items":[]}"#, #"{"items":[]"#, #"{"items":[]} 1"#, #"{"a":[}],"items":[]}"#, #"{"a":"\"#
         ] {
             XCTAssertThrowsError(try A2UiLosslessJson.sessionBlockSources(in: Data(broken.utf8)), broken)
         }

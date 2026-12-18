@@ -22,18 +22,45 @@ public enum GenUiActivityMapper {
     public static let activityType = "genui"
 
     public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
-        guard let json, let entries = try? A2UiLosslessJson.parse(json) else { return [] }
-        return objects(entries).enumerated().compactMap { index, entry -> CoreGenUiBlock? in
-            guard case .object(var content)? = entry["block"] else { return nil }
-            let fenceIndex = number(entry["fenceIndex"]).flatMap { Int(exactly: $0) } ?? index
-            let declaredId = string(entry["blockId"]).flatMap { A2UiIdentity.fits($0) ? $0 : nil }
-            let blockId = declaredId ?? "core-fence-\(fenceIndex)"
+        guard let json, let entries = try? A2UiLosslessJson.storedEntries(in: json) else { return [] }
+        return entries.enumerated().compactMap { index, entry -> CoreGenUiBlock? in
+            guard entry.hasObjectBlock else { return nil }
+            let fenceIndex = number(entry.fenceIndex).flatMap { Int(exactly: $0) } ?? index
+            let stored = entry.block?.objectValue
+            let blockId: String
+            switch A2UiIdentity(entry.blockId) {
+            case .absent, .null:
+                blockId = "core-fence-\(fenceIndex)"
+            case .exact(let id):
+                blockId = id
+            case .blank, .malformed:
+                let id = rejectedId("\(fenceIndex):\(string(entry.blockId) ?? "")")
+                let block = rejectedStoredBlock(id: id, code: "invalid_block_id", content: stored, agentName: agentName)
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
+            guard var content = stored else {
+                let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: nil, agentName: agentName)
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
             if isStoredChoice(content) { content = withoutSurface(content) }
             content["blockId"] = .string(blockId)
             content["status"] = .string("submitted")
             let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
             return block(from: item, agentName: agentName).map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
         }
+    }
+
+    private static func rejectedStoredBlock(
+        id: String, code: String, content: [String: JsonValue]?, agentName: String
+    ) -> GenUiBlock {
+        GenUiBlock(
+            id: id,
+            rawKind: "a2ui_rejected:\(code)",
+            agentName: agentName,
+            title: string(content?["title"]) ?? "",
+            plainTextFallback: string(content?["fallback"]) ?? "유효하지 않은 A2UI 블록입니다.",
+            isSubmitted: true
+        )
     }
 
     public static func storedBlockSources(inSessionDetail data: Data) -> [String?]? {
@@ -49,15 +76,14 @@ public enum GenUiActivityMapper {
         }
     }
 
-    private static func withoutSurface(_ block: [String: JsonValue]) -> [String: JsonValue] {
-        let surfaceKeys: Set<String> = ["a2ui", "components", "messages"]
-        var result = block.filter { !surfaceKeys.contains($0.key) }
+    static func withoutSurface(_ block: [String: JsonValue]) -> [String: JsonValue] {
+        let removedKeys = A2UiSurfaceReader.operationNames.union(["a2ui", "components", "messages"])
+        var result = block.filter { !removedKeys.contains($0.key) }
         switch block["content"] {
         case .array?:
             result["content"] = nil
         case .object(let nested)?:
-            let nestedKeys = surfaceKeys.union(A2UiSurfaceReader.operationNames)
-            result["content"] = .object(nested.filter { !nestedKeys.contains($0.key) })
+            result["content"] = .object(nested.filter { !removedKeys.contains($0.key) })
         default:
             break
         }
