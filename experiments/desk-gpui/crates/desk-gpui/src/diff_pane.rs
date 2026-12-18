@@ -1,3 +1,5 @@
+pub(crate) mod code_analysis;
+
 use crate::theme::{code_view, component_size, dim};
 use crate::ui_components::{
     render_fill_column_clip, render_mono_caption, render_sunk_toggle_group,
@@ -220,6 +222,7 @@ pub struct DiffPane {
     known_changed_paths: HashSet<String>,
     highlighted_changed_paths: HashSet<String>,
     changed_baseline_initialized: bool,
+    analysis: code_analysis::Analysis,
     filter_composer: ComposerBuffer,
     changes_filter_composer: ComposerBuffer,
     filter_focused: bool,
@@ -306,6 +309,7 @@ impl DiffPane {
             known_changed_paths: HashSet::new(),
             highlighted_changed_paths: HashSet::new(),
             changed_baseline_initialized: false,
+            analysis: code_analysis::Analysis::default(),
             filter_composer: ComposerBuffer::new(),
             changes_filter_composer: ComposerBuffer::new(),
             filter_focused: false,
@@ -345,6 +349,7 @@ impl DiffPane {
         let changed = self.session_id.as_deref() != Some(sid);
         self.session_id = Some(sid.to_string());
         if changed {
+            self.clear_analysis();
             self.cancel_live();
             self.displayed_session_id = None;
             self.files.clear();
@@ -396,12 +401,20 @@ impl DiffPane {
         capabilities: Option<desk_protocol::Capabilities>,
         cx: &mut Context<Self>,
     ) {
+        self.analysis.available = desk_protocol::is_capability_available(
+            capabilities.as_ref(),
+            desk_protocol::CapabilityId::LspManager,
+        );
+        if !self.analysis.available {
+            self.reset_analysis();
+        }
         self.browser.update(cx, |browser, cx| {
             browser.set_capabilities(capabilities, cx);
         });
     }
 
     pub fn clear_session(&mut self) {
+        self.clear_analysis();
         self.cancel_live();
         self.session_id = None;
         self.displayed_session_id = None;
@@ -456,10 +469,20 @@ impl DiffPane {
     ) {
         self.repo_label = repo_label;
         self.session_branch = session_branch;
+        if self.worktree_path != worktree_path {
+            self.clear_analysis();
+        }
         self.worktree_path = worktree_path;
     }
 
     pub fn apply_file_list(&mut self, list: SessionFileListResponse) {
+        if self
+            .file_list
+            .as_ref()
+            .is_some_and(|old| old.root != list.root)
+        {
+            self.clear_analysis();
+        }
         for entry in &list.entries {
             if entry.kind == "dir" {
                 let norm = normalize_path(&entry.path);
@@ -487,6 +510,9 @@ impl DiffPane {
         if self.selected_file_path.as_deref() != Some(path) {
             return;
         }
+        if self.loaded_file.as_ref() != Some(&content) {
+            self.reset_analysis();
+        }
         self.loaded_file = Some(content);
         self.file_loading = false;
         self.file_error = None;
@@ -496,6 +522,7 @@ impl DiffPane {
         if self.selected_file_path.as_deref() != Some(path) {
             return;
         }
+        self.reset_analysis();
         self.file_loading = false;
         self.file_error = Some(error);
     }
@@ -609,6 +636,11 @@ impl DiffPane {
         if norm.is_empty() {
             return;
         }
+        if !self.commit_analysis_draft() {
+            cx.notify();
+            return;
+        }
+        self.reset_analysis();
         self.set_tab(InspectorTab::Files, cx);
         self.selected_file_path = Some(norm.clone());
         self.loaded_file = None;
@@ -622,6 +654,11 @@ impl DiffPane {
     }
 
     pub fn close_file(&mut self, cx: &mut Context<Self>) {
+        if !self.commit_analysis_draft() {
+            cx.notify();
+            return;
+        }
+        self.reset_analysis();
         self.selected_file_path = None;
         self.loaded_file = None;
         self.file_loading = false;
@@ -646,6 +683,7 @@ impl DiffPane {
         if tab != InspectorTab::Browser {
             self.cancel_live();
         }
+        self.analysis.invalidate();
         self.active_tab = tab;
         self.filter_focused = false;
         self.sync_browser(cx);
@@ -657,6 +695,7 @@ impl DiffPane {
         if !crate::backend::is_allowed_local_browser_url(&url) {
             return;
         }
+        self.analysis.invalidate();
         self.active_tab = InspectorTab::Browser;
         self.sync_browser(cx);
         self.browser.update(cx, |browser, cx| {
@@ -671,6 +710,7 @@ impl DiffPane {
         device_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.analysis.invalidate();
         self.active_tab = InspectorTab::Browser;
         self.sync_browser(cx);
         self.browser.update(cx, |browser, cx| {
@@ -690,6 +730,7 @@ impl DiffPane {
             .zip(client.as_ref())
             .is_some_and(|(old, new)| old.gate().same_connection(new.gate()))
         {
+            self.clear_analysis();
             self.cancel_live();
         }
         self.workbench_client = client;
@@ -703,10 +744,12 @@ impl DiffPane {
         cx: &mut Context<Self>,
     ) {
         if !visible || self.browser_project.as_deref() != project {
+            self.analysis.invalidate();
             self.cancel_live();
         }
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
+            self.clear_analysis();
             self.browser_project = project.map(str::to_owned);
         }
         self.sync_browser(cx);
@@ -850,6 +893,7 @@ impl DiffPane {
     }
 
     pub fn trigger_refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.analysis.invalidate();
         self.loading = true;
         self.files_loading = true;
         self.error_message = None;
@@ -924,7 +968,10 @@ impl DiffPane {
         if self.active_tab == InspectorTab::Changes {
             &self.changes_filter_composer
         } else {
-            &self.filter_composer
+            self.analysis
+                .draft
+                .as_ref()
+                .unwrap_or(&self.filter_composer)
         }
     }
 
@@ -932,8 +979,26 @@ impl DiffPane {
         if self.active_tab == InspectorTab::Changes {
             &mut self.changes_filter_composer
         } else {
-            &mut self.filter_composer
+            self.analysis
+                .draft
+                .as_mut()
+                .unwrap_or(&mut self.filter_composer)
         }
+    }
+
+    fn editing_analysis_draft(&self) -> bool {
+        self.active_tab != InspectorTab::Changes && self.analysis.draft.is_some()
+    }
+
+    fn accept_input(&mut self, text: &str) -> Option<String> {
+        if self.editing_analysis_draft() {
+            if !code_analysis::is_single_line(text) {
+                self.analysis.reject_line_break();
+                return None;
+            }
+            self.analysis.invalidate();
+        }
+        Some(text.replace('\n', " "))
     }
 
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -954,13 +1019,17 @@ impl DiffPane {
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) || !self.filter_focused {
             return;
         }
+        let editing_draft = self.editing_analysis_draft();
+        if editing_draft {
+            self.analysis.invalidate();
+        }
         match ks.key.as_str() {
             "escape" => {
                 if self.active_filter_composer().is_composing() {
                     return;
                 }
                 self.active_filter_composer_mut().unmark_text();
-                if !self.active_filter_composer().text().is_empty() {
+                if !editing_draft && !self.active_filter_composer().text().is_empty() {
                     *self.active_filter_composer_mut() = ComposerBuffer::new();
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 } else {
@@ -1033,8 +1102,12 @@ impl DiffPane {
         if self.filter_focused
             && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
         {
+            let Some(text) = self.accept_input(&text) else {
+                cx.notify();
+                return;
+            };
             self.active_filter_composer_mut()
-                .replace_text_in_range(None, &text.replace('\n', " "));
+                .replace_text_in_range(None, &text);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -1139,8 +1212,12 @@ impl EntityInputHandler for DiffPane {
         if !self.filter_focused {
             return;
         }
+        let Some(text) = self.accept_input(text) else {
+            cx.notify();
+            return;
+        };
         self.active_filter_composer_mut()
-            .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            .replace_text_in_range(range_utf16, &text);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -1156,12 +1233,12 @@ impl EntityInputHandler for DiffPane {
         if !self.filter_focused {
             return;
         }
+        let Some(text) = self.accept_input(new_text) else {
+            cx.notify();
+            return;
+        };
         self.active_filter_composer_mut()
-            .replace_and_mark_text_in_range(
-                range_utf16,
-                &new_text.replace('\n', " "),
-                new_selected_range,
-            );
+            .replace_and_mark_text_in_range(range_utf16, &text, new_selected_range);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -1965,6 +2042,7 @@ impl Render for DiffPane {
         if self.workbench_git_dirty {
             self.sync_workbench_git(cx);
         }
+        self.sync_analysis_connection();
         let is_focused = self.focus_handle.is_focused(window);
         let palette = ThemePalette::for_mode(self.theme_mode);
         let body = self.active_tab.body(self.is_no_workspace_state());
@@ -2126,7 +2204,7 @@ impl Render for DiffPane {
         workspace_body = match self.active_tab {
             InspectorTab::Files => {
                 if self.selected_file_path.is_some() {
-                    workspace_body.child(self.render_file_viewer(palette, cx))
+                    workspace_body.child(self.render_file_viewer(window, palette, cx))
                 } else {
                     workspace_body.child(self.render_files_explorer(
                         window,
@@ -3031,6 +3109,7 @@ impl DiffPane {
 
     fn render_file_viewer(
         &self,
+        window: &Window,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -3238,6 +3317,23 @@ impl DiffPane {
             ));
         }
 
+        let analysis_enabled = self.analysis_enabled();
+        if analysis_enabled {
+            root = root.child(
+                div()
+                    .flex_shrink_0()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Some(bounds) = children.first()
+                                && let Ok(mut map) = probe.lock()
+                            {
+                                map.insert("lsp-panel", *bounds);
+                            }
+                        })
+                    })
+                    .child(self.render_analysis(palette, window, cx)),
+            );
+        }
         let lines: Vec<String> = file.content.lines().map(str::to_string).collect();
         let line_count = lines.len();
         root.child(
@@ -3245,13 +3341,24 @@ impl DiffPane {
                 uniform_list(
                     "file-viewer-lines",
                     line_count,
-                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, _cx| {
+                    cx.processor(move |_this: &mut Self, range: Range<usize>, _window, cx| {
                         let mut out = Vec::with_capacity(range.len());
                         for ix in range {
                             let Some(line) = lines.get(ix) else {
                                 continue;
                             };
-                            out.push(render_code_line_row(ix, line, palette));
+                            let byte = line.len() - line.trim_start().len();
+                            out.push(render_code_line_row(ix, line, palette).when(
+                                analysis_enabled,
+                                |row| {
+                                    row.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.s2)))
+                                        .on_click(cx.listener(move |pane, _, window, cx| {
+                                            pane.select_analysis_line(ix, byte);
+                                            pane.focus_filter(window, cx);
+                                        }))
+                                },
+                            ));
                         }
                         out
                     }),
